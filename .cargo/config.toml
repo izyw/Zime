@@ -1,0 +1,10 @@
+# 构建产物默认放工程根 `target/`；本机可另设环境变量 CARGO_TARGET_DIR 或在此加
+# `[build] target-dir = "..."` 指到别的盘，这两项属个人设置，不要提交。
+#
+# MSVC 工具链下静态链接 C 运行库（/MT）。
+# 原因：TSF 探针 DLL 会注入任意宿主进程，不能依赖宿主机器装有 VC 运行库（VCRUNTIME140.dll）。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.i686-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

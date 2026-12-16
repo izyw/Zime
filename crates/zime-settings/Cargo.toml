@@ -1,0 +1,11 @@
+[package]
+name = "zime-settings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zime-reg = { path = "../zime-reg" }
+iced = { workspace = true }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+windows = { workspace = true }

@@ -1,0 +1,12 @@
+[package]
+name = "zime-tsf-probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+windows = { workspace = true }
+windows-core = "=0.62.2"

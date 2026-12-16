@@ -1,0 +1,15 @@
+# 构建产物与本地缓存
+/target
+/dist/
+/output/
+/vendor/
+**/__pycache__/
+*.pyc
+
+# 第三方工具二进制与构建产物（不入库）
+/tools/mingw/
+/tools/dlltool-wrapper/target/
+
+# 本地配置与日志
+config.ini
+*.log

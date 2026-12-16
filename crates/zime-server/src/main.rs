@@ -1,0 +1,4043 @@
+//! Zime 开发服务进程（P0 提前落地的“瘦 DLL + 服务”架构中的服务端）。
+//!
+//! 职责：
+//! - 托管引擎。当前是硬编码词表（与探针原先的 7 词一致），后续替换为 librime + rime-ice；
+//! - 经命名管道 `\\.\pipe\zime-server` 为 zime_tsf_probe.dll 提供 `COMMIT` 查询；
+//! - 协议带版本握手（`HELLO <ver>`），新旧版本不匹配时拒绝，避免混搭。
+//!
+//! 为什么单独成进程：更新引擎/词库只需停掉本进程换 exe 再启动（毫秒级），
+//! 不用动被 explorer/记事本占用的 TSF DLL，也不用管理员权限。
+
+// 服务是常驻后台进程（开机自启走 HKCU Run）：必须用 GUI 子系统，否则每次启动都会弹一个黑框控制台。
+// 诊断信息全部写 `%LOCALAPPDATA%\Zime\logs\server.log`，不依赖 stdout/stderr。
+#![windows_subsystem = "windows"]
+
+mod symbols;
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+
+mod bar;
+mod correct;
+mod dict;
+mod emojitext;
+mod gfx;
+mod hotkey;
+mod rime;
+mod shot;
+mod theme;
+mod voice;
+mod window;
+
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile};
+use windows::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe,
+};
+use windows::Win32::Foundation::WAIT_TIMEOUT;
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId, OpenThread, WaitForSingleObject};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowThreadProcessId, MessageBoxW, MB_ICONINFORMATION, MB_OK,
+};
+
+pub const PIPE_NAME: &str = r"\\.\pipe\zime-server";
+/// v5：新增 CONF / SET（方案切换、Emoji 开关，设置界面用）。
+const PROTO_VERSION: u32 = 5;
+/// 语音组合通道：服务端通知探针隐藏窗口「有语音命令待取」的消息号。
+const WM_ZIME_VOICE: u32 = 0x8023;
+
+/// 语音组合通道：探针隐藏窗口句柄（激活/获焦时由探针上报；0 = 尚无宿主）。
+static VOICE_SINK: AtomicIsize = AtomicIsize::new(0);
+/// 当前处于激活态的 Zime 宿主：(线程号, 进程号)。探针在 Activate / OnSetFocus 上报 `IMEACTIVE 1 <pid> <tid>`，
+/// Deactivate 上报 `IMEACTIVE 0 <pid> <tid>`。只有前台窗口所在进程在集合里才认为当前应用在用 Zime
+/// （WinUI/打包应用的 TSF 线程不一定等于窗口线程，所以按进程匹配而不是线程）。
+static IME_THREADS: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+/// 语音组合命令序号（每来一条 VOICE 自增，用来对齐 VOICEGET / VOICEACK）。
+static VOICE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 一条待探针执行的语音命令及其完成状态（VOICE 调用方阻塞等待 VOICEACK 唤醒）。
+struct VoiceWait {
+    seq: u64,
+    payload: String,
+    done: bool,
+    ok: bool,
+}
+
+static VOICE_WAIT: Mutex<Option<VoiceWait>> = Mutex::new(None);
+static VOICE_CV: Condvar = Condvar::new();
+// 服务版本不再单独维护：与产品版本同源（zime_reg::VERSION），握手串形如 zime-server-1.0。
+
+/// 用户配置：输入方案与 Emoji 候选开关。
+/// 存 `%LOCALAPPDATA%\Zime\config.ini`（开发版与安装版共用同一份用户偏好）。
+#[derive(Clone)]
+struct Config {
+    schema: String,
+    emoji: bool,
+    /// 以下四项对应 rime option：ascii_mode / full_shape / ascii_punct / traditionalization
+    ascii: bool,
+    full: bool,
+    punct: bool,
+    trad: bool,
+    /// 候选是否竖排（layout=vertical）
+    vertical: bool,
+    /// 每页候选数（3/5/7/9，引擎里是 menu/page_size）
+    page: u32,
+    /// 状态栏上次被拖到的屏幕坐标；负数表示还没拖过（用默认位置）
+    bar_x: i32,
+    bar_y: i32,
+    /// 模糊音规则代码（逗号分隔，细粒度：zh-z,ch-c,...；兼容旧档位 zcs,nl,fh,ng）
+    fuzzy: String,
+    /// 全局快捷键：每项一个开关 + 一个键位（规范写法，见 hotkey::parse）；
+    /// 下标顺序见 hotkey::ACTS：shot/trad/ascii/full/punct/bar/settings
+    hot_on: [bool; hotkey::N],
+    hot_key: [String; hotkey::N],
+    /// 外观主题：auto（跟随系统）/ light / dark
+    theme: String,
+    /// 外观自定义：候选窗字号（96 DPI 设计像素 15..=32）、字重（400/500/600/700）、
+    /// 候选窗背景色与文字色（"auto" 跟随主题，或 "#RRGGBB"）
+    font_px: i32,
+    font_weight: u32,
+    cand_bg: String,
+    cand_text: String,
+    /// 首选字（选中项）背景色："auto" 跟随主题（品牌蓝），或 "#RRGGBB"
+    cand_hl: String,
+    /// 首启欢迎是否已看过（设置界面写入；服务端只负责原样保留）
+    welcome: bool,
+    /// 开机自动启动后台服务（写/删 HKCU\...\Run\Zime），默认开启
+    autostart: bool,
+    /// [voice] 云端自备识别（第 4 步）：provider 默认 none；none 时不发任何网络请求。
+    /// base_url / model 为空串禁用对应项；key 以 DPAPI 密文的十六进制存盘，内存里用时解密。
+    voice_provider: String,
+    voice_base_url: String,
+    voice_model: String,
+    voice_key: String,
+    /// 是否明确同意把语音音频发送到云端（默认 0：未经同意绝不发请求）
+    cloud_agree: bool,
+    /// 语音触发方式：`hold`（按住说话、松手结束，默认）或 `toggle`（按一下开始、再按一下结束）；
+    /// 状态栏麦克风按钮与两种模式无关，固定为点击切换。
+    voice_mode: String,
+    /// 用户词典学习开关（默认开）：关闭时在受管 patch 里写 `translator/enable_user_dict: false`
+    learn: bool,
+    /// 用户词库同步目录（空 = 默认 `%LOCALAPPDATA%\Zime\rime\sync`；可指到网盘目录做跨机同步）
+    syncdir: String,
+    /// 语音包下载地址（http/https 直链；空 = 用编译期默认 DEFAULT_VPACK_URL）
+    vpack_url: String,
+    /// 选定的流式 / 精修模型 id（空 = 自动：默认 id 优先，否则取第一个完整同类包）
+    voice_stream: String,
+    voice_refine: String,
+    /// 在线更新清单地址（http/https；空 = 编译期默认 DEFAULT_UPDATE_URL）
+    update_url: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            schema: "rime_ice".to_string(),
+            emoji: false,
+            ascii: false,
+            full: false,
+            punct: false,
+            trad: false,
+            vertical: false,
+            page: 7,
+            bar_x: -1,
+            bar_y: -1,
+            fuzzy: String::new(),
+            hot_on: std::array::from_fn(|i| hotkey::ACTS[i].default_on),
+            hot_key: std::array::from_fn(|i| hotkey::ACTS[i].default_key.to_string()),
+            theme: "auto".to_string(),
+            font_px: theme::FONT_PX_DEFAULT,
+            font_weight: theme::FONT_WEIGHT_DEFAULT,
+            cand_bg: "auto".to_string(),
+            cand_text: "auto".to_string(),
+            cand_hl: "auto".to_string(),
+            welcome: false,
+            autostart: true,
+            voice_provider: "none".to_string(),
+            voice_base_url: String::new(),
+            voice_model: String::new(),
+            voice_key: String::new(),
+            cloud_agree: false,
+            voice_mode: "hold".to_string(),
+            learn: true,
+            syncdir: String::new(),
+            vpack_url: String::new(),
+            voice_stream: String::new(),
+            voice_refine: String::new(),
+            update_url: String::new(),
+        }
+    }
+}
+
+fn config_path() -> std::path::PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("Zime")
+        .join("config.ini")
+}
+
+fn load_config() -> Config {
+    let mut c = Config::default();
+    if let Ok(s) = std::fs::read_to_string(config_path()) {
+        for line in s.lines() {
+            let line = line.trim();
+            if let Some(v) = line.strip_prefix("schema=") {
+                if !v.is_empty() {
+                    c.schema = v.to_string();
+                }
+            } else if let Some(v) = line.strip_prefix("emoji=") {
+                c.emoji = truthy(v);
+            } else if let Some(v) = line.strip_prefix("ascii=") {
+                c.ascii = truthy(v);
+            } else if let Some(v) = line.strip_prefix("full=") {
+                c.full = truthy(v);
+            } else if let Some(v) = line.strip_prefix("punct=") {
+                c.punct = truthy(v);
+            } else if let Some(v) = line.strip_prefix("trad=") {
+                c.trad = truthy(v);
+            } else if let Some(v) = line.strip_prefix("layout=") {
+                c.vertical = v.trim().eq_ignore_ascii_case("vertical");
+            } else if let Some(v) = line.strip_prefix("page=") {
+                if let Ok(n) = v.trim().parse::<u32>() {
+                    c.page = n.clamp(1, 10);
+                }
+            } else if let Some(v) = line.strip_prefix("barx=") {
+                if let Ok(n) = v.trim().parse::<i32>() {
+                    c.bar_x = n;
+                }
+            } else if let Some(v) = line.strip_prefix("bary=") {
+                if let Ok(n) = v.trim().parse::<i32>() {
+                    c.bar_y = n;
+                }
+            } else if let Some(v) = line.strip_prefix("fuzzy=") {
+                c.fuzzy = v.trim().to_string();
+            } else if let Some((k, v)) = line.strip_prefix("hot_").and_then(|r| r.split_once('=')) {
+                // hot_<id> = 开关；hot_<id>_key = 键位
+                if let Some(id) = k.strip_suffix("_key") {
+                    if let Some(i) = hotkey::index_of(id) {
+                        if let Some(norm) = hotkey::normalize(v) {
+                            c.hot_key[i] = norm;
+                        }
+                    }
+                } else if let Some(i) = hotkey::index_of(k.trim()) {
+                    c.hot_on[i] = truthy(v);
+                }
+            } else if let Some(v) = line.strip_prefix("theme=") {
+                if let Some(m) = theme::parse_mode(v) {
+                    c.theme = m.to_string();
+                }
+            } else if let Some(v) = line.strip_prefix("fontsize=") {
+                if let Ok(n) = v.trim().parse::<i32>() {
+                    c.font_px = n.clamp(theme::FONT_PX_MIN, theme::FONT_PX_MAX);
+                }
+            } else if let Some(v) = line.strip_prefix("fontweight=") {
+                if let Ok(n) = v.trim().parse::<u32>() {
+                    if theme::FONT_WEIGHTS.contains(&n) {
+                        c.font_weight = n;
+                    }
+                }
+            } else if let Some(v) = line.strip_prefix("cand_bg=") {
+                c.cand_bg = canon_color(v);
+            } else if let Some(v) = line.strip_prefix("cand_text=") {
+                c.cand_text = canon_color(v);
+            } else if let Some(v) = line.strip_prefix("cand_hl=") {
+                c.cand_hl = canon_color(v);
+            } else if let Some(v) = line.strip_prefix("welcome=") {
+                c.welcome = truthy(v);
+            } else if let Some(v) = line.strip_prefix("autostart=") {
+                c.autostart = truthy(v);
+            } else if let Some(v) = line.strip_prefix("voice_provider=") {
+                let v = v.trim();
+                c.voice_provider = if v.eq_ignore_ascii_case("openai") { "openai".into() } else { "none".into() };
+            } else if let Some(v) = line.strip_prefix("voice_base_url=") {
+                c.voice_base_url = v.trim().to_string();
+            } else if let Some(v) = line.strip_prefix("voice_model=") {
+                c.voice_model = v.trim().to_string();
+            } else if let Some(v) = line.strip_prefix("voice_key=") {
+                c.voice_key = v.trim().to_string();
+            } else if let Some(v) = line.strip_prefix("cloud_agree=") {
+                c.cloud_agree = truthy(v);
+            } else if let Some(v) = line.strip_prefix("voice_mode=") {
+                c.voice_mode = if v.trim().eq_ignore_ascii_case("toggle") { "toggle".into() } else { "hold".into() };
+            } else if let Some(v) = line.strip_prefix("learn=") {
+                c.learn = truthy(v);
+            } else if let Some(v) = line.strip_prefix("syncdir=") {
+                c.syncdir = v.trim().to_string();
+            } else if let Some(v) = line.strip_prefix("vpack_url=") {
+                c.vpack_url = v.trim().to_string();
+            } else if let Some(v) = line.strip_prefix("voice_stream=") {
+                c.voice_stream = v.trim().to_string();
+            } else if let Some(v) = line.strip_prefix("voice_refine=") {
+                c.voice_refine = v.trim().to_string();
+            } else if let Some(v) = line.strip_prefix("update_url=") {
+                c.update_url = v.trim().to_string();
+            }
+        }
+    }
+    c
+}
+
+fn truthy(v: &str) -> bool {
+    let v = v.trim();
+    v == "1" || v.eq_ignore_ascii_case("true")
+}
+
+/// 颜色配置值规范化：`auto` 或 `#RRGGBB`，非法一律回落到 `auto`。
+fn canon_color(v: &str) -> String {
+    let t = v.trim();
+    if t.eq_ignore_ascii_case("auto") {
+        return "auto".to_string();
+    }
+    match theme::parse_color(t) {
+        Some(c) => theme::format_color(c),
+        None => "auto".to_string(),
+    }
+}
+
+/// 候选窗最近一次有效的光标坐标（屏幕坐标）。防御：探针偶发上报 (0,0) / 越界值时
+/// 不能让候选窗甩到屏幕左上角，应沿用上一次的有效位置。
+static LAST_CAND_POS: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+
+fn sane_cand_pos(x: i32, y: i32) -> (i32, i32) {
+    let ok = if x == 0 && y == 0 {
+        false
+    } else {
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+                SM_YVIRTUALSCREEN,
+            };
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            x >= vx - 32 && x <= vx + vw + 32 && y >= vy - 32 && y <= vy + vh + 64
+        }
+    };
+    if ok {
+        if let Ok(mut g) = LAST_CAND_POS.lock() {
+            *g = Some((x, y));
+        }
+        (x, y)
+    } else if let Some(p) = LAST_CAND_POS.lock().ok().and_then(|g| *g) {
+        log(&format!("CAND bad pos ({},{}), reuse last ({},{})", x, y, p.0, p.1));
+        p
+    } else {
+        // 还没拿到过任何有效坐标：让窗口层按工作区夹取到可见位置
+        (x, y)
+    }
+}
+
+/// 把配置里的外观自定义（字号 / 字重 / 候选背景色 / 文字色）灌进 theme。
+fn apply_style(c: &Config) {
+    theme::set_font_px(c.font_px);
+    theme::set_font_weight(c.font_weight);
+    theme::set_cand_bg(if c.cand_bg == "auto" { None } else { theme::parse_color(&c.cand_bg) });
+    theme::set_cand_text(if c.cand_text == "auto" { None } else { theme::parse_color(&c.cand_text) });
+    theme::set_cand_hl(if c.cand_hl == "auto" { None } else { theme::parse_color(&c.cand_hl) });
+}
+
+fn save_config(c: &Config) -> std::io::Result<()> {
+    let p = config_path();
+    if let Some(dir) = p.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut hots = String::new();
+    for i in 0..hotkey::N {
+        let id = hotkey::ACTS[i].id;
+        hots.push_str(&format!(
+            "hot_{}={}\nhot_{}_key={}\n",
+            id, c.hot_on[i] as u8, id, c.hot_key[i]
+        ));
+    }
+    std::fs::write(
+        &p,
+        format!(
+            "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nfuzzy={}\n{}theme={}\nfontsize={}\nfontweight={}\ncand_bg={}\ncand_text={}\ncand_hl={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\n",
+            c.schema,
+            c.emoji as u8,
+            c.ascii as u8,
+            c.full as u8,
+            c.punct as u8,
+            c.trad as u8,
+            if c.vertical { "vertical" } else { "horizontal" },
+            c.page,
+            c.bar_x,
+            c.bar_y,
+            c.fuzzy,
+            hots,
+            c.theme,
+            c.font_px,
+            c.font_weight,
+            c.cand_bg,
+            c.cand_text,
+            c.cand_hl,
+            c.welcome as u8,
+            c.autostart as u8,
+            c.voice_provider,
+            c.voice_base_url,
+            c.voice_model,
+            c.voice_key,
+            c.cloud_agree as u8,
+            c.voice_mode,
+            c.learn as u8,
+            c.syncdir,
+            c.vpack_url,
+            c.voice_stream,
+            c.voice_refine,
+            c.update_url
+        ),
+    )
+}
+
+// ---------------------------------------------------------------- Rime 数据目录
+
+fn exe_dir() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+fn data_home() -> std::path::PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("Zime")
+}
+
+/// 用户数据目录：`%LOCALAPPDATA%\Zime\rime\user`（不再用安装目录下的 `rime\user`——
+/// Program Files 不可写且多用户共用；隐藏环境变量 `ZIME_RIME_USER` 可覆盖，供测试隔离）。
+fn default_rime_user() -> std::path::PathBuf {
+    if let Some(d) = std::env::var_os("ZIME_RIME_USER") {
+        if !d.is_empty() {
+            return std::path::PathBuf::from(d);
+        }
+    }
+    data_home().join("rime").join("user")
+}
+
+/// 默认同步目录：`%LOCALAPPDATA%\Zime\rime\sync`（`syncdir` 配置非空时用配置值）。
+fn default_sync_dir() -> std::path::PathBuf {
+    data_home().join("rime").join("sync")
+}
+
+fn effective_sync_dir(cfg: &Config) -> std::path::PathBuf {
+    let v = cfg.syncdir.trim();
+    if v.is_empty() {
+        default_sync_dir()
+    } else {
+        std::path::PathBuf::from(v)
+    }
+}
+
+/// 把目录树从 from 拷到 to（跳过 LevelDB 的 LOCK 文件；已存在的文件不覆盖）。返回拷贝的文件数。
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> u32 {
+    fn rec(from: &std::path::Path, to: &std::path::Path, n: &mut u32) {
+        let Ok(rd) = std::fs::read_dir(from) else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(to);
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let Some(name) = p.file_name() else { continue };
+            if name == "LOCK" {
+                continue;
+            }
+            let dst = to.join(name);
+            if p.is_dir() {
+                rec(&p, &dst, n);
+            } else if !dst.exists() && std::fs::copy(&p, &dst).is_ok() {
+                *n += 1;
+            }
+        }
+    }
+    let mut n = 0;
+    rec(from, to, &mut n);
+    n
+}
+
+/// YAML 双引号字符串（路径里的反斜杠要转义）。
+fn yaml_quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn gen_install_id() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let n = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id() as u128;
+    let x = n ^ (pid.wrapping_mul(0x9e37_79b9_7f4a_7c15)) ^ (n.rotate_left(47));
+    format!(
+        "{:08x}-{:04x}-4{:03x}-8{:03x}-{:012x}",
+        (x & 0xffff_ffff) as u32,
+        ((x >> 32) & 0xffff) as u16,
+        ((x >> 48) & 0xfff) as u16,
+        ((x >> 60) & 0xfff) as u16,
+        ((x >> 72) & 0xffff_ffff_ffff) as u64
+    )
+}
+
+/// 保证 `<user>/installation.yaml` 里有 `installation_id`，并把 `sync_dir` 对齐到当前生效目录
+/// （首次从安装目录种子拷贝后，sync_dir 还指着 Program Files 下的只读路径，必须改到可写位置）。
+fn ensure_installation_yaml(user: &std::path::Path, sync_dir: &std::path::Path) {
+    let path = user.join("installation.yaml");
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<String> = Vec::new();
+    let mut have_id = false;
+    let mut wrote_sync = false;
+    for line in old.lines() {
+        let t = line.trim_start();
+        if t.starts_with("installation_id:") {
+            let v = t.trim_start_matches("installation_id:").trim().trim_matches('"');
+            if !v.is_empty() {
+                have_id = true;
+            }
+            lines.push(line.to_string());
+        } else if t.starts_with("sync_dir:") {
+            lines.push(format!("sync_dir: {}", yaml_quote(&sync_dir.to_string_lossy())));
+            wrote_sync = true;
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    if !have_id {
+        lines.insert(0, format!("installation_id: \"{}\"", gen_install_id()));
+    }
+    if !wrote_sync {
+        lines.push(format!("sync_dir: {}", yaml_quote(&sync_dir.to_string_lossy())));
+    }
+    let mut text = lines.join("\n");
+    text.push('\n');
+    if text != old {
+        let _ = std::fs::write(&path, text);
+    }
+}
+
+struct RimePaths {
+    shared: std::path::PathBuf,
+    user: std::path::PathBuf,
+    dll: std::path::PathBuf,
+}
+
+/// 解析 Rime 数据目录并保证用户目录可用（首次从 `exe\rime\user` 种子拷贝）。
+fn rime_paths(cfg: &Config) -> RimePaths {
+    let exe = exe_dir();
+    let shared = exe.join("rime").join("shared");
+    let seed = exe.join("rime").join("user");
+    let user = default_rime_user();
+    if !user.exists() && seed.is_dir() {
+        let n = copy_tree(&seed, &user);
+        log(&format!(
+            "rime: 用户目录初始化 {}（从安装目录拷贝 {} 个文件）",
+            user.display(),
+            n
+        ));
+    }
+    let _ = std::fs::create_dir_all(&user);
+    ensure_installation_yaml(&user, &effective_sync_dir(cfg));
+    RimePaths { shared, user, dll: exe.join("rime.dll") }
+}
+
+/// 引擎全局：librime 非线程安全，服务主循环（单线程）串行访问。
+struct Eng(Option<rime::Rime>);
+unsafe impl Send for Eng {}
+static ENGINE: Mutex<Eng> = Mutex::new(Eng(None));
+
+fn with_engine<R>(f: impl FnOnce(&mut rime::Rime) -> R) -> Option<R> {
+    let mut g = ENGINE.lock().ok()?;
+    g.0.as_mut().map(f)
+}
+
+/// 启动时尝试加载 exe 同目录的 rime.dll 与 rime\shared、rime\user 数据目录。
+fn init_engine() {
+    let cfg = load_config();
+    let paths = rime_paths(&cfg);
+    let shared = paths.shared;
+    let user = paths.user;
+    let dll = paths.dll;
+    // 自动纠错依赖词频表（base.dict.yaml + 8105.dict.yaml），后台预热不阻塞引擎加载
+    correct::init(&shared.join("cn_dicts"));
+    // 确保 rime_ice 补丁里启用了 librime 内置纠错（邻键容错），老用户升级后自动补齐并部署
+    rime::ensure_correction(&user, &cfg.schema);
+    let have_dll = dll.is_file();
+    let have_build = shared.join("build").is_dir();
+    if !have_dll || !have_build {
+        log(&format!(
+            "rime: 未启用（dll={} build={}），使用演示词表",
+            have_dll, have_build
+        ));
+        return;
+    }
+    let rime_log = rime_log_dir();
+    let t0 = std::time::Instant::now();
+    match rime::Rime::load(&shared, &user, &rime_log, &dll, &cfg.schema, cfg.emoji, cfg.learn) {
+        Ok(r) => {
+            let load_ms = t0.elapsed().as_millis();
+            let probe = r;
+            if let Ok(mut g) = ENGINE.lock() {
+                g.0 = Some(probe);
+            }
+            let cur = with_engine(|r| r.current_schema()).unwrap_or_default();
+            CORRECTION_ON.store(cur == "rime_ice", Ordering::SeqCst);
+            let emoji_on = with_engine(|r| r.get_option("emoji")).unwrap_or(false);
+            log(&format!(
+                "rime: engine ready schema={} emoji_opt={} cfg={} ms={}",
+                cur, emoji_on as u8, cfg.emoji as u8, load_ms
+            ));
+            // 恢复上次退出时的输入状态（中/英、半/全角、标点、简/繁）
+            apply_status(bar::Status {
+                ascii: cfg.ascii,
+                full: cfg.full,
+                punct: cfg.punct,
+                trad: cfg.trad,
+            });
+            bar::update(status_now());
+            // 每页候选数以引擎为准：default.custom.yaml 才是真源，配置文件的 page 只是显示值
+            if let Some(n) = with_engine(|r| r.page_size()) {
+                if n > 0 {
+                    let mut c = load_config();
+                    if c.page as i32 != n {
+                        c.page = n as u32;
+                        let _ = save_config(&c);
+                    }
+                    log(&format!("rime: page_size={}", n));
+                }
+            }
+        }
+        Err(e) => log(&format!("rime: 加载失败: {}", e)),
+    }
+}
+
+/// 取候选：优先 librime；不可用或无候选时回退演示词表。
+/// 返回 (候选, 来源, 页号, 是否末页)。
+/// 首页最多展示的符号候选数（数字/符号/表情）
+const SYMBOL_MAX: usize = 3;
+
+/// 符号类候选最早出现的位置（0 起：下标 4 = 第 5 位）。
+/// 前 4 位只放引擎候选（常用汉字/词），符号最多只能从第 5 位开始插空。
+const SYMBOL_MIN_POS: usize = 4;
+
+/// 首页候选槽位的来源：引擎第 i 个候选，或符号表第 i 个候选。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Slot {
+    Engine(usize),
+    Symbol(usize),
+}
+
+fn symbol_slice(spelling: &str) -> &'static [&'static str] {
+    let all = symbols::lookup(spelling);
+    &all[..all.len().min(SYMBOL_MAX)]
+}
+
+/// 候选是不是「常用汉字/词」：整串都是中日韩统一表意文字才算；
+/// 表情、数字、带圈数字、全角符号、字母串等都归为符号类。
+fn is_word_text(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().all(|c| {
+            matches!(
+                c as u32,
+                0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FFFF
+            )
+        })
+}
+
+/// 输入是否纯英文字母拼写（chatgpt / aigc / biden / okr …）。
+fn ascii_word_input(spelling: &str) -> bool {
+    !spelling.is_empty() && spelling.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+/// 候选是不是「英文词」（全 ASCII，至少一个字母，可含空格/连字符/撇号/点/&/+）。
+fn is_ascii_word(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty()
+        && t.is_ascii()
+        && t.chars().any(|c| c.is_ascii_alphabetic())
+        && t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '\'' | '.' | '&' | '+'))
+}
+
+/// 首页排布用的「词」判定：汉字词照旧；纯英文输入时（用户就是在打英文）英文候选也算词，
+/// 不再按「符号」压到第 5 位之后（否则 chatgpt 的 ChatGPT 永远排第 5）。
+fn is_word_candidate(s: &str, ascii_input: bool) -> bool {
+    is_word_text(s) || (ascii_input && is_ascii_word(s))
+}
+
+/// 纯英文输入时，把「整词就是这段英文」的候选提到引擎候选最前（用户打英文就是要那个词）。
+/// 返回（重排后的候选，每个位置对应的引擎原始下标）；非英文输入或没有命中时原样返回。
+fn ordered_engine(spelling: &str, items: &[String]) -> (Vec<String>, Vec<usize>) {
+    let orig: Vec<usize> = (0..items.len()).collect();
+    if !ascii_word_input(spelling) || items.len() <= 1 {
+        return (items.to_vec(), orig);
+    }
+    let key = spelling.to_ascii_lowercase();
+    let mut hits: Vec<usize> = Vec::new();
+    let mut rest: Vec<usize> = Vec::new();
+    for (i, s) in items.iter().enumerate() {
+        let norm: String = s
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if is_ascii_word(s) && !norm.is_empty() && norm == key {
+            hits.push(i);
+        } else {
+            rest.push(i);
+        }
+    }
+    if hits.is_empty() {
+        return (items.to_vec(), orig);
+    }
+    let order: Vec<usize> = hits.into_iter().chain(rest).collect();
+    if order == orig {
+        return (items.to_vec(), orig);
+    }
+    (order.iter().map(|&i| items[i].clone()).collect(), order)
+}
+
+/// 首页（第 0 页）的候选排布：前 4 位只放汉字/词候选（引擎里的符号、表情先挑出去），
+/// 符号/数字/表情类候选一律排到第 5 位（下标 `SYMBOL_MIN_POS`）之后：
+///   前 4 个汉字/词 → 引擎自带的符号类 + 符号表补充（去重）→ 还有空位再补后面的汉字/词。
+/// 引擎汉字候选不足 4 个、或每页放不下第 5 位时，不插符号类（宁可没有符号，也不让符号排到汉字前面）。
+fn page_layout(engine: &[String], extra: &[&'static str], page_len: usize, ascii_input: bool) -> Vec<Slot> {
+    let page_len = page_len.max(1);
+    let words: Vec<usize> = engine
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| is_word_candidate(s, ascii_input))
+        .map(|(i, _)| i)
+        .collect();
+    let mut out: Vec<Slot> = Vec::new();
+    let head = words.len().min(SYMBOL_MIN_POS).min(page_len);
+    for &wi in words.iter().take(head) {
+        out.push(Slot::Engine(wi));
+    }
+    if words.len() < SYMBOL_MIN_POS || page_len <= SYMBOL_MIN_POS {
+        for &wi in words.iter().skip(head) {
+            if out.len() >= page_len {
+                break;
+            }
+            out.push(Slot::Engine(wi));
+        }
+        return out;
+    }
+    // 第 5 位起：先放引擎自带的符号/表情，再放符号表里映射出的（去重）
+    let mut seen: Vec<&str> = engine.iter().map(|x| x.as_str()).collect();
+    for (i, s) in engine.iter().enumerate() {
+        if is_word_candidate(s, ascii_input) {
+            continue;
+        }
+        if out.len() >= page_len {
+            break;
+        }
+        out.push(Slot::Engine(i));
+    }
+    for (si, s) in extra.iter().enumerate() {
+        if out.len() >= page_len {
+            break;
+        }
+        if seen.contains(s) {
+            continue;
+        }
+        seen.push(s);
+        out.push(Slot::Symbol(si));
+    }
+    // 符号不够填满一页时，再用剩下的汉字/词补齐
+    for &wi in words.iter().skip(SYMBOL_MIN_POS) {
+        if out.len() >= page_len {
+            break;
+        }
+        out.push(Slot::Engine(wi));
+    }
+    out
+}
+
+/// 最近一次 CAND 的拼写：翻页回到首页时也要按同一规则重排候选。
+static LAST_SPELLING: Mutex<String> = Mutex::new(String::new());
+/// 最近一次 CAND 的（原始拼写, 纠错后实际送进 Rime 的拼写）：COMMIT 的拼写来自探针原文，
+/// 靠这里复用同一次纠错结果，避免提交时再算一遍（也避免会话状态被反复试探）。
+static LAST_EFF: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
+/// 仅全拼方案（rime_ice）启用自动纠错。
+static CORRECTION_ON: AtomicBool = AtomicBool::new(true);
+
+fn corrected_spelling(raw: &str, raw_items: &[String]) -> (Option<String>, bool) {
+    if !CORRECTION_ON.load(Ordering::Relaxed) {
+        return (None, false);
+    }
+    let raw_first = raw_items.first().map(|s| s.as_str()).unwrap_or("");
+    correct::correct(raw, raw_first, |alt| {
+        with_engine(|r| r.candidates(alt))
+            .and_then(|c| c.items.first().cloned())
+            .map(|w| correct::freq(&w))
+            .unwrap_or(0)
+    })
+}
+
+/// 用户选词频率表（word → 累计选词次数），用于动态词频：用过的词排前、用得多的最前。
+/// 来源两路：服务端每次 COMMIT 自记 `%LOCALAPPDATA%\Zime\userfreq.tsv`（追加写，读时取最大），
+/// 以及 Rime 用户词库快照里各词的 commits（老用户已有记录不用从零开始）。
+static USER_FREQ: Mutex<Option<Arc<HashMap<String, u32>>>> = Mutex::new(None);
+
+fn freq_file() -> std::path::PathBuf {
+    data_home().join("userfreq.tsv")
+}
+
+fn freq_map() -> Arc<HashMap<String, u32>> {
+    if let Ok(g) = USER_FREQ.lock() {
+        if let Some(m) = g.as_ref() {
+            return m.clone();
+        }
+    }
+    let mut m: HashMap<String, u32> = HashMap::new();
+    if let Ok(s) = std::fs::read_to_string(freq_file()) {
+        for line in s.lines() {
+            let mut it = line.splitn(2, '\t');
+            let (Some(w), Some(n)) = (it.next(), it.next()) else { continue };
+            let Ok(n) = n.trim().parse::<u32>() else { continue };
+            if w.is_empty() {
+                continue;
+            }
+            let e = m.entry(w.to_string()).or_insert(0);
+            if n > *e {
+                *e = n;
+            }
+        }
+    }
+    let c = dict_ctx();
+    if let Some(snap) = dict::read_snapshot(&c.snap_path) {
+        for e in dict::active_entries(&snap) {
+            if is_han_word(&e.word) {
+                let n = e.commits.clamp(0, u32::MAX as i64) as u32;
+                let en = m.entry(e.word.clone()).or_insert(0);
+                if n > *en {
+                    *en = n;
+                }
+            }
+        }
+    }
+    let arc = Arc::new(m);
+    if let Ok(mut g) = USER_FREQ.lock() {
+        *g = Some(arc.clone());
+    }
+    arc
+}
+
+/// 汉字词判定：非空且全部是 CJK 统一表意文字（标点/英文/符号不计入词频）。
+fn is_han_word(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+}
+
+/// COMMIT 成功后记一次选词频率（只记纯汉字词）；追加写到 userfreq.tsv。
+fn bump_freq(word: &str) {
+    if !is_han_word(word) {
+        return;
+    }
+    let _ = freq_map();
+    let new_n = {
+        let mut g = USER_FREQ.lock().unwrap_or_else(|e| e.into_inner());
+        let map = Arc::make_mut(g.get_or_insert_with(Default::default));
+        let e = map.entry(word.to_string()).or_insert(0);
+        *e = e.saturating_add(1);
+        *e
+    };
+    let p = freq_file();
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+        let _ = writeln!(f, "{}\t{}", word, new_n);
+    }
+}
+
+// ---------------------------------------------------------------- 手动置顶 / 自定义词库（候选右键菜单）
+
+/// 手动置顶：(拼写, 词)；同一拼写下该词排最前并显示钉子。
+static PINNED: Mutex<Option<Vec<(String, String)>>> = Mutex::new(None);
+/// 自定义词库：(拼写, 词)；手动加入的词常驻该拼写候选最前。
+static CUSTOM: Mutex<Option<Vec<(String, String)>>> = Mutex::new(None);
+/// 最近一次查询的原始拼写（右键菜单改排序后按它刷新候选）。
+static LAST_RAW: Mutex<String> = Mutex::new(String::new());
+/// 最近一页注入到候选中的人工词：(拼写, 注入词列表)。COMMIT 先按它取词，避免下标错位。
+static LAST_INJECTED: Mutex<(String, Vec<String>)> = Mutex::new((String::new(), Vec::new()));
+
+fn pinned_file() -> std::path::PathBuf {
+    data_home().join("pinned.tsv")
+}
+fn custom_file() -> std::path::PathBuf {
+    data_home().join("custom_words.tsv")
+}
+
+fn load_pairs(path: &std::path::Path) -> Vec<(String, String)> {
+    let Ok(s) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in s.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        match line.split_once('\t') {
+            Some((sp, w)) if !sp.trim().is_empty() && !w.trim().is_empty() => {
+                out.push((sp.trim().to_string(), w.trim().to_string()))
+            }
+            _ => out.push((String::new(), line.to_string())),
+        }
+    }
+    out
+}
+
+fn save_pairs(path: &std::path::Path, list: &[(String, String)]) {
+    let mut s = String::new();
+    for (sp, w) in list {
+        if sp.is_empty() {
+            s.push_str(&format!("{}\n", w));
+        } else {
+            s.push_str(&format!("{}\t{}\n", sp, w));
+        }
+    }
+    if let Some(d) = path.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    if let Err(e) = std::fs::write(path, s) {
+        log(&format!("menu save fail {:?}: {}", path, e));
+    }
+}
+
+fn pinned_list() -> Vec<(String, String)> {
+    let mut g = PINNED.lock().unwrap_or_else(|e| e.into_inner());
+    if g.is_none() {
+        let v = load_pairs(&pinned_file());
+        *g = Some(v);
+    }
+    g.as_ref().cloned().unwrap_or_default()
+}
+
+fn custom_list() -> Vec<(String, String)> {
+    let mut g = CUSTOM.lock().unwrap_or_else(|e| e.into_inner());
+    if g.is_none() {
+        let v = load_pairs(&custom_file());
+        *g = Some(v);
+    }
+    g.as_ref().cloned().unwrap_or_default()
+}
+
+fn pair_matches(sp: &str, spelling: &str) -> bool {
+    sp.is_empty() || sp == spelling
+}
+
+/// 当前候选对应的实际拼写（纠错后），右键菜单与注入用。
+pub(crate) fn menu_spelling() -> String {
+    LAST_EFF
+        .lock()
+        .map(|g| if g.1.is_empty() { g.0.clone() } else { g.1.clone() })
+        .unwrap_or_default()
+}
+
+/// 该拼写下某词是否被手动置顶（候选绘制钉子用）。
+pub(crate) fn is_pinned_item(spelling: &str, word: &str) -> bool {
+    pinned_list().iter().any(|(sp, w)| w == word && pair_matches(sp, spelling))
+}
+
+/// 右键菜单状态：(已置顶, 已在自定义词库)。
+pub(crate) fn menu_state(word: &str) -> (bool, bool) {
+    let sp = menu_spelling();
+    let p = pinned_list().iter().any(|(s, w)| w == word && pair_matches(s, &sp));
+    let c = custom_list().iter().any(|(s, w)| w == word && pair_matches(s, &sp));
+    (p, c)
+}
+
+/// 切换置顶；返回切换后是否置顶。
+pub(crate) fn menu_toggle_pin(word: &str) -> bool {
+    let _ = pinned_list();
+    let sp = menu_spelling();
+    let now = {
+        let mut g = PINNED.lock().unwrap_or_else(|e| e.into_inner());
+        let list = g.get_or_insert_with(Vec::new);
+        if let Some(pos) = list.iter().position(|(s, w)| w == word && pair_matches(s, &sp)) {
+            list.remove(pos);
+            false
+        } else {
+            list.push((sp.clone(), word.to_string()));
+            true
+        }
+    };
+    if let Ok(g) = PINNED.lock() {
+        if let Some(list) = g.as_ref() {
+            save_pairs(&pinned_file(), list);
+        }
+    }
+    log(&format!("PIN {:?} spelling={:?} -> {}", word, sp, now as u8));
+    now
+}
+
+/// 切换自定义词库；返回切换后是否已加入。
+pub(crate) fn menu_toggle_custom(word: &str) -> bool {
+    let _ = custom_list();
+    let sp = menu_spelling();
+    let now = {
+        let mut g = CUSTOM.lock().unwrap_or_else(|e| e.into_inner());
+        let list = g.get_or_insert_with(Vec::new);
+        if let Some(pos) = list.iter().position(|(s, w)| w == word && pair_matches(s, &sp)) {
+            list.remove(pos);
+            false
+        } else {
+            list.push((sp.clone(), word.to_string()));
+            true
+        }
+    };
+    if let Ok(g) = CUSTOM.lock() {
+        if let Some(list) = g.as_ref() {
+            save_pairs(&custom_file(), list);
+        }
+    }
+    log(&format!("CUSTOM {:?} spelling={:?} -> {}", word, sp, now as u8));
+    now
+}
+
+/// 右键菜单操作后重算并刷新候选窗（按最近一次查询的原始拼写）。
+pub(crate) fn menu_refresh() {
+    let raw = LAST_RAW.lock().map(|g| g.clone()).unwrap_or_default();
+    if raw.is_empty() {
+        return;
+    }
+    let (items, _, page, is_last) = engine_candidates(&raw);
+    let sp = menu_spelling();
+    window::update_items(sp, items, page, is_last);
+}
+
+/// 该拼写下应注入首页最前的人工词：置顶词在前、自定义词在后；已在候选里的不重复插入。
+fn inject_words(spelling: &str, items: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let add = |w: &str, out: &mut Vec<String>| {
+        if !w.is_empty()
+            && !items.iter().any(|x| x == w)
+            && !out.iter().any(|x| x == w)
+            && !items.is_empty()
+        {
+            out.push(w.to_string());
+        }
+    };
+    for (sp, w) in pinned_list() {
+        if pair_matches(&sp, spelling) {
+            add(&w, &mut out);
+        }
+    }
+    for (sp, w) in custom_list() {
+        if pair_matches(&sp, spelling) {
+            add(&w, &mut out);
+        }
+    }
+    out
+}
+
+/// 按人工偏好与选词次数稳定重排：置顶 > 自定义词库 > 使用次数降序 > 引擎原顺序。
+/// `items` 与 `orig`（每项对应的引擎原始下标）同步重排返回。
+fn rank_items(spelling: &str, items: &[String], orig: &[usize]) -> (Vec<String>, Vec<usize>) {
+    if items.len() <= 1 {
+        return (items.to_vec(), orig.to_vec());
+    }
+    let freq = freq_map();
+    let pinned = pinned_list();
+    let custom = custom_list();
+    if freq.is_empty() && pinned.is_empty() && custom.is_empty() {
+        return (items.to_vec(), orig.to_vec());
+    }
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|&a, &b| {
+        let score = |i: usize| -> (u8, u8, u32) {
+            let w = &items[i];
+            let p = pinned.iter().any(|(s, x)| x == w && pair_matches(s, spelling)) as u8;
+            let c = custom.iter().any(|(s, x)| x == w && pair_matches(s, spelling)) as u8;
+            (p, c, freq.get(w).copied().unwrap_or(0))
+        };
+        let (pa, ca, fa) = score(a);
+        let (pb, cb, fb) = score(b);
+        pb.cmp(&pa).then(cb.cmp(&ca)).then(fb.cmp(&fa))
+    });
+    (
+        order.iter().map(|&i| items[i].clone()).collect(),
+        order.iter().map(|&i| orig.get(i).copied().unwrap_or(i)).collect(),
+    )
+}
+
+/// 当前页每个显示位置的真实来源：注入词 / 引擎第 i 个候选（原始下标）/ 符号表第 i 个。
+/// COMMIT 按它取词，注入词插在置顶词之后也不会再下标错位。
+#[derive(Clone)]
+enum PSlot {
+    Inj(String),
+    Engine(usize),
+    Sym(usize),
+}
+
+/// 最近一次排好的页面（实际拼写, 每个显示位置的来源）。
+static LAST_PAGE: Mutex<(String, Vec<PSlot>)> = Mutex::new((String::new(), Vec::new()));
+
+/// 把一页引擎候选按首页规则排列，同时给出每个显示位置对应的引擎原始下标/符号下标。
+fn arrange_slots(spelling: &str, c: &rime::Candidates) -> (Vec<String>, Vec<PSlot>) {
+    let n = c.items.len();
+    if c.page_no.max(0) != 0 {
+        // 非首页：原样显示，显示下标即候选下标
+        return (c.items.clone(), (0..n).map(PSlot::Engine).collect());
+    }
+    let (eng0, orig0) = ordered_engine(spelling, &c.items);
+    let (eng, orig) = rank_items(spelling, &eng0, &orig0);
+    let extra = symbol_slice(spelling);
+    let layout = page_layout(&eng, extra, c.page_size.max(1) as usize, ascii_word_input(spelling));
+    let mut items = Vec::with_capacity(layout.len());
+    let mut slots = Vec::with_capacity(layout.len());
+    for sl in layout {
+        match sl {
+            Slot::Engine(ei) => {
+                if let Some(w) = eng.get(ei) {
+                    items.push(w.clone());
+                    slots.push(PSlot::Engine(orig.get(ei).copied().unwrap_or(ei)));
+                }
+            }
+            Slot::Symbol(si) => {
+                if let Some(w) = extra.get(si) {
+                    items.push((*w).to_string());
+                    slots.push(PSlot::Sym(si));
+                }
+            }
+        }
+    }
+    (items, slots)
+}
+
+/// 一页的最终显示候选：首页排序结果 + 注入的人工词（置顶/自定义词库）。
+/// 注入词插在已有置顶词之后（保持「置顶 > 自定义 > 词频 > 原顺序」），其余插在页首之前的第一非置顶位置。
+/// 同时记下每个位置的真实来源（LAST_PAGE）供 COMMIT 精确取词。
+fn page_items(spelling: &str, c: &rime::Candidates) -> Vec<String> {
+    let (mut items, mut slots) = arrange_slots(spelling, c);
+    if c.page_no.max(0) == 0 {
+        let inj = inject_words(spelling, &items);
+        if !inj.is_empty() {
+            let pos = items.iter().take_while(|w| is_pinned_item(spelling, w)).count();
+            for (k, w) in inj.into_iter().enumerate() {
+                items.insert(pos + k, w.clone());
+                slots.insert(pos + k, PSlot::Inj(w));
+            }
+        }
+    }
+    if let Ok(mut g) = LAST_PAGE.lock() {
+        *g = (spelling.to_string(), slots);
+    }
+    if let Ok(mut g) = LAST_INJECTED.lock() {
+        *g = (String::new(), Vec::new());
+    }
+    items
+}
+
+fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool) {
+    if let Ok(mut g) = LAST_RAW.lock() {
+        *g = spelling.to_string();
+    }
+    let mut eff = spelling.to_string();
+    let mut queried = with_engine(|r| r.candidates(spelling));
+    // 自动纠错：先看原拼写首候选是否已是常用词；否则尝试重复字母/相邻对调等手误纠正。
+    if let Some(ref c) = queried {
+        if !c.items.is_empty() {
+            let (corr, probed) = corrected_spelling(spelling, &c.items);
+            if let Some(cs) = corr {
+                eff = cs;
+                queried = with_engine(|r| r.candidates(&eff));
+            } else if probed {
+                // 试探过别的拼写：把引擎会话恢复到原拼写
+                queried = with_engine(|r| r.candidates(spelling));
+            }
+        }
+    }
+    if eff != spelling {
+        log(&format!("CORRECT {:?} -> {:?}", spelling, eff));
+    }
+    if let Ok(mut g) = LAST_SPELLING.lock() {
+        *g = eff.clone();
+    }
+    if let Ok(mut g) = LAST_EFF.lock() {
+        *g = (spelling.to_string(), eff.clone());
+    }
+    if let Some(c) = queried {
+        if !c.items.is_empty() {
+            let page_no = c.page_no.max(0) as usize;
+            let extra = symbol_slice(&eff);
+            let items = page_items(&eff, &c);
+            let has_sym = page_no == 0
+                && (items != c.items
+                    || {
+                        let (eng, _) = ordered_engine(&eff, &c.items);
+                        page_layout(&eng, extra, c.page_size.max(1) as usize, ascii_word_input(&eff))
+                            .iter()
+                            .any(|sl| matches!(sl, Slot::Symbol(_)))
+                    });
+            return (
+                items,
+                if has_sym { "rime+symbols" } else { "rime" },
+                page_no,
+                c.is_last_page,
+            );
+        }
+    }
+    // 演示词表兜底：清掉上一轮的注入记录，避免 COMMIT 按旧表取词
+    if let Ok(mut g) = LAST_INJECTED.lock() {
+        *g = (String::new(), Vec::new());
+    }
+    (candidates(&eff), "demo", 0, true)
+}
+
+/// 候选窗里点了「‹ ›」：服务自己翻页并刷新窗口。返回是否翻页成功。
+fn window_flip(forward: bool) -> bool {
+    let dir = if forward { "1" } else { "-1" };
+    match with_engine(|r| r.flip(forward)) {
+        Some(c) if !c.items.is_empty() => {
+            let sp = LAST_SPELLING.lock().map(|g| g.clone()).unwrap_or_default();
+            let items = page_items(&sp, &c);
+            log(&format!(
+                "FLIP(win) {} page={} last={} n={} {:?}",
+                dir, c.page_no, c.is_last_page, items.len(), items
+            ));
+            window::update_items(sp, items, c.page_no.max(0) as usize, c.is_last_page);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// 候选窗右键菜单：对第 i 个候选执行「置顶/取消置顶」「加入/删除自定义词库」，操作后刷新候选。
+fn cand_menu(i: usize) {
+    use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, PostMessageW, SetForegroundWindow,
+        TrackPopupMenu, MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+        WM_NULL,
+    };
+    let Some(word) = window::item_at(i) else { return };
+    let (pinned, custom) = menu_state(&word);
+    log(&format!(
+        "CMENU #{} word={:?} spelling={:?} pinned={} custom={}",
+        i, word, menu_spelling(), pinned as u8, custom as u8
+    ));
+    let Ok(m) = (unsafe { CreatePopupMenu() }) else { return };
+    const ID_PIN: usize = 1;
+    const ID_ADD: usize = 2;
+    const ID_DEL: usize = 3;
+    let flags = |ok: bool| if ok { MF_STRING } else { MF_STRING | MF_GRAYED };
+    unsafe {
+        let _ = AppendMenuW(
+            m,
+            flags(true),
+            ID_PIN,
+            PCWSTR(wide0(if pinned { "取消置顶" } else { "置顶该词" }).as_ptr()),
+        );
+        let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+        // 只有未加入的词可选「加入」，只有已加入的词可选「删除」
+        let _ = AppendMenuW(m, flags(!custom), ID_ADD, PCWSTR(wide0("加入到自定义词库").as_ptr()));
+        let _ = AppendMenuW(m, flags(custom), ID_DEL, PCWSTR(wide0("删除出自定义词库").as_ptr()));
+    }
+    let owner = window::cand_hwnd().map(|v| HWND(v as *mut core::ffi::c_void));
+    let mut pt = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut pt) };
+    if let Some(h) = owner {
+        // 不先 SetForegroundWindow，菜单点到外面时不会自动消失
+        let _ = unsafe { SetForegroundWindow(h) };
+    }
+    let owner_h = owner.unwrap_or_default();
+    let id = unsafe {
+        TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, Some(0), owner_h, None)
+    };
+    if let Some(h) = owner {
+        let _ = unsafe { PostMessageW(Some(h), WM_NULL, WPARAM(0), LPARAM(0)) };
+    }
+    let _ = unsafe { DestroyMenu(m) };
+    match id.0 as usize {
+        ID_PIN => {
+            menu_toggle_pin(&word);
+        }
+        ID_ADD | ID_DEL => {
+            menu_toggle_custom(&word);
+        }
+        _ => return,
+    }
+    menu_refresh();
+}
+
+fn wide0(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+// ---------------------------------------------------------------- 输入状态开关（中/英、半/全角、标点、简/繁）
+
+/// 四个开关的 rime option 名，顺序与 `bar::Status` 字段一致。
+const OPTIONS: [&str; 4] = [
+    "ascii_mode",
+    "full_shape",
+    "ascii_punct",
+    "traditionalization",
+];
+
+/// 读引擎当前的四个开关；引擎未就绪时退回配置文件里的值。
+fn status_now() -> bar::Status {
+    match with_engine(|r| {
+        (
+            r.get_option(OPTIONS[0]),
+            r.get_option(OPTIONS[1]),
+            r.get_option(OPTIONS[2]),
+            r.get_option(OPTIONS[3]),
+        )
+    }) {
+        Some((ascii, full, punct, trad)) => bar::Status {
+            ascii,
+            full,
+            punct,
+            trad,
+        },
+        None => {
+            let c = load_config();
+            bar::Status {
+                ascii: c.ascii,
+                full: c.full,
+                punct: c.punct,
+                trad: c.trad,
+            }
+        }
+    }
+}
+
+/// 把 `bar::Status` 写进引擎并落盘。
+fn apply_status(st: bar::Status) {
+    with_engine(|r| {
+        r.set_option(OPTIONS[0], st.ascii);
+        r.set_option(OPTIONS[1], st.full);
+        r.set_option(OPTIONS[2], st.punct);
+        r.set_option(OPTIONS[3], st.trad);
+    });
+    let mut c = load_config();
+    c.ascii = st.ascii;
+    c.full = st.full;
+    c.punct = st.punct;
+    c.trad = st.trad;
+    let _ = save_config(&c);
+}
+
+/// 状态栏命令入口（左键按钮与右键菜单同一入口）。
+/// 返回新状态给状态栏刷新；None 表示这条命令不需要改状态栏外观。
+fn bar_cmd(c: bar::Cmd) -> Option<bar::Status> {
+    match c {
+        bar::Cmd::Toggle(t) => {
+            let mut st = status_now();
+            match t {
+                bar::Toggle::Settings => {
+                    open_settings();
+                    return None;
+                }
+                bar::Toggle::Voice => {
+                    // 状态栏麦克风按钮：点击切换语音会话（开始 ↔ 提交结束），两种热键模式都可用
+                    voice::toggle();
+                    return None;
+                }
+                bar::Toggle::Ascii => st.ascii = !st.ascii,
+                bar::Toggle::Full => st.full = !st.full,
+                bar::Toggle::Punct => st.punct = !st.punct,
+                bar::Toggle::Trad => st.trad = !st.trad,
+            }
+            apply_status(st);
+            log(&format!(
+                "STAT toggle ascii={} full={} punct={} trad={}",
+                st.ascii as u8, st.full as u8, st.punct as u8, st.trad as u8
+            ));
+            Some(st)
+        }
+        bar::Cmd::Vertical(v) => {
+            set_layout(v);
+            None
+        }
+        bar::Cmd::Page(n) => {
+            set_page(n as i32);
+            None
+        }
+        bar::Cmd::Moved(x, y) => {
+            let mut c = load_config();
+            c.bar_x = x;
+            c.bar_y = y;
+            let _ = save_config(&c);
+            log(&format!("BAR moved x={} y={}", x, y));
+            None
+        }
+        bar::Cmd::About => {
+            about_box();
+            None
+        }
+        bar::Cmd::Settings => {
+            open_settings();
+            None
+        }
+        bar::Cmd::Theme(mode) => {
+            let r = set_theme(mode);
+            let _ = r;
+            None
+        }
+    }
+}
+
+/// 开机自启：按当前 exe 路径写/删 HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Zime。
+fn apply_autostart(on: bool) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("无法定位程序路径: {}", e))?;
+    zime_reg::set_autostart(&exe, on)
+}
+
+/// 主题模式：校验 → 生效（两扇窗立即重绘）→ 落盘。返回给协议/菜单的结果串。
+fn set_theme(mode: &str) -> String {
+    let Some(canon) = theme::set_mode(mode) else {
+        return format!("ERR theme {}\n", mode);
+    };
+    let mut c = load_config();
+    c.theme = canon.to_string();
+    let _ = save_config(&c);
+    window::apply_theme();
+    bar::apply_theme();
+    log(&format!(
+        "SET theme={} resolved={}",
+        canon,
+        if theme::is_dark() { "dark" } else { "light" }
+    ));
+    format!("OK theme {}\n", canon)
+}
+
+/// 候选排列方向：落盘 → 立即重排 → 同步状态栏菜单勾选态。返回 "vertical"/"horizontal"。
+fn set_layout(vertical: bool) -> &'static str {
+    let mut c = load_config();
+    c.vertical = vertical;
+    let _ = save_config(&c);
+    window::set_orient(if vertical {
+        window::Orient::Vertical
+    } else {
+        window::Orient::Horizontal
+    });
+    window::refresh();
+    bar::set_view(vertical, c.page);
+    let name = if vertical { "vertical" } else { "horizontal" };
+    log(&format!("SET layout={}", name));
+    name
+}
+
+/// 每页候选数：改引擎（写 patch + 对齐部署产物 + 重载引擎）并落盘。
+/// 返回给客户端/菜单的结果串（"OK page N" 或 "ERR page …"）。
+fn set_page(n: i32) -> String {
+    let n = n.clamp(1, 10);
+    let codes = fuzzy_list(&load_config().fuzzy);
+    let r = with_engine(|r| r.set_page_size(n, &codes));
+    // 会话重建会丢开关：按配置文件重新灌一遍
+    if matches!(r, Some(Ok(()))) {
+        let c = load_config();
+        with_engine(|r| r.set_option("emoji", c.emoji));
+        apply_status(bar::Status {
+            ascii: c.ascii,
+            full: c.full,
+            punct: c.punct,
+            trad: c.trad,
+        });
+    }
+    let mut c = load_config();
+    c.page = n as u32;
+    let _ = save_config(&c);
+    bar::set_view(c.vertical, c.page);
+    match r {
+        Some(Ok(())) => {
+            // 空组合时 menu.page_size 可能是 0，读不到就按请求值回显
+            let live = match with_engine(|r| r.page_size()) {
+                Some(v) if v > 0 => v,
+                _ => n,
+            };
+            log(&format!("SET page={} live={}", n, live));
+            format!("OK page {}", live)
+        }
+        Some(Err(e)) => {
+            log(&format!("SET page={} failed: {}", n, e));
+            format!("ERR page {}", e)
+        }
+        // 引擎没起来：只记配置，下次启动生效
+        None => format!("OK page {}", n),
+    }
+}
+
+/// "sh-s,en-eng" → 每个合法模糊音代码去重后的列表（兼容旧档位 zcs/nl/fh/ng）
+fn fuzzy_list(csv: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in csv.split(',') {
+        let p = part.trim();
+        if rime::fuzzy_code_known(p) && !out.iter().any(|x| x == p) {
+            out.push(p.to_string());
+        }
+    }
+    out
+}
+
+/// 模糊音：重写当前方案的代数补丁 + 子进程部署 + 重载引擎，成功后落盘。
+/// 返回给客户端的结果串（"OK fuzzy …" / "ERR fuzzy …"）。
+fn set_fuzzy(csv: &str) -> String {
+    let codes = fuzzy_list(csv);
+    let r = with_engine(|r| r.set_fuzzy(&codes, load_config().page as i32));
+    if matches!(r, Some(Ok(()))) {
+        // 重载会丢开关：按配置重新灌一遍
+        let c = load_config();
+        with_engine(|r| r.set_option("emoji", c.emoji));
+        apply_status(bar::Status {
+            ascii: c.ascii,
+            full: c.full,
+            punct: c.punct,
+            trad: c.trad,
+        });
+    }
+    match r {
+        Some(Ok(())) => {
+            let mut c = load_config();
+            c.fuzzy = codes.join(",");
+            let _ = save_config(&c);
+            log(&format!("SET fuzzy={:?}", c.fuzzy));
+            format!("OK fuzzy {}", c.fuzzy)
+        }
+        Some(Err(e)) => {
+            log(&format!("SET fuzzy={:?} failed: {}", codes, e));
+            format!("ERR fuzzy {}", e)
+        }
+        None => {
+            let mut c = load_config();
+            c.fuzzy = codes.join(",");
+            let _ = save_config(&c);
+            format!("OK fuzzy {}", c.fuzzy)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 用户词库（词库二期）
+
+static MAIN_DICT_CACHE: Mutex<Option<(String, u64)>> = Mutex::new(None);
+
+fn main_dict_count_cached(shared: &std::path::Path, schema: &str) -> u64 {
+    let key = format!("{}|{}", shared.display(), schema);
+    if let Ok(g) = MAIN_DICT_CACHE.lock() {
+        if let Some((k, n)) = g.as_ref() {
+            if *k == key {
+                return *n;
+            }
+        }
+    }
+    let n = dict::main_dict_count(shared, schema);
+    if let Ok(mut g) = MAIN_DICT_CACHE.lock() {
+        *g = Some((key, n));
+    }
+    n
+}
+
+struct DictCtx {
+    cfg: Config,
+    paths: RimePaths,
+    sync_dir: std::path::PathBuf,
+    dict_name: String,
+    user_id: String,
+    snap_path: std::path::PathBuf,
+    userdb_dir: std::path::PathBuf,
+}
+
+fn dict_ctx() -> DictCtx {
+    let cfg = load_config();
+    let paths = rime_paths(&cfg);
+    let sync_dir = effective_sync_dir(&cfg);
+    let dict_name = dict::translator_dict_name(&paths.shared, &cfg.schema);
+    let user_id = dict::installation_id(&paths.user).unwrap_or_else(|| "unknown".to_string());
+    let snap_path = dict::snapshot_path(&sync_dir, &user_id, &dict_name);
+    let userdb_dir = paths.user.join(format!("{}.userdb", dict_name));
+    DictCtx { cfg, paths, sync_dir, dict_name, user_id, snap_path, userdb_dir }
+}
+
+/// 暂停引擎 → 跑 `--sync` 子进程（备份配置 + 合并/备份用户词库快照）→ 恢复引擎。
+fn run_sync() -> Result<(), String> {
+    let mut g = ENGINE.lock().map_err(|_| "引擎锁不可用".to_string())?;
+    match g.0.as_mut() {
+        Some(r) => r.with_suspended(rime::sync_in_child),
+        None => rime::sync_in_child(),
+    }
+}
+
+fn default_snapshot_head(dict_name: &str, user_id: &str) -> Vec<String> {
+    dict::parse_snapshot("")
+        .head
+        .into_iter()
+        .map(|h| {
+            if h.starts_with("#@/db_name\t") {
+                format!("#@/db_name\t{}", dict_name)
+            } else if h.starts_with("#@/user_id\t") {
+                format!("#@/user_id\t{}", user_id)
+            } else {
+                h
+            }
+        })
+        .collect()
+}
+
+fn dict_info_line() -> String {
+    let c = dict_ctx();
+    let user_n = dict::user_entry_count(&c.snap_path);
+    let main_n = main_dict_count_cached(&c.paths.shared, &c.cfg.schema);
+    let lastlearn = dict::mtime_secs(&c.userdb_dir);
+    let lastsync = dict::mtime_secs(&c.snap_path);
+    format!(
+        "OK dictinfo main={} user={} learn={} lastlearn={} lastsync={} has_snap={} path={} sync={} snap={} dict={}\n",
+        main_n,
+        user_n,
+        c.cfg.learn as u8,
+        lastlearn,
+        lastsync,
+        c.snap_path.is_file() as u8,
+        hex_or_dash(&c.paths.user.display().to_string()),
+        hex_or_dash(&c.sync_dir.display().to_string()),
+        hex_or_dash(&c.snap_path.display().to_string()),
+        c.dict_name
+    )
+}
+
+fn dict_words_line(limit: usize) -> String {
+    let c = dict_ctx();
+    let act = dict::read_snapshot(&c.snap_path)
+        .map(|s| dict::active_entries(&s))
+        .unwrap_or_default();
+    let total = act.len();
+    let cap = limit.clamp(1, 1000);
+    let show = total.min(cap);
+    let mut out = format!("OK dictwords {} {}", total, show);
+    for e in act.iter().take(show) {
+        out.push_str(&format!(
+            " {}:{}:{}:{}",
+            hex_encode(&e.word),
+            hex_encode(&e.code),
+            e.commits,
+            e.tick
+        ));
+    }
+    out.push('\n');
+    out
+}
+
+fn dict_del(word: &str, code: &str) -> String {
+    let c = dict_ctx();
+    let Some(mut snap) = dict::read_snapshot(&c.snap_path) else {
+        return "ERR dictdel notfound\n".to_string();
+    };
+    if !dict::mark_deleted(&mut snap, word, code) {
+        return "ERR dictdel notfound\n".to_string();
+    }
+    if let Err(e) = dict::write_snapshot(&c.snap_path, &snap) {
+        return format!("ERR dictdel {}\n", hex_or_dash(&e));
+    }
+    if let Err(e) = run_sync() {
+        log(&format!("DICTDEL sync failed: {}", e));
+        return format!("ERR dictdel {}\n", hex_or_dash(&format!("已标记删除但同步失败：{}", e)));
+    }
+    let left = dict::user_entry_count(&c.snap_path);
+    log(&format!("DICTDEL word={:?} left={}", word, left));
+    format!("OK dictdel {}\n", left)
+}
+
+fn dict_export(path: &str) -> String {
+    let c = dict_ctx();
+    // 先把 userdb 里最新学的词刷进快照，导出的才是全量
+    if let Err(e) = run_sync() {
+        log(&format!("DICTEXPORT sync warn: {}", e));
+    }
+    let act = dict::read_snapshot(&c.snap_path)
+        .map(|s| dict::active_entries(&s))
+        .unwrap_or_default();
+    let tsv = dict::to_tsv(&c.cfg.schema, &act);
+    let p = std::path::Path::new(path);
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    match std::fs::write(p, tsv.as_bytes()) {
+        Ok(()) => {
+            log(&format!("DICTEXPORT n={} bytes={} path={:?}", act.len(), tsv.len(), path));
+            format!("OK dictexport {} {}\n", act.len(), tsv.len())
+        }
+        Err(e) => format!("ERR dictexport {}\n", hex_or_dash(&format!("写文件失败：{}", e))),
+    }
+}
+
+fn dict_import(path: &str) -> String {
+    let c = dict_ctx();
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => return format!("ERR dictimport {}\n", hex_or_dash(&format!("读不到导入文件：{}", e))),
+    };
+    let incoming = match dict::from_tsv(&text) {
+        Ok(v) => v,
+        Err(e) => return format!("ERR dictimport {}\n", hex_or_dash(&e)),
+    };
+    let mut snap = dict::read_snapshot(&c.snap_path).unwrap_or_else(|| dict::Snapshot {
+        head: default_snapshot_head(&c.dict_name, &c.user_id),
+        entries: Vec::new(),
+    });
+    let (added, updated) = dict::merge(&mut snap, &incoming);
+    if let Err(e) = dict::write_snapshot(&c.snap_path, &snap) {
+        return format!("ERR dictimport {}\n", hex_or_dash(&e));
+    }
+    if let Err(e) = run_sync() {
+        log(&format!("DICTIMPORT sync failed: {}", e));
+        return format!(
+            "ERR dictimport {}\n",
+            hex_or_dash(&format!("写入了 {} 条但同步失败：{}", added + updated, e))
+        );
+    }
+    let total = dict::user_entry_count(&c.snap_path);
+    log(&format!(
+        "DICTIMPORT in={} added={} updated={} total={}",
+        incoming.len(),
+        added,
+        updated,
+        total
+    ));
+    format!("OK dictimport {} {} {}\n", added, updated, total)
+}
+
+fn clear_userdb_files(c: &DictCtx) -> Result<usize, String> {
+    let mut n = 0usize;
+    // 1) 用户目录下所有 *.userdb（rime_ice.userdb 及其他词典库）
+    if let Ok(rd) = std::fs::read_dir(&c.paths.user) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            if p.is_dir() && name.ends_with(".userdb") {
+                std::fs::remove_dir_all(&p).map_err(|e| format!("删除 {} 失败：{}", name, e))?;
+                n += 1;
+            }
+        }
+    }
+    // 2) 同步目录下所有 <uid>/*.userdb.txt（不删的话下一次同步会把快照合并回来）
+    if let Ok(rd) = std::fs::read_dir(&c.sync_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if !p.is_dir() {
+                continue;
+            }
+            if let Ok(inner) = std::fs::read_dir(&p) {
+                for f in inner.flatten() {
+                    let fp = f.path();
+                    let name = fp.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                    if name.ends_with(".userdb.txt") && std::fs::remove_file(&fp).is_ok() {
+                        n += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok(n)
+}
+
+fn dict_clear() -> String {
+    let c = dict_ctx();
+    let mut g = match ENGINE.lock() {
+        Ok(g) => g,
+        Err(_) => return "ERR dictclear lock\n".to_string(),
+    };
+    let res = match g.0.as_mut() {
+        Some(r) => r.with_suspended(|| clear_userdb_files(&c)),
+        None => clear_userdb_files(&c),
+    };
+    drop(g);
+    match res {
+        Ok(n) => {
+            // 让 librime 立刻重建一份空快照（否则「上次同步」会停在旧时间）
+            let _ = run_sync();
+            let left = dict::user_entry_count(&c.snap_path);
+            log(&format!("DICTCLEAR files={} left={}", n, left));
+            format!("OK dictclear {} {}\n", n, left)
+        }
+        Err(e) => format!("ERR dictclear {}\n", hex_or_dash(&e)),
+    }
+}
+
+/// 开关用户词典学习：受管 patch + 子进程部署 + 重载引擎；成功才落盘。
+fn set_learn(on: bool) -> String {
+    let cfg = load_config();
+    let r = with_engine(|r| r.set_learn(on, cfg.page as i32));
+    match r {
+        Some(Ok(())) => {
+            let mut c = load_config();
+            c.learn = on;
+            let _ = save_config(&c);
+            let c2 = load_config();
+            with_engine(|r| r.set_option("emoji", c2.emoji));
+            log(&format!("SET learn={}", on as u8));
+            format!("OK learn {}\n", on as u8)
+        }
+        Some(Err(e)) => {
+            log(&format!("SET learn={} failed: {}", on as u8, e));
+            format!("ERR learn {}\n", hex_or_dash(&e))
+        }
+        None => {
+            let mut c = load_config();
+            c.learn = on;
+            let _ = save_config(&c);
+            log(&format!("SET learn={} (no engine)", on as u8));
+            format!("OK learn {}\n", on as u8)
+        }
+    }
+}
+
+/// 改同步目录：落盘 + 更新 installation.yaml 的 sync_dir。返回给客户端的应答串。
+fn set_syncdir(dir: &str) -> String {
+    let d = dir.trim().to_string();
+    if !d.is_empty() && !std::path::Path::new(&d).is_absolute() {
+        return "ERR syncdir absolute\n".to_string();
+    }
+    let mut c = load_config();
+    c.syncdir = d.clone();
+    let _ = save_config(&c);
+    let eff = effective_sync_dir(&c);
+    let user = default_rime_user();
+    let _ = std::fs::create_dir_all(&user);
+    let _ = std::fs::create_dir_all(&eff);
+    ensure_installation_yaml(&user, &eff);
+    log(&format!("SET syncdir len={}", d.len()));
+    format!("OK syncdir {}\n", hex_or_dash(&eff.display().to_string()))
+}
+
+/// 把配置里的热键开关与键位交给热键线程注册。返回每项是否可用。
+fn apply_hotkeys(c: &Config) -> [bool; hotkey::N] {
+    hotkey::apply(&c.hot_on, &c.hot_key)
+}
+
+/// 全局热键回调：按下哪个动作就执行哪个（下标见 hotkey::ACTS）。
+fn hotkey_action(idx: usize) {
+    let id = hotkey::ACTS[idx].id;
+    match id {
+        "shot" => {
+            let ok = shot::open();
+            log(&format!("HOTKEY shot begin ok={}", ok));
+        }
+        "trad" | "ascii" | "full" | "punct" => {
+            let mut st = status_now();
+            match id {
+                "ascii" => st.ascii = !st.ascii,
+                "full" => st.full = !st.full,
+                "punct" => st.punct = !st.punct,
+                _ => st.trad = !st.trad,
+            }
+            apply_status(st);
+            bar::update(st);
+            log(&format!(
+                "HOTKEY {} ascii={} full={} punct={} trad={}",
+                id, st.ascii as u8, st.full as u8, st.punct as u8, st.trad as u8
+            ));
+        }
+        "bar" => {
+            let vis = bar::toggle_visible();
+            log(&format!("HOTKEY bar visible={}", vis as u8));
+        }
+        "settings" => open_settings(),
+        "voice" => {
+            // 语音热键：按配置选触发方式——hold 按住说话、松手结束（阻塞热键线程直到会话结束）；
+            // toggle 按一下开始、再按一下结束（非阻塞，后台线程执行，热键线程继续响应）
+            if load_config().voice_mode == "toggle" {
+                voice::toggle();
+            } else {
+                voice::on_hotkey();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 单击（不按其它键）Shift 切换中/英文：由热键线程的低级键盘钩子识别后丢到独立线程执行。
+fn shift_toggle_ascii() {
+    let mut st = status_now();
+    st.ascii = !st.ascii;
+    apply_status(st);
+    bar::update(st);
+    log(&format!(
+        "SHIFT tap ascii={} full={} punct={} trad={}",
+        st.ascii as u8, st.full as u8, st.punct as u8, st.trad as u8
+    ));
+}
+
+/// `hot_<id>` → (下标, false)；`hot_<id>_key` → (下标, true)。
+fn hot_key_id(k: &str) -> Option<(usize, bool)> {
+    let rest = k.strip_prefix("hot_")?;
+    match rest.strip_suffix("_key") {
+        Some(id) => hotkey::index_of(id).map(|i| (i, true)),
+        None => hotkey::index_of(rest).map(|i| (i, false)),
+    }
+}
+
+/// 关于对话框（状态栏右键 → 关于 Zime）。
+fn about_box() {
+    use windows::core::HSTRING;
+    let ver = zime_reg::display_version();
+    let body = format!(
+        "Zime 输入法 {}\n\
+         librime 内核 + 内置词库\n\
+         全拼 / 双拼（自然码·微软·小鹤）· 蓝色清爽皮肤\n\
+         GPLv3 开源许可 · 纯 Rust 外壳与引擎封装",
+        ver
+    );
+    let text = HSTRING::from(body);
+    let title = HSTRING::from("关于 Zime");
+    unsafe {
+        MessageBoxW(None, PCWSTR(text.as_ptr()), PCWSTR(title.as_ptr()), MB_OK | MB_ICONINFORMATION);
+    }
+}
+
+/// 拉起设置界面（与本进程同目录的 zime-settings.exe）。
+fn open_settings() {
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("zime-settings.exe")));
+    match exe {
+        Some(p) if p.is_file() => {
+            // CREATE_NO_WINDOW 双保险：设置界面已是 GUI 子系统，不该出现任何控制台窗口
+            use std::os::windows::process::CommandExt;
+            let _ = std::process::Command::new(&p)
+                .creation_flags(0x0800_0000)
+                .spawn();
+            log("SETTINGS open");
+        }
+        _ => log("SETTINGS missing zime-settings.exe"),
+    }
+}
+
+/// 日志句柄缓存：旧实现每写一行都要 create_dir_all + metadata + open + write + close，
+/// 一次请求多条日志时这部分系统调用开销比引擎本身还高。现在进程内保持一个追加句柄，
+/// 每行一次 write；超过 256KB 时关闭并删文件重建（阈值与旧实现一致）。
+static LOG: Mutex<Option<(std::fs::File, u64)>> = Mutex::new(None);
+
+fn logs_dir() -> std::path::PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("Zime")
+        .join("logs")
+}
+
+/// librime 自己的日志目录：%LOCALAPPDATA%\Zime\logs\rime（不存在则创建）。
+fn rime_log_dir() -> std::path::PathBuf {
+    let dir = logs_dir().join("rime");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+pub(crate) fn log(msg: &str) {
+    let Ok(mut g) = LOG.lock() else { return };
+    let dir = logs_dir();
+    let path = dir.join("server.log");
+    if g.is_none() {
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+            *g = Some((f, len));
+        } else {
+            return;
+        }
+    }
+    if matches!(g.as_ref(), Some((_, len)) if *len > 256 * 1024) {
+        *g = None;
+        let _ = std::fs::remove_file(&path);
+        if let Ok(f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            *g = Some((f, 0));
+        } else {
+            return;
+        }
+    }
+    if let Some((f, len)) = g.as_mut() {
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() % 1_000_000)
+            .unwrap_or(0);
+        let line = format!(
+            "[{:06}][pid {}] {}\n",
+            ms,
+            unsafe { GetCurrentProcessId() },
+            msg
+        );
+        if f.write_all(line.as_bytes()).is_ok() {
+            *len += line.len() as u64;
+        }
+    }
+}
+
+/// 引擎词表（P0 阶段硬编码；后续替换为 librime + rime-ice）。
+/// 每条是「拼音（全拼）→ 词」，单字在前、常用词在后；顺序即候选顺序依据之一。
+const DICT: &[(&str, &str)] = &[
+    // 单字（按声母分组，常用在前）
+    ("ni", "你"), ("ni", "拟"), ("ni", "呢"), ("ni", "尼"), ("ni", "泥"), ("ni", "妮"),
+    ("hao", "好"), ("hao", "号"), ("hao", "豪"), ("hao", "浩"), ("hao", "耗"),
+    ("shi", "是"), ("shi", "时"), ("shi", "事"), ("shi", "市"), ("shi", "十"), ("shi", "实"), ("shi", "使"), ("shi", "始"),
+    ("jie", "界"), ("jie", "解"), ("jie", "接"), ("jie", "节"), ("jie", "结"), ("jie", "姐"), ("jie", "街"),
+    ("zhong", "中"), ("zhong", "重"), ("zhong", "种"), ("zhong", "钟"), ("zhong", "终"), ("zhong", "众"),
+    ("wen", "文"), ("wen", "问"), ("wen", "闻"), ("wen", "稳"), ("wen", "温"),
+    ("shu", "输"), ("shu", "书"), ("shu", "数"), ("shu", "树"), ("shu", "属"), ("shu", "熟"),
+    ("ru", "入"), ("ru", "如"), ("ru", "乳"), ("ru", "儒"),
+    ("fa", "法"), ("fa", "发"), ("fa", "罚"), ("fa", "阀"),
+    ("zi", "子"), ("zi", "自"), ("zi", "字"), ("zi", "紫"), ("zi", "资"),
+    ("mo", "墨"), ("mo", "莫"), ("mo", "默"), ("mo", "魔"), ("mo", "磨"),
+    ("ce", "测"), ("ce", "策"), ("ce", "侧"), ("ce", "册"),
+    ("shi", "试"),
+    ("wo", "我"), ("men", "们"), ("ta", "他"), ("ta", "她"), ("ta", "它"),
+    ("zhongguo", "中国"), ("beijing", "北京"),
+    // 常用词
+    ("nihao", "你好"),
+    ("zime", "子墨"),
+    ("shijie", "世界"),
+    ("ceshi", "测试"),
+    ("shuru", "输入"),
+    ("shurufa", "输入法"),
+    ("zhongwen", "中文"),
+    ("women", "我们"),
+    ("nimen", "你们"),
+    ("tamen", "他们"),
+    ("shijian", "时间"),
+];
+
+/// 由拼写生成候选列表（最多 9 个）：
+/// 1) 整词精确命中；2) 词拼音以拼写开头（前缀补全）；3) 都没命中则原样上屏拼写本身。
+pub fn candidates(spelling: &str) -> Vec<String> {
+    let s = spelling.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |w: &str| {
+        if out.len() < 9 && !out.iter().any(|x| x == w) {
+            out.push(w.to_string());
+        }
+    };
+    for (py, w) in DICT {
+        if *py == s {
+            push(w);
+        }
+    }
+    for (py, w) in DICT {
+        if py.len() > s.len() && py.starts_with(&s) {
+            push(w);
+        }
+    }
+    if out.is_empty() {
+        out.push(s);
+    }
+    out
+}
+
+/// 引擎本体：把拼音串翻译成上屏文本（首个候选）。未命中词表时原样返回。
+#[allow(dead_code)]
+pub fn translate(spelling: &str) -> String {
+    candidates(spelling)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| spelling.to_string())
+}
+
+/// 可打印 ASCII 键码 → 字符（标点键的 keysym 就是字符码）。
+fn keysym_char(ks: i32) -> Option<char> {
+    if (0x20..=0x7E).contains(&ks) {
+        char::from_u32(ks as u32)
+    } else {
+        None
+    }
+}
+
+/// ASCII 可打印字符 → 全角；空格 → 全角空格（U+3000）。其余字符原样保留。
+/// 特例：数字后紧跟 U+FE0F U+20E3（键帽表情，如 4️⃣）时保持半角，否则表情会碎掉。
+fn to_fullwidth(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len() * 3);
+    for (i, &c) in chars.iter().enumerate() {
+        let keycap = matches!(chars.get(i + 1), Some('\u{FE0F}')) && matches!(chars.get(i + 2), Some('\u{20E3}'));
+        if keycap {
+            out.push(c);
+            continue;
+        }
+        out.push(match c {
+            ' ' => '\u{3000}',
+            '!'..='~' => char::from_u32(c as u32 + 0xFEE0).unwrap_or(c),
+            _ => c,
+        });
+    }
+    out
+}
+
+fn hex_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.as_bytes() {
+        out.push_str(&format!("{:02x}", b));
+    }
+    out
+}
+
+fn hex_decode(h: &str) -> Option<String> {
+    let bytes = h.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks(2) {
+        let s = std::str::from_utf8(pair).ok()?;
+        out.push(u8::from_str_radix(s, 16).ok()?);
+    }
+    String::from_utf8(out).ok()
+}
+
+/// 串行化语音组合命令：VOICE 管道请求与语音会话内部的 begin/update/commit/cancel 共用
+/// VOICE_WAIT 单槽位，并发投递会互相覆盖序号，所以一次只允许一条命令在途。
+static VOICE_CMD_LOCK: Mutex<()> = Mutex::new(());
+
+/// 探针最近上报的隐藏窗口句柄（0 = 尚无宿主）。
+pub(crate) fn voice_sink() -> isize {
+    VOICE_SINK.load(Ordering::SeqCst)
+}
+
+/// 向当前焦点宿主投递一条语音组合命令并等探针执行完（同步，最多等 3 秒）。
+/// 成功返回 `OK voice <seq>`；失败返回错误码：`nosink` / `post` / `timeout` / `voice <seq>`。
+pub(crate) fn voice_send_cmd(op: &str, hex: &str) -> Result<String, String> {
+    let _serial = VOICE_CMD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let sink = VOICE_SINK.load(Ordering::SeqCst);
+    if sink == 0 {
+        return Err("nosink".into());
+    }
+    let seq = VOICE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let payload = if hex.is_empty() { op.to_string() } else { format!("{} {}", op, hex) };
+    if let Ok(mut g) = VOICE_WAIT.lock() {
+        *g = Some(VoiceWait { seq, payload, done: false, ok: false });
+    }
+    let posted = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+            Some(windows::Win32::Foundation::HWND(sink as *mut core::ffi::c_void)),
+            WM_ZIME_VOICE,
+            windows::Win32::Foundation::WPARAM(0),
+            windows::Win32::Foundation::LPARAM(0),
+        )
+    };
+    if posted.is_err() {
+        if let Ok(mut g) = VOICE_WAIT.lock() {
+            *g = None;
+        }
+        return Err("post".into());
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(3000);
+    let mut out = Err("timeout".to_string());
+    if let Ok(mut g) = VOICE_WAIT.lock() {
+        loop {
+            let finished = match g.as_ref() {
+                Some(w) if w.seq == seq && w.done => Some(w.ok),
+                _ => None,
+            };
+            if let Some(ok) = finished {
+                out = if ok { Ok(format!("OK voice {}", seq)) } else { Err(format!("voice {}", seq)) };
+                break;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let waited = VOICE_CV.wait_timeout(g, deadline - now);
+            g = match waited {
+                Ok((ng, _)) => ng,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+        *g = None;
+    }
+    out
+}
+
+// ---------- 语音包与云端自备接口（第 4 步） ----------
+
+/// 配置 → 云端参数（Key 从 DPAPI 密文解密；解密失败视为未设置，不报错到界面）。
+pub(crate) fn cloud_config(c: &Config) -> zime_voice::cloud::CloudConfig {
+    let key = zime_voice::cloud::from_hex(&c.voice_key)
+        .and_then(|b| zime_voice::cloud::dpapi_unprotect(&b).ok())
+        .unwrap_or_default();
+    zime_voice::cloud::CloudConfig::new(&c.voice_provider, &c.voice_base_url, &c.voice_model, &key)
+}
+
+/// 配置里是否已保存可用的 Key（不返回明文）。
+fn voice_key_set(c: &Config) -> bool {
+    !cloud_config(c).api_key.trim().is_empty()
+}
+
+/// 协议里的空串占位：hex 编码的空串会塌缩成空字段，用 `-` 表示空。
+fn hex_or_dash(s: &str) -> String {
+    if s.is_empty() { "-".to_string() } else { hex_encode(s) }
+}
+
+fn dash_or_hex(s: &str) -> Option<String> {
+    if s == "-" || s.is_empty() {
+        Some(String::new())
+    } else {
+        hex_decode(s)
+    }
+}
+
+/// 语音包下载默认地址（编译期）：GitHub Releases 上的 X-ASR 语音包（公开仓库，无需凭据）。
+/// 可在 config.ini 用 `vpack_url` 覆盖（例如自建镜像）。
+const DEFAULT_VPACK_URL: &str =
+    "https://github.com/izyw/zime/releases/download/voicepack-2026-06-05/Zime-voicepack-streaming-2026-06-05.zip";
+
+/// 语音包所在发布目录（文件名固定）。
+const VPACK_DIR_URL: &str =
+    "https://github.com/izyw/zime/releases/download/voicepack-2026-06-05/";
+
+/// 一档可下载的离线语音包（设置页「语音」卡片的数据源）。
+struct VPackTier {
+    key: &'static str,
+    file: &'static str,
+    id: &'static str,
+    kind: &'static str,
+    name: &'static str,
+    desc: &'static str,
+    bytes: u64,
+}
+
+/// 单档：X-ASR 480ms 流式（2026-06-05），取代原轻量/均衡/整句精修三档。
+/// 自带标点与 ITN、中英混说强；100 条同基准 CER 0.64%（补尾静音后），松手定稿约 34ms。
+const VPACK_TIERS: [VPackTier; 1] = [VPackTier {
+    key: "xasr",
+    file: "Zime-voicepack-streaming-2026-06-05.zip",
+    id: "x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05",
+    kind: "streaming",
+    name: "X-ASR 流式高精模型",
+    desc: "480ms 边说边出字 · 中英混说带标点 · 单档取代均衡与整句精修",
+    bytes: 131_685_241,
+}];
+
+/// 某档语音包的下载地址（主档沿用 `vpack_url` 配置覆盖，其余指向同目录固定文件名）。
+fn tier_url(t: &VPackTier) -> String {
+    if t.key == "xasr" {
+        vpack_download_url()
+    } else {
+        format!("{}{}", VPACK_DIR_URL, t.file)
+    }
+}
+
+/// `VPACKTIERS`：语音包清单与下载地址。
+/// → `OK vpacktiers <n> <key> <hexurl> <hexid> <hexkind> <hexname> <hexdesc> <bytes> ...`
+fn vpack_tiers_line() -> String {
+    let mut s = format!("OK vpacktiers {}", VPACK_TIERS.len());
+    for t in &VPACK_TIERS {
+        s.push_str(&format!(
+            " {} {} {} {} {} {} {}",
+            t.key,
+            hex_or_dash(&tier_url(t)),
+            t.id,
+            t.kind,
+            hex_or_dash(t.name),
+            hex_or_dash(t.desc),
+            t.bytes
+        ));
+    }
+    s
+}
+
+/// 日志脱敏：URL 里的 `user:pass@` 替换为 `***@`。
+fn redact_url(url: &str) -> String {
+    let Some(i) = url.find("://") else {
+        return url.to_string();
+    };
+    let start = i + 3;
+    let end = url[start..].find('/').map(|k| start + k).unwrap_or(url.len());
+    match url[start..end].rfind('@') {
+        Some(at) => format!("{}***@{}", &url[..start], &url[start + at + 1..]),
+        None => url.to_string(),
+    }
+}
+
+/// 语音包下载地址：config.ini 的 vpack_url 优先，其次 DEFAULT_VPACK_URL。
+fn vpack_download_url() -> String {
+    let c = load_config();
+    let u = c.vpack_url.trim();
+    if !u.is_empty() {
+        return u.to_string();
+    }
+    DEFAULT_VPACK_URL.to_string()
+}
+
+/// 语音包下载状态：(0 空闲 / 1 下载中 / 2 已完成并安装 / 3 失败, 已下载字节, 提示文本)
+static VPACK_DL: Mutex<(u8, u64, String)> = Mutex::new((0, 0, String::new()));
+
+/// 后台线程：HTTP(S) 下载 zip → 校验并安装（`import_pack`）→ 更新 VPACK_DL。
+/// 返回 false 表示已有下载在跑。
+fn spawn_vpack_download(url: String) -> bool {
+    {
+        let mut g = VPACK_DL.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0 == 1 {
+            return false;
+        }
+        *g = (1, 0, String::new());
+    }
+    std::thread::spawn(move || {
+        let tail = url.split('?').next().unwrap_or("").rsplit('/').next().unwrap_or("");
+        let mut fname: String = tail
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+            .collect();
+        if fname.is_empty() || !fname.to_ascii_lowercase().ends_with(".zip") {
+            fname = format!("voicepack-{}.zip", std::process::id());
+        }
+        // 下载临时目录放在 models 根之外（同级 downloads/），以免被 list_models 当成一个模型
+        let dir = match zime_voice::pack::models_root().parent() {
+            Some(p) => p.join("downloads"),
+            None => zime_voice::pack::models_root().join("downloads"),
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        let dst = dir.join(&fname);
+        log(&format!("VPACK download start url={:?} dst={:?}", redact_url(&url), dst));
+        let r = zime_voice::cloud::http_get_to_file(&url, &dst, &|got, _total| {
+            if let Ok(mut g) = VPACK_DL.lock() {
+                g.1 = got;
+            }
+        });
+        let (code, msg) = match r {
+            Err(e) => {
+                log(&format!("VPACK download err {:?}", e));
+                let _ = std::fs::remove_file(&dst);
+                (3u8, e)
+            }
+            Ok(bytes) => {
+                log(&format!("VPACK download ok bytes={} dst={:?}", bytes, dst));
+                match zime_voice::pack::import_pack(&dst) {
+                    Ok(m) => {
+                        let name = if m.name.is_empty() { m.id.clone() } else { m.name.clone() };
+                        log(&format!(
+                            "VPACK download import ok id={} kind={} bytes={}",
+                            m.id, m.kind, m.bytes
+                        ));
+                        let _ = std::fs::remove_file(&dst);
+                        (2u8, format!("{}（{}，{} 字节）", name, m.kind, m.bytes))
+                    }
+                    Err(e) => {
+                        log(&format!("VPACK download import err {:?}", e));
+                        (3u8, format!("压缩包校验/安装失败：{}", e))
+                    }
+                }
+            }
+        };
+        if let Ok(mut g) = VPACK_DL.lock() {
+            *g = (code, 0, msg);
+        }
+    });
+    true
+}
+
+/// `VPACKLIST`：列出模型根目录下的语音包。
+/// → `OK vpack <n> id <kind> <bytes> <ok> <hasman> <active> <hexname> <hexver> <hexlic> <hexproblems> ...`
+fn vpack_list_line() -> String {
+    let models = zime_voice::pack::list_models();
+    let (act_stream, act_refine) = voice::active_models();
+    let mut s = format!("OK vpack {}", models.len());
+    for m in &models {
+        let active = if act_stream.as_deref() == Some(m.id.as_str()) {
+            1
+        } else if act_refine.as_deref() == Some(m.id.as_str()) {
+            2
+        } else {
+            0
+        };
+        let probs = m.problems.join("; ");
+        s.push_str(&format!(
+            " {} {} {} {} {} {} {} {} {} {}",
+            m.id,
+            m.kind,
+            m.bytes,
+            m.ok() as u8,
+            m.has_manifest as u8,
+            active,
+            hex_or_dash(&m.name),
+            hex_or_dash(&m.version),
+            hex_or_dash(&m.license),
+            hex_or_dash(&probs)
+        ));
+    }
+    s
+}
+
+/// `VTESTCLOUD`：用一段 0.6s 静音走一次云端转写，验证地址 / Key / 模型连通性。
+/// 需 `cloud_agree=1`（未经同意不发任何网络请求）。→ `OK vtestcloud ms=<n> text=<hex>` / `ERR cloud <hex原因>`
+fn vtestcloud_line() -> String {
+    let c = load_config();
+    if !c.cloud_agree {
+        return format!("ERR cloud {}\n", hex_encode("未勾选「同意发送音频到云端」"));
+    }
+    let cc = cloud_config(&c);
+    use zime_voice::cloud::{AsrBackend, OpenAiCompat};
+    let api = match OpenAiCompat::new(&cc) {
+        Ok(a) => a,
+        Err(e) => return format!("ERR cloud {}\n", hex_encode(&e)),
+    };
+    let samples = vec![0.0f32; 16000 * 6 / 10];
+    let t0 = std::time::Instant::now();
+    match api.transcribe(&samples) {
+        Ok(text) => {
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            log(&format!("VTESTCLOUD ok ms={:.0} endpoint={} text={:?}", ms, api.endpoint(), text));
+            format!("OK vtestcloud ms={:.0} text={}\n", ms, hex_or_dash(&text))
+        }
+        Err(e) => {
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            log(&format!("VTESTCLOUD err ms={:.0} endpoint={} err={:?}", ms, api.endpoint(), e));
+            format!("ERR cloud {}\n", hex_or_dash(&e))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 在线更新（更新清单 + 安装包）
+
+/// 更新清单的默认地址（编译期）：GitHub Releases 最新正式版的 `manifest.txt`（公开仓库、无需凭据）。
+/// 每次发版把 `manifest.txt` 与安装包作为同一 Release 的附件上传，`latest/download/` 恒指向最新一版。
+/// 可在 config.ini 用 `update_url` 覆盖（例如自建镜像或旧网盘备选）。
+const DEFAULT_UPDATE_URL: &str =
+    "https://github.com/izyw/zime/releases/latest/download/manifest.txt";
+
+/// 更新清单（`key=value` 文本，UTF-8，`#` 开头为注释；`notes=` 可重复多行）。
+#[derive(Debug, Clone, Default, PartialEq)]
+struct UpdateManifest {
+    version: String,
+    /// 安装包文件名（与清单同目录）
+    file: String,
+    /// 可选：完整下载地址（覆盖「清单同目录 + file」）
+    url: String,
+    sha256: String,
+    size: u64,
+    notes: String,
+}
+
+fn update_manifest_url() -> String {
+    let u = load_config().update_url.trim().to_string();
+    if u.is_empty() {
+        DEFAULT_UPDATE_URL.to_string()
+    } else {
+        u
+    }
+}
+
+fn update_dir() -> std::path::PathBuf {
+    data_home().join("update")
+}
+
+fn parse_update_manifest(text: &str) -> Result<UpdateManifest, String> {
+    let mut m = UpdateManifest::default();
+    let mut notes: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim_start_matches('\u{feff}').trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let v = v.trim();
+        match k.trim() {
+            "version" => m.version = v.trim_start_matches(['v', 'V']).to_string(),
+            "file" => m.file = v.to_string(),
+            "url" => m.url = v.to_string(),
+            "sha256" => m.sha256 = v.to_ascii_lowercase(),
+            "size" => m.size = v.parse().map_err(|_| format!("size 不是数字：{}", v))?,
+            "notes" => notes.push(v.to_string()),
+            _ => {}
+        }
+    }
+    if m.version.is_empty() || !m.version.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+        return Err("清单缺少合法的 version".into());
+    }
+    if m.sha256.len() != 64 || !m.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("清单 sha256 非法（需 64 位十六进制）".into());
+    }
+    if m.size == 0 {
+        return Err("清单缺少 size".into());
+    }
+    if m.file.is_empty() && m.url.is_empty() {
+        return Err("清单缺少 file / url".into());
+    }
+    if !m.file.is_empty() && (m.file.contains('/') || m.file.contains('\\') || m.file.contains("..")) {
+        return Err("清单 file 只能是文件名".into());
+    }
+    if !m.url.is_empty() && !(m.url.starts_with("http://") || m.url.starts_with("https://")) {
+        return Err("清单 url 必须是 http/https".into());
+    }
+    m.notes = notes.join("\n");
+    Ok(m)
+}
+
+/// 由清单地址推出安装包下载地址：清单给了 `url=` 就用它，否则同目录 + `file`。
+fn resolve_update_download_url(manifest_url: &str, m: &UpdateManifest) -> String {
+    if !m.url.is_empty() {
+        return m.url.clone();
+    }
+    let base = manifest_url.split('?').next().unwrap_or(manifest_url);
+    let dir = match base.rfind('/') {
+        Some(i) => &base[..i + 1],
+        None => "",
+    };
+    format!("{}{}", dir, m.file)
+}
+
+/// 语义化版本号比较：`a` 是否比 `b` 新（按 `.` 分段数值比较，缺段按 0）。
+fn version_newer(a: &str, b: &str) -> bool {
+    fn parts(s: &str) -> Vec<u64> {
+        s.trim()
+            .trim_start_matches(['v', 'V'])
+            .split('-')
+            .next()
+            .unwrap_or("")
+            .split('.')
+            .map(|p| p.trim().parse::<u64>().unwrap_or(0))
+            .collect()
+    }
+    let (pa, pb) = (parts(a), parts(b));
+    let n = pa.len().max(pb.len()).max(3);
+    for i in 0..n {
+        let (x, y) = (
+            pa.get(i).copied().unwrap_or(0),
+            pb.get(i).copied().unwrap_or(0),
+        );
+        if x != y {
+            return x > y;
+        }
+    }
+    false
+}
+
+/// 更新状态：最近一次检查结果 + 后台下载进度。
+struct UpdateState {
+    checked: bool,
+    available: bool,
+    latest: String,
+    size: u64,
+    sha256: String,
+    dl_url: String,
+    dl_file: String,
+    /// 下载状态：0 空闲 / 1 下载中 / 2 已下载并通过校验 / 3 失败
+    code: u8,
+    got: u64,
+    msg: String,
+}
+
+static UPDATE: Mutex<UpdateState> = Mutex::new(UpdateState {
+    checked: false,
+    available: false,
+    latest: String::new(),
+    size: 0,
+    sha256: String::new(),
+    dl_url: String::new(),
+    dl_file: String::new(),
+    code: 0,
+    got: 0,
+    msg: String::new(),
+});
+
+/// `UPDATECHECK`：拉取更新清单，与当前版本 `zime_reg::VERSION` 比较。
+/// → `OK updatecheck <0|1 有无新版本> latest=<ver> size=<n> sha256=<hex> notes=<hex>` / `ERR updatecheck <hex原因>`
+fn update_check_line() -> String {
+    let url = update_manifest_url();
+    let dir = update_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let mf = dir.join("manifest.txt");
+    let _ = std::fs::remove_file(&mf);
+    log(&format!("UPDATE check start url={:?}", redact_url(&url)));
+    if let Err(e) = zime_voice::cloud::http_get_to_file(&url, &mf, &|_, _| {}) {
+        let _ = std::fs::remove_file(&mf);
+        let msg = format!("拉取更新清单失败：{}", e);
+        log(&format!("UPDATE check fetch err {:?}", e));
+        return format!("ERR updatecheck {}\n", hex_or_dash(&msg));
+    }
+    let text = match std::fs::read_to_string(&mf) {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = std::fs::remove_file(&mf);
+            let msg = format!("读取更新清单失败：{}", e);
+            log(&format!("UPDATE check read err {:?}", e));
+            return format!("ERR updatecheck {}\n", hex_or_dash(&msg));
+        }
+    };
+    let _ = std::fs::remove_file(&mf);
+    let m = match parse_update_manifest(&text) {
+        Ok(m) => m,
+        Err(e) => {
+            log(&format!("UPDATE check parse err {:?}", e));
+            return format!("ERR updatecheck {}\n", hex_or_dash(&e));
+        }
+    };
+    let cur = zime_reg::VERSION;
+    let avail = version_newer(&m.version, cur);
+    let dl_url = resolve_update_download_url(&url, &m);
+    let file = if !m.file.is_empty() {
+        m.file.clone()
+    } else {
+        dl_url
+            .split('?')
+            .next()
+            .unwrap_or("")
+            .rsplit('/')
+            .next()
+            .unwrap_or("Zime-update-setup.exe")
+            .to_string()
+    };
+    let file: String = file
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+        .collect();
+    log(&format!(
+        "UPDATE check ok latest={} current={} available={} size={}",
+        m.version, cur, avail as u8, m.size
+    ));
+    if let Ok(mut g) = UPDATE.lock() {
+        // 下载进行中不覆盖状态，避免把进度清零
+        if g.code != 1 {
+            *g = UpdateState {
+                checked: true,
+                available: avail,
+                latest: m.version.clone(),
+                size: m.size,
+                sha256: m.sha256.clone(),
+                dl_url,
+                dl_file: file,
+                code: 0,
+                got: 0,
+                msg: String::new(),
+            };
+        }
+    }
+    format!(
+        "OK updatecheck {} latest={} size={} sha256={} notes={}\n",
+        avail as u8,
+        m.version,
+        m.size,
+        m.sha256,
+        hex_or_dash(&m.notes)
+    )
+}
+
+/// `UPDATESTATUS`：`OK updatestatus <状态> <已下载字节> <总大小> <0|1 有更新> <latest|-> <hex 提示>`。
+fn update_status_line() -> String {
+    let g = UPDATE.lock().unwrap_or_else(|e| e.into_inner());
+    format!(
+        "OK updatestatus {} {} {} {} {} {}\n",
+        g.code,
+        g.got,
+        g.size,
+        g.available as u8,
+        if g.latest.is_empty() { "-" } else { g.latest.as_str() },
+        hex_or_dash(&g.msg)
+    )
+}
+
+/// 后台线程下载更新安装包，校验大小与 SHA-256 后置状态为 2（已校验）。
+fn spawn_update_download() -> Result<(), String> {
+    let (url, file, want_sha, want_size) = {
+        let mut g = UPDATE.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.checked {
+            return Err("还没检查更新，请先点「检查更新」".into());
+        }
+        if !g.available {
+            return Err("当前已是最新版本".into());
+        }
+        if g.code == 1 {
+            return Err("更新包正在下载中".into());
+        }
+        g.code = 1;
+        g.got = 0;
+        g.msg.clear();
+        (g.dl_url.clone(), g.dl_file.clone(), g.sha256.clone(), g.size)
+    };
+    let dir = update_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let dst = dir.join(&file);
+    let _ = std::fs::remove_file(&dst);
+    std::thread::spawn(move || {
+        log(&format!(
+            "UPDATE download start url={:?} dst={:?}",
+            redact_url(&url),
+            dst
+        ));
+        let r = zime_voice::cloud::http_get_to_file(&url, &dst, &|got, _| {
+            if let Ok(mut g) = UPDATE.lock() {
+                g.got = got;
+            }
+        });
+        let (code, msg) = match r {
+            Err(e) => {
+                log(&format!("UPDATE download err {:?}", e));
+                let _ = std::fs::remove_file(&dst);
+                (3u8, e)
+            }
+            Ok(bytes) => {
+                if bytes != want_size {
+                    let _ = std::fs::remove_file(&dst);
+                    (
+                        3u8,
+                        format!("大小不符：清单写 {} 字节，实际下载 {} 字节", want_size, bytes),
+                    )
+                } else {
+                    match zime_voice::pack::sha256_file(&dst) {
+                        Ok(h) if h.eq_ignore_ascii_case(&want_sha) => (
+                            2u8,
+                            format!("已下载并通过 SHA-256 校验（{:.1} MB）", bytes as f64 / 1048576.0),
+                        ),
+                        Ok(h) => {
+                            let _ = std::fs::remove_file(&dst);
+                            (
+                                3u8,
+                                format!("SHA-256 校验失败：期望 {}…，实际 {}…", &want_sha[..16.min(want_sha.len())], &h[..16.min(h.len())]),
+                            )
+                        }
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&dst);
+                            (3u8, format!("计算 SHA-256 失败：{}", e))
+                        }
+                    }
+                }
+            }
+        };
+        log(&format!("UPDATE download code={} msg={:?}", code, msg));
+        if let Ok(mut g) = UPDATE.lock() {
+            g.code = code;
+            g.msg = msg;
+        }
+    });
+    Ok(())
+}
+
+/// `UPDATEINSTALL`：再次核对 SHA-256 后以管理员权限启动 `setup.exe /S /UPDATE`
+/// （静默覆盖安装；安装器结束后自动重新拉起新版后台服务）。
+fn update_install_line() -> String {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let (code, file, sha, ver) = {
+        let g = UPDATE.lock().unwrap_or_else(|e| e.into_inner());
+        (g.code, g.dl_file.clone(), g.sha256.clone(), g.latest.clone())
+    };
+    if code != 2 {
+        return format!("ERR updateinstall {}\n", hex_or_dash("更新包尚未下载完成或未通过校验"));
+    }
+    let path = update_dir().join(&file);
+    if !path.is_file() {
+        return format!("ERR updateinstall {}\n", hex_or_dash("更新安装包不存在，请重新下载"));
+    }
+    match zime_voice::pack::sha256_file(&path) {
+        Ok(h) if h.eq_ignore_ascii_case(&sha) => {}
+        _ => return format!("ERR updateinstall {}\n", hex_or_dash("更新安装包校验失败，请重新下载")),
+    }
+    let f = wide0(&path.to_string_lossy());
+    let verb = wide0("runas");
+    let args = wide0("/S /UPDATE");
+    let rc = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(f.as_ptr()),
+            PCWSTR(args.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if rc.0 as usize > 32 {
+        log(&format!("UPDATE install launched ver={} file={:?}", ver, path));
+        format!("OK updateinstall started {}\n", ver)
+    } else {
+        log(&format!("UPDATE install launch failed rc={}", rc.0 as usize));
+        format!(
+            "ERR updateinstall {}\n",
+            hex_or_dash("无法启动更新安装程序（管理员授权被取消，或安装包无法执行）")
+        )
+    }
+}
+
+/// 线程是否还活着：SYNCHRONIZE 打开后等 0 毫秒，超时说明未退出。
+fn thread_alive(tid: u32) -> bool {
+    unsafe {
+        match OpenThread(windows::Win32::System::Threading::THREAD_ACCESS_RIGHTS(0x0010_0000), false, tid) {
+            Ok(h) => {
+                let alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+                let _ = CloseHandle(h);
+                alive
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+/// 按「前台窗口所在进程是否在用 Zime」同步状态栏显隐，返回是否显示。
+/// 前台是我们自己的窗口（状态栏、候选窗、右键菜单、关于框）时不动状态。
+fn ime_sync_bar() -> bool {
+    unsafe {
+        let h = GetForegroundWindow();
+        if !h.0.is_null() {
+            let mut pid = 0u32;
+            let tid = GetWindowThreadProcessId(h, Some(&mut pid));
+            if pid == GetCurrentProcessId() {
+                return bar::is_ime_active();
+            }
+            let active = {
+                let mut g = match IME_THREADS.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                g.retain(|&(t, _)| t == tid || thread_alive(t));
+                g.iter().any(|&(_, p)| p == pid)
+            };
+            return bar::set_ime_active(active);
+        }
+    }
+    bar::set_ime_active(false)
+}
+
+/// 状态栏显隐监视：切到别的应用（其输入法不是 Zime、不会给探针发事件）时靠这里兜底隐藏。
+/// 探针 Activate / Deactivate 事件会即时触发一次同步；本线程按前台线程号变化补漏、顺带清理退出线程。
+fn ime_watcher() {
+    let mut last = u32::MAX;
+    let mut tick = 0u32;
+    loop {
+        if SHUTDOWN.load(Ordering::SeqCst) {
+            return;
+        }
+        let h = unsafe { GetForegroundWindow() };
+        let tid = if h.0.is_null() {
+            0
+        } else {
+            unsafe { GetWindowThreadProcessId(h, None) }
+        };
+        tick += 1;
+        if tid != last || tick % 20 == 0 {
+            last = tid;
+            ime_sync_bar();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// 处理一条请求，返回响应文本（含换行）。`SHUTDOWN` 额外要求退出主循环。
+fn handle_line(line: &str) -> (String, bool) {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let mut it = line.split_whitespace();
+    let cmd = it.next().unwrap_or("");
+    match cmd {
+        "HELLO" => match it.next().unwrap_or("").parse::<u32>() {
+            Ok(v) if v == PROTO_VERSION => {
+                (format!("OK {} zime-server-{}\n", PROTO_VERSION, zime_reg::display_version()), false)
+            }
+            _ => (format!("ERR version expect {}\n", PROTO_VERSION), false),
+        },
+        "PING" => ("PONG\n".to_string(), false),
+        // STATUS：探针查询当前输入状态（中/英、全/半角、中英标点、简/繁）
+        "STATUS" => {
+            let st = status_now();
+            (
+                format!(
+                    "STAT ascii={} full={} punct={} trad={}\n",
+                    st.ascii as u8, st.full as u8, st.punct as u8, st.trad as u8
+                ),
+                false,
+            )
+        }
+        // CAND <hex拼写> <x> <y> <sink句柄>：算候选并弹出候选窗 → LIST <n> <hex1> ...
+        "CAND" => {
+            let hex = it.next().unwrap_or("");
+            let x: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let y: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let sink: isize = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            match hex_decode(hex) {
+                Some(spelling) => {
+                    let (list, src, page, is_last) = engine_candidates(&spelling);
+                    log(&format!(
+                        "CAND {:?} src={} n={} page={} last={} {:?}",
+                        spelling,
+                        src,
+                        list.len(),
+                        page,
+                        is_last,
+                        list
+                    ));
+                    let (x, y) = sane_cand_pos(x, y);
+                    let sp = menu_spelling();
+                    window::show(sp, list.clone(), x, y, page, is_last, sink);
+                    bar::update(status_now());
+                    let mut resp = format!("LIST {}", list.len());
+                    for c in &list {
+                        resp.push(' ');
+                        resp.push_str(&hex_encode(c));
+                    }
+                    resp.push('\n');
+                    (resp, false)
+                }
+                None => ("ERR badarg\n".to_string(), false),
+            }
+        }
+        // FLIP <+1|-1>：翻页并更新候选窗 → LIST <n> <hex1> ...
+        "FLIP" => {
+            let dir = it.next().unwrap_or("1");
+            let forward = !dir.starts_with('-');
+            match with_engine(|r| r.flip(forward)) {
+                Some(c) if !c.items.is_empty() => {
+                    let sp = LAST_SPELLING.lock().map(|g| g.clone()).unwrap_or_default();
+                    let items = page_items(&sp, &c);
+                    log(&format!(
+                        "FLIP {} page={} last={} n={} {:?}",
+                        dir, c.page_no, c.is_last_page, items.len(), items
+                    ));
+                    window::update_items(sp, items.clone(), c.page_no.max(0) as usize, c.is_last_page);
+                    let mut resp = format!("LIST {}", items.len());
+                    for x in &items {
+                        resp.push(' ');
+                        resp.push_str(&hex_encode(x));
+                    }
+                    resp.push('\n');
+                    (resp, false)
+                }
+                Some(_) => ("OK\n".to_string(), false),
+                None => ("ERR noengine\n".to_string(), false),
+            }
+        }
+        "HIDE" => {
+            with_engine(|r| r.clear());
+            window::hide();
+            ("OK\n".to_string(), false)
+        }
+        // SINK <hwnd>：探针激活/获焦时上报隐藏窗口句柄（语音组合通道的投递目标）→ OK sink <hwnd>
+        "SINK" => {
+            let h: isize = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            VOICE_SINK.store(h, Ordering::SeqCst);
+            (format!("OK sink {}\n", h), false)
+        }
+        // IMEACTIVE <0|1> <pid> <tid>：探针上报 Zime 在某宿主进程/线程的激活态
+        // （Activate/OnSetFocus=1、Deactivate=0）→ 更新激活宿主集合并按前台进程同步状态栏显隐
+        // → OK imeactive <0|1 当前是否显示>
+        "IMEACTIVE" => {
+            let on = it.next().unwrap_or("1") != "0";
+            let pid: u32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let tid: u32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let fg_pid = unsafe {
+                let h = GetForegroundWindow();
+                if h.0.is_null() {
+                    0
+                } else {
+                    let mut p = 0u32;
+                    GetWindowThreadProcessId(h, Some(&mut p));
+                    p
+                }
+            };
+            let pid = if pid != 0 { pid } else { fg_pid };
+            if let Ok(mut g) = IME_THREADS.lock() {
+                if on {
+                    if !g.iter().any(|&(t, _)| t == tid) {
+                        g.push((tid, pid));
+                    }
+                } else {
+                    g.retain(|&(t, _)| t != tid);
+                }
+            }
+            let vis = ime_sync_bar();
+            log(&format!(
+                "IMEACTIVE on={} pid={} tid={} visible={} set={:?}",
+                on as u8,
+                pid,
+                tid,
+                vis as u8,
+                IME_THREADS.lock().map(|g| g.clone()).unwrap_or_default()
+            ));
+            (format!("OK imeactive {}\n", vis as u8), false)
+        }
+        // VOICE <op> [<hex>]：向当前焦点宿主投递一条语音组合命令并等它执行完（同步）
+        // → OK voice <seq> / ERR nosink / ERR post / ERR timeout / ERR voice <seq>
+        "VOICE" => {
+            let op = it.next().unwrap_or("").to_string();
+            let hex = it.next().unwrap_or("").to_string();
+            if op.is_empty() {
+                ("ERR badarg\n".to_string(), false)
+            } else {
+                match voice_send_cmd(&op, &hex) {
+                    Ok(s) => (format!("{}\n", s), false),
+                    Err(e) => (format!("ERR {}\n", e), false),
+                }
+            }
+        }
+        // VOICESTART：开始一次语音会话（热键之外的手动/自动化入口）→ OK voice start / ERR voice <reason>
+        "VOICESTART" => match voice::start() {
+            Ok(()) => ("OK voice start\n".to_string(), false),
+            Err(e) => (format!("ERR voice {}\n", e), false),
+        },
+        // VOICESTOP [cancel]：结束语音会话；默认松手提交，cancel 丢弃草稿 → OK voice stop / ERR voice idle
+        "VOICESTOP" => {
+            let cancel = matches!(it.next(), Some("cancel") | Some("1"));
+            match voice::stop(cancel) {
+                Ok(()) => ("OK voice stop\n".to_string(), false),
+                Err(e) => (format!("ERR voice {}\n", e), false),
+            }
+        }
+        // VSTATE：语音会话状态 → OK vstate running=0|1 updates=N text=<hex> final=<hex>
+        "VSTATE" => (format!("OK vstate {}\n", voice::state_line()), false),
+        // VOICEGET：探针收到 WM_ZIME_VOICE 后取走待办命令 → VOICE <seq> <op> [<hex>] / NONE
+        "VOICEGET" => {
+            let g = match VOICE_WAIT.lock() {
+                Ok(g) => g,
+                Err(_) => return ("NONE\n".to_string(), false),
+            };
+            match g.as_ref() {
+                Some(w) if !w.done => (format!("VOICE {} {}\n", w.seq, w.payload), false),
+                _ => ("NONE\n".to_string(), false),
+            }
+        }
+        // VOICEACK <seq> <0|1>：探针回报执行结果，唤醒等在 VOICE 上的调用方 → OK
+        "VOICEACK" => {
+            let seq: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let ok: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            if let Ok(mut g) = VOICE_WAIT.lock() {
+                if let Some(w) = g.as_mut() {
+                    if w.seq == seq {
+                        w.done = true;
+                        w.ok = ok != 0;
+                        VOICE_CV.notify_all();
+                    }
+                }
+            }
+            ("OK\n".to_string(), false)
+        }
+        // VPACKLIST：已装离线语音包列表（设置页「语音」标签用）
+        "VPACKLIST" => (format!("{}\n", vpack_list_line()), false),
+        // VPACKTIERS：可下载语音包（单档 X-ASR 480ms 流式）的说明与下载地址
+        // → OK vpacktiers <n> <key> <hexurl> <id> <kind> <hexname> <hexdesc> <bytes> ...
+        "VPACKTIERS" => (format!("{}\n", vpack_tiers_line()), false),
+        // VPACKDIR：模型根目录（hex）→ OK vpackdir <hex>
+        "VPACKDIR" => (
+            format!("OK vpackdir {}\n", hex_or_dash(&zime_voice::pack::models_root().display().to_string())),
+            false,
+        ),
+        // VPACKIMPORT <hex zip 路径>：校验并安装离线语音包 → OK vpackimport <id> <kind> <bytes> / ERR vpack <hex原因>
+        "VPACKIMPORT" => {
+            let arg = it.next().unwrap_or("");
+            match hex_decode(arg) {
+                None => ("ERR badarg\n".to_string(), false),
+                Some(path) => {
+                    let t0 = std::time::Instant::now();
+                    let p = std::path::PathBuf::from(&path);
+                    match zime_voice::pack::import_pack(&p) {
+                        Ok(m) => {
+                            log(&format!(
+                                "VPACK import ok id={} kind={} bytes={} ms={:.0}",
+                                m.id,
+                                m.kind,
+                                m.bytes,
+                                t0.elapsed().as_secs_f64() * 1000.0
+                            ));
+                            (format!("OK vpackimport {} {} {}\n", m.id, m.kind, m.bytes), false)
+                        }
+                        Err(e) => {
+                            log(&format!(
+                                "VPACK import err file={:?} ms={:.0} err={:?}",
+                                path,
+                                t0.elapsed().as_secs_f64() * 1000.0,
+                                e
+                            ));
+                            (format!("ERR vpack {}\n", hex_or_dash(&e)), false)
+                        }
+                    }
+                }
+            }
+        }
+        // VPACKURL：语音包下载地址（config 的 vpack_url / 内置默认）→ OK vpackurl <hex url|->
+        "VPACKURL" => (
+            format!("OK vpackurl {}\n", hex_or_dash(vpack_download_url().trim())),
+            false,
+        ),
+        // VPACKDOWNLOAD <hex url>：后台下载并安装离线语音包 → OK vpackdownload started / ERR busy|badarg
+        "VPACKDOWNLOAD" => {
+            let url = it.next().and_then(hex_decode).unwrap_or_default();
+            let u = url.trim().to_string();
+            if u.is_empty() {
+                ("ERR badarg\n".to_string(), false)
+            } else if spawn_vpack_download(u) {
+                ("OK vpackdownload started\n".to_string(), false)
+            } else {
+                ("ERR busy\n".to_string(), false)
+            }
+        }
+        // VPACKSTATUS：→ OK vpackstatus <0空闲|1下载中|2完成|3失败> <已下载字节> <hex 提示>
+        "VPACKSTATUS" => {
+            let g = VPACK_DL.lock().unwrap_or_else(|e| e.into_inner());
+            let (c, got, msg) = (g.0, g.1, g.2.clone());
+            drop(g);
+            (format!("OK vpackstatus {} {} {}\n", c, got, hex_or_dash(&msg)), false)
+        }
+        // UPDATEURL：更新清单地址（config 的 update_url / 内置默认）→ OK updateurl <hex url|->
+        "UPDATEURL" => (
+            format!("OK updateurl {}\n", hex_or_dash(update_manifest_url().trim())),
+            false,
+        ),
+        // UPDATECHECK：拉取远端更新清单（默认 GitHub Releases）并与当前版本比较
+        // → OK updatecheck <0|1 有无新版本> latest=<ver> size=<n> sha256=<hex> notes=<hex> / ERR updatecheck <hex原因>
+        "UPDATECHECK" => (update_check_line(), false),
+        // UPDATEDOWNLOAD：后台下载并校验更新安装包 → OK updatedownload started / ERR updatedownload <hex原因>
+        "UPDATEDOWNLOAD" => match spawn_update_download() {
+            Ok(()) => ("OK updatedownload started\n".to_string(), false),
+            Err(e) => (format!("ERR updatedownload {}\n", hex_or_dash(&e)), false),
+        },
+        // UPDATESTATUS：→ OK updatestatus <0空闲|1下载中|2已校验|3失败> <已下载> <总大小> <0|1 有更新> <latest|-> <hex 提示>
+        "UPDATESTATUS" => (update_status_line(), false),
+        // UPDATEINSTALL：以管理员权限静默安装已校验的更新包并重启服务 → OK updateinstall started <ver> / ERR updateinstall <hex原因>
+        "UPDATEINSTALL" => (update_install_line(), false),
+        // VTESTCLOUD：测试云端连接（0.6s 静音转写）；需 cloud_agree=1
+        "VTESTCLOUD" => (vtestcloud_line(), false),
+        // ---- 用户词库（词库二期）：统计 / 词条列表 / 单条删除 / 导出 / 导入 / 清空 / 立即同步
+        // DICTINFO：主词库规模、用户词条数、学习开关、最近学习/同步时间与各路径
+        "DICTINFO" => (dict_info_line(), false),
+        // DICTWORDS [limit]：用户词条列表（按最近使用排序，默认前 200 条）
+        // → OK dictwords <total> <shown> <hex词>:<hex编码>:<次数>:<tick> ...
+        "DICTWORDS" => {
+            let limit: usize = it.next().and_then(|v| v.parse().ok()).unwrap_or(200);
+            (dict_words_line(limit), false)
+        }
+        // DICTDEL <hex词> <hex编码>：删除一条用户词（写负频标记 + 同步）→ OK dictdel <剩余条数>
+        "DICTDEL" => {
+            let w = it.next().unwrap_or("");
+            let c = it.next().unwrap_or("");
+            match (hex_decode(w), hex_decode(c)) {
+                (Some(word), Some(code)) if !word.is_empty() && !code.is_empty() => {
+                    (dict_del(&word, &code), false)
+                }
+                _ => ("ERR badarg\n".to_string(), false),
+            }
+        }
+        // DICTEXPORT <hex 文件路径>：把用户词库导出成 TSV → OK dictexport <条数> <字节数>
+        "DICTEXPORT" => match hex_decode(it.next().unwrap_or("")) {
+            Some(p) if !p.is_empty() => (dict_export(&p), false),
+            _ => ("ERR badarg\n".to_string(), false),
+        },
+        // DICTIMPORT <hex 文件路径>：从 TSV 导入并合并（次数大者胜、权重/时间取大）
+        // → OK dictimport <新增> <更新> <总数>
+        "DICTIMPORT" => match hex_decode(it.next().unwrap_or("")) {
+            Some(p) if !p.is_empty() => (dict_import(&p), false),
+            _ => ("ERR badarg\n".to_string(), false),
+        },
+        // DICTCLEAR：清空用户词库（删 userdb 与同步快照后重建空库）→ OK dictclear <删除文件数> <剩余条数>
+        "DICTCLEAR" => (dict_clear(), false),
+        // DICTSYNC：立即同步（备份配置 + 合并/备份用户词库快照）→ OK dictsync <用户词条数>
+        "DICTSYNC" => match run_sync() {
+            Ok(()) => {
+                let c = dict_ctx();
+                let n = dict::user_entry_count(&c.snap_path);
+                log(&format!("DICTSYNC ok user={}", n));
+                (format!("OK dictsync {}\n", n), false)
+            }
+            Err(e) => {
+                log(&format!("DICTSYNC failed: {}", e));
+                (format!("ERR dictsync {}\n", hex_or_dash(&e)), false)
+            }
+        },
+        // CONF：读当前配置（设置界面启动时取一次）→ CONF schema=<id> emoji=<0|1>
+        "CONF" => {
+            let c = load_config();
+            let mut hots = String::new();
+            for i in 0..hotkey::N {
+                let id = hotkey::ACTS[i].id;
+                hots.push_str(&format!(
+                    " hot_{}={} hot_{}_key={}",
+                    id, c.hot_on[i] as u8, id, c.hot_key[i]
+                ));
+            }
+            (
+                format!(
+                    "CONF schema={} emoji={} layout={} page={} fuzzy={} theme={} fontsize={} fontweight={} cand_bg={} cand_text={} cand_hl={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={}{} update_url={}\n",
+                    c.schema,
+                    c.emoji as u8,
+                    if c.vertical { "vertical" } else { "horizontal" },
+                    c.page,
+                    c.fuzzy,
+                    c.theme,
+                    c.font_px,
+                    c.font_weight,
+                    c.cand_bg,
+                    c.cand_text,
+                    c.cand_hl,
+                    c.autostart as u8,
+                    c.voice_provider,
+                    hex_or_dash(&c.voice_base_url),
+                    hex_or_dash(&c.voice_model),
+                    voice_key_set(&c) as u8,
+                    c.cloud_agree as u8,
+                    c.voice_mode,
+                    c.learn as u8,
+                    hex_or_dash(&c.syncdir),
+                    hots,
+                    hex_or_dash(&c.update_url)
+                ),
+                false,
+            )
+        }
+        // SET <schema|emoji> <值>：改配置 → 落盘 + 立即生效
+        "SET" => {
+            let key = it.next().unwrap_or("");
+            let val = it.next().unwrap_or("");
+            match key {
+                "schema" => {
+                    // 只接受内置四套方案：librime 的 RimeSelectSchema 对未知 id 也返回成功，
+                    // 不拦住会把坏值写进配置，下次启动就选不到方案。
+                    let known = matches!(
+                        val,
+                        "rime_ice" | "double_pinyin" | "double_pinyin_mspy" | "double_pinyin_flypy"
+                    );
+                    let ok = known && with_engine(|r| r.select_schema(val)).unwrap_or(false);
+                    if ok {
+                        let mut c = load_config();
+                        c.schema = val.to_string();
+                        let _ = save_config(&c);
+                        CORRECTION_ON.store(val == "rime_ice", Ordering::SeqCst);
+                        // 选方案会重置引擎开关（emoji 等）：按配置把 emoji 与四项输入状态重新灌一遍
+                        with_engine(|r| r.set_option("emoji", c.emoji));
+                        apply_status(bar::Status {
+                            ascii: c.ascii,
+                            full: c.full,
+                            punct: c.punct,
+                            trad: c.trad,
+                        });
+                        log(&format!("SET schema={}", val));
+                        (format!("OK schema {}\n", val), false)
+                    } else {
+                        (format!("ERR schema {}\n", val), false)
+                    }
+                }
+                "emoji" => {
+                    let on = truthy(val);
+                    with_engine(|r| r.set_option("emoji", on));
+                    let mut c = load_config();
+                    c.emoji = on;
+                    let _ = save_config(&c);
+                    log(&format!("SET emoji={}", on as u8));
+                    (format!("OK emoji {}\n", on as u8), false)
+                }
+                // 中/英、半/全角、标点、简/繁：改 rime option 并落盘
+                "ascii" | "full" | "punct" | "trad" => {
+                    let on = truthy(val);
+                    let mut st = status_now();
+                    match key {
+                        "ascii" => st.ascii = on,
+                        "full" => st.full = on,
+                        "punct" => st.punct = on,
+                        _ => st.trad = on,
+                    }
+                    apply_status(st);
+                    bar::update(st);
+                    log(&format!("SET {}={}", key, on as u8));
+                    (
+                        format!(
+                            "STAT ascii={} full={} punct={} trad={}\n",
+                            st.ascii as u8, st.full as u8, st.punct as u8, st.trad as u8
+                        ),
+                        false,
+                    )
+                }
+                // SET page <3..10>：每页候选数 → 写 patch + 对齐部署产物 + 重载引擎
+                "page" => {
+                    let n: i32 = val.trim().parse().unwrap_or(7);
+                    (format!("{}\n", set_page(n)), false)
+                }
+                // SET layout <horizontal|vertical>：候选排列方向 → 落盘 + 立即重排
+                "layout" => {
+                    let vertical = val.eq_ignore_ascii_case("vertical");
+                    let name = set_layout(vertical);
+                    (format!("OK layout {}\n", name), false)
+                }
+                // SET fuzzy <zcs,nl,fh,ng|空>：模糊音 → 写代数补丁 + 子进程部署 + 重载引擎
+                "fuzzy" => (format!("{}\n", set_fuzzy(val)), false),
+                // SET hot_<id> <0|1>：某个全局热键开关 → 重新注册，成功才落盘
+                // SET hot_<id>_key <规范写法>：改键 → 重新注册，成功才落盘
+                k if k.starts_with("hot_") => match hot_key_id(k) {
+                    None => ("ERR badarg\n".to_string(), false),
+                    Some((idx, is_key)) => {
+                        if is_key {
+                            match hotkey::normalize(val) {
+                                None => ("ERR hotkey badspec\n".to_string(), false),
+                                Some(canon) => {
+                                    let old = load_config();
+                                    let mut c = old.clone();
+                                    c.hot_key[idx] = canon.clone();
+                                    let res = apply_hotkeys(&c);
+                                    if res[idx] {
+                                        let _ = save_config(&c);
+                                        log(&format!("SET {}={}", k, canon));
+                                        (format!("OK {} {}\n", k, canon), false)
+                                    } else {
+                                        // 注册失败（被占用）：回滚旧配置重新注册，保证原有热键不丢
+                                        let _ = apply_hotkeys(&old);
+                                        log(&format!("SET {}={} failed: busy", k, canon));
+                                        ("ERR hotkey busy\n".to_string(), false)
+                                    }
+                                }
+                            }
+                        } else {
+                            let on = truthy(val);
+                            let old = load_config();
+                            let mut c = old.clone();
+                            c.hot_on[idx] = on;
+                            let res = apply_hotkeys(&c);
+                            if res[idx] {
+                                let _ = save_config(&c);
+                                log(&format!("SET {}={}", k, on as u8));
+                                (format!("OK {} {}\n", k, on as u8), false)
+                            } else {
+                                let _ = apply_hotkeys(&old);
+                                log(&format!("SET {}={} failed: busy", k, on as u8));
+                                ("ERR hotkey busy\n".to_string(), false)
+                            }
+                        }
+                    }
+                },
+                // SET autostart <0|1>：开机自启 → 写/删 HKCU Run，成功才落盘
+                "autostart" => {
+                    let on = truthy(val);
+                    match apply_autostart(on) {
+                        Ok(()) => {
+                            let mut c = load_config();
+                            c.autostart = on;
+                            let _ = save_config(&c);
+                            log(&format!("SET autostart={}", on as u8));
+                            (format!("OK autostart {}\n", on as u8), false)
+                        }
+                        Err(e) => {
+                            log(&format!("SET autostart={} failed: {}", on as u8, e));
+                            ("ERR autostart failed\n".to_string(), false)
+                        }
+                    }
+                }
+                // SET voice_provider <none|openai>：云端识别供应商（默认 none，不联网）
+                "voice_provider" => {
+                    let v = if val.eq_ignore_ascii_case("openai") { "openai" } else if val.eq_ignore_ascii_case("none") { "none" } else {
+                        return ("ERR voice_provider\n".to_string(), false);
+                    };
+                    let mut c = load_config();
+                    c.voice_provider = v.to_string();
+                    let _ = save_config(&c);
+                    log(&format!("SET voice_provider={}", v));
+                    (format!("OK voice_provider {}\n", v), false)
+                }
+                // SET voice_base_url <hex|->：OpenAI 兼容接口地址（如 https://api.openai.com/v1），`-` 清空
+                "voice_base_url" => match dash_or_hex(val) {                    None => ("ERR badarg\n".to_string(), false),
+                    Some(u) => {
+                        let u = u.trim().to_string();
+                        if !u.is_empty() && !(u.starts_with("http://") || u.starts_with("https://")) {
+                            return ("ERR voice_url\n".to_string(), false);
+                        }
+                        let mut c = load_config();
+                        c.voice_base_url = u;
+                        let _ = save_config(&c);
+                        log(&format!("SET voice_base_url len={}", c.voice_base_url.len()));
+                        (format!("OK voice_base_url {}\n", hex_or_dash(&c.voice_base_url)), false)
+                    }
+                },
+                // SET voice_model <hex|->：云端模型名（如 whisper-1 / gpt-4o-mini-transcribe），`-` 清空
+                "voice_model" => match dash_or_hex(val) {
+                    None => ("ERR badarg\n".to_string(), false),
+                    Some(m) => {
+                        let m = m.trim().to_string();
+                        let mut c = load_config();
+                        c.voice_model = m;
+                        let _ = save_config(&c);
+                        log(&format!("SET voice_model len={}", c.voice_model.len()));
+                        (format!("OK voice_model {}\n", hex_or_dash(&c.voice_model)), false)
+                    }
+                },
+                // SET voice_key <hex明文|->：API Key → DPAPI 加密后存盘（`-` 清除）；日志与回包永不回显
+                "voice_key" => match dash_or_hex(val) {
+                    None => ("ERR badarg\n".to_string(), false),
+                    Some(k) => {
+                        let k = k.trim().to_string();
+                        let mut c = load_config();
+                        if k.is_empty() {
+                            c.voice_key.clear();
+                        } else {
+                            match zime_voice::cloud::dpapi_protect(&k) {
+                                Ok(blob) => c.voice_key = zime_voice::cloud::to_hex(&blob),
+                                Err(e) => {
+                                    log(&format!("SET voice_key failed: {}", e));
+                                    return ("ERR voice_key dpapi\n".to_string(), false);
+                                }
+                            }
+                        }
+                        let _ = save_config(&c);
+                        log(&format!("SET voice_key {}", if c.voice_key.is_empty() { "cleared" } else { "set" }));
+                        (format!("OK voice_key {}\n", if c.voice_key.is_empty() { "cleared" } else { "set" }), false)
+                    }
+                },
+                // SET cloud_agree <0|1>：是否同意把语音音频发送到云端（默认 0）
+                "cloud_agree" => {
+                    let on = truthy(val);
+                    let mut c = load_config();
+                    c.cloud_agree = on;
+                    let _ = save_config(&c);
+                    log(&format!("SET cloud_agree={}", on as u8));
+                    (format!("OK cloud_agree {}\n", on as u8), false)
+                }
+                // SET voice_stream <模型 id|-> / SET voice_refine <模型 id|->：
+                // 选定流式 / 精修语音模型（`-` 恢复自动：默认包优先、否则第一个可用包）
+                "voice_stream" | "voice_refine" => {
+                    let id = val.trim();
+                    let id = if id == "-" { "" } else { id };
+                    let kind = if key == "voice_refine" { "refine" } else { "streaming" };
+                    let mut ok = id.is_empty();
+                    if !ok {
+                        ok = zime_voice::pack::list_models()
+                            .iter()
+                            .any(|m| m.id == id && m.kind == kind && m.ok());
+                    }
+                    if !ok {
+                        return (format!("ERR voice_model {}\n", key), false);
+                    }
+                    let mut c = load_config();
+                    if key == "voice_refine" {
+                        c.voice_refine = id.to_string();
+                    } else {
+                        c.voice_stream = id.to_string();
+                    }
+                    let _ = save_config(&c);
+                    // 释放已加载引擎：下次语音会话 / 精修按新选择重新加载
+                    voice::release_engines();
+                    log(&format!("SET {}={}", key, if id.is_empty() { "auto" } else { id }));
+                    (format!("OK {} {}\n", key, hex_or_dash(id)), false)
+                }
+                // SET voice_mode <hold|toggle>：语音热键触发方式（默认 hold 按住说话松手结束；
+                // toggle 按一下开始、再按一下结束）
+                "voice_mode" => {
+                    let v = if val.eq_ignore_ascii_case("toggle") {
+                        "toggle"
+                    } else if val.eq_ignore_ascii_case("hold") {
+                        "hold"
+                    } else {
+                        return ("ERR voice_mode\n".to_string(), false);
+                    };
+                    let mut c = load_config();
+                    c.voice_mode = v.to_string();
+                    let _ = save_config(&c);
+                    log(&format!("SET voice_mode={}", v));
+                    (format!("OK voice_mode {}\n", v), false)
+                }
+                // SET theme <auto|light|dark>：外观主题 → 立即换肤 + 落盘
+                "theme" => (set_theme(val), false),
+                // SET learn <0|1>：用户词典学习开关 → 受管 patch + 子进程部署 + 重载引擎
+                "learn" => {
+                    let on = truthy(val);
+                    (set_learn(on), false)
+                }
+                // SET syncdir <hex 绝对路径|->：用户词库同步目录（`-` 恢复默认）→ 落盘 + 更新 installation.yaml
+                "syncdir" => match dash_or_hex(val) {
+                    None => ("ERR badarg\n".to_string(), false),
+                    Some(d) => (set_syncdir(&d), false),
+                },
+                // SET update_url <hex http(s) 地址|->：在线更新清单地址（`-` 恢复内置默认）→ 落盘
+                "update_url" => match dash_or_hex(val) {
+                    None => ("ERR badarg\n".to_string(), false),
+                    Some(u) => {
+                        let u = u.trim().to_string();
+                        if !u.is_empty() && !(u.starts_with("http://") || u.starts_with("https://")) {
+                            return ("ERR update_url\n".to_string(), false);
+                        }
+                        let mut c = load_config();
+                        c.update_url = u;
+                        let _ = save_config(&c);
+                        log(&format!("SET update_url len={}", c.update_url.len()));
+                        (format!("OK update_url {}\n", hex_or_dash(&c.update_url)), false)
+                    }
+                },
+                // SET fontsize <15..32>：候选窗字号 → 立即重排重绘 + 落盘
+                "fontsize" => {
+                    let n: i32 = val.trim().parse().unwrap_or(0);
+                    match theme::set_font_px(n) {
+                        Some(px) => {
+                            let mut c = load_config();
+                            c.font_px = px;
+                            let _ = save_config(&c);
+                            window::refresh();
+                            log(&format!("SET fontsize={}", px));
+                            (format!("OK fontsize {}\n", px), false)
+                        }
+                        None => ("ERR fontsize range\n".to_string(), false),
+                    }
+                }
+                // SET fontweight <400|500|600|700>：候选窗字重 → 立即重绘 + 落盘
+                "fontweight" => {
+                    let w: u32 = val.trim().parse().unwrap_or(0);
+                    match theme::set_font_weight(w) {
+                        Some(w) => {
+                            let mut c = load_config();
+                            c.font_weight = w;
+                            let _ = save_config(&c);
+                            window::refresh();
+                            log(&format!("SET fontweight={}", w));
+                            (format!("OK fontweight {}\n", w), false)
+                        }
+                        None => ("ERR fontweight range\n".to_string(), false),
+                    }
+                }
+                // SET cand_bg / cand_text / cand_hl <auto|#RRGGBB>：候选窗背景色 / 文字色 / 首选字背景色
+                // → 立即重绘 + 落盘
+                "cand_bg" | "cand_text" | "cand_hl" => {
+                    let canon = if val.eq_ignore_ascii_case("auto") {
+                        Some("auto".to_string())
+                    } else {
+                        theme::parse_color(val).map(theme::format_color)
+                    };
+                    match canon {
+                        None => (format!("ERR {} color\n", key), false),
+                        Some(canon) => {
+                            let col = if canon == "auto" { None } else { theme::parse_color(&canon) };
+                            match key {
+                                "cand_bg" => {
+                                    theme::set_cand_bg(col);
+                                }
+                                "cand_text" => {
+                                    theme::set_cand_text(col);
+                                }
+                                _ => {
+                                    theme::set_cand_hl(col);
+                                }
+                            }
+                            let mut c = load_config();
+                            match key {
+                                "cand_bg" => c.cand_bg = canon.clone(),
+                                "cand_text" => c.cand_text = canon.clone(),
+                                _ => c.cand_hl = canon.clone(),
+                            }
+                            let _ = save_config(&c);
+                            window::apply_theme();
+                            bar::apply_theme();
+                            log(&format!("SET {}={}", key, canon));
+                            (format!("OK {} {}\n", key, canon), false)
+                        }
+                    }
+                }
+                _ => ("ERR badarg\n".to_string(), false),
+            }
+        }
+        // STAT：读四个输入状态开关 → STAT ascii=0 full=0 punct=0 trad=0
+        "STAT" => {
+            let st = status_now();
+            bar::update(st);
+            (
+                format!(
+                    "STAT ascii={} full={} punct={} trad={}\n",
+                    st.ascii as u8, st.full as u8, st.punct as u8, st.trad as u8
+                ),
+                false,
+            )
+        }
+        // COMMIT <hex拼写> [候选序号（0 起）]：取第 N 个候选上屏并收起候选窗
+        // 回复：TEXT <hex上屏文本>，部分提交时追加 ` REM <hex剩余拼写>`（如 telangpu 选「特」→ 特 + langpu）
+        "COMMIT" => {
+            let hex = it.next().unwrap_or("");
+            let idx: usize = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            match hex_decode(hex) {
+                Some(spelling) => {
+                    window::hide();
+                    // 自动纠错：复用最近一次 CAND 得到的（原拼写 → 实际引擎拼写）映射
+                    let eff = LAST_EFF
+                        .lock()
+                        .map(|g| {
+                            if g.0 == spelling {
+                                g.1.clone()
+                            } else {
+                                spelling.clone()
+                            }
+                        })
+                        .unwrap_or_else(|_| spelling.clone());
+                    let extra = symbol_slice(&eff);
+                    let mut src = "rime";
+                    // 按最近一次排好的页面（LAST_PAGE）取词：注入词直接上屏并清组合，
+                    // 引擎词按原始下标 commit_ex，符号查符号表。页面缓存缺失时现场按同规则重排一次。
+                    let pick = |g: &(String, Vec<PSlot>)| -> Option<PSlot> {
+                        if g.0 == eff && idx < g.1.len() { g.1.get(idx).cloned() } else { None }
+                    };
+                    let mut slot = LAST_PAGE.lock().ok().and_then(|g| pick(&g));
+                    if slot.is_none() {
+                        let c = with_engine(|r| r.candidates(&eff));
+                        if let Some(c) = c {
+                            if !c.items.is_empty() {
+                                let _ = page_items(&eff, &c);
+                            }
+                        }
+                        slot = LAST_PAGE.lock().ok().and_then(|g| pick(&g));
+                    }
+                    let mut text: Option<String>;
+                    let mut rest: Option<String> = None;
+                    match slot {
+                        Some(PSlot::Inj(w)) => {
+                            src = "inject";
+                            text = Some(w);
+                            with_engine(|r| r.clear());
+                        }
+                        Some(PSlot::Sym(si)) => {
+                            src = "symbol";
+                            text = extra.get(si).map(|s| s.to_string());
+                        }
+                        Some(PSlot::Engine(oi)) => {
+                            let (t, r2) = with_engine(|r| r.commit_ex(&eff, oi)).unwrap_or((None, None));
+                            text = t;
+                            rest = r2;
+                        }
+                        None => {
+                            text = None;
+                        }
+                    }
+                    if let Ok(mut g) = LAST_PAGE.lock() {
+                        *g = (String::new(), Vec::new());
+                    }
+                    if text.is_none() {
+                        // 回退：清掉 Rime 组合，用演示词表取候选（没有则原拼写上屏）
+                        with_engine(|r| r.clear());
+                        src = "demo";
+                        let list = candidates(&eff);
+                        text = Some(list.get(idx).cloned().unwrap_or_else(|| eff.clone()));
+                        rest = None;
+                    }
+                    let mut text = text.unwrap_or_else(|| eff.clone());
+                    // 动态词频：整词上屏成功记一次（部分提交只选了一个字、符号、演示词表都不计）
+                    if rest.is_none() && src != "symbol" && src != "demo" {
+                        bump_freq(&text);
+                    }
+                    // 全角开关：rime 的 full_shape 只作用于标点映射，字母/数字仍是半角。
+                    // 这里在上屏前把 ASCII 可打印字符统一换成全角（空格 → 全角空格）。
+                    if status_now().full {
+                        text = to_fullwidth(&text);
+                    }
+                    log(&format!(
+                        "COMMIT {:?} (eff={:?}) #{} src={} -> {:?}{}",
+                        spelling,
+                        eff,
+                        idx,
+                        src,
+                        text,
+                        match &rest {
+                            Some(r) => format!(" rest={:?}", r),
+                            None => String::new(),
+                        }
+                    ));
+                    let mut resp = format!("TEXT {}", hex_encode(&text));
+                    if let Some(r) = rest {
+                        resp.push_str(" REM ");
+                        resp.push_str(&hex_encode(&r));
+                    }
+                    resp.push('\n');
+                    (resp, false)
+                }
+                None => ("ERR badarg\n".to_string(), false),
+            }
+        }
+        // PUNCT <keysym>：标点键映射 → `TEXT <hex>`（可打印 ASCII 键码必返回文本）或 `NONE`
+        // 四种开关组合统一在这里定形，不把半角/英文标点的输出丢回宿主透传：
+        //   全角（full=1）           → 半角键符转全角：，．？！：；＇（）等
+        //   半角 + 英文标点/英文输入 → 原样半角 ASCII：,.?!:;'()
+        //   半角 + 中文标点 + 中文输入 → Rime 中文标点映射：，。？！：；‘（）（失败退回 ASCII）
+        "PUNCT" => {
+            let ks: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            match keysym_char(ks) {
+                None => ("ERR badarg\n".to_string(), false),
+                Some(ch) => {
+                    let st = status_now();
+                    let base = ch.to_string();
+                    let t = if st.full {
+                        to_fullwidth(&base)
+                    } else if st.punct || st.ascii {
+                        base
+                    } else {
+                        match with_engine(|r| r.punct(ks)).flatten() {
+                            Some(t) => t,
+                            None => base,
+                        }
+                    };
+                    log(&format!(
+                        "PUNCT 0x{:X} ascii={} full={} punct={} -> {:?}",
+                        ks, st.ascii as u8, st.full as u8, st.punct as u8, t
+                    ));
+                    (format!("TEXT {}\n", hex_encode(&t)), false)
+                }
+            }
+        }
+        "SHUTDOWN" => ("BYE\n".to_string(), true),
+        _ => ("ERR unknown\n".to_string(), false),
+    }
+}
+
+fn write_all(h: HANDLE, mut data: &[u8]) -> bool {
+    while !data.is_empty() {
+        let mut n = 0u32;
+        let ok = unsafe { WriteFile(h, Some(data), Some(&mut n), None) };
+        if ok.is_err() || n == 0 {
+            return false;
+        }
+        data = &data[n as usize..];
+    }
+    true
+}
+
+/// 并发长连接上限（每个工作线程持有一个管道实例；新版探针按线程保持长连接，
+/// 设置界面与基准工具也会同时连接，旧版「同一时刻只服务一个连接」已不适用）。
+const WORKERS: usize = 32;
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+/// 工作线程：持有一个管道实例，循环「等待连接 → 逐行处理 → 断开 → 再等待」。
+/// 连接之间用 DisconnectNamedPipe 复用同一实例（避免旧版 CloseHandle + 重建的撞空窗）。
+fn worker(name: Arc<Vec<u16>>) {
+    let h = unsafe {
+        CreateNamedPipeW(
+            PCWSTR(name.as_ptr()),
+            windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX,
+            windows::Win32::System::Pipes::PIPE_TYPE_BYTE
+                | windows::Win32::System::Pipes::PIPE_READMODE_BYTE
+                | windows::Win32::System::Pipes::PIPE_WAIT
+                | windows::Win32::System::Pipes::PIPE_REJECT_REMOTE_CLIENTS,
+            255,
+            4096,
+            4096,
+            0,
+            None,
+        )
+    };
+    if h.is_invalid() {
+        log("CreateNamedPipeW failed");
+        return;
+    }
+    loop {
+        let connected = unsafe { ConnectNamedPipe(h, None) };
+        if connected.is_err() {
+            // 客户端在连接建立前就断开（ERROR_NO_DATA）：断开后继续监听
+            unsafe {
+                let _ = DisconnectNamedPipe(h);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            continue;
+        }
+        let mut buf = [0u8; 4096];
+        let mut acc = String::new();
+        let mut shutdown = false;
+        loop {
+            let mut n = 0u32;
+            let ok = unsafe { ReadFile(h, Some(&mut buf[..]), Some(&mut n), None) };
+            if ok.is_err() || n == 0 {
+                break;
+            }
+            acc.push_str(&String::from_utf8_lossy(&buf[..n as usize]));
+            let mut conn_broken = false;
+            while let Some(pos) = acc.find('\n') {
+                let line: String = acc.drain(..=pos).collect();
+                let (reply, quit) = handle_line(&line);
+                if !write_all(h, reply.as_bytes()) {
+                    conn_broken = true;
+                    break;
+                }
+                if quit {
+                    shutdown = true;
+                    break;
+                }
+            }
+            if shutdown || conn_broken {
+                break;
+            }
+        }
+        unsafe {
+            let _ = DisconnectNamedPipe(h);
+        }
+        if shutdown {
+            log("shutdown requested, exiting");
+            SHUTDOWN.store(true, Ordering::SeqCst);
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            // 留时间让客户端读走 BYE，再退出整个进程（其余工作线程阻塞在 ReadFile 上）
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            std::process::exit(0);
+        }
+    }
+}
+
+/// `--deploy` 子进程的实现：定位 rime.dll / shared / user，跑一次部署。
+/// 返回进程退出码（0 成功）。
+fn deploy_only(schema: &str) -> i32 {
+    let cfg = load_config();
+    let p = rime_paths(&cfg);
+    let r = rime::deploy_offline(&p.shared, &p.user, &rime_log_dir(), &p.dll, schema);
+    match r {
+        Ok(()) => 0,
+        Err(e) => {
+            // 子进程没有界面，错误靠退出码 + 服务端日志
+            log(&format!("deploy: 失败 {}", e));
+            1
+        }
+    }
+}
+
+/// `--sync` 子进程的实现：只加载 deployer 模块跑一次 `RimeSyncUserData`（备份配置 + 合并/备份用户词库）。
+/// 返回进程退出码（0 成功）。
+fn sync_only() -> i32 {
+    let cfg = load_config();
+    let p = rime_paths(&cfg);
+    let r = rime::sync_offline(&p.shared, &p.user, &rime_log_dir(), &p.dll);
+    match r {
+        Ok(()) => 0,
+        Err(e) => {
+            log(&format!("sync: 失败 {}", e));
+            1
+        }
+    }
+}
+
+fn main() {
+    // 崩溃先落盘到 %LOCALAPPDATA%\Zime\crashes\crash-*.txt，再交给默认输出
+    zime_reg::install_panic_hook("zime-server");
+    // 隐藏子命令：`zime-server --deploy <方案>` 只做一次部署就退出。
+    // 部署是重活，也是唯一可能与已建会话互相踩的操作，所以从常驻进程里隔离出去。
+    let args: Vec<String> = std::env::args().collect();
+    // 隐藏自检：`zime-server --panic-test` 人为 panic，用来验证崩溃报告落盘
+    if args.iter().any(|a| a == "--panic-test") {
+        panic!("panic-test: 人为触发的崩溃自检");
+    }
+    if args.iter().any(|a| a == "--deploy") {
+        let schema = args
+            .iter()
+            .skip_while(|a| *a != "--deploy")
+            .nth(1)
+            .cloned()
+            .unwrap_or_default();
+        std::process::exit(deploy_only(&schema));
+    }
+    // 隐藏子命令：`zime-server --sync` 跑一次用户词库同步（备份/合并）就退出。
+    if args.iter().any(|a| a == "--sync") {
+        std::process::exit(sync_only());
+    }
+
+    // 单实例守卫：同一时刻只允许一个常驻服务。
+    // Windows 允许不同进程各自创建同名管道实例；若重复拉起（自启与首次按键竞态、
+    // 基准/脚本重复启动），两个服务会并存：请求被随机分流、后启动的那个热键注册失败。
+    // 已有实例在跑：最多等 1.5s（旧实例正在退出时可直接接管），仍被占用就安静退出。
+    if let Ok(single) = unsafe {
+        CreateMutexW(None, false, windows::core::w!("Local\\zime-server-singleton"))
+    } {
+        if unsafe { WaitForSingleObject(single, 0) } == WAIT_TIMEOUT
+            && unsafe { WaitForSingleObject(single, 1500) } == WAIT_TIMEOUT
+        {
+            log("another instance is running, exiting");
+            std::process::exit(0);
+        }
+        // HANDLE 不是 RAII 类型，不显式关闭就一直持有到进程退出，由系统释放
+        let _ = single;
+    }
+    let name = Arc::new(wide0(PIPE_NAME));
+    log(&format!(
+        "server starting proto={} ver={}",
+        PROTO_VERSION,
+        zime_reg::display_version()
+    ));
+    window::set_flip_hook(window_flip);
+    window::set_pin_hook(is_pinned_item);
+    window::set_menu_hook(cand_menu);
+    {
+        let c = load_config();
+        // 主题要先于两扇窗创建生效：首帧就是正确底色
+        theme::set_mode(&c.theme);
+        apply_style(&c);
+        log(&format!(
+            "theme mode={} resolved={} font={}px/{} bg={} text={}",
+            theme::mode(),
+            if theme::is_dark() { "dark" } else { "light" },
+            c.font_px,
+            c.font_weight,
+            c.cand_bg,
+            c.cand_text
+        ));
+        // 自启项每次启动对齐一次：开着就刷新 exe 路径，关了确保删掉旧项
+        let ar = apply_autostart(c.autostart);
+        log(&format!(
+            "AUTOSTART enabled={} ok={}",
+            c.autostart as u8,
+            ar.is_ok() as u8
+        ));
+        window::set_orient(if c.vertical {
+            window::Orient::Vertical
+        } else {
+            window::Orient::Horizontal
+        });
+    }
+    window::start();
+    bar::set_hook(bar_cmd);
+    {
+        let c = load_config();
+        bar::set_view(c.vertical, c.page);
+        // 状态栏固定在自己记住的位置；没拖过就用默认位置
+        if c.bar_x >= 0 && c.bar_y >= 0 {
+            bar::set_start_pos(Some((c.bar_x, c.bar_y)));
+        }
+    }
+    bar::start();
+    std::thread::spawn(ime_watcher);
+    {
+        let c = load_config();
+        hotkey::start(hotkey_action, shift_toggle_ascii);
+        let _ = apply_hotkeys(&c);
+    }
+    init_engine();
+    voice::spawn_idle_watcher();
+    // 多实例并发：每个工作线程保留一个命名管道实例，可同时服务多个客户端。
+    // 引擎访问由 ENGINE 互斥串行化（librime 非线程安全），窗口状态自带锁。
+    for _ in 0..WORKERS {
+        let n = name.clone();
+        std::thread::spawn(move || worker(n));
+    }
+    while !SHUTDOWN.load(Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dict_hits_and_miss() {
+        assert_eq!(translate("nihao"), "你好");
+        assert_eq!(translate("ZhongWen"), "中文");
+        assert_eq!(translate("dsass"), "dsass");
+        assert_eq!(translate(""), "");
+    }
+
+    #[test]
+    fn hex_roundtrip() {
+        for s in ["你好", "nihao", "", "a b"] {
+            assert_eq!(hex_decode(&hex_encode(s)).as_deref(), Some(s));
+        }
+        assert!(hex_decode("zz").is_none());
+        assert!(hex_decode("abc").is_none());
+    }
+
+    #[test]
+    fn fullwidth_ascii() {
+        assert_eq!(to_fullwidth("abc123!"), "ａｂｃ１２３！");
+        assert_eq!(to_fullwidth("a b"), "ａ　ｂ");
+        assert_eq!(to_fullwidth("你好4️⃣"), "你好4️⃣");
+        assert_eq!(to_fullwidth(""), "");
+    }
+
+    #[test]
+    fn candidates_basic() {
+        let c = candidates("nihao");
+        assert_eq!(c[0], "你好");
+        let c = candidates("ni");
+        assert_eq!(c[0], "你");
+        assert!(c.contains(&"你好".to_string()), "前缀补全应包含 你好: {:?}", c);
+        assert!(c.contains(&"你们".to_string()), "前缀补全应包含 你们: {:?}", c);
+        assert!(c.len() <= 9);
+        let c = candidates("dsass");
+        assert_eq!(c, vec!["dsass".to_string()]);
+        assert!(candidates("").is_empty());
+        let c = candidates("shuru");
+        assert_eq!(c[0], "输入");
+        assert!(c.contains(&"输入法".to_string()));
+    }
+
+    #[test]
+    fn protocol_basics() {
+        assert!(handle_line("HELLO 5").0.starts_with("OK 5 "));
+        assert!(handle_line("HELLO 3").0.starts_with("ERR version expect 5"));
+        assert!(handle_line("HELLO 1").0.starts_with("ERR version"));
+        assert_eq!(handle_line("PING").0, "PONG\n");
+        let (r, q) = handle_line(&format!("COMMIT {}", hex_encode("nihao")));
+        assert_eq!(r, format!("TEXT {}\n", hex_encode("你好")));
+        // 指定候选序号：ni 的第 2 个候选是「拟」
+        let (r, _) = handle_line(&format!("COMMIT {} 1", hex_encode("ni")));
+        let txt = hex_decode(r.strip_prefix("TEXT ").unwrap().trim()).unwrap();
+        assert_eq!(txt, "拟");
+        assert!(handle_line(&format!("CAND {} 0 0 0", hex_encode("ni"))).0.starts_with("LIST "));
+        assert!(handle_line("CONF").0.starts_with("CONF schema="));
+        assert_eq!(handle_line("HIDE").0, "OK\n");
+        assert!(!q);
+        let (r, q) = handle_line("SHUTDOWN");
+        assert_eq!(r, "BYE\n");
+        assert!(q);
+        assert_eq!(handle_line("WAT").0, "ERR unknown\n");
+    }
+
+    #[test]
+    fn update_manifest_parse() {
+        let sha = "a".repeat(64);
+        let txt = format!(
+            "# 注释\nversion=1.2.6\nfile=Zime-1.2.6-setup.exe\nsha256={}\nsize=12345\nnotes=第一行\nnotes=第二行\n",
+            sha.to_uppercase()
+        );
+        let m = parse_update_manifest(&txt).unwrap();
+        assert_eq!(m.version, "1.2.6");
+        assert_eq!(m.file, "Zime-1.2.6-setup.exe");
+        assert_eq!(m.sha256, sha);
+        assert_eq!(m.size, 12345);
+        assert_eq!(m.notes, "第一行\n第二行");
+        // v 前缀被剥掉
+        assert_eq!(parse_update_manifest(&txt.replace("version=1.2.6", "version=v1.2.6")).unwrap().version, "1.2.6");
+        // 缺字段 / 非法字段一律拒绝
+        assert!(parse_update_manifest("file=a.exe\n").is_err());
+        assert!(parse_update_manifest(&format!("version=1.2.6\nfile=a.exe\nsha256=123\nsize=1\n")).is_err());
+        assert!(parse_update_manifest(&format!("version=1.2.6\nfile=../a.exe\nsha256={}\nsize=1\n", sha)).is_err());
+        assert!(parse_update_manifest(&format!("version=1.2.6\nsha256={}\nsize=1\n", sha)).is_err());
+        assert!(parse_update_manifest(&format!("version=1.2.6\nfile=a.exe\nsha256={}\nsize=x\n", sha)).is_err());
+        assert!(parse_update_manifest("").is_err());
+    }
+
+    #[test]
+    fn update_version_compare() {
+        assert!(version_newer("1.2.6", "1.2.5"));
+        assert!(version_newer("1.3", "1.2.9"));
+        assert!(version_newer("2.0.0", "1.9.9"));
+        assert!(version_newer("1.2.6", "1.2"));
+        assert!(!version_newer("1.2.5", "1.2.5"));
+        assert!(!version_newer("1.2.9", "1.3"));
+        assert!(!version_newer("", "1.2.5"));
+        assert!(version_newer("1.2.6-beta", "1.2.5"));
+    }
+
+    #[test]
+    fn update_download_url_resolve() {
+        let m = UpdateManifest {
+            file: "Zime-1.2.6-setup.exe".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_update_download_url(
+                "https://u:p@cloud.example/dav/Zime/update/manifest.txt",
+                &m
+            ),
+            "https://u:p@cloud.example/dav/Zime/update/Zime-1.2.6-setup.exe"
+        );
+        let m2 = UpdateManifest {
+            file: "x.exe".into(),
+            url: "https://mirror.example/Zime/x.exe".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_update_download_url("https://u:p@cloud.example/dav/Zime/update/manifest.txt", &m2),
+            "https://mirror.example/Zime/x.exe"
+        );
+    }
+
+    #[test]
+    fn default_sources_are_public_github_without_credentials() {
+        assert!(DEFAULT_UPDATE_URL.starts_with("https://github.com/izyw/zime/releases/latest/download/"));
+        assert!(DEFAULT_VPACK_URL.starts_with("https://github.com/izyw/zime/releases/download/"));
+        assert!(VPACK_DIR_URL.starts_with("https://github.com/izyw/zime/releases/download/"));
+        for u in [DEFAULT_UPDATE_URL, DEFAULT_VPACK_URL, VPACK_DIR_URL] {
+            assert!(!u.contains('@'), "默认源不得内嵌账号密码: {}", u);
+            assert!(!u.starts_with("http://"), "默认源必须是 https");
+        }
+    }
+}

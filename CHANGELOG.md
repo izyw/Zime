@@ -1,0 +1,303 @@
+# 变更记录（CHANGELOG）
+
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护语义化三段（当前 `1.2.7`），对外显示为 `V1.2.7`。
+
+## [V1.2.7] — 2026-12-16
+
+版本号 `1.2.6 → 1.2.7`；安装包 `dist\Zime-1.2.7-setup.exe`（64,324,331 B，SHA-256 `ee354cd707016e3a51451407bdad863b371cb7ff260ec7a99911b8a380ceff0f`）；开源首发，仓库 <https://github.com/izyw/zime>。
+
+### 修改
+
+- **在线更新与语音包默认源改为 GitHub Releases**：`zime-server` 内置默认地址改指向公开仓库（无需账号、不含任何凭据）：`DEFAULT_UPDATE_URL = https://github.com/izyw/zime/releases/latest/download/manifest.txt`（每次发版把 `manifest.txt` 与安装包作为同一 Release 的附件，`latest/download/` 恒指向最新正式版）、`DEFAULT_VPACK_URL = https://github.com/izyw/zime/releases/download/voicepack-2026-06-05/Zime-voicepack-streaming-2026-06-05.zip`、`VPACK_DIR_URL` 为同前缀目录；仍可用 `config.ini` 的 `update_url=` / `vpack_url` 覆盖为自建镜像。网盘源与回退本轮暂不接入（后续可再作为备选）。
+- **移除内嵌网盘账号密码**：1.2.6 及更早版本编译进二进制的 WebDAV 地址含明文账号密码，已从源码全部删除；已释出的旧安装包仍含旧凭据，网盘密码须更换、旧共享须清理。
+- **下载策略改为「直连优先，失败回退系统代理」**：`cloud.rs` `http_get_to_file` 拆为 `http_get_via(…, use_proxy, connect_ms)`——先 `NO_PROXY`（连接超时 8 s），失败（服务端已可达但返回非 200 的除外）删半成品后以 `AUTOMATIC_PROXY`（连接超时 20 s）重试一次；服务端非 200 直接报错不重试。兼容直连 GitHub 不通但系统代理可用的网络。
+- **设置「更新」页文案**：改为指向项目 GitHub Releases（公开仓库、无需账号），并提示可在 `config.ini` 用 `update_url=` 改成镜像地址。
+- **新增单测** `default_sources_are_public_github_without_credentials`：三个默认地址须为 `https://github.com/izyw/zime/releases/…` 且不含 `@`（无内嵌凭据）。
+
+### 测试与出包
+
+- `cargo test`：zime-server 28、zime-voice 16、zime-settings 5 全通过。
+- 出包 `python tools\pack.py`：release 构建 → `dist\Zime-1.2.7-setup.exe`（64,324,331 B，SHA-256 见上）；核对 `zime-server.exe` 内含 GitHub 默认源且不含旧网盘域名。
+- 实机部署 → `HELLO 5 → OK 5 zime-server-1.2.7`；全量重录 18 张 UI 基线后 `tools\regress.py` 全量通过（详见 memory）。
+- GitHub 仓库首次推送（`main` 分支）与 Releases：`v1.2.7`（`Zime-1.2.7-setup.exe` + `manifest.txt`）、`voicepack-2026-06-05`（`Zime-voicepack-streaming-2026-06-05.zip`）；实机验证 `UPDATECHECK`/`UPDATEURL` 走 GitHub 与下载回退。
+
+## [V1.2.6] — 2026-12-16
+
+版本号 `1.2.5 → 1.2.6`；安装包 `dist\Zime-1.2.6-setup.exe`（64,322,888 B，SHA-256 `aa136139f1517d9ef4edc3345429d0351af9257fee0fecba7982a96608012a88`）。
+
+### 新增
+
+- **在线更新（设置 → 更新）**：设置界面新增第 7 个标签页「更新」，显示当前版本、更新源（账号密码脱敏为 `https://***@…`）、「检查更新」；发现新版时展示版本号、安装包大小与 SHA-256、清单 `notes` 更新说明，以及「下载更新（N MB）→ 安装更新并重启服务 → 重新打开设置」全流程。
+  - 更新源：发布端清单 `manifest.txt`（V1.2.6 时托管于网盘 WebDAV；V1.2.7 起默认改为 GitHub Releases，见上；编译期默认 `DEFAULT_UPDATE_URL`，可在 `config.ini` 用 `update_url=` 覆盖）；清单为 `key=value` 文本（UTF-8，`#` 注释）：`version=`、`file=`（仅文件名，与清单同目录）、可选 `url=`（http/https 完整地址覆盖）、`sha256=`（64 位 hex）、`size=`（字节）、`notes=`（可重复多行）；版本按 `.` 分段数值比较，`-` 后预发布段忽略。
+  - 服务端：后台线程下载到 `%LOCALAPPDATA%\Zime\update\<file>`，核对清单大小与 SHA-256；`UPDATEINSTALL` 再次校验后 `ShellExecuteW runas` 启动安装包 `/S /UPDATE`。
+  - 安装器：新增 `/UPDATE`（或 `--update`）模式——静默覆盖安装完成后直接拉起新版 `zime-server.exe`（不再停在停止态）。
+  - 协议 v5：`UPDATEURL`、`UPDATECHECK`、`UPDATEDOWNLOAD`、`UPDATESTATUS`、`UPDATEINSTALL`、`SET update_url <hex|->`；`CONF` 末尾新增 `update_url=<hex|->`。
+  - 设置界面：`ZIME_SETTINGS_TAB` 新增 `update`；`--check` 输出末尾新增 `update_url=`（脱敏）；「关于」页说明指向「更新」页。
+- **单档语音包 X-ASR 480ms**：`VPACK_TIERS` 由三档（轻量/均衡/整句精修）改为单档 `xasr`（`Zime-voicepack-streaming-2026-06-05.zip`，131,685,241 B；V1.2.6 时默认指向网盘，V1.2.7 起改为 GitHub Releases `voicepack-2026-06-05`）；设置「语音」页改为单张 X-ASR 流式高精度模型卡片；`voice.rs` 默认模型改 X-ASR，`refine_enabled()` 仅显式选用精修模型才启用；语音包下载/更新下载统一走直连（见下；V1.2.7 起直连失败自动回退系统代理）。
+- **连续大写缩写合并**：`lang.rs` 新增 `collapse_spaced_letters`，只合并前后不紧邻字母/数字的独立单字母大写链（`P P T → PPT`、`A P I → API`），不误并 `MEETING ROOM` 等普通英文词。
+
+### 修改
+
+- **下载改直连**：`cloud.rs` `http_get_to_file` 由 `WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY` 改为 `NO_PROXY`，不再随系统代理（实测本机代理路径 ~85 KB/s，直连 2.1–2.4 MB/s，快约 24 倍）：64.3 MB 安装包 30.0 s 下完、131.7 MB 语音包 59.2 s 下完并导入成功。`http_post`（云端识别接口）保持原代理行为。（V1.2.7 起改为「直连优先、失败回退系统代理」。）
+
+### 修复
+
+- **X-ASR 句尾丢字**：流式解码结束前先补 600 ms 静音再 flush（`Stream::finish`），100 条基准 CER 3.67% → 0.64%（低于精修 0.78%），松手定稿平均 33.8 ms（归档 `output\voice\bench-xasr480-finishpad-fast.json`）。
+- **大写缩写误并**：修正 `collapse_spaced_letters` 只认独立单字母大写，不再把英文短语并成一个词。
+
+### 测试与出包
+
+- `cargo test`：zime-voice 16、zime-server 27（含 `update_manifest_parse` / `update_version_compare` / `update_download_url_resolve`）、zime-settings 5 全通过。
+- 协议端到端（旧版 1.2.5 服务 → 网盘 1.2.6 清单）：`UPDATECHECK → OK updatecheck 1 latest=1.2.6 size=64322888 sha256=…`、`UPDATEDOWNLOAD` 30.0 s 完成（2.09 MB/s）、`UPDATESTATUS` code=2 且本地文件 SHA-256 与清单一致、`SET update_url` 非 http(s) 拒绝/清空回默认；`VPACKDOWNLOAD` 131,685,241 B 59.2 s、导入 `x-asr-480ms-streaming-…-2026-06-05` 并成为当前选用。
+- 安装器 `/S /UPDATE`：`DisplayVersion=1.2.6`、`HELLO 5 → OK 5 zime-server-1.2.6`、服务自动拉起；设置界面「更新」页实拍 8 态（初始/检查中/已是最新/发现新版/下载中/下载完成/正在安装/安装后）并重录浅/深色基线；`tools\regress.py` 适配后全量 **258/258 PASS**（含 18 张 UI 截图基线）。
+
+## [V1.2.5] — 2026-12-16
+
+版本号 `1.2.4 → 1.2.5`；安装包 `dist\Zime-1.2.5-setup.exe`。
+
+### 新增
+
+- **动态词频**：每次整词上屏记一次选词次数（`%LOCALAPPDATA%\Zime\userfreq.tsv`，只记纯汉字词，追加写），候选首页按使用次数降序重排（用得越多越靠前）；同时兼容读取 Rime 用户词库快照里各词的 commits，老用户已有记录直接生效。
+- **候选右键菜单**：候选窗右键任一候选弹出菜单——「置顶该词 / 取消置顶」「加入到自定义词库（仅未加入可选）/ 删除出自定义词库（仅已加入可选）」；置顶词排在首位并在序号与词之间画钉子图标；自定义词常驻该拼写候选、插在已有置顶词之后（保持 置顶 > 自定义 > 词频 > 原顺序）。落盘 `pinned.tsv` / `custom_words.tsv`。首页显示位置与 `COMMIT` 下标一一对应（`LAST_PAGE` 槽位表，翻页/注入/符号均不错位）。
+- **三档语音包下载与选用**：`VPACKTIERS` 返回轻量极速（`streaming-zipformer-zh-14M-2023-02-23`，约 20.2 MB）、均衡流式（`streaming-zipformer-zh-int8-2025-06-30`，约 130.5 MB，已装默认）、整句精修（`sense-voice-zh-en-ja-ko-yue-int8-2025-09-09`，约 156.6 MB）三档及直链、大小、说明；`SET voice_stream|voice_refine <模型 id|->` 校验已安装后生效（非法 `ERR voice_model`），语音页按档位卡片列出「下载 / 选用 / 使用中」，已装模型可单独选用。
+- **状态栏重绘（微信输入法风格）**：白底圆角胶囊、品牌蓝 Z 标 + 四枚线性开关（中/半/。，/简）横排、无分隔线；关闭态中性灰字灰图标，开启态品牌蓝字/图标；悬停浅灰胶囊底；麦克风同款（语音中淡品牌蓝底 + 品牌蓝图标）。
+
+### 修改
+
+- **模糊音简化**：设置页由 16 项单向细项改为 8 个对称项（`zh=z`、`ch=c`、`sh=s`、`n=l`、`f=h`、`an=ang`、`en=eng`、`in=ing`），勾一次两个方向同时生效；旧配置（单向细项与 zcs/nl/fh/ng 旧档位）自动映射兼容。
+- **用户词条列表防拖长**：默认只显示最近 12 条，可「展开全部（N 条）/ 收起」；单页最多读取 300 条，超出提示用「导出 TSV…」查看全部；词库页其余交互（删除 / 导入 / 导出 / 同步 / 清空）不变。
+
+### 测试与出包
+
+- `cargo test -p zime-server -p zime-settings -p zime-voice`：24 + 5 + 15 通过；`tools/regress.py --no-ui` 237/237；`--only ui` 16/16（重录状态栏/候选/语音页基线）。
+- 协议实测：三档 `VPACKTIERS` 解析、`SET voice_stream` 非法拒绝/合法生效/复位、提交 4 次后候选前移且 `userfreq.tsv` 记账、置顶 + 自定义词注入与 `COMMIT 0/1` 对齐、其他拼写不受污染。
+
+## [V1.2.4] — 2026-12-16
+
+- **自动纠错**：`baiidu/badiu/baiduu/baiud → 百度`（重复字母折叠 + 相邻对调/删字母后按词频择优，仅全拼 `rime_ice` 生效）。
+- **标点全/半角与中英标点**：`PUNCT` 服务端按 `ascii/full/punct` 状态定形（全角转全角、英文/半角透传 ASCII、中文走 Rime 标点映射）。
+- **Shift 单击切中英、按住 Shift / CapsLock 直接打大写字母**；`STATUS` 报告当前四开关。
+
+## [V1.2.3] — 2026-12-16
+
+版本号 `1.2.2 → 1.2.3`；安装包 `dist\Zime-1.2.3-setup.exe`（64,226,752 B，约 61.3 MB；载荷 `payload-1.2.3.zip`）；握手 `OK 5 zime-server-1.2.3`。
+
+- 修复：首页候选前 4 位只放汉字/词，符号/数字/表情类候选最早排到第 5 位（含 emoji 开启时引擎自带的 emoji 词条），翻页回首屏与上屏下标同步按同一排布换算。
+- 修复：多音节词先选其中一段时保留剩余拼音继续候选（如 telangpu 选「特」后继续输入 langpu，不再吞掉剩余拼音）。
+- 修复：zime-server 改为 GUI 子系统，开机自启不再弹出黑色控制台窗口。
+- 修复：截图（Ctrl+Alt+A）拖动选框闪烁、选完消失且剪贴板没有图——overlay 吞掉 `WM_ERASEBKGND` 不再每帧擦白、鼠标移动只重画「旧选区 ∪ 新选区」外扩脏矩形、左键按下不再整窗 Invalidate；剪贴板写入 `OpenClipboard` 重试 60×25 ms，`SetClipboardData(CF_DIB)` 后立即 `GetClipboardData` 回读校验（失败写日志 `SHOT clipboard fail: …` 且 `ok=false`）。真实鼠标拖 120×84：剪贴板出现 CF_DIB 40360 B，日志 `SHOT region 120x84 … ok=true`。
+- 修复：全角/半角与中文标点失效（只能出英文符号）——探针接管标点键（`; , . / [ ] \ - = ` '` 的按下/Shift 态与小键盘运算符）发 `PUNCT <keysym>`，服务走 librime `punct_translator`（`rime::punct`）按全角开关二次映射回 `TEXT <hex>`，探针用 `ITfInsertAtSelection::InsertTextAtSelection` 上屏；`ascii_punct` 开或英文模式下回 `NONE` 让原键透传；组合中按标点先提交首候选再附标点。协议层实测 `ascii/full/punct` 8 种组合语义正确。
+- 修复：状态栏麦克风点击无反应——启动失败改为弹系统提示框（`MessageBoxW`，按原因给「还没有安装离线语音包…」「请先点一下文本输入框激活 Zime…」等文案），不再只写日志。
+- 修复：状态栏开关开启态原为实心深色胶囊压白字，改为淡品牌底（品牌蓝与白 78%/88% 混合）+ 品牌蓝字/图标；候选窗字体质量 `ANTIALIASED_QUALITY → CLEARTYPE_QUALITY`，候选字不再发虚。
+- 增强：词库——内置 `cn_dicts/zime_extra.dict.yaml`（211 词，自动注音）+ `cn_dicts/zime_extra_pin.dict.yaml`（5 词手写注音：拜登/哪吒/单依纯/钟睒睒/转化率），`rime_ice.dict.yaml` 的 `import_tables` 置顶（权重 30–80 万）：时政人物、科技 AI/新能源、影视游戏体育、热词品牌、政策经济、商业新词；生成/安装脚本 `tools\rime_extra\gen_extra.py`。纯英文输入把「整词即该英文」候选提前且把英文候选当词（不再压到第 5 位后）：实测 `chatgpt→ChatGPT`、`aigc→AIGC`、`deepseek→DeepSeek`、`biden→Biden` 均第一位；`baideng→拜登`、`nezha→哪吒`、`shanyichun→单依纯`、`haoyangmao→薅羊毛` 第一位。
+- 新增：语音包下载——设置「语音」页主按钮改「下载语音包…」（原「导入语音包…」保留为「从本地文件安装…」兜底）：`zime-voice::cloud::http_get_to_file`（WinHTTP GET 流式写盘、自动跟随 3xx 重定向、30 s / 60 s 超时）；协议 `VPACKURL`（地址 = config.ini `vpack_url` 或编译期 `DEFAULT_VPACK_URL`）、`VPACKDOWNLOAD <hex url>`（后台线程下载到 `%LOCALAPPDATA%\Zime\voice\downloads\` → `import_pack` 校验安装 → 删临时包）、`VPACKSTATUS`（`0 空闲/1 下载中/2 完成/3 失败` + 已下载字节 + 提示）；设置页每 400 ms 轮询显示「正在下载语音包… N MB」并完成后刷新列表。本地 HTTP 端到端实测 21 MB 流式包：下载 → SHA-256 校验 → 安装 `streaming-zipformer-zh-14M-2023-02-23` 成功。`DEFAULT_VPACK_URL` 目前留空（待用户网盘链接），未配置时按钮提示改从本地 zip 安装。
+- 测试与文档（V1.2.3 出包）：`cargo test`（zime-server 21 + zime-settings 5 + zime-voice 14）通过；`tools/regress.py` 非 UI 236/236、UI 16/16（重录 16 张基线：状态栏/候选条外观、字形及语音页文案变化）；`target/step6_dict.py` 39/39（隔离用户目录）；`VPACKDOWNLOAD` 端到端（本地 HTTP 21 MB）通过；静默覆盖安装 `Zime-1.2.3-setup.exe /S` 后 `DisplayVersion=1.2.3`、`HELLO 5 → OK 5 zime-server-1.2.3`、安装版复验回归 236/236 + UI 16/16。
+
+词库二期 + 学习同步（第 14 稿第十三章「用户数据与学习记忆」；D-060）。自定义短语管理本轮未实现（列为后续可选项）。
+
+### 新增
+
+- **用户词库快照处理（纯 Rust，`crates/zime-server/src/dict.rs`，612 行，7 个单测）**：解析 librime 纯文本用户词典快照 `<sync>/<user_id>/<词典>.userdb.txt`（`#@/db_name / db_type / rime_version / tick / user_id` 头 + `编码(音节空格结尾)\t词\tc=次数 d=权重 t=逻辑时钟` 行，`c<0` 为删除标记；字段转义与 librime TextDb 一致）；合并规则同 `UserDbMerger`——同一 (编码, 词) `|commits|` 大者胜、`dee` 与 `tick` 取大；单删写负频标记且绝对值大于现有次数；面向用户的 TSV（表头 `词\t编码\t次数\t权重\t时间`，`#` 注释行，次数 ≤ 0 表示删除）导出/导入（导入按「词 + 编码」合并，次数大者胜、权重与时间取大，重复导入幂等不叠加）；主词库规模从 `rime_ice.dict.yaml` 的 `import_tables` 逐表统计（剥 `#` 注释、只认子表 `.dict.yaml`，实测 **1,873,909** 条）；translator 词典名解析、`installation_id` 读取、快照读写与 mtime。
+- **Rime 用户目录迁移到 `%LOCALAPPDATA%\Zime\rime\user`**（`crates/zime-server/src/main.rs`）：不再读写安装目录 `C:\Program Files\Zime\rime\user`（标准用户不可写、多用户共用）；首次启动从 `exe\rime\user` 种子拷贝（跳过 LevelDB `LOCK`，不覆盖已有文件），自动补 `installation.yaml` 的 `installation_id` 并把 `sync_dir` 对齐到 `%LOCALAPPDATA%\Zime\rime\sync`（或配置的 `syncdir`）。隐藏环境变量 `ZIME_RIME_USER` 可覆盖（测试隔离用）。
+- **同步子进程 `--sync`**（`crates/zime-server/src/rime.rs`）：`RimeSyncUserData` 在无会话路径下只加载 `deployer` 模块（`modules = ["deployer"]`）即可跑通——读 `installation.yaml` 先跑配置备份，再合并/备份用户词库快照；常驻服务经 `sync_in_child()` 暂停引擎（userdb 是 LevelDB 独占锁）→ 拉起 `zime-server --sync` 子进程（`CREATE_NO_WINDOW`，等待并取退出码）→ 重建引擎、恢复方案与开关。
+- **学习开关 `learn`**（默认 `1`）：`SET learn <0|1>` 写受管 patch（关闭时 `translator/enable_user_dict: false`）→ 子进程全量部署（约 5.6 s）→ 重载引擎并恢复方案与开关；部署后校验 `build/<方案>.schema.yaml` 的顶层 `translator:` 段确实带上/去掉了开关（失败回滚配置原值并返回 `ERR learn <hex原因>`）；关闭后新选词不再写入用户词库，已有用户词继续生效。
+- **同步目录 `syncdir`**（默认空 = `%LOCALAPPDATA%\Zime\rime\sync`）：`SET syncdir <hex 绝对路径|->`（非空且非绝对路径 → `ERR syncdir absolute` 且不改配置；`-` 恢复默认）；落盘 `config.ini` 并改写 `installation.yaml` 的 `sync_dir`、创建目录；`CONF`、`--check` 与 `DICTINFO` 同步反映。
+- **协议扩展（仍为 v5）**：`DICTINFO`（`OK dictinfo main=<n> user=<n> learn=<0|1> lastlearn=<unix秒> lastsync=<unix秒> has_snap=<0|1> path=<hex> sync=<hex> snap=<hex> dict=<id>`）；`DICTWORDS [limit]`（`OK dictwords <total> <shown> <hex词>:<hex编码>:<次数>:<tick> …`，按最近使用排序，默认 200 条、上限 1000）；`DICTDEL <hex词> <hex编码>`（`OK dictdel <剩余条数>` / `ERR dictdel notfound`）；`DICTEXPORT <hex路径>`（先同步再写 TSV，`OK dictexport <条数> <字节数>`）；`DICTIMPORT <hex路径>`（`OK dictimport <新增> <更新> <总数>`）；`DICTCLEAR`（删用户目录 `*.userdb` 与同步目录 `<uid>/*.userdb.txt` 后重建空快照，`OK dictclear <删除文件数> <剩余条数>`）；`DICTSYNC`（`OK dictsync <用户条数>`）；`CONF` 末尾追加 `learn=<0|1> syncdir=<hex|->`；`SET learn`、`SET syncdir`。
+- **设置界面第 6 个标签「词库」**（`crates/zime-settings/src/main.rs`，5 → 6 标签：常用 / 外观 / 快捷键 / 语音 / 词库 / 关于）：「词库与学习」卡——用户词典学习勾选（走草稿，点「应用」生效，约 5 秒重编译；说明已有用户词仍生效）、主词库条数（千分位 + 词典库名）、用户词条数、最近学习 / 同步时间（本地时间）、同步目录行（「更改目录…」文件夹选择框 /「恢复默认」，草稿与已保存不同标「（点「应用」后生效）」）、用户目录与快照文件路径；「用户词条」卡——按最近使用前 100 条（词 / 编码 / 用过 N 次 / 删除，操作中按钮禁用）、空态说明、「立即同步」「导入 TSV…」（打开文件框过滤 `*.tsv;*.txt`）「导出 TSV…」（保存框默认 `Zime-用户词库.tsv`）「打开目录」「刷新」、「清空用户词库…」二次确认（确认清空 / 取消），操作结果与失败原因就位显示。标签页进入与「应用」后自动刷新（先 `DICTINFO`，仅当学习时间晚于上次同步才 `DICTSYNC`，再 `DICTWORDS 100`）。`ZIME_SETTINGS_TAB=dict` 内部测试入口；`--check` 追加 `learn=… syncdir=…`。5 个界面单测（千分位、`dictinfo` 解析、`dictwords` 解析、结果文案、本地时间格式化）。
+- **设置界面新增文件/文件夹选择**：通用 `pick_open_file`（Open 对话框 + 过滤器）服务于语音包 zip 与词库 TSV；`pick_tsv_save`（Save 对话框，默认扩展名 `tsv`）；`pick_folder`（`FOS_PICKFOLDERS`）选同步目录。
+
+### 修复
+
+- **状态栏切换到其他输入法后仍常驻显示**（`crates/zime-server/src/bar.rs` / `main.rs`、`crates/zime-tsf-probe/src/lib.rs`）：原状态栏是服务启动即 `show_initial()` 常驻置顶窗，没有任何路径感知输入法是否激活。现在探针在 `Activate` / `ITfKeyEventSink::OnSetFocus` 上报 `IMEACTIVE 1 <pid> <tid>`、`Deactivate` 上报 `IMEACTIVE 0 <pid> <tid>`（新增协议命令 `IMEACTIVE`），服务维护激活宿主集合并每 100 ms 按前台窗口进程兜底匹配（`ime_watcher`/`ime_sync_bar`），仅当前台窗口所在进程在激活集合里才显示状态栏；切到其他输入法、其他应用或桌面自动 `SW_HIDE`，切回 Zime 自动 `SW_SHOWNOACTIVATE` 并保持置顶；前台为服务自身窗口（状态栏、候选窗、右键菜单、关于框）时保持原状；热键「显示/隐藏状态栏」仍可手动切换，手动隐藏后切回不自动恢复（`USER_HIDDEN`），启动时默认隐藏。按进程匹配（WinUI/记事本 TSF 激活线程不等于窗口线程，实测探针 tid 与前台窗口 tid 不同但 pid 相同）。
+  测试适配：`tools/regress.py` UI 段截图状态栏前按当前前台进程/线程上报 `IMEACTIVE 1`、结束后 `IMEACTIVE 0`；`target/step5_mic.py` 打开记事本后同样上报、`finally` 撤回；新增 `target/bar_ime_test.py` 11 项（默认隐藏、前台/非前台匹配、真实记事本探针激活、Win+Space 切走隐藏与循环切回恢复、Win+D 桌面隐藏、关闭隐藏）。实测：`bar_ime_test.py` 11/11 PASS；另测切到其他输入法应用（无探针事件）时由前台进程匹配在约 0.2 s 内隐藏；`regress.py` 243/243 PASS（`bar_light`/`bar_dark` 截图平均差 0.00）；`step5_mic.py` 46/46 PASS；`step6_dict.py` 39/39 PASS；单测 `zime-server` 21/21。`zime-tsf-probe.dll` 需重启宿主进程（或注销/重启）才在旧进程中生效。
+
+### 测试与文档
+
+- `crates/zime-server` 单测 **21/21 PASS**（含 `dict.rs` 7 项）；`crates/zime-settings` 单测 **5/5 PASS**。
+- `tools/regress.py` 扩到 **243 项**（新增 `dict` 段 46 项：`DICTINFO` 字段与规模、`learn` 与 `CONF` 一致、用户/同步目录与快照路径、`DICTWORDS` 头与格式/`limit` 截断、`DICTSYNC` 幂等、`DICTEXPORT` 文件大小与表头/数据行数、`DICTIMPORT` 原样导回幂等、不存在文件/空 TSV/不存在词删除/导出到目录等错误路径、`SET learn 0` 后 build 产物带 `enable_user_dict: false` 且 `COMMIT` 不再学新词、恢复 `learn 1`、`SET syncdir` 相对路径拒绝/绝对路径生效并改写 `installation.yaml`/`-` 恢复默认、`restore()` 还原 `learn` 与 `syncdir`；`CONF`/`--check` 增 `learn=`、`syncdir=`；`ui` 段改为 6 标签循环，UI 基线 16 张含新增 `settings_{dark,light}_dict.bmp`），实跑 **243/243 PASS**（`--no-ui` 227/227）。
+- `target/step6_dict.py` 隔离用户目录（`ZIME_RIME_USER`）实机验证 **38/38 PASS**：`DICTINFO`/`DICTWORDS`/`DICTSYNC`/`DICTEXPORT`/`DICTIMPORT`/`DICTDEL`/`DICTCLEAR`、导入词「兹姆测试」候选可见与删除后消失、`SET learn 0`（5.66 s）后 `COMMIT` 不再增长、`SET learn 1` 恢复、`DICTCLEAR` 后 user=0 且主词库「你好」仍可用、默认同步目录恢复。
+- `target/ui_dict_test.py` 实机 UI 自动化：设置「词库」页点选学习开关 → 点「应用」→ `config.ini` 的 `learn` 1→0→1 生效；点「立即同步」提示「同步完成：用户词库快照现有 2 条。」。深浅色截图核对布局正常。
+- README：六标签「词库」页、`CONF`/`SET learn`/`SET syncdir`、词库命令、用户数据目录、回归项数 243 / 基线 16 张、`--check` 字段、已知边界更新。
+
+## [V1.2.2] — 2026-12-16
+
+状态栏麦克风按钮 + 语音热键双模式：版本号 `1.2.1 → 1.2.2`，安装包 `dist\Zime-1.2.2-setup.exe`（64,091,814 B，约 61.1 MB；载荷 `payload-1.2.2.zip`），握手 `OK 5 zime-server-1.2.2`。
+
+### 新增
+
+- **状态栏麦克风按钮**（`crates/zime-server/src/bar.rs`）：状态栏由 193×38 加宽为 240×38，四枚开关按钮右侧加一条分隔线与麦克风按钮（自绘线条图标：话筒头 + U 形支架 + 底座 + 横线底座；关闭态灰、悬停浅底、录音中品牌蓝实心胶囊白图标）。左键点击切换语音会话——空闲时开始录音、录音中再点结束并提交精修；与热键模式无关始终可用；点它不抢前台焦点（`MA_NOACTIVATE`）。高亮由 `bar::set_voice(bool)` 同步：`voice::start` 成功后点亮、`voice::stop` 收尾（含热键 toggle/hold 开始与结束）时熄灭。
+- **语音热键双触发模式**（`voice_mode`，默认 `hold`）：`SET voice_mode hold|toggle`（大小写不敏感，其他值 `ERR voice_mode` 并保持原值），写入 `config.ini`，`CONF` 追加 `voice_mode=<hold|toggle>`，`zime-settings --check` 同步输出。`hold` 保持原行为（按住主键说话、松开提交）；`toggle` 按一下开始、再按一下结束（`voice::toggle()` 另起后台线程执行，热键线程不阻塞）；两种模式都支持按 `Esc` 取消（toggle 由会话监视线程轮询，记 `VOICE toggle cancel by esc`）。
+- **设置界面「快捷键」页**：语音输入热键行下方新增「语音模式」下拉（按住说话，松手结束 / 按一下开始，再按一下结束），走既有草稿→应用流程；语音输入行说明同步更新。
+- **并发保护**：`voice.rs` 新增 `STARTING` 原子标志与 `StartGuard`，连点麦克风或热键+按钮并发触发时第二个 `start()` 直接返回 `starting`，不会起两路采集。
+
+### 测试与文档
+
+- `tools/regress.py` 扩到 **194 项**（`CONF`/`--check` 增 `voice_mode` 字段；`SET voice_mode` 往返、大小写、非法值拒绝；`restore()` 还原；UI 基线 14 张重录：状态栏 240×38 含麦克风、快捷键页含「语音模式」下拉），实跑 **194/194 PASS**，基线平均差 0.00。
+- `target/step5_mic.py` 端到端实测 **46/46 PASS**（测试机 WASAPI 回环 + 模拟 WAV + 记事本宿主）：A 状态栏麦克风按钮点击开始→高亮 `[74,128,237]`→草稿滚动→再点结束（含精修提交）→定稿「我把文件上传到GitHub上了」→按钮恢复、不抢焦点；B `voice_mode=toggle` 热键按一下开始、热键松开期间会话继续、再按一下结束同样定稿；B2 toggle 下 Esc 取消无新增文本；C `hold` 回归（按前重新聚焦记事本并校验前台）按住→松开定稿「今天天气不错我们出去走走吧」。旧热键回归 `tools/voice_step2_hotkey.py` **14/14 PASS**。
+- 发版复验（安装版）：`python tools\pack.py` → `dist\Zime-1.2.2-setup.exe`（64,091,814 B）、`payload-1.2.2.zip`（63,458,962 B）；`Zime-1.2.2-setup.exe /S` 静默覆盖安装到 `C:\Program Files\Zime`（212 个文件、161.3 MB）；卸载项 `DisplayVersion=1.2.2`；安装版服务 `HELLO 5` → `OK 5 zime-server-1.2.2`；`zime-settings.exe --check` 含 `voice_mode=hold`；安装版 + 空模型根跑 `tools\regress.py` **194/194 PASS**；安装版 + 模型环境跑 `target\step5_mic.py` **46/46 PASS**。
+- README：状态栏尺寸/麦克风按钮、快捷键双模式、`CONF`/`SET voice_mode`、回归项数、版本引用升 V1.2.2。
+
+## [V1.2.1] — 2026-12-16
+
+语音输入正式版：第 3 步「功能纵深」的语音主线按第 14 稿第二十六章表 26-6 四步走（D-042~D-045、D-052~D-057）全部落地，并纳入正式安装包 `dist\Zime-1.2.1-setup.exe`（64,077,763 B，约 61.1 MB；载荷 `payload-1.2.1.zip`）。版本号 `1.1.0 → 1.2.1`（出包即升版本，安装包随之重打），握手 `OK 5 zime-server-1.2.1`。本轮同时补齐此前列为遗留的三项：silero-vad 接入采集链路、14M 轻量流式语音包、安装包随附语音运行库与 VAD 模型。
+
+### 新增
+
+- **纯本地语音输入（第 1~3 步）**：
+  - 第 1 步：TSF composition 通道探针（草稿虚线下划线边识别边改写、稳定前缀、松手提交、Esc 取消；记事本 / Chrome / Typora 13/13 PASS，Word 与 Windows Terminal 列降级清单）。
+  - 第 2 步：`crates/zime-voice`（sherpa-onnx 2.0.4 绑定 + WASAPI 采集 + 流式识别 + 稳定前缀追踪），服务端 `voice.rs` 接线，探针语音通道；按住热键说话（`Ctrl+Alt+V`，默认关，快捷键页可开可改），流式草稿经 composition 上屏；均衡档流式模型（`streaming-zipformer-zh-int8-2025-06-30`，133MB int8）100 条基准总 CER 6.14%。
+  - 第 3 步：松手整句精修（SenseVoice-Small int8，100 条基准总 CER 0.78%，精修 150–190ms）+ 语言层 `lang.rs`（中英间空格消除、品牌/缩写/英文词大小写规范化、用户同音替换表 `%LOCALAPPDATA%\Zime\voice\lexicon.tsv`）；精修模型开始会话时后台预热。
+- **离线语音包管理（第 4 步）**：`crates/zime-voice/src/pack.rs` + `tools/make_voice_pack.py`。模型不随安装包分发，打包为 `dist/voice/Zime-voicepack-{streaming-2025-06-30,refine-2025-09-09}.zip`（含 `manifest.txt`：id/kind/name/version/license + 每个文件的字节数与 SHA-256）；模型根 `%LOCALAPPDATA%\Zime\voice\models\<id>\`；导入走系统 `tar.exe` 解包到临时目录 → 逐文件校验 SHA-256 → 原子换位，坏包（校验不符/无清单/路径穿越/文件不存在）一律拒绝且不留残留；旧版无 manifest 目录继续兼容并标注「未做 SHA-256 校验」。兼容模型名常量与目录联接。
+- **设置界面「语音」标签页**：5 个标签页（常用 / 外观 / 快捷键 / 语音 / 关于）。「语音模型」卡：已装模型列表（类型、名称、体积、版本、许可、生效中/已就绪/文件不完整/旧版目录提示）、「导入语音包…」（系统文件选择框，只选 zip，后台导入不卡界面）、「刷新列表」「打开模型目录」「打开用户词典」（首次自动写模板）；「云端识别（可选）」卡：供应商（默认关闭 / OpenAI 兼容接口）、接口地址、模型名、API Key（DPAPI 加密保存、界面与日志绝不回显明文，可一键清除）、同意发送音频的勾选（默认不勾）、「测试连接」。
+- **云端自备接口**：`crates/zime-voice/src/cloud.rs`（WinHTTP POST、multipart WAV、`Authorization: Bearer`、JSON `text` 解析、DPAPI、URL 校验）。`config.ini` 新增 `voice_provider`（默认 `none`）、`voice_base_url`、`voice_model`、`voice_key`（DPAPI 密文 hex）、`cloud_agree`（默认 `0`）。只有 `provider=openai` 且勾选同意时，松手才把整句 16k PCM 以 WAV 发往 `POST {接口地址}/audio/transcriptions`；返回非空则再过语言层并跳过本地精修，失败、空文本或未配置一律回退本地精修。未经同意不发任何网络请求（含「测试连接」）。
+- **引擎闲置释放**：流式/精修模型懒加载，默认闲置 300 秒无会话即释放（`ZIME_VOICE_IDLE_SECS` 可覆盖，测试用）；下次说话自动重新加载。
+- **silero-vad 接入采集链路**：`crates/zime-server/src/voice.rs`（`vad_model_file / new_vad / trim_by_vad` + `run_decode` 集成）加载 sherpa 内置 silero-vad（threshold 0.25、min_silence 0.5 s、min_speech 0.25 s、window 512、16 kHz），模型找 `ZIME_VAD_DIR\silero_vad.onnx` 或 exe 同目录，`ZIME_VOICE_VAD=0/false` 可关。只用于**松手后送精修/云端音频裁首尾静音**与语音段统计，流式草稿逐帧照喂不变（首字延迟不变）。余量取保守值：前留 600 ms、后留 1000 ms；首尾静音各自不足 1.2 s 不裁；未检到人声或裁后不足 100 ms（1600 采样）原样使用。日志 `VOICE vad frames=<N> speech_ms=<N> lead_trim_ms=<N> tail_trim_ms=<N> used_ms=<N> (of <N>)`，关闭/缺失记 `VOICE vad off: silero_vad.onnx not found`。
+- **14M 轻量流式语音包**：`sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23`（Apache-2.0）只取 int8 权重与 tokens.txt 打包为 `dist/voice/Zime-voicepack-streaming-2023-02-23.zip`（21,144,559 B，解包 25,354,625 B，SHA-256 `179026ea…c1aa`，包 id `streaming-zipformer-zh-14M-2023-02-23`）。体积约为默认均衡档 zip 的 1/6，字错率明显更高，定位低配/下载受限备选；额外安装不会自动替换默认均衡档（列表显示「已就绪」）。
+- **安装包随附语音运行库与 VAD 模型**：`tools/pack.py` 打载荷时把 sherpa-onnx v2.0.4 shared 的 `sherpa-onnx-c-api.dll`、`onnxruntime.dll`、`onnxruntime_providers_shared.dll` 与 `silero_vad.onnx` 放到安装目录（与 `zime-server.exe` 同目录），服务端未设 `ZIME_VOICE_LIB`/`ZIME_VAD_DIR` 时自动按 exe 同目录查找；离线识别模型仍不随包分发。
+- **协议 v5 扩展**：`CONF` 追加 5 个语音字段；`SET voice_provider|voice_base_url|voice_model|voice_key|cloud_agree`；`VPACKLIST`、`VPACKDIR`、`VPACKIMPORT <hex zip>`、`VTESTCLOUD`；语音会话 `VOICE …` / `VOICESTART` / `VOICESTOP` / `VSTATE`（第 2 步起）。
+
+### 改进
+
+- **云端请求 User-Agent 跟随版本**：`crates/zime-voice/src/cloud.rs` 由写死 `Zime/1.1` 改为 `Zime/<CARGO_PKG_VERSION>`（现为 `Zime/1.2.1`）。
+- **回归基线口径写明**：`tools/regress.py` 说明 14 张 UI 基线录于干净安装态（模型根为空、语音页显示「尚未安装任何语音模型」）；开发机挂模型的以空模型根起服务（`ZIME_MODELS_ROOT_OVERRIDE=<空目录>`）再跑，避免 `settings_{dark,light}_voice` 两帧因模型列表不同误报。
+
+### 修复 / 稳定性
+
+- **闲置释放与收尾竞态**：`stop()` 取出解码线程到 join 完成之间，闲置线程可能把引擎提前释放（日志出现 `idle release` 早于 `VOICE stopped`）。新增 `STOPPING` 标志，判定与取走放入同一把锁，`stop()` 锁内置位并重置活动时间、join 完清零；`start()` 拒绝并发启动。
+
+### 测试与文档
+
+- `cargo test -p zime-voice -p zime-server` 14/14 + 14/14。
+- 语音实测（VAD 开启的新服务端）：`target/step4_vad.py` **11/11**（3.0 s 首静音 + 2.5 s 尾静音填充：`lead_trim_ms=2820 tail_trim_ms=1270 used_ms=4350 (of 8440)`，定稿「我把文件上传到GitHub上了」不变；无填充短句 `lead_trim_ms=0 tail_trim_ms=0 used_ms=3450 (of 3450)`）；`tools/voice_step3.py` **26/26**；`target/step4_t3.py`（云端 mock）**49/49**；`target/step4_t4.py`（闲置释放）**13/13**；`tools/voice_step2.py notepad`（流式→精修→上屏）**16/16**；导入/校验/回滚 **18/18**；14M 轻量包经 `VPACKIMPORT` 实机导入成功（0.5 s，`OK vpackimport streaming-zipformer-zh-14M-2023-02-23 streaming 25355231`，列表显示三包并存、默认均衡档仍生效）。
+- `tools/regress.py` **186/186 PASS**（含 `[voice]` 段 20 项、UI 基线 14 张）。
+- 打包与安装复验：`python tools/pack.py --no-build` → `dist\Zime-1.2.1-setup.exe`（64,077,763 B）；静默覆盖安装 `/S` 到 `C:\Program Files\Zime`（212 个文件、161.3 MB，含新增 3 个 DLL 与 `silero_vad.onnx`）；卸载项 `DisplayVersion=1.2.1`；`HELLO 5` → `OK 5 zime-server-1.2.1`；`zime-settings --check` 含五个语音字段；安装版服务跑 `regress.py` **186/186**；不设 `ZIME_VOICE_LIB`/`ZIME_VAD_DIR` 以安装版服务跑 `step4_vad.py` **11/11**（随包运行库与 VAD 模型被正确加载）。
+- 文档：`output/voice/step4-report.md`、`step4-vad-results.json`、`step1~3-report.md`；README 更新到 V1.2.1；桌面《Zime 输入法：架构设计与实现方案（第 14 稿）》补第二十八章「语音输入落地（V1.2.1）」（7 节 + 6 张表，目录与封面同步；段落 644、表格 69）。
+
+## [V1.1] — 2026-12-16
+
+实机反馈五项整改，正式版安装包 `dist\Zime-1.1-setup.exe`。
+
+### 修复
+
+- **候选窗乱跑（跳到屏幕左上角）**：输入第二个字母起，候选窗偶尔贴到屏幕左上角，根因是探针取光标矩形时把 range `Clone + Collapse` 成空 range 再 `GetTextExt`，部分宿主（实测记事本 / EDIT 控件为稳定复现路径）对已有组合串的空 range 会返回全 0 矩形，回退的 `GetCaretPos()` 又是跨线程调用只能得到 (0,0)，服务端把 (0,0) 当作合法坐标，窗口便贴到左上角。三层修复：
+  - 探针：先对整段非折叠 range 取 `(rc.right, rc.bottom)`，对返回值做 `valid_point` 校验；线程局部 `LAST_CARET` 记住最近一次有效光标，失败时兜底复用；`caret_fallback` 先走 `GetGUIThreadInfo(fg 线程) → ClientToScreen(hwndCaret, rcCaret)` 再退回 `GetCaretPos()`。
+  - 服务端：新增 `sane_cand_pos(x, y)` 与 `LAST_CAND_POS`，拒绝显然不可能的坐标。
+  - 窗口层：`refresh_window()` 收到 (0,0) 且窗口已显示过时，沿用上次有效几何 `WIN_GEO` 而不是贴左上角。
+  - 验证：自写 TSF 宿主（EDIT 控件）真实走通 `n → ni → nih → niha → nihao`，`probe.log` 记录坐标 (514,147)/(508,149)/(512,149)/(520,149)/(528,149)，不再出现 `@0,0`。
+- **候选栏 Emoji 乱码**：GDI `DrawTextW` 不支持彩色字体与 ZWJ/变体选择符序列，候选里出现 emoji 时显示为方框/乱码。新增 `emojitext.rs`：DirectWrite 排版 + Direct2D `ID2D1DCRenderTarget` 渲染，开启 `D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT`，支持非 BMP 表情、`FE0F` 变体、`200D` ZWJ 组合（🙆‍♂️/🙆‍♀️）、键帽与符号；灰度抗锯齿避免深色底上的彩色镶边。候选项量宽与绘制自动切换该路径，普通中文候选仍走原 GDI 路径（字形、基线不变）。
+
+### 新增
+
+- **首选字背景色可配置**：`config.ini` 与协议新增 `cand_hl`（`auto` 为默认品牌蓝 `#2C6BEA`，或任意 `#RRGGBB`）；`theme.rs` 新增原子量 `CAND_HL`，选中项底色随之变化，选中文字按底色亮度自动切深/白字；`SET cand_hl`、`CONF`、`zime-settings --check`、设置界面「首选字背景色」下拉与实时预览全部接通，非法规格 `ERR cand_hl color`。
+
+### 改进
+
+- **设置界面「外观 / 候选窗口」重排**：候选排列、每页候选数、字号、字重、候选背景色、候选文字色、首选字背景色全部改为统一样式的下拉选择框（两列规整对齐、左标签右控件、带说明文字）；外观主题也改为下拉。颜色预设大幅扩充：候选背景 26 种、候选文字 16 种、首选字背景 25 种（含马卡龙/莫兰迪/深色系列），预设之外的当前值自动显示为「自定义 · #RRGGBB」，每项附色值说明。
+- **状态栏重新设计**：窗口由 161×36 改为 193×38，白/深色浮层圆角 8px；左侧品牌蓝圆角 Z 标 + 竖向分隔线；四枚 32×28 胶囊按钮：开启态为品牌蓝实心胶囊 + 白色 DirectWrite 700 字重居中汉字，关闭态为透明底 + 次级灰字，悬停有浅底；汉字统一由 DirectWrite 居中渲染（失败退回 GDI 加粗），中英文标点按钮重绘为空心环 + 收尖逗号尾巴图标。
+
+### 测试与文档
+
+- `tools/regress.py` 扩至 **161 项**（新增 `cand_hl` 往返 / 非法 / 大写规范化、`CONF` 与 `--check` 字段断言），UI 基线重建（`bar` 193×38、设置 4 标签浅/深各 4 张、`cand` 650×40），全量 161/161 PASS；`cargo test --workspace` 全绿（zime-server 14/14）；`zime-ctl e2e` 13/13；`pipe_check.py` 全通。
+- 版本号 `1.0.0 → 1.1.0`（唯一真源根 `Cargo.toml`），设置界面副标题改用 `zime_reg::version_tag()` 不再手写；`zime-reg` 版本一致性测试改为按当前 Cargo 版本动态校验；`README.md` 更新到 V1.1；桌面文档更新为《Zime 输入法：架构设计与实现方案（第 14 稿）》。
+
+## [V1.0] — 2026-12-15
+
+第一个可以安装、可以发给别人使用的版本。
+
+### 新增
+
+- **TSF 输入法外壳**（`zime_tsf_probe.dll`，x64）：文本服务注册、按键汇、预编辑串与虚线下划线、提交与取消、光标位置上报、服务失联时回退本地演示词表。
+- **常驻服务**（`zime-server.exe`）：命名管道服务端（协议 v5）、librime 1.18 引擎接入、候选窗 GDI 绘制、配置读写、日志。
+- **四套输入方案**：全拼（雾凇拼音 rime-ice，含预编译词库）与双拼·自然码 / 微软 / 小鹤，可在设置界面切换、即时生效并落盘。
+- **候选窗**：圆角白底 + 细描边 + 系统投影，蓝色圆角高亮块、序号与正文分色，右侧 `‹ ›` 翻页指示，屏幕右/下越界保护；支持鼠标点选上屏与点击翻页。（后经「界面与输入增强」改为微信式浅色皮肤）
+- **键盘操作**：字母组词、空格/数字选词、`-`/`=` 与 PageUp/PageDown 翻页、`Esc` 取消、`退格` 删字母。
+- **Emoji 候选开关**：默认关闭，开启后候选里混排 Emoji。
+- **设置界面**（`zime-settings.exe`，iced 0.14）：四套方案单选、Emoji 开关、运行状态卡（服务状态、版本、注册位置、配置文件路径），一键重启服务 / 打开配置目录；`--check` 供脚本自检。（后经「界面与输入增强」重做为草稿式三键收口）
+- **注册公共库**（`zime-reg`）：HKLM 的 CLSID/InprocServer32、CTF Profile 与类别、输入法列表、卸载项、快捷方式、提权与以管理员重启，被开发工具与安装器共用。
+- **单文件安装包**（`Zime-1.0-setup.exe`）：zip 载荷挂在 exe 尾部，安装流程为提权 → 停旧服务 → 解压 → 注册 → 写卸载项与快捷方式 → 预热词库 → 启动设置界面；支持 `/D=` 指定目录、`/S` 静默安装，旧文件被占用时改名让位，可直接覆盖升级。
+- **卸载**：`zime-setup.exe --uninstall [--silent]`，停服务、注销输入法、删卸载项与快捷方式，安装目录整体移入回收站。
+- **开发与测试工具**：`zime-ctl`（部署 / 状态 / 自检 / 日志 / 停服务 / 注销）、`zime-sim --e2e` 一键验收（13 条用例：预编辑、候选窗、上屏、收起、连续输入、翻页数字选词、Esc、退格、鼠标点选、日志链路断言）、`tools/pipe_check.py`、`tools/pack.py`。
+- **文档**：`README.md`（安装使用、开发部署、协议 v5、打包发布、版本号管理、已知边界）、桌面《Zime 输入法：架构设计与实现方案（第 7 稿）》。
+
+### 界面与输入增强（实机体验反馈整改，同版本重打包）
+
+- **候选窗改版（微信式浅色皮肤，蓝色主调）**：纯白卡片无描边，选中项为品牌蓝 `#2C6BEA` 圆角胶囊 + 白色正文/序号，序号左对齐紧贴正文；圆角收紧（兜底半径 8 / 高亮半径 6）；Win11 上改用 DWM 原生圆角（`DWMWA_WINDOW_CORNER_PREFERENCE=ROUND` + `DWMWA_BORDER_COLOR=NONE`，`WS_POPUP|WS_THICKFRAME` + `WM_NCCALCSIZE`/`WM_NCHITTEST`），四角 alpha 抗锯齿并带系统投影，老系统退回 `SetWindowRgn`。
+- **状态栏**：改为独立常驻置顶小窗（默认右下角、不随光标/候选窗移动），可鼠标拖动并记住位置（`config.ini` 的 `barx/bary`）；左键切中/英、半/全角、中/英文标点、简/繁；右键菜单：设置、关于、四项状态开关、候选竖排、每页候选数 3/5/7/9。字重 14px/400 → 15px/600；标点按钮改为 GDI+ 自绘图标（空心句号 + 带尾逗号 / 句点 + 逗号），不再显细。
+- **模糊音**（仅全拼）：平翘舌 / 鼻边音 / 唇齿舌根 / 前后鼻音四档可组合；解析 rime-ice 基础 `speller/algebra` 后全量写入 `<方案>.custom.yaml` 的受管块（保留超级简拼、自动纠错等原规则，只动 `# >>> Zime` … `# <<< Zime` 块），经 `--deploy` 子进程全量部署（`full_check=1`）并重载引擎，实测开/关各约 1.7s。
+- **符号候选**：47 组符号（引号、数字序号、数学标点、箭头星形表情等）在服务层按拼写精确注入候选最前（最多 3 条，其余位置留给引擎候选），上屏下标自动换算；如 `yinhao → “” “ ”`、`si → 4️⃣ ④ ❹`、`guikeyinhao → 〔〕 「」 『』`。
+- **设置界面重做**：草稿模型（`saved` / `draft`），底部固定「取消 / 应用（有改动才可点）/ 确定」三键，应用时仅推送差异项并落盘；新增模糊音卡片、候选窗口卡片（Emoji / 竖排 / 每页候选数 3·5·7·9 / 候选预览条）、快捷键卡片；配置读写改为保留式，不再冲掉界面不认识的键；窗口 700×860 → 700×760。
+- **全局快捷键**（服务内 `hotkey` 线程 + `RegisterHotKey`）：`Alt+Ctrl+A` 全屏截图到剪贴板（虚拟桌面 32 位 DIB → `CF_DIB`，alpha 补 0xFF）；`Ctrl+Shift+F` 简繁切换（同步状态栏并落盘）；设置界面可分别开关，`SET hot_shot/hot_trad` 热注册/注销。
+- **协议 v5 扩展**：`CONF` 回复追加 `layout/page/fuzzy/hot_shot/hot_trad`；`SET` 新增 `layout/page/fuzzy/hot_shot/hot_trad`。
+- **文档**：`README.md` 功能一览/协议表/已知边界更新；桌面《Zime 输入法：架构设计与实现方案（第 9 稿）》（新增第二十二章）。
+
+### 体验补齐（第一步：热键可改键、框选截图、全角、滚轮与多屏、安装器收尾，同版本重打包）
+
+- **热键可改键**：`config.ini` 新增 `hot_shot_key` / `hot_trad_key`（规范写法如 `ctrl+alt+a`、`shift+f8`，至少一个修饰键 + 一个主键）；`hotkey::parse/normalize` 解析、`apply()` 等注册结果；`SET hot_shot_key|hot_trad_key` 成功才落盘，非法写法 `ERR hotkey badspec`、被别的程序占用 `ERR hotkey busy` 并回滚旧键位；`CONF` 追加两个键位字段。
+- **设置界面快捷键卡片**：每条热键增加「改键」按钮 → 录制态显示「请按下新组合…」（Esc 取消）→ 按下组合即显示新键位；应用时如被占用在底部提示「部分设置未生效」并回填实际值；服务未运行时卡片内明示「后台服务未运行，服务启动后才生效」。提示文案同步写入「↑↓ / 滚轮 / - = 翻页」。
+- **框选截图**（新 `shot.rs`）：热键触发先抓整个虚拟桌面 32 位位图，盖一层无边框全屏遮罩（画面冻结 + 半透明变暗 + 十字光标），拖拽选区实时显示尺寸，松开左键写选区 `CF_DIB` 到剪贴板并关窗；Esc / 右键 / 空选区点击取消；反向拖拽自动归一化。实测 200×100 选区 → 剪贴板 DIB 200×100 32bpp，Esc 与右键日志 `SHOT cancelled`。
+- **全角开关实测与补齐**：确认 rime 的 `full_shape` 只管标点映射、字母数字仍半角 → 服务端 `COMMIT` 上屏前统一 `to_fullwidth()`（ASCII 可打印 `!`–`~` → 全角、空格 → U+3000、键帽表情 `4️⃣` 等保持原样）。实测 `abc` → `ａｂｃ`，中文与 `si → 4️⃣` 不受影响。
+- **候选窗滚轮翻页 + 多屏定位**：`WM_MOUSEWHEEL` 向下下一页、向上上一页，与点击尖角同一回调（日志 `FLIP(win)`）；定位与越界保护改为按光标所在显示器的 `rcWork`（扣任务栏）限制，放不下贴边/翻到光标上方。
+- **安装器收尾**：解压后清理安装目录里可删的历史 `*.old*` 让位文件；从注册表 `PendingFileRenameOperations` 摘掉历史 `zime-uninstall-*.exe` 删除条目（实测清掉 3 条，其它条目保留）；`/S` 静默安装（或 `--silent`）不再拉起设置界面。实测静默覆盖安装：208 文件 138.3 MB、清理 1 个让位文件、3 条过期队列、`[6/6] 静默安装，不启动设置界面`，安装后无 `zime-settings` 常驻进程。
+- **文档与测试**：`README.md` 功能一览/协议表/安装流程/已知边界更新；新增验证脚本覆盖全角映射、热键改键/非法/占用、框选与取消、滚轮翻页；`cargo test -p zime-server` 7/7；`pipe_check` 全通；安装版 `e2e` 13/13。
+
+### 性能（实机基准驱动的三轮优化，同版本重打包）
+
+- **测试工具**：`zime-bench`（协议级基准 + 候选完整性 + 词库 + 方案切换 + 压力/泄漏 + 多客户端并发）、`zime-sim --bench`（真实按键端到端：首字母候选窗、后续键候选更新、空格上屏/收起、快速连打、长文、无等待压力、9 拼写分页完整性、词库强度、CPU/句柄/GDI）、`ZIME_PROFILE=1` 探针微秒级剖析（`prof update/commit/key/re_ret/cb`）、`tools\optimize_rime.py`（精简 rime-ice 方案的 Lua 组件）。
+- **服务端**：改名管道工作线程池（32 线程各自持连接循环，支持多宿主并发）、持久日志句柄 + 256KB 轮转、候选窗复用字体/布局/几何缓存、`rime.commit` 去掉多余的状态读取。
+- **探针**：持久管道连接（避免每次按键建连）、候选列表本地缓存（空格/数字上屏零额外往返）、`Commit` 先收起候选窗、显示属性 atom 与分类管理器缓存、光标定位与窗口坐标合并为一次 `range.Clone + Collapse`。
+- **引擎**：四套方案 `engine` 精简为 4 个滤镜 + 6 个翻译器（去掉逐键走 Lua 的拆字反查、以词定字、错音提示、自动大写、英文降权、长词优先、`lunar/uuid/unicode/number/calc` 等），`ProcessKey+GetContext` P50 0.82 → 0.12–0.18 ms，候选与上游几乎一致。
+- **候选窗**：背景画刷/高亮画刷/画笔/边框笔/序号字宽缓存；修复“鼠标点击候选上屏后候选栏未立即收起”。
+- **实测效果**（P50）：首字母→候选窗 5.24 → 2.20 ms；后续字母→列表更新 12.48 → 8.37 ms；空格→上屏 14.24 → 10.90 ms；冷启动首键 142 → 96 ms；24 句长文 1616 → 2442 字/分；协议级 CAND+COMMIT 5.57 → 0.92 ms；1500 轮压力 9.88 → 1.85 s；服务每 1000 键 CPU 4620 → 3040 ms；并发与无泄漏均 PASS，e2e 13/13、协议基准全 PASS。
+- **测试脚本修正**：`zime-sim --e2e` 日志断言兼容探针日志在运行中轮转（旧偏移失效不再误报「新增 0 字节」）；清掉全部编译警告。
+
+### 工程底座（第二步：#14 主题、#15/#设置重做 标签页、#16 自启/崩溃/诊断、#17 性能收尾、#18 回归扩容、#19 从零安装实测，同版本重打包）
+
+- **主题与深色模式**：候选窗 / 状态栏 / 设置界面统一语义 token（背景、卡片、描边、主/次/弱文字、悬停、选中胶囊、状态色；品牌蓝 `#2C6BEA` 不变）；`SET theme auto|light|dark` 立即换肤并落盘；设置「外观」页三键切换并实时预览；当前系统解析结果随附说明。
+- **设置界面重做为标签页结构**（实机反馈整改）：顶部「常用 / 外观 / 快捷键 / 关于」四个标签（选中态为品牌蓝圆角胶囊），底部「恢复默认 / 取消 / 应用 / 确定」与提示条；每个标签各自保留滚动位置。
+  - 「常用」：首启欢迎卡、输入方案 4 卡、输入状态 4 开关、**模糊音 16 项逐条勾选**（两列，平舌/翘舌 6、鼻音/边音 2、唇齿/舌根 2、前鼻音/后鼻音 6；仅全拼可勾）。
+  - 「外观」：主题（跟随系统/浅色/深色）、Emoji 候选、横排/竖排、每页 3/5/7/9 与候选预览条。
+  - 「快捷键」：7 个全局热键逐条开关 + 改键录制 + 「输入时按键」速查卡。
+  - 「关于」：版本（`V1.0`）、GPLv3、librime 1.18 + 雾凇、64 位宿主说明、默认自启说明；诊断卡（导出诊断包 / 打开配置 / 日志 / 崩溃目录）。
+  - **去掉「启动与维护」卡片**：开机自启改为默认开启（设置界面不再暴露开关，仅在「关于」页说明）。
+- **细粒度模糊音（服务端）**：`rime.rs` 新增 16 个细项规则（`zh-z/ch-c/sh-s/z-zh/c-ch/s-sh/n-l/l-n/f-h/h-f/an-ang/ang-an/en-eng/eng-en/in-ing/ing-in`），旧档位 `zcs/nl/fh/ng` 保留并展开为对应细项（老配置兼容、规则去重保序）；`SET fuzzy <csv>` 接受细项列表；`fuzzy_list` 白名单改用 `fuzzy_code_known`；设置界面加载时把旧档位映射回细项勾选。
+- **全局快捷键扩容（7 个动作）**：`hotkey.rs` 重写为动作表（id / 默认开关 / 默认键位，`ID_BASE=100`）：框选截屏（默认开 `ctrl+alt+a`）、简/繁（默认开 `ctrl+shift+f`）、中/英（`ctrl+alt+e`）、半/全角（`ctrl+alt+f`）、中/英标点（`ctrl+alt+h`）、显示/隐藏状态栏（`ctrl+alt+b`）、打开设置（`ctrl+alt+s`）；状态栏 `bar::toggle_visible()`；协议 `SET hot_<id>` / `SET hot_<id>_key`（`ERR badarg|hotkey badspec|hotkey busy`，失败回滚重新注册旧值），`CONF` 追加 7 组开关与键位；录制支持 F13–F24 与方向键；热键线程启动前等待 TID 就绪，避免刚启动 `apply()` 丢 `WM_APP_RELOAD` 误报 busy。
+- **单实例守卫（#17 根因修复）**：命名互斥量 `Local\zime-server-singleton`——此前重复拉起（自启与首键竞态、脚本重复启动）会出现两个服务并存：请求被随机分流、后启动者热键注册失败、`zime-bench --restart` 冷启读数失真（连到未退出的旧实例，曾测得 2052.7 ms）。现在新实例等旧实例退出（最多 1.5 s）后接管，否则安静退出。
+- **配置健壮性**：`SET schema` 只接受内置四套方案（librime 对未知 id 也返回成功，原先会把坏值写进配置），切换后按配置重灌 emoji 与四项输入状态。
+- **性能与日志（#17）**：librime 日志目录挪到 `logs\rime\`（启动与 `--deploy` 子进程共用）；`engine ready … ms=` 计时日志；冷启动独立实测 70.7–130.6 ms（其中 librime 加载 45–87 ms），协议级 PING P50 0.011 ms / P99 0.030 ms，1500 轮压力无失败无泄漏（`output/perf/15-protocol-step2.md`）。已知：librime 1.18 仍向 stderr 打约 548 行 INFO 启动日志（`min_log_level` / `log_dir` 未抑制），无控制台宿主下不可见。
+- **回归套件（#18）**：`tools/regress.py` 共 131 项——协议基础与错误路径、`SET` 全部配置往返（含 HKCU Run 注册表实测）、细粒度模糊音逐项效果与旧档位、7 热键开关/改键/非法键位/真实按键触发（`keybd_event`）、`zime-settings --check` 字段，以及 12 张 UI 截图基线（`PrintWindow` 抓窗口内容，浅/深色候选窗与状态栏、设置 4 标签 × 浅/深色；像素级比对，本机多次运行差值为 0）。`tools/baseline/*.bmp` 入库；`tools/cold.py` 冷启计时；`cargo test -p zime-server` 12/12。
+- **从零安装/卸载实测（#19）**：清空 `%ProgramFiles%\Zime`、`%LOCALAPPDATA%\Zime`、输入法注册与自启项后，用最终安装包做「卸载 → 全清 → 静默安装 → 回归」两轮全流程，发现并修掉三个真问题：
+  - **卸载被占用目录清不掉**：`move_to_recycle_bin` 因记事本/浏览器等宿主仍加载 `zime_tsf_probe.dll` 返回失败，`C:\Program Files\Zime` 原样留下。新增 `park_for_delete`：同盘改名为 `Zime.old.<时间戳>` 后对每个文件/子目录（自底向上）调 `MoveFileExW(..., MOVEFILE_DELAY_UNTIL_REBOOT)`；安装开头 `cleanup_parked_dirs` 清掉上次的 `.old.*` 目录。实测占用时改名成功、重启队列登记 282 条 zime 条目，再安装时自动清掉残留并提示「已清理 N 个上次卸载残留的旧目录」。卸载文案改为如实说明「正在移入回收站 / 占用文件重启后清除 / `%LOCALAPPDATA%\Zime` 保留」。
+  - **全新安装后 `SET page` 把引擎丢在停止态**：新装 `rime\user` 为空、没有 `build\`，`Rime::set_page_size` 先 `stop()` 再改产物失败提前返回，引擎停在 stop —— 之后全部退回本地演示词表，`SET schema` / `SET fuzzy` 连锁全报错。修复：缺 `rime\user\build` 时先跑 `deploy_in_child(&schema)`（子进程 `zime-server --deploy rime_ice`，实测生成 12 MB build），且无论成败都 `restart()` + `select_schema` + 恢复 `saved_options` 后再把错误上抛。
+  - **UI 基线测试依赖真实鼠标点击**：桌面上其他置顶窗口（中国象棋、棋圣等）抢走前台，`SendInput` 点击落空、`PrintWindow` 偶发异形位图。`zime-settings.exe` 新增内部测试环境变量 `ZIME_SETTINGS_TAB=general|appearance|shortcuts|about` 直接开在指定标签页；regress UI 段改为 8 次独立启动、只挪窗口位置不置顶不抢前台、`PrintWindow(PW_RENDERFULLCONTENT)` 抓图。另为适配全新安装：`sec_proto` 开头 `SET page 9`，`sec_ui` 临时写 `welcome=1`、横排、`page 9`，结束时 `restore()` 还原原 `CONF` 与 `welcome` 行。
+  - 新装默认值与老用户配置不同：`page=7`、`welcome=0`（显示首启欢迎卡）；12 张截图基线在全新安装状态（空 `rime\user`、`page 9`、跳过欢迎卡）重建。
+  - 实测结论：卸载（静默）撤 Run / Uninstall 项 / 快捷方式 / 停服 / 注销 CTF TIP，注册表零残留；静默 `/S` 从零安装 208 文件 138.8 MB、`已注册为「Zime 输入法」`、`词库已就绪`、rc=0；单实例复验第二次拉起立即退出（日志 `another instance is running, exiting`）；`pipe_check.py` 全通；`zime-sim --e2e` 13/13；`cargo test` 全绿（zime-server 12）；`tools/regress.py` 全量 **131/131 PASS**（UI 12 张差值 ≤ 0.64）。
+
+### 实机反馈整改（设置界面与外观定制九项，同版本重打包）
+
+- **标签与分隔线重合**：标签栏底部留 10px 呼吸区，选中胶囊不再压在下方细线上。
+- **打开设置前的黑色终端框**：`zime-settings` 改以 GUI 子系统（`#![windows_subsystem = "windows"]`）编译，PE Subsystem=2；服务端 `open_settings()` 与安装器 `[6/6]` 拉起设置时均加 `CREATE_NO_WINDOW`（0x08000000）双保险；`--check` / `--panic-test` 管道输出不受影响。
+- **外观定制程度差（外观页重做）**：新增候选窗字号（小 17 / 标准 21 / 大 25 / 特大 29，服务端范围 15–32）、字重（常规 400 / 中黑 500 / 半粗 600 / 粗体 700）、候选文字颜色（自动 + 墨黑/深灰/浅灰/纯白/品牌蓝）、候选背景色（自动 + 纯白/米白/浅灰/浅蓝/深灰/墨黑/藏蓝）；`theme.rs` 由静态 token 改为按值计算：`cand_text=auto` 按背景亮度自动配深/浅字，序号、悬停、翻页箭头与右箭头禁用色由背景与文字混色派生，选中胶囊保持品牌蓝白字；候选窗按字号/字重重算行高、序号列宽、序号字号并缓存 HFONT（缓存键含字重），竖向同步缩放；新增 `SET fontsize/fontweight/cand_bg/cand_text`、`CONF` 四字段、`config.ini` 四项持久化、`--check` 四字段；「外观」页顶部钉一条「实时预览」（预览条按草稿字号/字重/文字色/背景色/横竖排即时渲染），选项按 2×4 色块+文字排列；默认值下候选窗几何与旧版逐像素一致（候选窗/状态栏基线差 0.00）。
+- **「常用」页删除「输入状态」卡片**：`view_state`、草稿字段、消息分支一并删除（中/英等状态由状态栏与快捷键切换）；`--check` 仍只读输出 `ascii/full/punct/trad` 以兼容脚本。
+- **去掉「雾凇拼音」提示**：方案描述改为「标准拼音输入，词库最全，适合大多数人」；设置顶栏副标题改「V1.0 · 全拼 / 双拼 · 纯 Rust 实现 · GPLv3」；「关于」页与状态栏关于对话框文案改为「librime 1.18 内核 + 内置词库」；安装器横幅改为「librime 内核 + 内置词库 · GPLv3」。
+- **设置窗口没有图标**：新增 `tools/make_icon.py`（纯标准库 6× 超采样 + 自写 PNG/ICO 编码器）生成蓝底白 Z 应用图标（9 尺寸 16–256 的 `zime.ico` 与 64×64 RGBA），新增 `crates/zime-settings/build.rs` 用 Windows SDK `rc.exe` 把 `zime.rc` 编成 `.res` 并作为链接参数嵌入 exe（找不到 rc 只告警）；运行时用 `iced::window::Settings { icon: iced::window::icon::from_rgba(…) }` 给窗口标题栏/任务栏设置图标。
+- **底部按钮风格与操作逻辑**：新增 `primary_button`（品牌蓝实心）/`secondary_button`（同高同圆角描边）/`ghost_button`（无底无框弱化文字）三套样式；「确定」为主按钮、「取消」「应用」为同款次按钮（应用仅在草稿有改动时可点，禁用态置灰）、「恢复默认」弱化为左侧文字按钮。
+- **Win11 任务栏输入法指示器只有「简体」**：`zime-reg` 注册 TIP 后向 `HKLM\SOFTWARE\Microsoft\CTF\TIP\{CLSID}\LanguageProfile\0x0804\{ProfileGUID}` 写 `IconFile`（REG_SZ，按「DLL 同目录 zime-settings.exe → `%ProgramFiles%\Zime\zime-settings.exe` → DLL 自身」解析）与 `IconIndex`（REG_DWORD 0，实测系统里微软拼音/微信输入法等 TIP 均为 DWORD）；重启资源管理器后任务栏右下角实测显示蓝底白 Z 图标而非「简体」。
+- **测试与文档**：`tools\regress.py` 扩至 154 项（新增 `SET fontsize/fontweight/cand_bg/cand_text` 往返与非法值拒绝 18 条、`CONF`/`--check` 新字段一致性、`sec_ui` 固定默认外观）；`cargo test -p zime-server` 14/14；全量回归 154/154；e2e 13/13；12 张 UI 基线重建（cand 650×40、bar 161×36、settings 716×799×8）；`pack.py` 增加 rime 源目录回退（开发目录被清时用安装目录）。
+
+### 已知边界
+
+- 仅提供 x64；32 位宿主进程会落回系统输入法（设置「关于」页与 README 已注明）。
+- 安装包未做代码签名，首次运行会被 SmartScreen 提示。
+- 设置界面已含常用/外观/快捷键/关于四页；词库管理仍缺。
+- 双拼仅提供键位，未逐方案调优词频；模糊音仅支持全拼；候选窗按光标所在显示器的可用工作区定位，但混合 DPI 多屏（不同显示器不同缩放）尚未独立缩放、未实机验证（本机单屏 96 DPI）。
+- Alt+Ctrl+A 框选截图只写剪贴板 `CF_DIB`，无标注/编辑/存盘；热键由服务注册，服务未运行时热键不生效（设置界面有提示）；Win10 及更早系统无 DWM 原生圆角（退回硬裁剪）。
+- librime 1.18 启动 INFO 日志写到 stderr（无控制台宿主下不可见）；`logs\rime\` 目录保留备用。
+- 卸载时如安装目录被占用：目录会改名为 `Zime.old.<时间戳>` 并登记重启后删除，**重启前该残留目录仍在**（下次安装会自动清理）；重启后是否被系统完全清空本机尚未复验。
+- 多用户共享机器：`rime\user`（用户词库与补丁）位于 `%ProgramFiles%\Zime` 下，本机仅验证了安装者（管理员）账户可写；标准用户能否写入与多用户词库隔离未实测。
+- 桌面有其他置顶窗口活动时，`zime-sim --e2e` 依赖真实按键与窗口焦点的步骤可能被抢焦点卡住（测试环境限制，非产品问题；e2e 结束时若有临时记事本没关掉，需手动关闭）。
+- Win11 输入法指示器图标由资源管理器缓存：安装或升级后若右下角仍显示旧文字「简体」，重启一次资源管理器（或重新登录）即刷新为蓝底白 Z 图标（本机已实测）。
+
+## 规划中（尚未发布）
+
+- **V1.2（计划）**：词库管理/学习与同步、混合 DPI 多屏独立缩放与实机验证、x86/ARM64、安装包签名与自动更新。
+- **更远**：纯 Rust 引擎（zime-core，Engine 抽象双轨替换）、语音输入三档（本地极速 / 本地均衡 / 云端增强入口）。

@@ -1,0 +1,814 @@
+//! Zime 输入法安装程序 / 卸载程序。
+//!
+//! 单文件分发：本 exe 末尾追加了一段 ZIP 载荷（见 `tools/pack.py`），
+//! 运行时从自身尾部读出并解压，因此用户只需要拿到一个 `Zime-1.0-setup.exe`。
+//!
+//! 用法：
+//!   Zime-1.0-setup.exe                     交互式安装（默认目录 %ProgramFiles%\Zime）
+//!   Zime-1.0-setup.exe /D=D:\Zime          指定安装目录
+//!   Zime-1.0-setup.exe /S                  静默安装
+//!   Zime-1.0-setup.exe --uninstall         卸载（会移到回收站，可从「添加或删除程序」调用）
+//!   Zime-1.0-setup.exe --uninstall-files <目录>   卸载的第二阶段（内部使用）
+
+use std::env;
+use std::fs;
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use windows::core::{BOOL, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE};
+
+use zime_reg::{
+    create_shortcut, is_elevated, is_uninstall_registered, register_tip, relaunch_elevated,
+    remove_uninstall_entry, unregister_tip, write_uninstall_entry, APP_NAME, PROFILE_DESC,
+};
+
+const MAGIC: &[u8; 12] = b"ZIMEPAYLOAD1";
+const TRAILER: usize = 20; // magic(12) + len u64le(8)
+// 版本号只在根 Cargo.toml 写一次；这里用 zime_reg::version_tag()/display_version() 派生。
+
+fn main() {
+    // 中文输出：控制台切到 UTF-8
+    use windows::Win32::System::Console::{GetConsoleOutputCP, SetConsoleOutputCP};
+    let old_cp = unsafe { GetConsoleOutputCP() };
+    if old_cp != 0 && old_cp != 65001 {
+        unsafe {
+            let _ = SetConsoleOutputCP(65001);
+        }
+    }
+    let code = run();
+    if old_cp != 0 && old_cp != 65001 {
+        unsafe {
+            let _ = SetConsoleOutputCP(old_cp);
+        }
+    }
+    std::process::exit(code);
+}
+
+fn args() -> Vec<String> {
+    env::args().skip(1).collect()
+}
+
+fn has(list: &[String], flag: &str) -> bool {
+    list.iter().any(|a| a.eq_ignore_ascii_case(flag))
+}
+
+fn value_of(list: &[String], key: &str) -> Option<String> {
+    for (i, a) in list.iter().enumerate() {
+        if a.eq_ignore_ascii_case(key) {
+            return list.get(i + 1).cloned();
+        }
+        let lower = a.to_ascii_lowercase();
+        let k = key.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix(&format!("{}=", k)) {
+            let _ = rest;
+            return Some(a[key.len() + 1..].to_string());
+        }
+    }
+    None
+}
+
+fn run() -> i32 {
+    let a = args();
+    let silent = has(&a, "/S") || has(&a, "--silent");
+
+    if has(&a, "--uninstall-files") {
+        let dir = match value_of(&a, "--uninstall-files") {
+            Some(d) => PathBuf::from(d),
+            None => return 2,
+        };
+        return uninstall_files(&dir);
+    }
+    if has(&a, "--uninstall") {
+        return uninstall(&a, silent);
+    }
+    install(&a, silent)
+}
+
+// ---------------------------------------------------------------- 载荷
+
+/// 从自身 exe 尾部取出 ZIP 载荷。
+fn payload() -> Result<Vec<u8>, String> {
+    let exe = env::current_exe().map_err(|e| format!("取自身路径失败: {}", e))?;
+    let mut f = fs::File::open(&exe).map_err(|e| format!("打开自身失败: {}", e))?;
+    let total = f
+        .metadata()
+        .map_err(|e| format!("读自身大小失败: {}", e))?
+        .len() as usize;
+    if total < TRAILER {
+        return Err("安装包不完整（缺少载荷）".to_string());
+    }
+    f.seek(SeekFrom::Start((total - TRAILER) as u64))
+        .map_err(|e| format!("定位载荷失败: {}", e))?;
+    let mut t = [0u8; TRAILER];
+    f.read_exact(&mut t).map_err(|e| format!("读载荷信息失败: {}", e))?;
+    if &t[..12] != MAGIC {
+        return Err("这不是完整的 Zime 安装包（找不到载荷标记）".to_string());
+    }
+    let n = u64::from_le_bytes(t[12..20].try_into().unwrap()) as usize;
+    if n == 0 || n + TRAILER > total {
+        return Err("安装包载荷长度异常".to_string());
+    }
+    f.seek(SeekFrom::Start((total - TRAILER - n) as u64))
+        .map_err(|e| format!("定位载荷失败: {}", e))?;
+    let mut buf = vec![0u8; n];
+    f.read_exact(&mut buf).map_err(|e| format!("读载荷失败: {}", e))?;
+    Ok(buf)
+}
+
+fn default_dir() -> PathBuf {
+    if let Ok(d) = env::var("ZIME_INSTALL_DIR") {
+        if !d.is_empty() {
+            return PathBuf::from(d);
+        }
+    }
+    let pf = env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
+    PathBuf::from(pf).join("Zime")
+}
+
+fn start_menu_dir() -> PathBuf {
+    let pd = env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".to_string());
+    PathBuf::from(pd)
+        .join("Microsoft")
+        .join("Windows")
+        .join("Start Menu")
+        .join("Programs")
+}
+
+fn desktop_dir() -> PathBuf {
+    // 安装器以管理员运行时 %USERPROFILE% 仍是当前用户，桌面路径用它拼最稳。
+    let up = env::var("USERPROFILE").unwrap_or_default();
+    let one = env::var("OneDrive").unwrap_or_default();
+    if !one.is_empty() {
+        let d = PathBuf::from(&one).join("Desktop");
+        if d.is_dir() {
+            return d;
+        }
+    }
+    PathBuf::from(up).join("Desktop")
+}
+
+// ---------------------------------------------------------------- 解压
+
+fn safe_join(root: &Path, name: &str) -> Option<PathBuf> {
+    let rel = name.replace('\\', "/");
+    if rel.starts_with('/') || rel.contains(':') {
+        return None;
+    }
+    let mut out = root.to_path_buf();
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None;
+        }
+        out.push(seg);
+    }
+    Some(out)
+}
+
+fn extract(zip_bytes: Vec<u8>, dest: &Path) -> Result<(usize, u64), String> {
+    let mut arch = zip::ZipArchive::new(Cursor::new(zip_bytes))
+        .map_err(|e| format!("解析安装包失败: {}", e))?;
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    for i in 0..arch.len() {
+        let mut entry = arch
+            .by_index(i)
+            .map_err(|e| format!("读取包内条目 {} 失败: {}", i, e))?;
+        let name = entry.name().to_string();
+        let out = match safe_join(dest, &name) {
+            Some(p) => p,
+            None => return Err(format!("安装包内路径非法: {}", name)),
+        };
+        if entry.is_dir() {
+            fs::create_dir_all(&out).map_err(|e| format!("建目录失败 {}: {}", out.display(), e))?;
+            continue;
+        }
+        if let Some(parent) = out.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("建目录失败 {}: {}", parent.display(), e))?;
+        }
+        // 已存在且被占用（旧 DLL / 旧服务）→ 先改名让位。
+        // 目标名带时间戳：固定叫 `xxx.old` 时，上次安装留下的同名文件会让 rename 直接失败。
+        if out.exists() {
+            let _ = fs::remove_file(&out);
+            if out.exists() {
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let name = out
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let old = out.with_file_name(format!("{}.old.{}", name, stamp));
+                let _ = fs::rename(&out, &old);
+            }
+        }
+        let mut buf = Vec::with_capacity(entry.size() as usize);
+        entry
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("解压 {} 失败: {}", name, e))?;
+        fs::write(&out, &buf).map_err(|e| format!("写入 {} 失败: {}", out.display(), e))?;
+        count += 1;
+        bytes += buf.len() as u64;
+    }
+    Ok((count, bytes))
+}
+
+// ---------------------------------------------------------------- 旧文件清理
+
+/// 递归清理安装目录里上次覆盖安装留下的 `*.old` / `*.old.<时间戳>` 让位文件。
+/// 被 explorer 等宿主还映射着的 DLL 删不掉（返回 false），跳过即可，下次安装或重启后自然消失。
+fn cleanup_old_files(dir: &Path) -> usize {
+    fn walk(d: &Path, n: &mut usize) {
+        let Ok(rd) = fs::read_dir(d) else { return };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            match ent.file_type() {
+                Ok(t) if t.is_dir() => walk(&p, n),
+                Ok(_) => {
+                    let name = ent.file_name().to_string_lossy().to_string();
+                    let is_old = name.ends_with(".old") || name.contains(".old.");
+                    if is_old && fs::remove_file(&p).is_ok() {
+                        *n += 1;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    let mut n = 0usize;
+    walk(dir, &mut n);
+    n
+}
+
+/// 清理同级的卸载残留目录：卸载时若有宿主程序（记事本/Word/微信等）还加载着
+/// `zime_tsf_probe.dll`，整目录进不了回收站，卸载器会把目录改名成 `<安装目录名>.old.<时间戳>`
+/// 并登记重启后删除。这里在下次安装时顺手把它删掉（能删多少删多少）。
+fn cleanup_parked_dirs(dir: &Path) -> usize {
+    let Some(parent) = dir.parent() else { return 0 };
+    let Some(base) = dir.file_name().map(|s| s.to_string_lossy().to_string()) else {
+        return 0;
+    };
+    let prefix = format!("{}.old.", base);
+    let Ok(rd) = fs::read_dir(parent) else { return 0 };
+    let mut n = 0usize;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        let name = ent.file_name().to_string_lossy().to_string();
+        if p.is_dir() && name.starts_with(&prefix) && fs::remove_dir_all(&p).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// 从注册表 `PendingFileRenameOperations`（重启后删除队列）里摘掉本卸载器历史上留下的
+/// `%TEMP%\zime-uninstall-*.exe` 删除条目；其他软件写入的条目原样保留。
+fn cleanup_pending_renames() -> usize {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+        HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_MULTI_SZ, REG_VALUE_TYPE,
+    };
+    unsafe {
+        let sub = zime_reg::wide0("SYSTEM\\CurrentControlSet\\Control\\Session Manager");
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(sub.as_ptr()),
+            Some(0),
+            KEY_READ | KEY_SET_VALUE,
+            &mut key,
+        )
+        .is_err()
+        {
+            return 0;
+        }
+        let name = zime_reg::wide0("PendingFileRenameOperations");
+        let mut ty = REG_VALUE_TYPE::default();
+        let mut len = 0u32;
+        if RegQueryValueExW(key, PCWSTR(name.as_ptr()), None, Some(&mut ty), None, Some(&mut len))
+            .is_err()
+            || len < 4
+        {
+            let _ = RegCloseKey(key);
+            return 0;
+        }
+        let mut buf = vec![0u16; (len as usize + 1) / 2];
+        let mut got = len;
+        if RegQueryValueExW(
+            key,
+            PCWSTR(name.as_ptr()),
+            None,
+            Some(&mut ty),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut got),
+        )
+        .is_err()
+        {
+            let _ = RegCloseKey(key);
+            return 0;
+        }
+        // REG_MULTI_SZ：以 NUL 分隔的字符串序列，末尾双 NUL。按空串切开后，每两条是 (源, 目标)。
+        let n = got as usize / 2;
+        let mut entries: Vec<String> = Vec::new();
+        let mut start = 0usize;
+        let mut i = 0usize;
+        while i < n {
+            if buf[i] == 0 {
+                entries.push(String::from_utf16_lossy(&buf[start..i]));
+                start = i + 1;
+            }
+            i += 1;
+        }
+        while entries.last().map(|s| s.is_empty()).unwrap_or(false) {
+            entries.pop();
+        }
+        let mut kept: Vec<String> = Vec::new();
+        let mut removed = 0usize;
+        let mut idx = 0usize;
+        while idx < entries.len() {
+            let src = &entries[idx];
+            let dst = entries.get(idx + 1).cloned().unwrap_or_default();
+            let lower = src.to_ascii_lowercase();
+            let is_tmp_uninstall = lower.contains("\\temp\\zime-uninstall-") && dst.is_empty();
+            if is_tmp_uninstall {
+                removed += 1;
+            } else {
+                kept.push(src.clone());
+                kept.push(dst);
+            }
+            idx += 2;
+        }
+        if removed > 0 {
+            if kept.is_empty() {
+                let _ = RegDeleteValueW(key, PCWSTR(name.as_ptr()));
+            } else {
+                let mut out: Vec<u16> = Vec::new();
+                for e in &kept {
+                    out.extend(e.encode_utf16());
+                    out.push(0);
+                }
+                out.push(0);
+                let bytes = out.len() * 2;
+                let _ = RegSetValueExW(
+                    key,
+                    PCWSTR(name.as_ptr()),
+                    Some(0),
+                    REG_MULTI_SZ,
+                    Some(std::slice::from_raw_parts(out.as_ptr() as *const u8, bytes)),
+                );
+            }
+        }
+        let _ = RegCloseKey(key);
+        removed
+    }
+}
+
+// ---------------------------------------------------------------- 安装
+
+fn install(a: &[String], silent: bool) -> i32 {
+    // 在线更新模式：`/S /UPDATE` —— 静默覆盖安装，装完把新版后台服务直接拉起来（不必等下一次按键）
+    let update_mode = has(a, "/UPDATE") || has(a, "--update");
+    println!("==============================================");
+    println!("  {} 安装程序  {}", APP_NAME, zime_reg::version_tag());
+    println!("  librime 内核 + 内置词库 · GPLv3");
+    println!("==============================================");
+
+    if !is_elevated() {
+        println!("需要管理员权限（注册输入法要写系统注册表），正在请求提权……");
+        let joined = a.join(" ");
+        match relaunch_elevated(&joined) {
+            Ok(()) => return 0,
+            Err(e) => {
+                println!("{}", e);
+                wait_exit(silent);
+                return 1;
+            }
+        }
+    }
+
+    let payload = match payload() {
+        Ok(p) => p,
+        Err(e) => {
+            println!("错误：{}", e);
+            println!("请确认这是官方发布的完整安装包（不要用其他程序修改过）。");
+            wait_exit(silent);
+            return 1;
+        }
+    };
+
+    let mut dir = default_dir();
+    if let Some(d) = value_of(a, "/D").or_else(|| value_of(a, "--dir")) {
+        if !d.trim().is_empty() {
+            dir = PathBuf::from(d.trim().trim_matches('"'));
+        }
+    }
+    let upgrading = is_uninstall_registered() || zime_reg::is_registered();
+
+    if !silent {
+        println!();
+        println!("安装目录：{}", dir.display());
+        if upgrading {
+            println!("检测到已安装的 Zime，将升级安装（配置会保留）。");
+        }
+        println!("安装包大小：{:.1} MB", payload.len() as f64 / 1048576.0);
+        println!();
+        print!("直接回车开始安装，输入其它路径可更换安装目录：");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).is_ok() {
+            let t = line.trim().trim_matches('"');
+            if !t.is_empty() {
+                dir = PathBuf::from(t);
+            }
+        }
+    }
+
+    println!();
+    println!("[1/6] 停止旧版服务……");
+    zime_reg::stop_server();
+
+    println!("[2/6] 解压文件到 {} ……", dir.display());
+    if let Err(e) = fs::create_dir_all(&dir) {
+        println!("错误：建目录失败 {}: {}", dir.display(), e);
+        wait_exit(silent);
+        return 1;
+    }
+    // 清掉历史覆盖安装留下的 *.old / *.old.<时间戳> 让位文件（还被占用的删不掉就跳过，下次再清）
+    let old_n = cleanup_old_files(&dir);
+    if old_n > 0 {
+        println!("      已清理 {} 个历史让位文件（*.old）", old_n);
+    }
+    let parked_n = cleanup_parked_dirs(&dir);
+    if parked_n > 0 {
+        println!("      已清理 {} 个上次卸载残留的旧目录", parked_n);
+    }
+    let pending_n = cleanup_pending_renames();
+    if pending_n > 0 {
+        println!("      已清理重启队列中 {} 条过期的卸载副本", pending_n);
+    }
+    let payload_kb = (payload.len() / 1024) as u32;
+    match extract(payload, &dir) {
+        Ok((n, b)) => println!("      完成：{} 个文件，{:.1} MB", n, b as f64 / 1048576.0),
+        Err(e) => {
+            println!("错误：{}", e);
+            wait_exit(silent);
+            return 1;
+        }
+    }
+
+    let dll = dir.join("zime_tsf_probe.dll");
+    if !dll.is_file() {
+        println!("错误：安装包内缺少 zime_tsf_probe.dll");
+        wait_exit(silent);
+        return 1;
+    }
+
+    println!("[3/6] 注册输入法（需要几秒）……");
+    match register_tip(&dll) {
+        Ok(()) => println!("      已注册为「{}」并加入当前用户输入法列表", PROFILE_DESC),
+        Err(e) => {
+            println!("      注册失败：{}", e);
+            println!("      文件已解压，可稍后以管理员身份重跑本安装程序。");
+            wait_exit(silent);
+            return 1;
+        }
+    }
+
+    println!("[4/6] 写入卸载信息与快捷方式……");
+    // 把安装器自己复制到安装目录，作为卸载入口
+    let uninstaller = dir.join("zime-setup.exe");
+    let self_exe = env::current_exe().unwrap_or_default();
+    if self_exe != uninstaller {
+        if let Err(e) = fs::copy(&self_exe, &uninstaller) {
+            println!("      警告：未能复制卸载程序（{}）", e);
+        }
+    }
+    write_uninstall_entry(&dir, &zime_reg::display_version(), payload_kb, &uninstaller);
+    if let Err(e) = create_shortcut(
+        &start_menu_dir().join(format!("{}.lnk", APP_NAME)),
+        &dir.join("zime-settings.exe"),
+        "",
+        &dir,
+        "Zime 输入法设置",
+    ) {
+        println!("      警告：开始菜单快捷方式失败（{}）", e);
+    }
+    if let Err(e) = create_shortcut(
+        &desktop_dir().join(format!("{}.lnk", APP_NAME)),
+        &dir.join("zime-settings.exe"),
+        "",
+        &dir,
+        "Zime 输入法设置",
+    ) {
+        println!("      警告：桌面快捷方式失败（{}）", e);
+    }
+    notify_setting_change();
+
+    println!("[5/6] 预热词库（首次需要几十秒，之后秒开）……");
+    warmup(&dir);
+
+    println!("[6/6] 启动设置界面……");
+    if update_mode {
+        use std::os::windows::process::CommandExt;
+        let server = dir.join("zime-server.exe");
+        match std::process::Command::new(&server)
+            .current_dir(&dir)
+            .creation_flags(0x0800_0000)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(_) => println!("      更新模式：已重新启动新版后台服务（{}）", server.display()),
+            Err(e) => println!("      警告：未能重新启动后台服务（{}）", e),
+        }
+    } else if !silent {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new(dir.join("zime-settings.exe"))
+            .creation_flags(0x0800_0000)
+            .current_dir(&dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    } else {
+        println!("      静默安装，不启动设置界面");
+    }
+
+    println!();
+    println!("安装完成。");
+    println!();
+    println!("怎么用：");
+    println!("  1) 打开任意可输入文字的程序（记事本、浏览器都行）");
+    println!("  2) 按 Win+空格 切到「{}」", PROFILE_DESC);
+    println!("     （如果列表里还没出现，注销一次或重启电脑即可）");
+    println!("  3) 输入 nihao，按空格上屏；减号/等号翻页，鼠标可直接点候选");
+    println!();
+    println!("设置与卸载：开始菜单 →「{}」；卸载也可在「设置 → 应用」里找到。", APP_NAME);
+    println!("安装位置：{}", dir.display());
+    wait_exit(silent);
+    0
+}
+
+/// 让「语言/输入法」相关界面刷新，避免必须注销才看到新输入法。
+fn notify_setting_change() {
+    let s = zime_reg::wide0("Software\\Microsoft\\CTF\\SortOrder\\AssemblyItem");
+    unsafe {
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            WPARAM(0),
+            LPARAM(s.as_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            1000,
+            None,
+        );
+    }
+}
+
+fn wait_exit(silent: bool) {
+    if silent {
+        return;
+    }
+    println!();
+    print!("按回车关闭窗口……");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+}
+
+/// 起一次服务让它把 rime 词库部署好（生成 build 缓存），随后停掉。
+/// 这样用户第一次打字不用等编译。
+fn warmup(dir: &Path) {
+    use std::time::{Duration, Instant};
+
+    let server = dir.join("zime-server.exe");
+    if !server.is_file() {
+        return;
+    }
+    let log = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Zime")
+        .join("logs")
+        .join("server.log");
+    let before = fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
+    let spawned = std::process::Command::new(&server)
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    if spawned.is_err() {
+        println!("      跳过预热（服务程序无法启动）");
+        return;
+    }
+    let start = Instant::now();
+    let mut ready = false;
+    while start.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(300));
+        if let Ok(t) = fs::read(&log) {
+            if t.len() as u64 > before {
+                let tail = String::from_utf8_lossy(&t[before as usize..]);
+                if tail.contains("engine ready") {
+                    ready = true;
+                    break;
+                }
+                if tail.contains("rime: 加载失败") {
+                    break;
+                }
+            }
+        }
+    }
+    zime_reg::stop_server();
+    if ready {
+        println!("      词库已就绪");
+    } else {
+        println!("      预热未完成（不影响使用，首次输入时自动完成）");
+    }
+}
+
+// ---------------------------------------------------------------- 卸载
+
+fn uninstall(a: &[String], silent: bool) -> i32 {
+    println!("==============================================");
+    println!("  {} 卸载程序  {}", APP_NAME, zime_reg::version_tag());
+    println!("==============================================");
+
+    if !is_elevated() {
+        println!("需要管理员权限，正在请求提权……");
+        let joined = a.join(" ");
+        match relaunch_elevated(&joined) {
+            Ok(()) => return 0,
+            Err(e) => {
+                println!("{}", e);
+                wait_exit(silent);
+                return 1;
+            }
+        }
+    }
+
+    // 安装目录：优先参数 /D，其次注册表记录，最后自身所在目录
+    let mut dir = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(default_dir);
+    if let Some(d) = value_of(a, "/D").or_else(|| value_of(a, "--dir")) {
+        if !d.trim().is_empty() {
+            dir = PathBuf::from(d.trim().trim_matches('"'));
+        }
+    }
+
+    if !silent {
+        println!();
+        println!("将卸载 {}，安装目录：{}", APP_NAME, dir.display());
+        println!("（文件会移入回收站，需要时可以还原）");
+        print!("确认卸载？输入 y 回车确认，其它任意键取消：");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        if !line.trim().eq_ignore_ascii_case("y") {
+            println!("已取消。");
+            wait_exit(silent);
+            return 0;
+        }
+    }
+
+    println!("[1/3] 停止服务……");
+    zime_reg::stop_server();
+    // 宿主进程（记事本等）里还加载着 DLL，提示用户稍后重启它们
+    println!("[2/3] 撤销输入法注册并清理开机自启……");
+    unregister_tip();
+    let _ = zime_reg::clear_autostart();
+    remove_uninstall_entry();
+    let _ = fs::remove_file(start_menu_dir().join(format!("{}.lnk", APP_NAME)));
+    let _ = fs::remove_file(desktop_dir().join(format!("{}.lnk", APP_NAME)));
+    notify_setting_change();
+
+    println!("[3/3] 清理安装目录……");
+    // 自身正在运行，无法删除自己：复制到临时目录后由副本删目录
+    let temp = env::temp_dir().join(format!("zime-uninstall-{}.exe", std::process::id()));
+    let self_exe = env::current_exe().unwrap_or_default();
+    if fs::copy(&self_exe, &temp).is_ok() {
+        let spawned = std::process::Command::new(&temp)
+            .arg("--uninstall-files")
+            .arg(dir.to_string_lossy().to_string())
+            .spawn();
+        if spawned.is_ok() {
+            println!();
+            println!("卸载完成。安装目录正在移入回收站。");
+            println!("提示：已打开的记事本/浏览器等程序仍加载着输入法 DLL，残留文件会在重启后自动清除。");
+            println!("配置与日志保留在 %LOCALAPPDATA%\\Zime，不需要时可手动删除。");
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            return 0;
+        }
+    }
+
+    // 兜底：直接删（不含自身，可留一个 exe）
+    let removed = move_to_recycle_bin(&dir);
+    if removed {
+        println!("卸载完成。");
+    } else {
+        println!("未能移动安装目录，请手动删除：{}", dir.display());
+    }
+    wait_exit(silent);
+    0
+}
+
+fn uninstall_files(dir: &Path) -> i32 {
+    // 等前一进程退出，释放 exe / dll 句柄
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    zime_reg::stop_server();
+    let mut ok = move_to_recycle_bin(dir);
+    if !ok && dir.exists() {
+        // 记事本/Word/微信等宿主还加载着 zime_tsf_probe.dll 时，整目录进回收站会失败。
+        // 已加载的 DLL 允许改名但删不掉：把目录改名让位，并把残留文件登记到「重启后删除」队列，
+        // 这样既立刻腾出安装目录，又能在重启后自动清干净。
+        ok = park_for_delete(dir);
+    }
+    // 删掉自己（临时副本）：交给系统重启后清理
+    if let Ok(cur) = env::current_exe() {
+        use windows::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT,
+        };
+        let w = zime_reg::wide0(&cur.to_string_lossy());
+        unsafe {
+            let _ = MoveFileExW(PCWSTR(w.as_ptr()), PCWSTR::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
+        }
+    }
+    if ok { 0 } else { 1 }
+}
+
+/// 卸载兜底：把仍被占用的安装目录改名成同级 `<目录名>.old.<时间戳>`，并登记重启后删除。
+fn park_for_delete(dir: &Path) -> bool {
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
+    let Some(parent) = dir.parent() else { return false };
+    let base = dir
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Zime".to_string());
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let parked = parent.join(format!("{}.old.{}", base, stamp));
+    if fs::rename(dir, &parked).is_err() {
+        return false;
+    }
+    // 先登记文件、再自底向上登记目录；重启时系统按顺序删除。
+    fn walk(d: &Path, files: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf>) {
+        if let Ok(rd) = fs::read_dir(d) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if ent.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    walk(&p, files, dirs);
+                } else {
+                    files.push(p);
+                }
+            }
+        }
+        dirs.push(d.to_path_buf());
+    }
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    walk(&parked, &mut files, &mut dirs);
+    for p in files.iter().chain(dirs.iter()) {
+        let w = zime_reg::wide0(&p.to_string_lossy());
+        unsafe {
+            let _ = MoveFileExW(PCWSTR(w.as_ptr()), PCWSTR::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
+        }
+    }
+    true
+}
+
+/// 整个目录移入回收站（用户可还原）。
+fn move_to_recycle_bin(dir: &Path) -> bool {
+    use windows::Win32::UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+        FO_DELETE, SHFILEOPSTRUCTW,
+    };
+    if !dir.exists() {
+        return true;
+    }
+    let mut from = zime_reg::wide0(&dir.to_string_lossy());
+    from.push(0); // 双 NUL 结尾
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: HWND::default(),
+        wFunc: FO_DELETE as u32,
+        pFrom: PCWSTR(from.as_ptr()),
+        pTo: PCWSTR::null(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
+        fAnyOperationsAborted: BOOL(0),
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: PCWSTR::null(),
+    };
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    rc == 0 && !op.fAnyOperationsAborted.as_bool()
+}

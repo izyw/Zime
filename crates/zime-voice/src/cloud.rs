@@ -1,0 +1,774 @@
+//! 云端自备语音接口（第 4 步）：不内置任何云端 Key、默认关闭；
+//! - `AsrBackend`：云端/本地可插拔的转写后端抽象；
+//! - `OpenAiCompat`：OpenAI 兼容的 `/audio/transcriptions` 适配器（multipart 上传 16k 单声道 WAV）；
+//! - 密钥保护：`dpapi_protect / dpapi_unprotect`（Windows DPAPI，当前用户作用域）；
+//! - HTTP：WinHTTP（系统自带，不引入新依赖；本机地址绕过代理，其余走系统自动代理）。
+
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{LocalFree, HLOCAL};
+use windows::Win32::Networking::WinHttp::{
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
+    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetCredentials,
+    WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_AUTH_SCHEME_BASIC, WINHTTP_AUTH_TARGET_SERVER,
+    WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_REDIRECT_POLICY,
+    WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_STATUS_CODE,
+};
+use windows::Win32::Security::Cryptography::{
+    CryptProtectData, CryptUnprotectData, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN,
+};
+
+/// 语音识别后端抽象（本地精修引擎与云端适配器都实现它）。
+pub trait AsrBackend {
+    fn name(&self) -> &'static str;
+    fn transcribe(&self, samples: &[f32]) -> Result<String, String>;
+}
+
+/// 云端配置槽位（`[voice]` 段；provider 默认 none）。
+#[derive(Clone, Debug, Default)]
+pub struct CloudConfig {
+    pub provider: String,
+    pub base_url: String,
+    pub model: String,
+    pub api_key: String,
+    pub timeout_ms: u32,
+}
+
+impl CloudConfig {
+    pub fn new(provider: &str, base_url: &str, model: &str, api_key: &str) -> Self {
+        CloudConfig {
+            provider: provider.to_string(),
+            base_url: base_url.to_string(),
+            model: model.to_string(),
+            api_key: api_key.to_string(),
+            timeout_ms: 30_000,
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.provider.eq_ignore_ascii_case("openai")
+    }
+
+    /// 检查必填项；返回可读错误（不暴露 Key）。
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.enabled() {
+            return Err("provider 未启用（当前为 none）".into());
+        }
+        if self.base_url.trim().is_empty() {
+            return Err("未填写接口地址 base_url".into());
+        }
+        if !(self.base_url.starts_with("http://") || self.base_url.starts_with("https://")) {
+            return Err("接口地址需以 http:// 或 https:// 开头".into());
+        }
+        if self.model.trim().is_empty() {
+            return Err("未填写模型名 model".into());
+        }
+        if self.api_key.trim().is_empty() {
+            return Err("未填写 API Key".into());
+        }
+        Ok(())
+    }
+}
+
+/// 浮点采样（16k 单声道）→ 16 位 PCM WAV（44 字节头）。
+pub fn wav_16k_pcm16(samples: &[f32]) -> Vec<u8> {
+    let data_len = samples.len() * 2;
+    let mut out = Vec::with_capacity(44 + data_len);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&((36 + data_len) as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // 单声道
+    out.extend_from_slice(&16000u32.to_le_bytes());
+    out.extend_from_slice(&(16000u32 * 2).to_le_bytes()); // 字节率
+    out.extend_from_slice(&2u16.to_le_bytes()); // 块对齐
+    out.extend_from_slice(&16u16.to_le_bytes()); // 位深
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data_len as u32).to_le_bytes());
+    for &s in samples {
+        let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+// ---------- DPAPI ----------
+
+/// 用 DPAPI（当前用户）加密 UTF-8 文本，返回密文字节。
+pub fn dpapi_protect(plain: &str) -> Result<Vec<u8>, String> {
+    let data = plain.as_bytes();
+    let in_blob = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
+    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        CryptProtectData(
+            &in_blob,
+            PCWSTR::null(),
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+        .map_err(|e| format!("DPAPI 加密失败: {}", e))?;
+    }
+    if out_blob.pbData.is_null() || out_blob.cbData == 0 {
+        return Err("DPAPI 加密返回空".into());
+    }
+    let bytes =
+        unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec() };
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(out_blob.pbData as *mut core::ffi::c_void)));
+    }
+    Ok(bytes)
+}
+
+/// 用 DPAPI（当前用户）解密密文，返回 UTF-8 文本。
+pub fn dpapi_unprotect(blob: &[u8]) -> Result<String, String> {
+    if blob.is_empty() {
+        return Err("密文为空".into());
+    }
+    let in_blob = CRYPT_INTEGER_BLOB { cbData: blob.len() as u32, pbData: blob.as_ptr() as *mut u8 };
+    let mut out_blob = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            None,
+            None,
+            None,
+            None,
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+        .map_err(|e| format!("DPAPI 解密失败: {}", e))?;
+    }
+    if out_blob.pbData.is_null() || out_blob.cbData == 0 {
+        return Err("DPAPI 解密返回空".into());
+    }
+    let bytes =
+        unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec() };
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(out_blob.pbData as *mut core::ffi::c_void)));
+    }
+    String::from_utf8(bytes).map_err(|_| "DPAPI 解密结果不是 UTF-8".into())
+}
+
+pub fn to_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{:02x}", b));
+    }
+    s
+}
+
+pub fn from_hex(s: &str) -> Option<Vec<u8>> {
+    let t = s.trim();
+    if t.len() % 2 != 0 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(t.len() / 2);
+    for i in (0..t.len()).step_by(2) {
+        out.push(u8::from_str_radix(&t[i..i + 2], 16).ok()?);
+    }
+    Some(out)
+}
+
+// ---------- URL 与 JSON ----------
+
+/// 拆 URL → (https?, host, port, path+query)。
+pub fn parse_url(url: &str) -> Result<(bool, String, u16, String), String> {
+    let t = url.trim();
+    let (secure, rest) = if let Some(r) = t.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = t.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err("接口地址需以 http:// 或 https:// 开头".into());
+    };
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    if hostport.is_empty() {
+        return Err("接口地址缺少主机名".into());
+    }
+    let (host, port) = if hostport.starts_with('[') {
+        // IPv6 字面量 [::1]:8080
+        let end = hostport.find(']').ok_or("接口地址 IPv6 括号不匹配")?;
+        let h = &hostport[..=end];
+        let p = match hostport[end + 1..].strip_prefix(':') {
+            Some(ps) => ps.parse::<u16>().map_err(|_| "接口地址端口非法")?,
+            None => if secure { 443 } else { 80 },
+        };
+        (h.to_string(), p)
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, ps)) => {
+                let p = ps.parse::<u16>().map_err(|_| "接口地址端口非法")?;
+                (h.to_string(), p)
+            }
+            None => (hostport.to_string(), if secure { 443 } else { 80 }),
+        }
+    };
+    if host.is_empty() {
+        return Err("接口地址缺少主机名".into());
+    }
+    let path = if path.is_empty() { "/".to_string() } else { path.to_string() };
+    Ok((secure, host, port, path))
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 从 OpenAI 兼容响应体里取出 `"text"` 字符串字段（支持常见转义与 \uXXXX）。
+pub fn parse_openai_text(body: &str) -> Result<String, String> {
+    let key = "\"text\"";
+    let pos = body.find(key).ok_or_else(|| format!("响应里没有 text 字段: {}", clip(body)))?;
+    let mut it = body[pos + key.len()..].trim_start().chars().peekable();
+    if it.next() != Some(':') {
+        return Err("响应格式不是合法 JSON（text 后缺少冒号）".into());
+    }
+    let mut it = it.skip_while(|c| c.is_whitespace());
+    if it.next() != Some('"') {
+        return Err("响应 text 字段不是字符串".into());
+    }
+    let mut out = String::new();
+    while let Some(c) = it.next() {
+        match c {
+            '"' => return Ok(out),
+            '\\' => match it.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('/') => out.push('/'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('b') => out.push('\u{8}'),
+                Some('f') => out.push('\u{c}'),
+                Some('u') => {
+                    let hex: String = it.by_ref().take(4).collect();
+                    let cp = u32::from_str_radix(&hex, 16).map_err(|_| "响应含非法 \\u 转义")?;
+                    // 代理对（高位 D800-DBFF 后跟 \uDC00-DFFF）
+                    if (0xD800..0xDC00).contains(&cp) {
+                        let save: String = it.clone().take(6).collect();
+                        if let Some(rest) = save.strip_prefix("\\u") {
+                            if let Ok(lo) = u32::from_str_radix(rest, 16) {
+                                if (0xDC00..0xE000).contains(&lo) {
+                                    for _ in 0..6 {
+                                        it.next();
+                                    }
+                                    let c = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                    if let Some(ch) = char::from_u32(c) {
+                                        out.push(ch);
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        out.push('\u{FFFD}');
+                    } else {
+                        out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                    }
+                }
+                Some(other) => out.push(other),
+                None => break,
+            },
+            c => out.push(c),
+        }
+    }
+    Err("响应 text 字符串未闭合".into())
+}
+
+fn clip(s: &str) -> String {
+    let one: String = s.chars().take(160).collect();
+    one.replace(['\r', '\n'], " ")
+}
+
+// ---------- WinHTTP ----------
+
+/// POST 一段内存数据，返回 (HTTP 状态码, 响应体文本)。`headers` 每一项含 `\r\n`。
+pub fn http_post(
+    url: &str,
+    headers: &str,
+    body: &[u8],
+    timeout_ms: u32,
+) -> Result<(u32, String), String> {
+    let (secure, host, port, path) = parse_url(url)?;
+    let local = host == "localhost" || host == "127.0.0.1" || host == "[::1]";
+    let agent = wide(&format!("Zime/{}", env!("CARGO_PKG_VERSION")));
+    let hostw = wide(&host);
+    let pathw = wide(&path);
+    let hdrw: Vec<u16> = headers.encode_utf16().collect();
+    let verb = wide("POST");
+    unsafe {
+        let access =
+            if local { WINHTTP_ACCESS_TYPE_NO_PROXY } else { WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY };
+        let session = WinHttpOpen(PCWSTR(agent.as_ptr()), access, PCWSTR::null(), PCWSTR::null(), 0);
+        if session.is_null() {
+            return Err("WinHttpOpen 失败".into());
+        }
+        let t = timeout_ms.min(i32::MAX as u32) as i32;
+        let _ = WinHttpSetTimeouts(session, t, t, t, t);
+        let connect = WinHttpConnect(session, PCWSTR(hostw.as_ptr()), port, 0);
+        if connect.is_null() {
+            let _ = WinHttpCloseHandle(session);
+            return Err(format!("无法连接 {}", host));
+        }
+        let flags =
+            if secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
+        let req = WinHttpOpenRequest(
+            connect,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(pathw.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            flags,
+        );
+        let close_all = |req: *mut core::ffi::c_void| {
+            if !req.is_null() {
+                let _ = WinHttpCloseHandle(req);
+            }
+            let _ = WinHttpCloseHandle(connect);
+            let _ = WinHttpCloseHandle(session);
+        };
+        if req.is_null() {
+            close_all(req);
+            return Err("WinHttpOpenRequest 失败".into());
+        }
+        let r = (|| -> Result<(u32, String), String> {
+            WinHttpSendRequest(
+                req,
+                Some(&hdrw),
+                Some(body.as_ptr() as *const core::ffi::c_void),
+                body.len() as u32,
+                body.len() as u32,
+                0,
+            )
+            .map_err(|e| format!("发送请求失败: {}", e))?;
+            WinHttpReceiveResponse(req, std::ptr::null_mut())
+                .map_err(|e| format!("等待响应失败: {}", e))?;
+            let mut status: u32 = 0;
+            let mut len: u32 = std::mem::size_of::<u32>() as u32;
+            let _ = WinHttpQueryHeaders(
+                req,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some(&mut status as *mut u32 as *mut core::ffi::c_void),
+                &mut len,
+                std::ptr::null_mut(),
+            );
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 16 * 1024];
+            loop {
+                let mut n: u32 = 0;
+                match WinHttpReadData(
+                    req,
+                    chunk.as_mut_ptr() as *mut core::ffi::c_void,
+                    chunk.len() as u32,
+                    &mut n,
+                ) {
+                    Ok(()) if n == 0 => break,
+                    Ok(()) => buf.extend_from_slice(&chunk[..n as usize]),
+                    Err(e) => {
+                        if buf.is_empty() {
+                            return Err(format!("读取响应失败: {}", e));
+                        }
+                        break;
+                    }
+                }
+            }
+            Ok((status, String::from_utf8_lossy(&buf).to_string()))
+        })();
+        close_all(req);
+        r
+    }
+}
+
+/// 从 URL 中拆出 Basic 认证信息（`https://user:pass@host/…`）：返回（去掉 userinfo 的 URL, 可选账号密码）。
+/// 账号密码可做 %XX 编码（如邮箱里的 `@` 写成 `%40`）。
+pub fn split_userinfo(url: &str) -> (String, Option<(String, String)>) {
+    let t = url.trim();
+    let (scheme, rest) = if let Some(r) = t.strip_prefix("https://") {
+        ("https://", r)
+    } else if let Some(r) = t.strip_prefix("http://") {
+        ("http://", r)
+    } else {
+        return (t.to_string(), None);
+    };
+    let end = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let at = match authority.rfind('@') {
+        Some(i) => i,
+        None => return (t.to_string(), None),
+    };
+    let info = &authority[..at];
+    let host = &authority[at + 1..];
+    let (u, p) = info.split_once(':').unwrap_or((info, ""));
+    (
+        format!("{}{}{}", scheme, host, &rest[end..]),
+        Some((pct_decode(u), pct_decode(p))),
+    )
+}
+
+fn pct_decode(s: &str) -> String {
+    fn hex(c: u8) -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// GET 下载到本地文件（流式写盘，自动跟随重定向）；返回写入字节数。
+/// `progress(已读字节, 总字节)`：总字节为 0 表示服务端未给 Content-Length。
+/// 先直连（不走系统代理，速度最快、自建源不被拖慢）；直连失败（连接被阻断等）再改用系统
+/// 自动代理重试一次——GitHub Releases 等境外源在必须走代理的网络里由此回退。
+/// URL 可带 `user:pass@` 走 HTTP Basic 认证（如 Cloudreve WebDAV 直链）。
+pub fn http_get_to_file(
+    url: &str,
+    dst: &std::path::Path,
+    progress: &dyn Fn(u64, u64),
+) -> Result<u64, String> {
+    let (clean_url, creds) = split_userinfo(url);
+    let (secure, host, port, path) = parse_url(&clean_url)?;
+    match http_get_via(&host, port, &path, secure, &creds, dst, progress, false, 8000) {
+        Ok(n) => Ok(n),
+        // 服务端已可达但返回非 200（404 等）：换代理也一样，直接报错
+        Err(e) if e.starts_with("服务器返回 HTTP ") => Err(e),
+        Err(e_direct) => {
+            let _ = std::fs::remove_file(dst);
+            match http_get_via(&host, port, &path, secure, &creds, dst, progress, true, 20000) {
+                Ok(n) => Ok(n),
+                Err(e_proxy) => {
+                    Err(format!("直连失败：{}；改用系统代理重试失败：{}", e_direct, e_proxy))
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn http_get_via(
+    host: &str,
+    port: u16,
+    path: &str,
+    secure: bool,
+    creds: &Option<(String, String)>,
+    dst: &std::path::Path,
+    progress: &dyn Fn(u64, u64),
+    use_proxy: bool,
+    connect_ms: i32,
+) -> Result<u64, String> {
+    use std::io::Write;
+    let agent = wide(&format!("Zime/{}", env!("CARGO_PKG_VERSION")));
+    let hostw = wide(host);
+    let pathw = wide(path);
+    let verb = wide("GET");
+    unsafe {
+        // 直连优先（NO_PROXY）；直连失败时由调用方以系统自动代理（AUTOMATIC_PROXY）重试。
+        let access = if use_proxy {
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+        } else {
+            WINHTTP_ACCESS_TYPE_NO_PROXY
+        };
+        let session = WinHttpOpen(PCWSTR(agent.as_ptr()), access, PCWSTR::null(), PCWSTR::null(), 0);
+        if session.is_null() {
+            return Err("WinHttpOpen 失败".into());
+        }
+        let _ = WinHttpSetTimeouts(session, connect_ms, 30000, 30000, 60000);
+        let connect = WinHttpConnect(session, PCWSTR(hostw.as_ptr()), port, 0);
+        if connect.is_null() {
+            let _ = WinHttpCloseHandle(session);
+            return Err(format!("无法连接 {}", host));
+        }
+        let flags = if secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
+        let req = WinHttpOpenRequest(
+            connect,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(pathw.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            flags,
+        );
+        let close_all = || {
+            if !req.is_null() {
+                let _ = WinHttpCloseHandle(req);
+            }
+            let _ = WinHttpCloseHandle(connect);
+            let _ = WinHttpCloseHandle(session);
+        };
+        if req.is_null() {
+            close_all();
+            return Err("WinHttpOpenRequest 失败".into());
+        }
+        // URL 里带 user:pass@ 时走 Basic 认证（Cloudreve WebDAV 等）
+        if let Some((u, p)) = creds {
+            let uw = wide(u);
+            let pw = wide(p);
+            if let Err(e) = WinHttpSetCredentials(
+                req,
+                WINHTTP_AUTH_TARGET_SERVER,
+                WINHTTP_AUTH_SCHEME_BASIC.0,
+                PCWSTR(uw.as_ptr()),
+                PCWSTR(pw.as_ptr()),
+                std::ptr::null_mut(),
+            ) {
+                close_all();
+                return Err(format!("设置下载认证失败: {}", e));
+            }
+        }
+        let r = (|| -> Result<u64, String> {
+            // 跟随 301/302/303/307/308 重定向
+            let pol: u32 = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+            let _ = WinHttpSetOption(
+                Some(req as *const core::ffi::c_void),
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                Some(std::slice::from_raw_parts(&pol as *const u32 as *const u8, 4)),
+            );
+            WinHttpSendRequest(req, None, None, 0, 0, 0)
+                .map_err(|e| format!("发送请求失败: {}", e))?;
+            WinHttpReceiveResponse(req, std::ptr::null_mut())
+                .map_err(|e| format!("等待响应失败: {}", e))?;
+            let mut status: u32 = 0;
+            let mut len = std::mem::size_of::<u32>() as u32;
+            let _ = WinHttpQueryHeaders(
+                req,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some(&mut status as *mut u32 as *mut core::ffi::c_void),
+                &mut len,
+                std::ptr::null_mut(),
+            );
+            if status != 200 {
+                return Err(format!("服务器返回 HTTP {}", status));
+            }
+            let mut total: u32 = 0;
+            let mut len = std::mem::size_of::<u32>() as u32;
+            let _ = WinHttpQueryHeaders(
+                req,
+                WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some(&mut total as *mut u32 as *mut core::ffi::c_void),
+                &mut len,
+                std::ptr::null_mut(),
+            );
+            let mut f = std::fs::File::create(dst).map_err(|e| format!("创建文件失败: {}", e))?;
+            let mut got: u64 = 0;
+            let mut chunk = [0u8; 64 * 1024];
+            loop {
+                let mut n: u32 = 0;
+                match WinHttpReadData(
+                    req,
+                    chunk.as_mut_ptr() as *mut core::ffi::c_void,
+                    chunk.len() as u32,
+                    &mut n,
+                ) {
+                    Ok(()) if n == 0 => break,
+                    Ok(()) => {
+                        f.write_all(&chunk[..n as usize])
+                            .map_err(|e| format!("写文件失败: {}", e))?;
+                        got += n as u64;
+                        progress(got, total as u64);
+                    }
+                    Err(e) => return Err(format!("读取响应失败: {}", e)),
+                }
+            }
+            f.flush().map_err(|e| format!("写文件失败: {}", e))?;
+            Ok(got)
+        })();
+        close_all();
+        r
+    }
+}
+
+// ---------- OpenAI 兼容适配器 ----------
+
+pub struct OpenAiCompat {
+    cfg: CloudConfig,
+    endpoint: String,
+}
+
+impl OpenAiCompat {
+    pub fn new(cfg: &CloudConfig) -> Result<Self, String> {
+        cfg.validate()?;
+        let base = cfg.base_url.trim().trim_end_matches('/');
+        let endpoint = if base.ends_with("/audio/transcriptions") {
+            base.to_string()
+        } else {
+            format!("{}/audio/transcriptions", base)
+        };
+        Ok(OpenAiCompat { cfg: cfg.clone(), endpoint })
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    fn build_multipart(&self, wav: &[u8]) -> (String, Vec<u8>) {
+        let boundary = format!("----ZimeVoice{}", std::process::id());
+        let mut b = Vec::with_capacity(wav.len() + 1024);
+        b.extend_from_slice(
+            format!(
+                "--{b}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{}\r\n",
+                self.cfg.model.trim(),
+                b = boundary
+            )
+            .as_bytes(),
+        );
+        b.extend_from_slice(
+            format!(
+                "--{b}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n",
+                b = boundary
+            )
+            .as_bytes(),
+        );
+        b.extend_from_slice(
+            format!(
+                "--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n",
+                b = boundary
+            )
+            .as_bytes(),
+        );
+        b.extend_from_slice(wav);
+        b.extend_from_slice(format!("\r\n--{}--\r\n", boundary).as_bytes());
+        (format!("multipart/form-data; boundary={}", boundary), b)
+    }
+}
+
+impl AsrBackend for OpenAiCompat {
+    fn name(&self) -> &'static str {
+        "openai"
+    }
+
+    fn transcribe(&self, samples: &[f32]) -> Result<String, String> {
+        if samples.is_empty() {
+            return Ok(String::new());
+        }
+        let wav = wav_16k_pcm16(samples);
+        let (ctype, body) = self.build_multipart(&wav);
+        let headers = format!(
+            "Content-Type: {}\r\nAuthorization: Bearer {}\r\nAccept: application/json\r\n",
+            ctype,
+            self.cfg.api_key.trim()
+        );
+        let timeout = if self.cfg.timeout_ms == 0 { 30_000 } else { self.cfg.timeout_ms };
+        let (status, resp) = http_post(&self.endpoint, &headers, &body, timeout)?;
+        if !(200..300).contains(&status) {
+            return Err(format!("云端返回 HTTP {}: {}", status, clip(&resp)));
+        }
+        let text = parse_openai_text(&resp)?;
+        Ok(text.trim().to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_parse_cases() {
+        assert_eq!(
+            parse_url("https://api.example.com/v1").unwrap(),
+            (true, "api.example.com".into(), 443, "/v1".into())
+        );
+        assert_eq!(
+            parse_url("http://127.0.0.1:8080").unwrap(),
+            (false, "127.0.0.1".into(), 8080, "/".into())
+        );
+        assert_eq!(
+            parse_url("http://localhost:9/v1/audio/transcriptions?x=1").unwrap(),
+            (false, "localhost".into(), 9, "/v1/audio/transcriptions?x=1".into())
+        );
+        assert!(parse_url("ftp://x").is_err());
+        assert!(parse_url("http://:80").is_err());
+    }
+
+    #[test]
+    fn userinfo_split_cases() {
+        // 普通 URL：无凭据
+        let (u, c) = split_userinfo("https://cloud.example.com/dav/a.zip");
+        assert_eq!(u, "https://cloud.example.com/dav/a.zip");
+        assert!(c.is_none());
+        // 带账号密码（邮箱 %40 解码）
+        let (u, c) = split_userinfo("https://a%40b.com:p%3Ass@cloud.example.com:8443/dav/x.zip?q=1");
+        assert_eq!(u, "https://cloud.example.com:8443/dav/x.zip?q=1");
+        assert_eq!(c, Some(("a@b.com".into(), "p:ss".into())));
+        // 只有账号
+        let (_, c) = split_userinfo("http://user@host/x");
+        assert_eq!(c, Some(("user".into(), String::new())));
+        // @ 在路径里不算凭据
+        let (u, c) = split_userinfo("https://host/a@b");
+        assert_eq!(u, "https://host/a@b");
+        assert!(c.is_none());
+    }
+
+    #[test]
+    fn json_text_field() {
+        assert_eq!(parse_openai_text(r#"{"text":"你好，世界"}"#).unwrap(), "你好，世界");
+        assert_eq!(
+            parse_openai_text(r#"{"text": "a\"b\\c\nd"}"#).unwrap(),
+            "a\"b\\c\nd"
+        );
+        assert_eq!(parse_openai_text(r#"{"text":"\u4f60\u597d"}"#).unwrap(), "你好");
+        assert_eq!(parse_openai_text(r#"{"text":"\ud83d\ude00"}"#).unwrap(), "😀");
+        assert!(parse_openai_text(r#"{"error":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn wav_header_ok() {
+        let w = wav_16k_pcm16(&[0.0, 0.5, -0.5]);
+        assert_eq!(&w[0..4], b"RIFF");
+        assert_eq!(&w[8..12], b"WAVE");
+        assert_eq!(u32::from_le_bytes(w[24..28].try_into().unwrap()), 16000);
+        assert_eq!(u32::from_le_bytes(w[40..44].try_into().unwrap()), 6);
+        assert_eq!(w.len(), 50);
+    }
+
+    #[test]
+    fn dpapi_roundtrip() {
+        let blob = dpapi_protect("sk-test-1234").unwrap();
+        assert!(!blob.is_empty());
+        assert_ne!(&blob[..], b"sk-test-1234");
+        assert_eq!(dpapi_unprotect(&blob).unwrap(), "sk-test-1234");
+        assert!(dpapi_unprotect(&[1, 2, 3, 4]).is_err());
+    }
+
+    #[test]
+    fn cloud_config_validate() {
+        let mut c = CloudConfig::default();
+        assert!(c.validate().is_err());
+        c = CloudConfig::new("openai", "https://api.example.com/v1", "whisper-1", "sk-x");
+        assert!(c.validate().is_ok());
+        assert_eq!(
+            OpenAiCompat::new(&c).unwrap().endpoint(),
+            "https://api.example.com/v1/audio/transcriptions"
+        );
+        c.base_url = "https://api.example.com/v1/audio/transcriptions".into();
+        assert_eq!(
+            OpenAiCompat::new(&c).unwrap().endpoint(),
+            "https://api.example.com/v1/audio/transcriptions"
+        );
+    }
+}

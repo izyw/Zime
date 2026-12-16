@@ -1,0 +1,12 @@
+[package]
+name = "zime-voice"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zime-voice-cli"
+path = "src/bin/zime-voice-cli.rs"
+
+[dependencies]
+windows = { workspace = true }

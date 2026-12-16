@@ -1,0 +1,16 @@
+# Zime 增强词库 · 手写注音（多音字特例与英文式别名）
+---
+name: zime_extra_pin
+version: "1.2.3"
+sort: by_weight
+columns:
+  - text
+  - pinyin
+  - weight
+...
+拜登	bai deng	800000
+拜登	bi den	700000
+哪吒	ne zha	500000
+单依纯	shan yi chun	400000
+钟睒睒	zhong shan shan	400000
+转化率	zhuan hua lv	300000

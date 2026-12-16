@@ -1,0 +1,4044 @@
+//! Zime 设置界面（iced 0.14）。
+//!
+//! 布局按常见软件的习惯：顶部是标题与服务状态，下面一排分类标签页
+//! （常用 / 外观 / 快捷键 / 语音 / 词库 / 关于），底部「恢复默认 / 取消 / 应用 / 确定」收口——
+//! 改动先暂存，应用＝保存并立即生效但留在界面；确定＝应用并退出；取消＝放弃改动并退出。
+
+// GUI 子系统程序：双击或由服务端/安装器拉起时不会再弹出黑色控制台窗口。
+// 自检（--check / --panic-test）由回归脚本用管道捕获输出，不依赖控制台。
+#![windows_subsystem = "windows"]
+#![allow(clippy::type_complexity)]
+
+use std::path::{Path, PathBuf};
+
+use iced::keyboard::{key::Named, Key, Modifiers};
+use iced::widget::{
+    button, checkbox, column, container, pick_list, row, scrollable, text, text_input, Space,
+};
+use iced::{Background, Border, Color, Element, Length, Subscription, Task, Theme};
+
+const PIPE_NAME: &str = r"\\.\pipe\zime-server";
+const PROTO_VERSION: u32 = 5;
+
+/// 顶部标签页
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    General,
+    Appearance,
+    Shortcuts,
+    Voice,
+    Dict,
+    Update,
+    About,
+}
+
+const TABS: [(Tab, &str); 7] = [
+    (Tab::General, "常用"),
+    (Tab::Appearance, "外观"),
+    (Tab::Shortcuts, "快捷键"),
+    (Tab::Voice, "语音"),
+    (Tab::Dict, "词库"),
+    (Tab::Update, "更新"),
+    (Tab::About, "关于"),
+];
+
+/// 云端识别供应商选项（与服务端 `voice_provider` 对应；默认关闭）。
+const PROVIDERS: [(&str, &str); 2] = [("none", "关闭（仅本地识别）"), ("openai", "OpenAI 兼容接口")];
+
+const SCHEMAS: [(&str, &str, &str); 4] = [
+    ("rime_ice", "全拼", "标准拼音输入，词库最全，适合大多数人"),
+    ("double_pinyin", "双拼 · 自然码", "自然码键位，双拼用户最多的一种"),
+    ("double_pinyin_mspy", "双拼 · 微软", "微软拼音键位，与系统输入法一致"),
+    ("double_pinyin_flypy", "双拼 · 小鹤", "小鹤音形键位，节奏感强"),
+];
+
+/// 模糊音单选项（单向勾选，服务端按对称规则展开：勾 in=ing 同时管 in→ing 与 ing→in）。
+struct FuzzyItem {
+    code: &'static str,
+    label: &'static str,
+}
+
+const FUZZY_GROUPS: [(&str, &[FuzzyItem]); 4] = [
+    (
+        "平舌 / 翘舌",
+        &[
+            FuzzyItem { code: "zh=z", label: "zh = z（知 / 资）" },
+            FuzzyItem { code: "ch=c", label: "ch = c（吃 / 词）" },
+            FuzzyItem { code: "sh=s", label: "sh = s（是 / 四）" },
+        ],
+    ),
+    (
+        "鼻音 / 边音",
+        &[FuzzyItem { code: "n=l", label: "n = l（南 / 兰）" }],
+    ),
+    (
+        "唇齿音 / 舌根音",
+        &[FuzzyItem { code: "f=h", label: "f = h（飞 / 灰）" }],
+    ),
+    (
+        "前鼻音 / 后鼻音",
+        &[
+            FuzzyItem { code: "an=ang", label: "an = ang（安 / 昂）" },
+            FuzzyItem { code: "en=eng", label: "en = eng（跟 / 更）" },
+            FuzzyItem { code: "in=ing", label: "in = ing（心 / 星）" },
+        ],
+    ),
+];
+
+/// 模糊音对称项对应的全部历史写法（旧细项 zh-z / z-zh 与旧档位 zcs 等），
+/// 老配置里凡是命中其一，就按新对称项勾上（单向旧配置升级为双向）。
+fn fuzzy_legacy_codes(code: &str) -> &'static [&'static str] {
+    match code {
+        "zh=z" => &["zh=z", "zh-z", "z-zh", "zcs"],
+        "ch=c" => &["ch=c", "ch-c", "c-ch", "zcs"],
+        "sh=s" => &["sh=s", "sh-s", "s-sh", "zcs"],
+        "n=l" => &["n=l", "n-l", "l-n", "nl"],
+        "f=h" => &["f=h", "f-h", "h-f", "fh"],
+        "an=ang" => &["an=ang", "an-ang", "ang-an", "ng"],
+        "en=eng" => &["en=eng", "en-eng", "eng-en", "ng"],
+        "in=ing" => &["in=ing", "in-ing", "ing-in", "ng"],
+        _ => &[],
+    }
+}
+
+const PAGES: [u32; 8] = [3, 4, 5, 6, 7, 8, 9, 10];
+const THEMES: [(&str, &str, &str); 3] = [
+    ("auto", "跟随系统", "随 Windows 的浅色 / 深色设置自动切换"),
+    ("light", "浅色", "白卡片 + 品牌蓝，默认皮肤"),
+    ("dark", "深色", "深灰浮层，夜间不刺眼"),
+];
+const DEMO: [&str; 9] = ["你好", "拟好", "你", "尼", "泥", "拟", "妮", "腻", "倪"];
+
+/// 候选窗字号档位（96 DPI 设计像素，与服务端 theme::FONT_PX_* 对应）
+const FONT_SIZES: [(&str, i32); 4] = [("小", 17), ("标准", 21), ("大", 25), ("特大", 29)];
+/// 候选窗字重档位（CreateFontW 的 lfWeight，与服务端 theme::FONT_WEIGHTS 对应）
+const FONT_WEIGHTS: [(&str, u32); 4] = [("常规", 400), ("中黑", 500), ("半粗", 600), ("粗体", 700)];
+
+/// 可选项的配色预设：value 为 `auto`（跟随主题）或 `#RRGGBB`。
+struct ColorOpt {
+    value: &'static str,
+    label: &'static str,
+}
+
+/// 候选背景色预设（浅色系在前、深色系在后，方便一眼挑出想要的明暗）。
+const CAND_BG_OPTS: [ColorOpt; 26] = [
+    ColorOpt { value: "auto", label: "自动（跟随主题）" },
+    ColorOpt { value: "#FFFFFF", label: "纯白" },
+    ColorOpt { value: "#F7F5EF", label: "米白" },
+    ColorOpt { value: "#FAF6EE", label: "象牙白" },
+    ColorOpt { value: "#F1F4F9", label: "浅灰" },
+    ColorOpt { value: "#EEF2F6", label: "雾灰" },
+    ColorOpt { value: "#E8F1FF", label: "浅蓝" },
+    ColorOpt { value: "#E3F2FD", label: "天蓝" },
+    ColorOpt { value: "#E0F7FA", label: "冰蓝" },
+    ColorOpt { value: "#E8F5E9", label: "薄荷" },
+    ColorOpt { value: "#F1F8E9", label: "嫩绿" },
+    ColorOpt { value: "#FFF8E1", label: "鹅黄" },
+    ColorOpt { value: "#FFF3E0", label: "杏色" },
+    ColorOpt { value: "#FCE4EC", label: "樱粉" },
+    ColorOpt { value: "#F3E5F5", label: "淡紫" },
+    ColorOpt { value: "#ECEFF1", label: "银灰" },
+    ColorOpt { value: "#D9DEE5", label: "中灰" },
+    ColorOpt { value: "#9AA3AE", label: "深灰蓝" },
+    ColorOpt { value: "#4B5563", label: "石板灰" },
+    ColorOpt { value: "#374151", label: "炭灰" },
+    ColorOpt { value: "#232529", label: "深灰" },
+    ColorOpt { value: "#111317", label: "墨黑" },
+    ColorOpt { value: "#1E2A45", label: "藏蓝" },
+    ColorOpt { value: "#101828", label: "午夜蓝" },
+    ColorOpt { value: "#2B2118", label: "深咖" },
+    ColorOpt { value: "#3A1D24", label: "酒红" },
+];
+/// 候选文字颜色预设。
+const CAND_TEXT_OPTS: [ColorOpt; 16] = [
+    ColorOpt { value: "auto", label: "自动（跟随主题）" },
+    ColorOpt { value: "#1F2328", label: "墨黑" },
+    ColorOpt { value: "#333333", label: "深炭" },
+    ColorOpt { value: "#4B5563", label: "深灰" },
+    ColorOpt { value: "#6B7280", label: "中灰" },
+    ColorOpt { value: "#7A828F", label: "浅灰" },
+    ColorOpt { value: "#9CA3AF", label: "银灰" },
+    ColorOpt { value: "#475569", label: "石板灰" },
+    ColorOpt { value: "#2C6BEA", label: "品牌蓝" },
+    ColorOpt { value: "#0F766E", label: "墨绿" },
+    ColorOpt { value: "#B91C1C", label: "朱红" },
+    ColorOpt { value: "#B45309", label: "琥珀棕" },
+    ColorOpt { value: "#7C3AED", label: "紫罗兰" },
+    ColorOpt { value: "#0E7490", label: "深青" },
+    ColorOpt { value: "#E5E7EB", label: "云白" },
+    ColorOpt { value: "#FFFFFF", label: "纯白" },
+];
+/// 首选字（选中项）背景色预设：默认品牌蓝。
+const CAND_HL_OPTS: [ColorOpt; 25] = [
+    ColorOpt { value: "auto", label: "默认（品牌蓝）" },
+    ColorOpt { value: "#2C6BEA", label: "品牌蓝" },
+    ColorOpt { value: "#1D4ED8", label: "深蓝" },
+    ColorOpt { value: "#3B82F6", label: "亮蓝" },
+    ColorOpt { value: "#0EA5E9", label: "天蓝" },
+    ColorOpt { value: "#06B6D4", label: "青色" },
+    ColorOpt { value: "#14B8A6", label: "蓝绿" },
+    ColorOpt { value: "#10B981", label: "翠绿" },
+    ColorOpt { value: "#22C55E", label: "草绿" },
+    ColorOpt { value: "#84CC16", label: "柠绿" },
+    ColorOpt { value: "#EAB308", label: "金黄" },
+    ColorOpt { value: "#F59E0B", label: "琥珀" },
+    ColorOpt { value: "#F97316", label: "橙色" },
+    ColorOpt { value: "#EF4444", label: "珊瑚红" },
+    ColorOpt { value: "#E11D48", label: "玫红" },
+    ColorOpt { value: "#EC4899", label: "桃红" },
+    ColorOpt { value: "#D946EF", label: "紫红" },
+    ColorOpt { value: "#A855F7", label: "紫罗兰" },
+    ColorOpt { value: "#8B5CF6", label: "靛紫" },
+    ColorOpt { value: "#6366F1", label: "靛蓝" },
+    ColorOpt { value: "#64748B", label: "石板灰" },
+    ColorOpt { value: "#475569", label: "深灰蓝" },
+    ColorOpt { value: "#1F2937", label: "炭灰" },
+    ColorOpt { value: "#111827", label: "墨黑" },
+    ColorOpt { value: "#7C2D12", label: "棕褐" },
+];
+
+/// 窗口图标：与 exe 资源图标同一份图（tools/make_icon.py 生成的 64×64 RGBA）。
+const ICON_RGBA: &[u8] = include_bytes!("../assets/zime-64.rgba");
+const ICON_SIZE: u32 = 64;
+
+/// 可配置的全局动作（顺序与服务端 hotkey::ACTS 一致）。
+struct HotAct {
+    id: &'static str,
+    title: &'static str,
+    desc: &'static str,
+    default_on: bool,
+    default_key: &'static str,
+}
+
+const HOT_N: usize = 8;
+const HOT_ACTS: [HotAct; HOT_N] = [
+    HotAct {
+        id: "shot",
+        title: "框选截图",
+        desc: "框选屏幕区域，截图直接进剪贴板",
+        default_on: true,
+        default_key: "ctrl+alt+a",
+    },
+    HotAct {
+        id: "trad",
+        title: "简 / 繁切换",
+        desc: "切换繁体中文输出",
+        default_on: true,
+        default_key: "ctrl+shift+f",
+    },
+    HotAct {
+        id: "ascii",
+        title: "中 / 英切换",
+        desc: "切换英文输入（与状态栏「中 / 英」同一开关）",
+        default_on: false,
+        default_key: "ctrl+alt+e",
+    },
+    HotAct {
+        id: "full",
+        title: "半角 / 全角切换",
+        desc: "切换全角字符输出",
+        default_on: false,
+        default_key: "ctrl+alt+f",
+    },
+    HotAct {
+        id: "punct",
+        title: "中 / 英标点切换",
+        desc: "切换中文标点与英文标点",
+        default_on: false,
+        default_key: "ctrl+alt+h",
+    },
+    HotAct {
+        id: "bar",
+        title: "显示 / 隐藏状态栏",
+        desc: "临时收起右下角状态栏，再按一次恢复",
+        default_on: false,
+        default_key: "ctrl+alt+b",
+    },
+    HotAct {
+        id: "settings",
+        title: "打开 Zime 设置",
+        desc: "随时唤出本设置窗口",
+        default_on: false,
+        default_key: "ctrl+alt+s",
+    },
+    HotAct {
+        id: "voice",
+        title: "语音输入",
+        desc: "按下方「语音模式」触发：按住说话松手结束，或按一下开始、再按一下结束；按 Esc 取消。需先准备好语音识别模型",
+        default_on: false,
+        default_key: "ctrl+alt+v",
+    },
+];
+
+fn hot_act_index(id: &str) -> Option<usize> {
+    HOT_ACTS.iter().position(|a| a.id == id)
+}
+
+fn boot() -> (App, Task<Message>) {
+    App::new()
+}
+
+fn main() -> iced::Result {
+    // 崩溃先落盘到 %LOCALAPPDATA%\Zime\crashes\crash-*.txt
+    zime_reg::install_panic_hook("zime-settings");
+    // 隐藏自检：`zime-settings --panic-test` 人为 panic，用来验证崩溃报告落盘
+    if std::env::args().any(|a| a == "--panic-test") {
+        panic!("panic-test: 人为触发的崩溃自检");
+    }
+    if std::env::args().any(|a| a == "--check") {
+        let cfg = load_config();
+        let hot_key = |id: &str| {
+            let act = &HOT_ACTS[hot_act_index(id).unwrap_or(0)];
+            cfg.get(&format!("hot_{}_key", act.id), act.default_key)
+        };
+        println!(
+            "配置：{} schema={} emoji={} layout={} page={} fuzzy={} hot_shot_key={} hot_trad_key={} hot_ascii_key={} hot_full_key={} hot_punct_key={} hot_bar_key={} hot_settings_key={} hot_voice_key={} theme={} fontsize={} fontweight={} cand_bg={} cand_text={} cand_hl={} ascii={} full={} punct={} trad={} welcome={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={} update_url={}",
+            config_path().display(),
+            cfg.schema(),
+            cfg.emoji() as u8,
+            if cfg.vertical() { "vertical" } else { "horizontal" },
+            cfg.page(),
+            cfg.fuzzy().join(","),
+            hot_key("shot"),
+            hot_key("trad"),
+            hot_key("ascii"),
+            hot_key("full"),
+            hot_key("punct"),
+            hot_key("bar"),
+            hot_key("settings"),
+            hot_key("voice"),
+            match cfg.get("theme", "auto").as_str() { "light" => "light", "dark" => "dark", _ => "auto" },
+            cfg.font_px(),
+            cfg.font_weight(),
+            cfg.cand_bg(),
+            cfg.cand_text(),
+            cfg.cand_hl(),
+            cfg.flag("ascii", false) as u8,
+            cfg.flag("full", false) as u8,
+            cfg.flag("punct", false) as u8,
+            cfg.flag("trad", false) as u8,
+            (!welcome_pending()) as u8,
+            cfg.flag("autostart", true) as u8,
+            cfg.get("voice_provider", "none"),
+            cfg.get("voice_base_url", ""),
+            cfg.get("voice_model", ""),
+            (!cfg.get("voice_key", "").trim().is_empty()) as u8,
+            cfg.flag("cloud_agree", false) as u8,
+            match cfg.get("voice_mode", "hold").as_str() {
+                "toggle" => "toggle",
+                _ => "hold",
+            },
+            cfg.flag("learn", true) as u8,
+            if cfg.get("syncdir", "").is_empty() { "-".to_string() } else { cfg.get("syncdir", "") },
+            if cfg.get("update_url", "").trim().is_empty() { "-".to_string() } else { redact_url(cfg.get("update_url", "").trim()) }
+        );
+        return Ok(());
+    }
+    // 窗口图标（标题栏 / 任务栏 / Alt+Tab）：与 exe 资源图标同一份图
+    let icon = iced::window::icon::from_rgba(ICON_RGBA.to_vec(), ICON_SIZE, ICON_SIZE).ok();
+    iced::application(boot, App::update, App::view)
+        .title("Zime 设置")
+        .window(iced::window::Settings {
+            size: (700.0, 760.0).into(),
+            icon,
+            ..Default::default()
+        })
+        // 窗口底色、标题栏、勾选框等系统控件跟随草稿里的外观选择（未应用前也能即时预览）
+        .theme(|app: &App| if app.dark() { Theme::Dark } else { Theme::Light })
+        .subscription(App::subscription)
+        .run()
+}
+
+#[derive(Clone, PartialEq)]
+struct Draft {
+    schema: String,
+    emoji: bool,
+    vertical: bool,
+    page: u32,
+    /// 已勾选的模糊音细项代码
+    fuzzy: Vec<String>,
+    /// 全局快捷键：每项一个开关 + 键位
+    hot_on: [bool; HOT_N],
+    hot_key: [String; HOT_N],
+    /// 外观主题：auto / light / dark
+    theme: String,
+    /// 候选窗字号（96 DPI 设计像素）
+    font_px: i32,
+    /// 候选窗字重（400 / 500 / 600 / 700）
+    font_weight: u32,
+    /// 候选窗背景色 / 文字色 / 首选字背景色：`auto` 或 `#RRGGBB`
+    cand_bg: String,
+    cand_text: String,
+    cand_hl: String,
+    /// [voice] 云端自备识别：provider（none/openai）、接口地址、模型名
+    voice_provider: String,
+    voice_base_url: String,
+    voice_model: String,
+    /// 新输入的 API Key（只存在内存里；留空表示不改动已保存的 Key）
+    voice_key_input: String,
+    /// 已保存的 Key 是否可用（只回显 0/1，不回显明文）
+    voice_key_set: bool,
+    /// 是否点了「清除已保存的 Key」
+    voice_key_clear: bool,
+    /// 是否同意把音频发送到云端（默认 false，不勾选不发任何请求）
+    cloud_agree: bool,
+    /// 语音触发方式：hold（按住说话、松手结束，默认）或 toggle（按一下开始、再按一下结束）
+    voice_mode: String,
+    /// 是否启用用户词典学习（默认 true）
+    learn: bool,
+    /// 用户词库同步目录（空串 = 默认 %LOCALAPPDATA%\Zime\rime\sync）
+    syncdir: String,
+}
+
+/// 词库概况（来自服务端 DICTINFO）。
+#[derive(Clone, Default)]
+struct DictInfo {
+    /// 主词库词条数
+    main: u64,
+    /// 用户词条数（快照里次数 > 0 的条目）
+    user: usize,
+    /// 是否启用学习（以服务端为准）
+    learn: bool,
+    /// 最近学习 / 最近同步时间（Unix 秒，0 = 从未）
+    lastlearn: u64,
+    lastsync: u64,
+    has_snap: bool,
+    /// 用户目录 / 同步目录 / 快照文件路径
+    path: String,
+    sync: String,
+    snap: String,
+    /// 用户词典库名（如 rime_ice）
+    dict: String,
+}
+
+/// 用户词条一行（来自服务端 DICTWORDS）。
+#[derive(Clone)]
+struct DictRow {
+    word: String,
+    code: String,
+    commits: i64,
+}
+
+/// 已安装语音包的一行（来自服务端 VPACKLIST）。
+#[derive(Clone, Default)]
+struct ModelRow {
+    id: String,
+    kind: String,
+    bytes: u64,
+    ok: bool,
+    has_manifest: bool,
+    /// 0 未启用 / 1 流式生效中 / 2 精修生效中
+    active: u8,
+    name: String,
+    version: String,
+    license: String,
+    problems: String,
+}
+
+/// 可下载的一档语音包（来自服务端 VPACKTIERS）。
+#[derive(Clone, Default)]
+struct TierRow {
+    #[allow(dead_code)]
+    key: String,
+    url: String,
+    id: String,
+    kind: String,
+    name: String,
+    desc: String,
+    bytes: u64,
+}
+
+/// 「更新」标签页状态（来自服务端 UPDATECHECK / UPDATESTATUS / UPDATEINSTALL）。
+#[derive(Clone, Default)]
+struct UpdState {
+    /// 正在检查更新
+    checking: bool,
+    /// 是否已有一次成功的检查结果
+    checked: bool,
+    /// 是否有新版本
+    available: bool,
+    /// 新版本号（如 1.2.6）
+    latest: String,
+    /// 更新说明（清单 notes，每行一条）
+    notes: String,
+    /// 安装包字节数
+    size: u64,
+    /// 检查失败原因（空 = 无失败）
+    error: String,
+    /// 下载轮询是否进行中
+    dl_active: bool,
+    /// 已下载字节
+    dl_got: u64,
+    /// 下载状态：0 未开始 / 1 下载中 / 2 已下载并通过校验 / 3 失败
+    dl_code: u8,
+    /// 下载结果提示
+    dl_msg: String,
+    /// 正在等待安装完成
+    installing: bool,
+    /// 安装阶段轮询次数（约 0.8s 一次，用于超时）
+    install_ticks: u32,
+    /// 安装阶段提示 / 结果
+    install_note: String,
+    /// 安装完成（新版本服务已上线）
+    install_done: bool,
+}
+
+struct App {
+    saved: Draft,
+    draft: Draft,
+    service_ok: bool,
+    note: String,
+    /// 正在录制哪一个热键（HOT_ACTS 下标）；None = 没在录
+    recording: Option<usize>,
+    /// 是否显示首启欢迎卡片（点「知道了」后写 welcome=1 并不再显示）
+    show_welcome: bool,
+    tab: Tab,
+    /// 语音模型列表与模型根目录（语音标签页）
+    models: Vec<ModelRow>,
+    /// 可下载语音包（单档 X-ASR 流式）
+    tiers: Vec<TierRow>,
+    models_dir: String,
+    /// 正在导入语音包时的提示（None = 空闲）
+    pack_busy: Option<String>,
+    /// 语音包下载轮询是否进行中
+    pack_dl_active: bool,
+    /// 最近一次导入结果提示
+    pack_note: String,
+    /// 云端「测试连接」的结果文本（空 = 还没测过）
+    cloud_test: String,
+    /// 云端测试进行中
+    cloud_test_busy: bool,
+    /// 词库标签页：概况、用户词条列表、最近一次操作结果与进行中的操作
+    dict: DictInfo,
+    dict_rows: Vec<DictRow>,
+    dict_total: usize,
+    dict_note: String,
+    dict_busy: Option<String>,
+    /// 是否处于「清空用户词库」二次确认状态
+    confirm_clear: bool,
+    /// 「更新」标签页状态与更新源（已隐去账号密码）
+    upd: UpdState,
+    upd_url: String,
+    /// 用户词条列表是否展开显示全部（默认只显示最近 12 条，避免越攒越长）
+    dict_expand: bool,
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    Tab(Tab),
+    Schema(&'static str),
+    Emoji(bool),
+    Vertical(bool),
+    Page(u32),
+    Fuzzy(&'static str, bool),
+    Theme(String),
+    /// 候选窗字号 / 字重（96 DPI 设计像素 / lfWeight）
+    FontPx(i32),
+    FontWeight(u32),
+    /// 候选窗背景色 / 文字色 / 首选字背景色：`auto` 或 `#RRGGBB`
+    CandBg(String),
+    CandText(String),
+    CandHl(String),
+    /// 导出诊断包（zip）并打开所在目录
+    ExportDiag,
+    /// 打开本机目录：config / logs / crashes / models
+    OpenDir(&'static str),
+    /// 打开用户词典 lexicon.tsv（不存在则写入示例模板）
+    OpenLexicon,
+    /// 语音标签页：云端识别字段
+    Provider(String),
+    VoiceUrl(String),
+    VoiceModelName(String),
+    VoiceKeyInput(String),
+    ClearKey,
+    CloudAgree(bool),
+    /// 发起云端连接测试
+    TestCloud,
+    /// 云端测试完成（结果文本）
+    CloudTested(String),
+    /// 语音触发方式：hold / toggle
+    VoiceMode(String),
+    /// 弹出文件选择框选语音包 zip，选好后后台导入
+    PickPack,
+    /// 语音标签页：下载某档语音包（档位名、下载地址）
+    DownloadTier(String, String),
+    /// 选用已安装的某档语音模型（kind: streaming/refine，模型 id，显示名）
+    SelectModel(String, String, String),
+    /// 轮询语音包下载进度
+    PackPoll,
+    /// 导入任务完成（结果文本）
+    PackImported(String),
+    /// 重新读取语音包列表
+    ReloadModels,
+    /// 词库标签页：学习开关（走草稿，点「应用」生效）
+    Learn(bool),
+    /// 重新读取词库概况与用户词条列表
+    ReloadDict,
+    /// 展开 / 收起用户词条列表
+    ToggleDictExpand,
+    /// 删除一条用户词（词，编码）
+    DictDelete(String, String),
+    /// 弹出文件选择框导入词库 TSV
+    PickImport,
+    /// 弹出保存对话框导出词库 TSV
+    PickExport,
+    /// 选择同步目录 / 恢复默认同步目录（走草稿，点「应用」生效）
+    PickSyncDir,
+    ResetSyncDir,
+    /// 清空用户词库：先二次确认再执行
+    ConfirmClearDict,
+    CancelClearDict,
+    ClearDict,
+    /// 立即同步
+    SyncNow,
+    /// 打开用户词库数据目录
+    OpenDictDir,
+    /// 词库操作完成（提示文本）
+    DictDone(String),
+    /// 更新标签页：检查更新 / 检查结果（原始回包）/ 下载更新 / 下载进度轮询 /
+    /// 安装更新 / 安装完成轮询 / 重新打开设置
+    CheckUpdate,
+    UpdateChecked(String),
+    DownloadUpdate,
+    UpdatePoll,
+    InstallUpdate,
+    UpdateInstallPoll,
+    ReopenSettings,
+    DismissWelcome,
+    ResetDefaults,
+    HotToggle(usize, bool),
+    HotRecord(usize),
+    CancelRecord,
+    KeyCaptured(Key, Modifiers),
+    Apply,
+    Ok,
+    Cancel,
+}
+
+impl Draft {
+    fn load() -> Draft {
+        let c = load_config();
+        let raw = c.fuzzy();
+        let mut fuzzy: Vec<String> = Vec::new();
+        for (_, items) in FUZZY_GROUPS {
+            for it in items {
+                let codes = fuzzy_legacy_codes(it.code);
+                if raw.iter().any(|r| codes.iter().any(|c| c == r)) {
+                    fuzzy.push(it.code.to_string());
+                }
+            }
+        }
+        let hot_on = std::array::from_fn(|i| {
+            let act = &HOT_ACTS[i];
+            c.flag(&format!("hot_{}", act.id), act.default_on)
+        });
+        let hot_key = std::array::from_fn(|i| {
+            let act = &HOT_ACTS[i];
+            c.get(&format!("hot_{}_key", act.id), act.default_key)
+        });
+        Draft {
+            schema: c.schema(),
+            emoji: c.emoji(),
+            vertical: c.vertical(),
+            page: c.page(),
+            fuzzy,
+            hot_on,
+            hot_key,
+            theme: match c.get("theme", "auto").as_str() {
+                "light" => "light",
+                "dark" => "dark",
+                _ => "auto",
+            }
+            .to_string(),
+            font_px: c.font_px(),
+            font_weight: c.font_weight(),
+            cand_bg: c.cand_bg(),
+            cand_text: c.cand_text(),
+            cand_hl: c.cand_hl(),
+            voice_provider: match c.get("voice_provider", "none").as_str() {
+                "openai" => "openai",
+                _ => "none",
+            }
+            .to_string(),
+            voice_base_url: c.get("voice_base_url", ""),
+            voice_model: c.get("voice_model", ""),
+            voice_key_input: String::new(),
+            voice_key_set: !c.get("voice_key", "").trim().is_empty(),
+            voice_key_clear: false,
+            cloud_agree: c.flag("cloud_agree", false),
+            voice_mode: match c.get("voice_mode", "hold").as_str() {
+                "toggle" => "toggle",
+                _ => "hold",
+            }
+            .to_string(),
+            learn: c.flag("learn", true),
+            syncdir: c.get("syncdir", "").trim().to_string(),
+        }
+    }
+
+    /// 「恢复默认」用的出厂设置（全拼、横排 9 候选、关闭模糊音、默认热键、跟随系统外观、标准字形与配色、云端识别关闭、学习开启、默认同步目录）。
+    fn defaults() -> Draft {
+        Draft {
+            schema: "rime_ice".to_string(),
+            emoji: false,
+            vertical: false,
+            page: 9,
+            fuzzy: Vec::new(),
+            hot_on: std::array::from_fn(|i| HOT_ACTS[i].default_on),
+            hot_key: std::array::from_fn(|i| HOT_ACTS[i].default_key.to_string()),
+            theme: "auto".to_string(),
+            font_px: 21,
+            font_weight: 400,
+            cand_bg: "auto".to_string(),
+            cand_text: "auto".to_string(),
+            cand_hl: "auto".to_string(),
+            voice_provider: "none".to_string(),
+            voice_base_url: String::new(),
+            voice_model: String::new(),
+            voice_key_input: String::new(),
+            voice_key_set: false,
+            voice_key_clear: false,
+            cloud_agree: false,
+            voice_mode: "hold".to_string(),
+            learn: true,
+            syncdir: String::new(),
+        }
+    }
+}
+
+impl App {
+    fn new() -> (Self, Task<Message>) {
+        let d = Draft::load();
+        // 隐藏环境变量：`ZIME_SETTINGS_TAB=appearance|shortcuts|voice|dict|about` 直接打开指定标签页，
+        // 给回归截图用（不靠模拟鼠标点击，用户桌面上有别的窗口在动也不受影响）。
+        let tab = match std::env::var("ZIME_SETTINGS_TAB").unwrap_or_default().as_str() {
+            "appearance" => Tab::Appearance,
+            "shortcuts" => Tab::Shortcuts,
+            "voice" => Tab::Voice,
+            "dict" => Tab::Dict,
+            "update" => Tab::Update,
+            "about" => Tab::About,
+            _ => Tab::General,
+        };
+        let mut app = App {
+            saved: d.clone(),
+            draft: d,
+            service_ok: false,
+            note: String::new(),
+            recording: None,
+            show_welcome: welcome_pending(),
+            tab,
+            models: Vec::new(),
+            tiers: Vec::new(),
+            models_dir: String::new(),
+            pack_busy: None,
+            pack_dl_active: false,
+            pack_note: String::new(),
+            cloud_test: String::new(),
+            cloud_test_busy: false,
+            dict: DictInfo::default(),
+            dict_rows: Vec::new(),
+            dict_total: 0,
+            dict_note: String::new(),
+            dict_busy: None,
+            confirm_clear: false,
+            dict_expand: false,
+            upd: UpdState::default(),
+            upd_url: String::new(),
+        };
+        app.probe();
+        app.reload_models();
+        app.reload_dict();
+        app.reload_update_url();
+        (app, Task::none())
+    }
+
+    /// 从服务端拉取词库概况与用户词条列表（词库标签页用）。
+    /// 用户词库有更新（学习时间晚于上次同步）时先同步（约 150 ms）再读，保证条数和列表是最新的；
+    /// 没有更新就不重复同步，避免每次打开设置都重写快照。
+    fn reload_dict(&mut self) {
+        if !self.service_ok {
+            return;
+        }
+        let Some(r) = server_request("DICTINFO") else {
+            return;
+        };
+        let mut info = parse_dictinfo(&r);
+        if info.lastlearn > info.lastsync {
+            let _ = server_request("DICTSYNC");
+            if let Some(r2) = server_request("DICTINFO") {
+                info = parse_dictinfo(&r2);
+            }
+        }
+        self.dict = info;
+        self.dict_rows.clear();
+        self.dict_total = 0;
+        if let Some(r) = server_request("DICTWORDS 300") {
+            let (total, rows) = parse_dictwords(&r);
+            self.dict_total = total;
+            self.dict_rows = rows;
+        }
+    }
+
+    /// 从服务端拉取语音包列表与模型根目录（语音标签页用）。
+    fn reload_models(&mut self) {
+        self.models.clear();
+        if let Some(r) = server_request("VPACKLIST") {
+            self.models = parse_vpacklist(&r);
+        }
+        if let Some(r) = server_request("VPACKTIERS") {
+            self.tiers = parse_vpacktiers(&r);
+        }
+        if let Some(r) = server_request("VPACKDIR") {
+            if let Some(hex) = r.trim().strip_prefix("OK vpackdir ") {
+                self.models_dir = unhex_or_empty(hex);
+            }
+        }
+    }
+
+    /// 从服务端取更新清单地址（界面展示前隐去 URL 里的账号密码）。
+    fn reload_update_url(&mut self) {
+        if let Some(r) = server_request("UPDATEURL") {
+            if let Some(hex) = r.trim().strip_prefix("OK updateurl ") {
+                self.upd_url = redact_url(&unhex_or_empty(hex));
+            }
+        }
+    }
+
+    /// 录制热键时监听按键；平时不订阅键盘。
+    fn subscription(&self) -> Subscription<Message> {
+        if self.recording.is_some() {
+            iced::keyboard::listen().filter_map(|ev| match ev {
+                iced::keyboard::Event::KeyPressed { key, modifiers, .. } => {
+                    Some(Message::KeyCaptured(key, modifiers))
+                }
+                _ => None,
+            })
+        } else {
+            Subscription::none()
+        }
+    }
+
+    fn probe(&mut self) {
+        self.service_ok = server_request("PING").is_some();
+    }
+
+    /// 当前界面是否用深色：草稿选 dark / light 直接定；auto 看系统偏好。
+    fn dark(&self) -> bool {
+        match self.draft.theme.as_str() {
+            "dark" => true,
+            "light" => false,
+            _ => zime_reg::system_prefers_dark(),
+        }
+    }
+
+    fn dirty(&self) -> bool {
+        self.draft != self.saved
+    }
+
+    /// 把草稿与已生效值的差异逐项推给服务：「SET <键> <值>」，并落盘。
+    fn apply_draft(&mut self) {
+        let mut cfg = load_config();
+        let mut errors: Vec<String> = Vec::new();
+        let mut changes: Vec<(String, String)> = Vec::new();
+        let d = self.draft.clone();
+        let s = self.saved.clone();
+        if d.page != s.page {
+            changes.push(("page".into(), d.page.to_string()));
+        }
+        if d.schema != s.schema {
+            changes.push(("schema".into(), d.schema.clone()));
+        }
+        if d.emoji != s.emoji {
+            changes.push(("emoji".into(), (d.emoji as u8).to_string()));
+        }
+        if d.vertical != s.vertical {
+            changes.push(("layout".into(), if d.vertical { "vertical" } else { "horizontal" }.to_string()));
+        }
+        if d.fuzzy != s.fuzzy {
+            changes.push(("fuzzy".into(), d.fuzzy.join(",")));
+        }
+        // 先改键位再改开关：勾选新热键的同时改键也能一次生效
+        for i in 0..HOT_N {
+            let id = HOT_ACTS[i].id;
+            if d.hot_key[i] != s.hot_key[i] {
+                changes.push((format!("hot_{}_key", id), d.hot_key[i].clone()));
+            }
+        }
+        for i in 0..HOT_N {
+            let id = HOT_ACTS[i].id;
+            if d.hot_on[i] != s.hot_on[i] {
+                changes.push((format!("hot_{}", id), (d.hot_on[i] as u8).to_string()));
+            }
+        }
+        if d.theme != s.theme {
+            changes.push(("theme".into(), d.theme.clone()));
+        }
+        if d.font_px != s.font_px {
+            changes.push(("fontsize".into(), d.font_px.to_string()));
+        }
+        if d.font_weight != s.font_weight {
+            changes.push(("fontweight".into(), d.font_weight.to_string()));
+        }
+        if d.cand_bg != s.cand_bg {
+            changes.push(("cand_bg".into(), d.cand_bg.clone()));
+        }
+        if d.cand_text != s.cand_text {
+            changes.push(("cand_text".into(), d.cand_text.clone()));
+        }
+        if d.cand_hl != s.cand_hl {
+            changes.push(("cand_hl".into(), d.cand_hl.clone()));
+        }
+        // 云端识别（[voice]）：provider / base_url（hex）/ model（hex）/ key（hex 明文，服务端 DPAPI 加密存盘）/ cloud_agree
+        if d.voice_provider != s.voice_provider {
+            changes.push(("voice_provider".into(), d.voice_provider.clone()));
+        }
+        if d.voice_base_url.trim() != s.voice_base_url.trim() {
+            changes.push(("voice_base_url".into(), hex_or_dash(d.voice_base_url.trim())));
+        }
+        if d.voice_model.trim() != s.voice_model.trim() {
+            changes.push(("voice_model".into(), hex_or_dash(d.voice_model.trim())));
+        }
+        if !d.voice_key_input.is_empty() {
+            changes.push(("voice_key".into(), hex_or_dash(d.voice_key_input.trim())));
+        } else if d.voice_key_clear != s.voice_key_clear && d.voice_key_clear {
+            changes.push(("voice_key".into(), "-".into()));
+        }
+        if d.cloud_agree != s.cloud_agree {
+            changes.push(("cloud_agree".into(), (d.cloud_agree as u8).to_string()));
+        }
+        if d.voice_mode != s.voice_mode {
+            changes.push(("voice_mode".into(), d.voice_mode.clone()));
+        }
+        // 用户词典学习开关（服务端会重编译方案，约 5 秒）与同步目录（空串 = 默认目录，协议用 `-`）
+        if d.learn != s.learn {
+            changes.push(("learn".into(), (d.learn as u8).to_string()));
+        }
+        if d.syncdir.trim() != s.syncdir.trim() {
+            changes.push(("syncdir".into(), if d.syncdir.trim().is_empty() { "-".into() } else { hex_or_dash(d.syncdir.trim()) }));
+        }
+        let mut key_touched = false;
+        for (key, val) in &changes {
+            match server_request(&format!("SET {} {}", key, val)) {
+                Some(r) if r.starts_with("OK") => {
+                    if key == "voice_key" {
+                        key_touched = true;
+                    } else if key == "voice_base_url" {
+                        cfg.set(key, d.voice_base_url.trim());
+                    } else if key == "voice_model" {
+                        cfg.set(key, d.voice_model.trim());
+                    } else if key == "syncdir" {
+                        cfg.set(key, d.syncdir.trim());
+                    } else {
+                        cfg.set(key, val);
+                    }
+                }
+                Some(r) => errors.push(describe_err(key, r.trim())),
+                None => errors.push(format!("{}：服务未响应", label_of(key))),
+            }
+        }
+        // Key 的密文由服务端 DPAPI 生成并写盘：以磁盘上的实际值为准回填到设置界面的配置副本，
+        // 避免随后 save_config 用旧密文把新 Key 覆盖掉。
+        if key_touched {
+            let disk = load_config();
+            cfg.set("voice_key", disk.get("voice_key", "").as_str());
+        }
+        self.probe();
+        if errors.is_empty() {
+            let _ = save_config(&cfg);
+            self.saved = self.draft.clone();
+            // 已应用的草稿：Key 输入清空、按磁盘实际值刷新「已保存」标记
+            self.saved.voice_key_input.clear();
+            self.saved.voice_key_set = !cfg.get("voice_key", "").trim().is_empty();
+            self.saved.voice_key_clear = false;
+            self.draft = self.saved.clone();
+            self.note = "设置已保存并生效。".to_string();
+        } else {
+            // 有失败项：以磁盘上的实际状态为准回填，避免界面显示未生效的值
+            let real = Draft::load();
+            self.saved = real.clone();
+            self.draft = real;
+            self.note = format!("部分设置未生效：{}", errors.join("；"));
+        }
+        // 应用后刷新词库概况（学习开关 / 同步目录可能刚变过）
+        self.reload_dict();
+    }
+
+    fn update(&mut self, msg: Message) -> Task<Message> {
+        match msg {
+            Message::Tab(t) => {
+                self.tab = t;
+                self.recording = None;
+                self.confirm_clear = false;
+                if t == Tab::Dict {
+                    self.reload_dict();
+                }
+                if t == Tab::Update {
+                    self.reload_update_url();
+                }
+            }
+            Message::Schema(id) => self.draft.schema = id.to_string(),
+            Message::Emoji(on) => self.draft.emoji = on,
+            Message::Vertical(on) => self.draft.vertical = on,
+            Message::Page(n) => self.draft.page = n,
+            Message::Fuzzy(code, on) => {
+                self.draft.fuzzy.retain(|f| f != code);
+                if on {
+                    self.draft.fuzzy.push(code.to_string());
+                    // 勾选顺序不影响结果：按 FUZZY_GROUPS 的固定顺序整理
+                    let mut ordered: Vec<String> = Vec::new();
+                    for (_, items) in FUZZY_GROUPS {
+                        for it in items {
+                            if self.draft.fuzzy.iter().any(|f| f == it.code) {
+                                ordered.push(it.code.to_string());
+                            }
+                        }
+                    }
+                    self.draft.fuzzy = ordered;
+                }
+            }
+            Message::Theme(m) => self.draft.theme = m,
+            Message::FontPx(px) => self.draft.font_px = px,
+            Message::FontWeight(w) => self.draft.font_weight = w,
+            Message::CandBg(v) => self.draft.cand_bg = v,
+            Message::CandText(v) => self.draft.cand_text = v,
+            Message::CandHl(v) => self.draft.cand_hl = v,
+            Message::ExportDiag => match export_diag() {
+                Ok(p) => {
+                    if let Some(dir) = p.parent() {
+                        let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                    }
+                    self.note = "诊断包已导出并打开所在目录。".to_string();
+                }
+                Err(e) => self.note = format!("导出诊断包失败：{}", e),
+            },
+            Message::OpenDir(kind) => {
+                let base = std::env::var_os("LOCALAPPDATA")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join("Zime");
+                let dir = match kind {
+                    "logs" => base.join("logs"),
+                    "crashes" => base.join("crashes"),
+                    "voice_models" => {
+                        if self.models_dir.is_empty() {
+                            voice_models_dir()
+                        } else {
+                            PathBuf::from(&self.models_dir)
+                        }
+                    }
+                    _ => base,
+                };
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+                self.note = format!("已打开目录：{}", dir.display());
+            }
+            Message::OpenLexicon => {
+                let p = lexicon_path();
+                if let Some(d) = p.parent() {
+                    let _ = std::fs::create_dir_all(d);
+                }
+                if !p.is_file() {
+                    let tpl = "# Zime 语音用户词典：每行「识别结果<TAB>想要的结果」，# 开头为注释\n# 例：沉浸\t陈静\n";
+                    let _ = std::fs::write(&p, tpl);
+                }
+                let _ = std::process::Command::new("explorer").arg(&p).spawn();
+                self.note = format!("已打开用户词典：{}", p.display());
+            }
+            Message::VoiceMode(v) => self.draft.voice_mode = v,
+            Message::Provider(v) => self.draft.voice_provider = v,
+            Message::VoiceUrl(v) => self.draft.voice_base_url = v,
+            Message::VoiceModelName(v) => self.draft.voice_model = v,
+            Message::VoiceKeyInput(v) => {
+                self.draft.voice_key_input = v;
+                if !self.draft.voice_key_input.is_empty() {
+                    self.draft.voice_key_clear = false;
+                }
+            }
+            Message::ClearKey => {
+                self.draft.voice_key_input.clear();
+                self.draft.voice_key_clear = true;
+                self.draft.voice_key_set = false;
+            }
+            Message::CloudAgree(on) => self.draft.cloud_agree = on,
+            Message::TestCloud => {
+                if self.cloud_test_busy {
+                    return Task::none();
+                }
+                // 先让界面上的云端配置落盘生效，再测
+                if self.dirty() {
+                    self.apply_draft();
+                }
+                if self.saved.voice_provider != "openai" || !self.saved.cloud_agree {
+                    self.cloud_test = if self.saved.voice_provider != "openai" {
+                        "请先把供应商选为「OpenAI 兼容接口」并点「应用」。".to_string()
+                    } else {
+                        "请先勾选「同意发送音频到云端」并点「应用」。".to_string()
+                    };
+                    return Task::none();
+                }
+                self.cloud_test_busy = true;
+                self.cloud_test = "正在测试连接…".to_string();
+                return Task::perform(
+                    async move { server_request("VTESTCLOUD").unwrap_or_default() },
+                    |r| Message::CloudTested(format_cloud_test(&r)),
+                );
+            }
+            Message::CloudTested(res) => {
+                self.cloud_test_busy = false;
+                self.cloud_test = res;
+            }
+            Message::DownloadTier(name, url) => {
+                if self.pack_busy.is_some() {
+                    return Task::none();
+                }
+                if url.is_empty() {
+                    self.pack_note = format!(
+                        "「{}」没有下载地址：请把下载好的 zip 放到本机，再点「从本地文件安装…」。",
+                        name
+                    );
+                    return Task::none();
+                }
+                let resp = server_request(&format!("VPACKDOWNLOAD {}", hex_or_dash(&url)))
+                    .unwrap_or_default();
+                if !resp.trim().starts_with("OK") {
+                    self.pack_note = format!("「{}」下载未能开始：{}", name, resp.trim());
+                    return Task::none();
+                }
+                self.pack_note.clear();
+                self.pack_busy = Some(format!("正在连接下载地址（{}）…", name));
+                self.pack_dl_active = true;
+                return Task::perform(
+                    async {
+                        std::thread::sleep(std::time::Duration::from_millis(400));
+                    },
+                    |_| Message::PackPoll,
+                );
+            }
+            Message::SelectModel(kind, id, name) => {
+                if self.pack_busy.is_some() {
+                    return Task::none();
+                }
+                let keyname = if kind == "refine" { "voice_refine" } else { "voice_stream" };
+                let val = if id.is_empty() { "-".to_string() } else { id.clone() };
+                let resp = server_request(&format!("SET {} {}", keyname, val)).unwrap_or_default();
+                if resp.trim().starts_with("OK") {
+                    self.pack_note = format!("已选用「{}」，下次语音识别生效。", name);
+                    self.reload_models();
+                } else {
+                    self.pack_note = format!("选用「{}」失败：{}", name, resp.trim());
+                }
+            }
+            Message::PackPoll => {
+                if !self.pack_dl_active {
+                    return Task::none();
+                }
+                let r = server_request("VPACKSTATUS").unwrap_or_default();
+                let t = r.trim().strip_prefix("OK vpackstatus ").unwrap_or("");
+                let mut it = t.split_whitespace();
+                let code: u32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                let got: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                let msg = it.next().map(unhex_or_empty).unwrap_or_default();
+                match code {
+                    1 => {
+                        self.pack_busy = Some(format!("正在下载语音包… {:.1} MB", got as f64 / 1048576.0));
+                        return Task::perform(
+                            async {
+                                std::thread::sleep(std::time::Duration::from_millis(400));
+                            },
+                            |_| Message::PackPoll,
+                        );
+                    }
+                    2 => {
+                        self.pack_dl_active = false;
+                        self.pack_busy = None;
+                        self.pack_note = format!("语音包下载并安装完成：{}。", msg);
+                        self.reload_models();
+                    }
+                    3 => {
+                        self.pack_dl_active = false;
+                        self.pack_busy = None;
+                        self.pack_note = format!("语音包下载失败：{}", msg);
+                    }
+                    _ => {
+                        self.pack_dl_active = false;
+                        self.pack_busy = None;
+                        self.pack_note = "语音包下载状态已丢失（服务可能重启过），请重试。".to_string();
+                    }
+                }
+            }
+            Message::PickPack => {
+                if self.pack_busy.is_some() {
+                    return Task::none();
+                }
+                match pick_zip_file() {
+                    Some(path) => {
+                        self.pack_busy = Some(format!("正在导入并校验：{}", file_name_of(&path)));
+                        self.pack_note.clear();
+                        let line = format!("VPACKIMPORT {}", hex_or_dash(&path));
+                        return Task::perform(
+                            async move { server_request(&line).unwrap_or_default() },
+                            |r| Message::PackImported(format_import_result(&r)),
+                        );
+                    }
+                    None => {
+                        self.pack_note = "未选择文件。".to_string();
+                    }
+                }
+            }
+            Message::PackImported(res) => {
+                self.pack_busy = None;
+                self.pack_note = res;
+                self.reload_models();
+            }
+            Message::ReloadModels => {
+                self.reload_models();
+                self.pack_note = "模型列表已刷新。".to_string();
+            }
+            Message::Learn(on) => self.draft.learn = on,
+            Message::ReloadDict => {
+                self.reload_dict();
+                self.dict_note = "词库信息已刷新。".to_string();
+            }
+            Message::ToggleDictExpand => {
+                self.dict_expand = !self.dict_expand;
+            }
+            Message::DictDelete(word, code) => {
+                if self.dict_busy.is_some() {
+                    return Task::none();
+                }
+                self.dict_busy = Some(format!("正在删除「{}」…", word));
+                self.dict_note.clear();
+                let line = format!("DICTDEL {} {}", hex_or_dash(&word), hex_or_dash(&code));
+                let w = word;
+                return Task::perform(
+                    async move { server_request(&line).unwrap_or_default() },
+                    move |r| Message::DictDone(format_dictdel_result(&w, &r)),
+                );
+            }
+            Message::PickImport => {
+                if self.dict_busy.is_some() {
+                    return Task::none();
+                }
+                match pick_tsv_file() {
+                    Some(path) => {
+                        self.dict_busy = Some(format!("正在导入：{}", file_name_of(&path)));
+                        self.dict_note.clear();
+                        let line = format!("DICTIMPORT {}", hex_or_dash(&path));
+                        let name = file_name_of(&path);
+                        return Task::perform(
+                            async move { server_request(&line).unwrap_or_default() },
+                            move |r| Message::DictDone(format_dictimport_result(&name, &r)),
+                        );
+                    }
+                    None => self.dict_note = "未选择导入文件。".to_string(),
+                }
+            }
+            Message::PickExport => {
+                if self.dict_busy.is_some() {
+                    return Task::none();
+                }
+                match pick_tsv_save() {
+                    Some(path) => {
+                        self.dict_busy = Some(format!("正在导出到：{}", file_name_of(&path)));
+                        self.dict_note.clear();
+                        let line = format!("DICTEXPORT {}", hex_or_dash(&path));
+                        let name = file_name_of(&path);
+                        return Task::perform(
+                            async move { server_request(&line).unwrap_or_default() },
+                            move |r| Message::DictDone(format_dictexport_result(&name, &r)),
+                        );
+                    }
+                    None => self.dict_note = "未选择导出位置（已取消）。".to_string(),
+                }
+            }
+            Message::PickSyncDir => {
+                if let Some(dir) = pick_folder("选择用户词库同步目录") {
+                    self.draft.syncdir = dir;
+                    self.note = "已选择同步目录（点「应用」生效）。".to_string();
+                }
+            }
+            Message::ResetSyncDir => {
+                self.draft.syncdir.clear();
+                self.note = "已恢复默认同步目录（点「应用」生效）。".to_string();
+            }
+            Message::ConfirmClearDict => self.confirm_clear = true,
+            Message::CancelClearDict => self.confirm_clear = false,
+            Message::ClearDict => {
+                if self.dict_busy.is_some() {
+                    return Task::none();
+                }
+                self.confirm_clear = false;
+                self.dict_busy = Some("正在清空用户词库…".to_string());
+                self.dict_note.clear();
+                return Task::perform(
+                    async move { server_request("DICTCLEAR").unwrap_or_default() },
+                    |r| Message::DictDone(format_dictclear_result(&r)),
+                );
+            }
+            Message::SyncNow => {
+                if self.dict_busy.is_some() {
+                    return Task::none();
+                }
+                self.dict_busy = Some("正在同步用户词库…".to_string());
+                self.dict_note.clear();
+                return Task::perform(
+                    async move { server_request("DICTSYNC").unwrap_or_default() },
+                    |r| Message::DictDone(format_dictsync_result(&r)),
+                );
+            }
+            Message::OpenDictDir => {
+                let dir = if self.dict.path.is_empty() {
+                    rime_user_dir_local()
+                } else {
+                    PathBuf::from(&self.dict.path)
+                };
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+                self.dict_note = format!("已打开目录：{}", dir.display());
+            }
+            Message::DictDone(text) => {
+                self.dict_busy = None;
+                self.dict_note = text;
+                self.reload_dict();
+            }
+            Message::CheckUpdate => {
+                if self.upd.checking || self.upd.installing {
+                    return Task::none();
+                }
+                self.upd.checking = true;
+                self.upd.error.clear();
+                self.upd.dl_msg.clear();
+                return Task::perform(
+                    async { server_request("UPDATECHECK").unwrap_or_default() },
+                    Message::UpdateChecked,
+                );
+            }
+            Message::UpdateChecked(resp) => {
+                self.upd.checking = false;
+                match parse_updatecheck(&resp) {
+                    Ok((avail, latest, size, notes)) => {
+                        self.upd.checked = true;
+                        self.upd.available = avail;
+                        self.upd.latest = latest;
+                        self.upd.size = size;
+                        self.upd.notes = notes;
+                        self.upd.error.clear();
+                        self.upd.dl_active = false;
+                        self.upd.dl_got = 0;
+                        self.upd.dl_code = 0;
+                        self.upd.dl_msg.clear();
+                        self.upd.installing = false;
+                        self.upd.install_ticks = 0;
+                        self.upd.install_done = false;
+                        self.upd.install_note.clear();
+                    }
+                    Err(e) => {
+                        self.upd.checked = false;
+                        self.upd.available = false;
+                        self.upd.error = e;
+                    }
+                }
+            }
+            Message::DownloadUpdate => {
+                if self.upd.dl_active || self.upd.installing {
+                    return Task::none();
+                }
+                let resp = server_request("UPDATEDOWNLOAD").unwrap_or_default();
+                if resp.trim().starts_with("OK") {
+                    self.upd.dl_active = true;
+                    self.upd.dl_code = 1;
+                    self.upd.dl_got = 0;
+                    self.upd.dl_msg.clear();
+                    return Task::perform(
+                        async {
+                            std::thread::sleep(std::time::Duration::from_millis(400));
+                        },
+                        |_| Message::UpdatePoll,
+                    );
+                }
+                self.upd.dl_code = 3;
+                self.upd.dl_msg = format!("无法开始下载：{}", update_err_text(&resp));
+            }
+            Message::UpdatePoll => {
+                if !self.upd.dl_active {
+                    return Task::none();
+                }
+                let r = server_request("UPDATESTATUS").unwrap_or_default();
+                let t = r.trim().strip_prefix("OK updatestatus ").unwrap_or("");
+                let mut it = t.split_whitespace();
+                let code: u8 = it.next().and_then(|v| v.parse().ok()).unwrap_or(u8::MAX);
+                let got: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                let _total: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                let _avail = it.next().unwrap_or("0");
+                let _latest = it.next().unwrap_or("-");
+                let msg = unhex_or_empty(it.next().unwrap_or("-"));
+                match code {
+                    1 => {
+                        self.upd.dl_got = got;
+                        return Task::perform(
+                            async {
+                                std::thread::sleep(std::time::Duration::from_millis(400));
+                            },
+                            |_| Message::UpdatePoll,
+                        );
+                    }
+                    2 => {
+                        self.upd.dl_active = false;
+                        self.upd.dl_code = 2;
+                        self.upd.dl_got = got;
+                        self.upd.dl_msg = msg;
+                    }
+                    3 => {
+                        self.upd.dl_active = false;
+                        self.upd.dl_code = 3;
+                        self.upd.dl_msg = if msg.is_empty() { "下载失败".to_string() } else { msg };
+                    }
+                    _ => {
+                        self.upd.dl_active = false;
+                        self.upd.dl_code = 3;
+                        self.upd.dl_msg = "下载状态丢失（服务可能重启过），请重新点「下载更新」".to_string();
+                    }
+                }
+            }
+            Message::InstallUpdate => {
+                if self.upd.installing || self.upd.dl_code != 2 {
+                    return Task::none();
+                }
+                let resp = server_request("UPDATEINSTALL").unwrap_or_default();
+                if resp.trim().starts_with("OK updateinstall started") {
+                    self.upd.installing = true;
+                    self.upd.install_ticks = 0;
+                    self.upd.install_done = false;
+                    self.upd.install_note =
+                        "正在启动安装程序…如弹出「用户账户控制」请点「是」。".to_string();
+                    return Task::perform(
+                        async {
+                            std::thread::sleep(std::time::Duration::from_millis(1200));
+                        },
+                        |_| Message::UpdateInstallPoll,
+                    );
+                }
+                self.upd.install_note = format!("无法开始安装：{}", update_err_text(&resp));
+            }
+            Message::UpdateInstallPoll => {
+                if !self.upd.installing {
+                    return Task::none();
+                }
+                self.upd.install_ticks += 1;
+                // 安装过程中服务会被停掉再以新版重启；能连上且版本号已是新版即算装完
+                let hello = server_request("HELLO 5").unwrap_or_default();
+                if !self.upd.latest.is_empty() && hello.contains(&format!("-{}", self.upd.latest)) {
+                    self.upd.installing = false;
+                    self.upd.install_done = true;
+                    self.upd.install_note = format!(
+                        "已更新到 V{}，后台服务已重启为新版。可点「重新打开设置」查看新版界面。",
+                        self.upd.latest
+                    );
+                    return Task::none();
+                }
+                if self.upd.install_ticks >= 225 {
+                    self.upd.installing = false;
+                    self.upd.install_note =
+                        "等待安装完成超时（约 3 分钟）。请确认没有取消管理员授权，或稍后重新打开设置查看版本。".to_string();
+                    return Task::none();
+                }
+                return Task::perform(
+                    async {
+                        std::thread::sleep(std::time::Duration::from_millis(800));
+                    },
+                    |_| Message::UpdateInstallPoll,
+                );
+            }
+            Message::ReopenSettings => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe).spawn();
+                }
+                std::process::exit(0);
+            }
+            Message::DismissWelcome => {
+                self.show_welcome = false;
+                let mut cfg = load_config();
+                cfg.set("welcome", "1");
+                let _ = save_config(&cfg);
+            }
+            Message::ResetDefaults => {
+                self.recording = None;
+                self.draft = Draft::defaults();
+                self.note = "已重置为默认（点「应用」生效）。".to_string();
+            }
+            Message::HotToggle(idx, on) => {
+                if idx < HOT_N {
+                    self.draft.hot_on[idx] = on;
+                }
+            }
+            Message::HotRecord(idx) => {
+                if idx < HOT_N {
+                    self.recording = Some(idx);
+                }
+            }
+            Message::CancelRecord => self.recording = None,
+            Message::KeyCaptured(key, mods) => {
+                let Some(which) = self.recording else {
+                    return Task::none();
+                };
+                if key == Key::Named(Named::Escape) {
+                    self.recording = None;
+                    return Task::none();
+                }
+                if let Some(spec) = key_to_spec(&key, mods) {
+                    if which < HOT_N {
+                        self.draft.hot_key[which] = spec;
+                    }
+                    self.recording = None;
+                }
+            }
+            Message::Apply => {
+                self.recording = None;
+                self.apply_draft();
+            }
+            Message::Ok => {
+                self.apply_draft();
+                std::process::exit(0);
+            }
+            Message::Cancel => std::process::exit(0),
+        }
+        Task::none()
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        let u = Ui::of(self.dark());
+
+        // 顶栏：标题 + 副标题 + 服务状态
+        let dot = text("●").size(12).color(if self.service_ok { u.ok } else { u.warn });
+        let state = text(if self.service_ok { "服务运行中" } else { "服务未运行" }).size(12).color(u.muted);
+        let header = container(
+            row![
+                column![
+                    text("Zime 输入法").size(20).color(u.txt),
+                    text(format!("{} · 全拼 / 双拼 · 纯 Rust 实现 · GPLv3", zime_reg::version_tag()))
+                        .size(11)
+                        .color(u.muted),
+                ]
+                .spacing(2),
+                Space::new().width(Length::Fill),
+                dot,
+                state,
+            ]
+            .align_y(iced::Alignment::Center),
+        )
+        .padding([16, 24])
+        .width(Length::Fill);
+
+        // 标签栏：底部留 10px 呼吸区，选中胶囊不再压在下面的分隔线上
+        let mut tabs = row![].spacing(6);
+        for (tab, title) in TABS {
+            tabs = tabs.push(self.tab_button(tab, title));
+        }
+        let tabbar = container(tabs)
+            .padding(iced::Padding { top: 0.0, right: 24.0, bottom: 10.0, left: 24.0 })
+            .width(Length::Fill);
+        let hairline = container(Space::new().height(1)).width(Length::Fill).style(move |_: &Theme| {
+            container::Style {
+                background: Some(Background::Color(u.border)),
+                ..Default::default()
+            }
+        });
+
+        // 当前标签页内容：每个标签页用独立的滚动 id，切过去时从顶部开始
+        let body_id = match self.tab {
+            Tab::General => "body-general",
+            Tab::Appearance => "body-appearance",
+            Tab::Shortcuts => "body-shortcuts",
+            Tab::Voice => "body-voice",
+            Tab::Dict => "body-dict",
+            Tab::Update => "body-update",
+            Tab::About => "body-about",
+        };
+        // 外观页把「实时预览」钉在滚动区上方：滚到下面的字号 / 颜色选项时也能看到效果
+        let body: Element<'_, Message> = if self.tab == Tab::Appearance {
+            column![
+                container(self.cand_preview(u))
+                    .padding(iced::Padding { top: 0.0, right: 0.0, bottom: 12.0, left: 0.0 })
+                    .width(Length::Fill),
+                scrollable(column(self.tab_body(u)).spacing(14))
+                    .id(body_id)
+                    .height(Length::Fill),
+            ]
+            .into()
+        } else {
+            scrollable(column(self.tab_body(u)).spacing(14))
+                .id(body_id)
+                .height(Length::Fill)
+                .into()
+        };
+        let content = container(body).padding([16, 24]).height(Length::Fill);
+
+        // 页脚：左侧状态提示；右侧「恢复默认」为弱化的文字按钮，取消 / 应用 / 确定
+        // 三键统一高度、圆角与字号——确定是品牌蓝主按钮，其余为同款描边次按钮（不可用时置灰）
+        let dirty = self.dirty();
+        let footer = container(
+            row![
+                text(if self.note.is_empty() {
+                    String::new()
+                } else {
+                    clip_note(&self.note, 26).to_string()
+                })
+                .size(12)
+                .color(u.muted),
+                Space::new().width(Length::Fill),
+                button(text("恢复默认").size(13))
+                    .padding([7, 12])
+                    .style(ghost_button)
+                    .on_press(Message::ResetDefaults),
+                Space::new().width(4),
+                button(text("取消").size(13))
+                    .padding([7, 18])
+                    .style(secondary_button)
+                    .on_press(Message::Cancel),
+                button(text("应用").size(13))
+                    .padding([7, 18])
+                    .style(secondary_button)
+                    .on_press_maybe(if dirty { Some(Message::Apply) } else { None }),
+                button(text("确定").size(13))
+                    .padding([7, 22])
+                    .style(primary_button)
+                    .on_press(Message::Ok),
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center),
+        )
+        .padding([10, 24])
+        .width(Length::Fill)
+        .style(move |_: &Theme| container::Style {
+            background: Some(Background::Color(u.footer_bg)),
+            border: Border { color: u.footer_border, width: 1.0, radius: 0.0.into() },
+            ..Default::default()
+        });
+
+        container(column![header, tabbar, hairline, content, footer])
+            .style(move |_: &Theme| container::Style {
+                background: Some(Background::Color(u.bg)),
+                ..Default::default()
+            })
+            .into()
+    }
+
+    /// 一个标签按钮：选中态＝品牌蓝胶囊白字，未选中＝透明 + 悬停浅底。
+    fn tab_button(&self, tab: Tab, title: &'static str) -> Element<'_, Message> {
+        let active = self.tab == tab;
+        button(text(title.to_string()).size(14))
+            .padding([7, 18])
+            .style(move |t: &Theme, status| option_style(t, status, active))
+            .on_press(Message::Tab(tab))
+            .into()
+    }
+
+    fn tab_body(&self, u: Ui) -> Vec<Element<'_, Message>> {
+        let mut items: Vec<Element<'_, Message>> = Vec::new();
+        match self.tab {
+            Tab::General => {
+                if self.show_welcome {
+                    items.push(self.view_welcome(u));
+                }
+                items.push(self.view_schema(u));
+                items.push(self.view_fuzzy(u));
+            }
+            Tab::Appearance => {
+                items.push(self.view_appearance(u));
+                items.push(self.view_candidates(u));
+            }
+            Tab::Shortcuts => {
+                items.push(self.view_shortcuts(u));
+                items.push(self.view_keys_help(u));
+            }
+            Tab::Voice => {
+                items.push(self.view_voice_models(u));
+                items.push(self.view_voice_cloud(u));
+            }
+            Tab::Dict => {
+                items.push(self.view_dict_overview(u));
+                items.push(self.view_dict_words(u));
+            }
+            Tab::Update => {
+                items.push(self.view_update(u));
+            }
+            Tab::About => {
+                items.push(self.view_about(u));
+                items.push(self.view_diag(u));
+            }
+        }
+        items
+    }
+
+    /// 首启欢迎卡片：只在第一次打开设置时出现，点「知道了」落盘 welcome=1。
+    fn view_welcome(&self, u: Ui) -> Element<'_, Message> {
+        let tips = [
+            "按 Shift 切换中 / 英文；空格或回车选第一候选，数字键选候选，↑↓ / 滚轮 / - = 翻页，Esc 取消。",
+            "右下角状态栏常驻置顶、可拖动；左键点按钮切状态，右键有快捷菜单与「设置…」。",
+            "右下角状态栏灰色「Z」按钮可随时打开本设置；截图、简繁等全局快捷键在「快捷键」标签页里勾选与改键。",
+            "改动先暂存，底部「取消 / 应用 / 确定」三键收口；应用即时生效，不必重启。",
+        ];
+        let mut col = column![text("欢迎使用 Zime 输入法").size(16).color(u.txt)].spacing(6);
+        for t in tips {
+            col = col.push(text(format!("• {}", t)).size(12).color(u.muted));
+        }
+        col = col.push(row![
+            Space::new().width(Length::Fill),
+            button(text("知道了").size(12))
+                .padding([5, 16])
+                .style(primary_button)
+                .on_press(Message::DismissWelcome),
+        ]);
+        container(col)
+            .padding(16)
+            .width(Length::Fill)
+            .style(move |_: &Theme| container::Style {
+                background: Some(Background::Color(u.card)),
+                border: Border { color: ACCENT, width: 1.5, radius: 12.0.into() },
+                ..Default::default()
+            })
+            .into()
+    }
+
+    /// 语音标签页 · 卡片一：可下载语音包（单档 X-ASR）、已装模型列表、导入、打开目录、用户词典。
+    fn view_voice_models(&self, u: Ui) -> Element<'_, Message> {
+        let mut col = column![section_title("语音模型", u)].spacing(8);
+        col = col.push(
+            text("按住说话（默认 Ctrl+Alt+V，需先在「快捷键」里开启）使用本地离线识别：模型边说边出草稿，松手即定稿。模型体积较大、不随安装包分发，点「下载」即可安装（单档 X-ASR 流式高精模型，自带标点与中英混说）。")
+                .size(11)
+                .color(u.muted),
+        );
+        let busy = self.pack_busy.is_some();
+        // 可下载档位卡片：下载 / 选用 / 使用中
+        for t in &self.tiers {
+            let installed = self.models.iter().find(|m| m.id == t.id && m.ok);
+            let in_use = installed.map(|m| m.active > 0).unwrap_or(false);
+            let (kind_txt, kind_col) = match t.kind.as_str() {
+                "streaming" => ("流式", ACCENT),
+                _ => ("精修", Color::from_rgb8(0x0E, 0x9F, 0x6E)),
+            };
+            let target = if installed.is_some() { "已安装".to_string() } else { format!("约 {}", human_bytes(t.bytes)) };
+            let sub = format!("{} · {}", t.desc, target);
+            let action: Element<'_, Message> = if installed.is_none() {
+                button(text(format!("下载（{}）", human_bytes(t.bytes))).size(12))
+                    .padding([5, 12])
+                    .style(primary_button)
+                    .on_press_maybe(if busy {
+                        None
+                    } else {
+                        Some(Message::DownloadTier(t.name.clone(), t.url.clone()))
+                    })
+                    .into()
+            } else if !in_use {
+                button(text("选用").size(12))
+                    .padding([5, 12])
+                    .style(primary_button)
+                    .on_press_maybe(if busy {
+                        None
+                    } else {
+                        Some(Message::SelectModel(t.kind.clone(), t.id.clone(), t.name.clone()))
+                    })
+                    .into()
+            } else {
+                container(text("使用中").size(12).color(u.ok)).padding([5, 4]).into()
+            };
+            let line = row![
+                container(text(kind_txt).size(11).color(Color::WHITE)).padding([2, 8]).style(
+                    move |_: &Theme| container::Style {
+                        background: Some(Background::Color(kind_col)),
+                        border: Border { radius: 6.0.into(), ..Default::default() },
+                        ..Default::default()
+                    }
+                ),
+                column![
+                    text(t.name.clone()).size(13).color(u.txt),
+                    text(sub).size(11).color(u.muted)
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                action,
+            ]
+            .spacing(10)
+            .align_y(iced::Alignment::Center);
+            let bg = u.hover;
+            let bd = u.border;
+            col = col.push(
+                container(line)
+                    .padding([8, 10])
+                    .width(Length::Fill)
+                    .style(move |_: &Theme| container::Style {
+                        background: Some(Background::Color(bg)),
+                        border: Border { color: bd, width: 1.0, radius: 8.0.into() },
+                        ..Default::default()
+                    }),
+            );
+        }
+        // 已安装的其他模型（本地导入 / 旧版目录）：只做展示
+        if !self.models.is_empty() {
+            col = col.push(text("已安装的模型").size(12).color(u.txt));
+        }
+        for m in &self.models {
+            let (kind_txt, kind_col) = match m.kind.as_str() {
+                "streaming" => ("流式", ACCENT),
+                "refine" => ("精修", Color::from_rgb8(0x0E, 0x9F, 0x6E)),
+                _ => ("未知", u.muted),
+            };
+            let title = if m.name.is_empty() { m.id.clone() } else { m.name.clone() };
+            let mut sub = format!("{} · {}", m.id, human_bytes(m.bytes));
+            if !m.version.is_empty() {
+                sub.push_str(&format!(" · v{}", m.version));
+            }
+            if !m.license.is_empty() {
+                sub.push_str(&format!(" · {}", m.license));
+            }
+            if !m.has_manifest && m.ok {
+                sub.push_str(" · 旧版目录（无清单，未做 SHA-256 校验）");
+            }
+            let (st_txt, st_col) = if !m.ok {
+                (format!("文件不完整：{}", m.problems), u.warn)
+            } else if m.active > 0 {
+                ("使用中".to_string(), u.ok)
+            } else if m.has_manifest {
+                ("已安装".to_string(), u.muted)
+            } else {
+                ("可用".to_string(), u.muted)
+            };
+            let line = row![
+                container(text(kind_txt).size(11).color(Color::WHITE)).padding([2, 8]).style(
+                    move |_: &Theme| container::Style {
+                        background: Some(Background::Color(kind_col)),
+                        border: Border { radius: 6.0.into(), ..Default::default() },
+                        ..Default::default()
+                    }
+                ),
+                column![text(title).size(13).color(u.txt), text(sub).size(11).color(u.muted)]
+                    .spacing(2)
+                    .width(Length::Fill),
+                text(st_txt).size(11).color(st_col),
+            ]
+            .spacing(10)
+            .align_y(iced::Alignment::Center);
+            let bg = u.hover;
+            let bd = u.border;
+            col = col.push(
+                container(line)
+                    .padding([8, 10])
+                    .width(Length::Fill)
+                    .style(move |_: &Theme| container::Style {
+                        background: Some(Background::Color(bg)),
+                        border: Border { color: bd, width: 1.0, radius: 8.0.into() },
+                        ..Default::default()
+                    }),
+            );
+        }
+        let btns = row![
+            button(text("从本地文件安装…").size(12))
+                .padding([5, 12])
+                .style(secondary_button)
+                .on_press_maybe(if busy { None } else { Some(Message::PickPack) }),
+            button(text("刷新列表").size(12))
+                .padding([5, 12])
+                .style(secondary_button)
+                .on_press_maybe(if busy { None } else { Some(Message::ReloadModels) }),
+        ]
+        .spacing(8);
+        col = col.push(btns);
+        col = col.push(
+            row![
+                button(text("打开模型目录").size(12))
+                    .padding([5, 12])
+                    .style(secondary_button)
+                    .on_press(Message::OpenDir("voice_models")),
+                button(text("打开用户词典").size(12))
+                    .padding([5, 12])
+                    .style(secondary_button)
+                    .on_press(Message::OpenLexicon),
+            ]
+            .spacing(8),
+        );
+        if let Some(b) = &self.pack_busy {
+            col = col.push(text(b.clone()).size(12).color(u.warn));
+        }
+        if !self.pack_note.is_empty() {
+            col = col.push(text(self.pack_note.clone()).size(12).color(u.txt));
+        }
+        let dir = if self.models_dir.is_empty() {
+            voice_models_dir().display().to_string()
+        } else {
+            self.models_dir.clone()
+        };
+        col = col.push(
+            text(format!("模型目录：{}", dir)).size(11).color(u.muted),
+        );
+        col = col.push(
+            text(format!(
+                "用户词典：{}（每行「识别结果 → 想要的结果」，用 Tab 分隔；改完保存即对下次识别生效）",
+                lexicon_path().display()
+            ))
+            .size(11)
+            .color(u.muted),
+        );
+        card(col.into(), u)
+    }
+
+    /// 语音标签页 · 卡片二：云端识别（OpenAI 兼容接口，默认关闭）。
+    fn view_voice_cloud(&self, u: Ui) -> Element<'_, Message> {
+        let prov_opts: Vec<Opt<String>> =
+            PROVIDERS.iter().map(|&(id, label)| Opt::new(id.to_string(), label.to_string())).collect();
+
+        let key_ph = if self.draft.voice_key_clear {
+            "将清除已保存的 Key（点「应用」生效）"
+        } else if self.draft.voice_key_set {
+            "已保存（留空则保持不变）"
+        } else {
+            "sk-…（经 Windows DPAPI 加密保存）"
+        };
+        let key_input = text_input(key_ph, &self.draft.voice_key_input)
+            .on_input(Message::VoiceKeyInput)
+            .secure(true)
+            .padding([7, 10])
+            .size(13)
+            .style(text_input_style);
+        let can_clear = self.draft.voice_key_set || self.draft.voice_key_clear;
+        let key_row = row![
+            input_field("API Key", key_input.into(), u),
+            button(text("清除").size(12))
+                .padding([5, 12])
+                .style(secondary_button)
+                .on_press_maybe(if can_clear { Some(Message::ClearKey) } else { None }),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
+
+        let testing = self.cloud_test_busy;
+        let test_btn = button(text(if testing { "正在测试…" } else { "测试连接" }).size(12))
+            .padding([5, 12])
+            .style(primary_button)
+            .on_press_maybe(if testing { None } else { Some(Message::TestCloud) });
+        let test_col = if self.cloud_test.is_empty() {
+            "测试连接会发送 0.6 秒静音音频到上面的接口，确认地址 / Key / 模型可用；需先勾选同意并点「应用」。"
+                .to_string()
+        } else {
+            self.cloud_test.clone()
+        };
+
+        let col = column![
+            section_title("云端识别（可选）", u),
+            text("默认关闭，不会上传任何音频。可接入 OpenAI 兼容的语音转写接口（POST {接口地址}/audio/transcriptions）：松手时把整句音频发到云端识别，失败或返回空则自动回退本地精修。API Key 用 Windows DPAPI 加密后保存，界面与日志都不回显明文。")
+                .size(11)
+                .color(u.muted),
+            pick_field("供应商", prov_opts, &self.draft.voice_provider, Message::Provider, u),
+            input_field(
+                "接口地址",
+                text_input("https://api.openai.com/v1", &self.draft.voice_base_url)
+                    .on_input(Message::VoiceUrl)
+                    .padding([7, 10])
+                    .size(13)
+                    .style(text_input_style)
+                    .into(),
+                u,
+            ),
+            input_field(
+                "模型名",
+                text_input("whisper-1 / gpt-4o-mini-transcribe", &self.draft.voice_model)
+                    .on_input(Message::VoiceModelName)
+                    .padding([7, 10])
+                    .size(13)
+                    .style(text_input_style)
+                    .into(),
+                u,
+            ),
+            key_row,
+            checkbox(self.draft.cloud_agree)
+                .label("我同意在语音松手时把整句音频发送到上述云端接口（不勾选不会发出任何请求）")
+                .on_toggle(Message::CloudAgree),
+            row![test_btn].spacing(8),
+            text(test_col).size(11).color(u.muted),
+        ]
+        .spacing(9);
+        card(col.into(), u)
+    }
+
+    /// 词库标签页 · 卡片一：学习开关、规模概况与目录信息。
+    fn view_dict_overview(&self, u: Ui) -> Element<'_, Message> {
+        let d = &self.dict;
+        let main_txt = if d.main > 0 {
+            let name = if d.dict.is_empty() { "rime_ice" } else { d.dict.as_str() };
+            format!("{} 条（词典库 {}）", group_thousands(d.main), name)
+        } else {
+            "读取中…".to_string()
+        };
+        let user_txt = format!("{} 条", group_thousands(d.user as u64));
+        let sync_txt = if d.has_snap || d.lastsync > 0 {
+            fmt_unix_local(d.lastsync)
+        } else {
+            "从未同步".to_string()
+        };
+        let times_txt = format!("学习 {}　·　同步 {}", fmt_unix_local(d.lastlearn), sync_txt);
+        // 草稿里选了新目录 / 点过恢复默认，先按草稿显示；点「应用」后才是服务端的生效值
+        let pending_sync = self.draft.syncdir.trim() != self.saved.syncdir.trim();
+        let shown_sync = if !self.draft.syncdir.trim().is_empty() {
+            self.draft.syncdir.trim().to_string()
+        } else if pending_sync || d.sync.is_empty() {
+            default_sync_dir_local()
+        } else {
+            d.sync.clone()
+        };
+        let sync_mark = if pending_sync { "（点「应用」后生效）" } else { "" };
+        let user_dir = if d.path.is_empty() { rime_user_dir_local().display().to_string() } else { d.path.clone() };
+        let snap_txt = if d.snap.is_empty() || !d.has_snap {
+            "（尚未生成，点「立即同步」即可生成）".to_string()
+        } else {
+            d.snap.clone()
+        };
+        let can_reset_sync = !self.draft.syncdir.trim().is_empty();
+        let col = column![
+            section_title("词库与学习", u),
+            text("Zime 用内置主词库加上你的个人词库来给出候选：上屏时选过的词会按使用次数记进个人词库，下次更靠前出现。词库全部保存在本机，不会上传。")
+                .size(11)
+                .color(u.muted),
+            checkbox(self.draft.learn)
+                .label("启用用户词典学习（记住你常用的词与选词习惯）")
+                .on_toggle(Message::Learn),
+            text("关闭后不再学习新词，已有用户词仍然生效；切换学习开关需要重新编译方案，约需 5 秒。")
+                .size(11)
+                .color(u.muted),
+            info_row(u, "主词库", main_txt),
+            info_row(u, "用户词条", user_txt),
+            info_row(u, "最近学习 / 同步", times_txt),
+            row![
+                text(format!("同步目录：{}{}", shown_sync, sync_mark)).size(11).color(u.muted),
+                Space::new().width(Length::Fill),
+                button(text("更改目录…").size(12))
+                    .padding([5, 12])
+                    .style(secondary_button)
+                    .on_press(Message::PickSyncDir),
+                button(text("恢复默认").size(12))
+                    .padding([5, 12])
+                    .style(secondary_button)
+                    .on_press_maybe(if can_reset_sync { Some(Message::ResetSyncDir) } else { None }),
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center),
+            text(format!("用户目录：{}", user_dir)).size(11).color(u.muted),
+            text(format!("快照文件：{}", snap_txt)).size(11).color(u.muted),
+        ]
+        .spacing(9);
+        card(col.into(), u)
+    }
+
+    /// 词库标签页 · 卡片二：用户词条列表与操作（同步 / 导入 / 导出 / 清空）。
+    fn view_dict_words(&self, u: Ui) -> Element<'_, Message> {
+        let busy = self.dict_busy.is_some();
+        let mut col = column![row![
+            section_title("用户词条", u),
+            Space::new().width(Length::Fill),
+            text(format!("共 {} 条", group_thousands(self.dict_total as u64))).size(12).color(u.muted),
+        ]
+        .align_y(iced::Alignment::Center)
+        .width(Length::Fill)]
+        .spacing(8);
+        if self.dict_rows.is_empty() {
+            col = col.push(
+                text("还没有可显示的用户词。平时用数字键选非首候选上屏，Zime 就会记住那个词；也可以点下面「导入 TSV…」批量导入。")
+                    .size(11)
+                    .color(u.muted),
+            );
+        }
+        // 默认只显示最近 12 条，避免用户词越攒越多把页面拖长；可一键展开 / 收起
+        const DICT_COLLAPSED: usize = 12;
+        let shown = if self.dict_expand { self.dict_rows.len() } else { DICT_COLLAPSED.min(self.dict_rows.len()) };
+        for row in &self.dict_rows[..shown] {
+            let bd = u.border;
+            let bg = u.hover;
+            let w = row.word.clone();
+            let c = row.code.clone();
+            let line = row![
+                text(row.word.clone()).size(13).color(u.txt),
+                text(row.code.clone()).size(11).color(u.muted),
+                Space::new().width(Length::Fill),
+                text(format!("用过 {} 次", row.commits)).size(11).color(u.muted),
+                button(text("删除").size(11))
+                    .padding([3, 10])
+                    .style(secondary_button)
+                    .on_press_maybe(if busy { None } else { Some(Message::DictDelete(w, c)) }),
+            ]
+            .spacing(10)
+            .align_y(iced::Alignment::Center);
+            col = col.push(
+                container(line)
+                    .padding([6, 10])
+                    .width(Length::Fill)
+                    .style(move |_: &Theme| container::Style {
+                        background: Some(Background::Color(bg)),
+                        border: Border { color: bd, width: 1.0, radius: 8.0.into() },
+                        ..Default::default()
+                    }),
+            );
+        }
+        if self.dict_rows.len() > DICT_COLLAPSED {
+            col = col.push(
+                row![
+                    text(if self.dict_expand {
+                        format!("共 {} 条，已显示前 {} 条（按最近使用排序）。", group_thousands(self.dict_total as u64), self.dict_rows.len())
+                    } else {
+                        format!("共 {} 条，仅显示最近 {} 条。", group_thousands(self.dict_total as u64), shown)
+                    })
+                    .size(11)
+                    .color(u.muted),
+                    Space::new().width(Length::Fill),
+                    button(text(if self.dict_expand { "收起".to_string() } else { format!("展开全部（{} 条）", self.dict_rows.len()) }).size(11))
+                        .padding([3, 10])
+                        .style(secondary_button)
+                        .on_press(Message::ToggleDictExpand),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+            );
+        }
+        if self.dict_total > self.dict_rows.len() {
+            col = col.push(
+                text(format!(
+                    "词条总数 {} 条，列表按最近使用最多读取前 {} 条；可用「导出 TSV…」查看全部。",
+                    group_thousands(self.dict_total as u64),
+                    self.dict_rows.len()
+                ))
+                .size(11)
+                .color(u.muted),
+            );
+        }
+        col = col.push(
+            text("TSV 每行：词〈Tab〉编码〈Tab〉次数〈Tab〉权重〈Tab〉时间。导入按「词 + 编码」合并：次数大者胜，权重与时间取大，重复导入不会把次数叠起来。")
+                .size(11)
+                .color(u.muted),
+        );
+        col = col.push(
+            row![
+                button(text(if busy { "处理中…" } else { "立即同步" }).size(12))
+                    .padding([5, 12])
+                    .style(primary_button)
+                    .on_press_maybe(if busy { None } else { Some(Message::SyncNow) }),
+                button(text("导入 TSV…").size(12))
+                    .padding([5, 12])
+                    .style(secondary_button)
+                    .on_press_maybe(if busy { None } else { Some(Message::PickImport) }),
+                button(text("导出 TSV…").size(12))
+                    .padding([5, 12])
+                    .style(secondary_button)
+                    .on_press_maybe(if busy { None } else { Some(Message::PickExport) }),
+                button(text("打开目录").size(12))
+                    .padding([5, 12])
+                    .style(secondary_button)
+                    .on_press(Message::OpenDictDir),
+                button(text("刷新").size(12))
+                    .padding([5, 12])
+                    .style(secondary_button)
+                    .on_press_maybe(if busy { None } else { Some(Message::ReloadDict) }),
+            ]
+            .spacing(8),
+        );
+        if self.confirm_clear {
+            col = col.push(
+                row![
+                    text("确定清空全部用户词？清空后无法恢复（主词库不受影响）。").size(12).color(u.warn),
+                    Space::new().width(Length::Fill),
+                    button(text("确认清空").size(12))
+                        .padding([5, 12])
+                        .style(primary_button)
+                        .on_press(Message::ClearDict),
+                    button(text("取消").size(12))
+                        .padding([5, 12])
+                        .style(secondary_button)
+                        .on_press(Message::CancelClearDict),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+            );
+        } else {
+            col = col.push(
+                button(text("清空用户词库…").size(12))
+                    .padding([5, 12])
+                    .style(secondary_button)
+                    .on_press_maybe(if busy { None } else { Some(Message::ConfirmClearDict) }),
+            );
+        }
+        if let Some(b) = &self.dict_busy {
+            col = col.push(text(b.clone()).size(12).color(u.warn));
+        }
+        if !self.dict_note.is_empty() {
+            col = col.push(text(self.dict_note.clone()).size(12).color(u.txt));
+        }
+        card(col.into(), u)
+    }
+
+    /// 「更新」标签页：在线更新（检查更新清单 → 下载并校验 → 管理员权限静默安装并重启服务）。
+    fn view_update(&self, u: Ui) -> Element<'_, Message> {
+        let up = &self.upd;
+        let mut col = column![section_title("在线更新", u)].spacing(8);
+        col = col.push(
+            text("检查更新会读取项目 GitHub Releases 上的更新清单并比较版本号；有新版本时下载安装包并做 SHA-256 校验，再以管理员权限静默覆盖安装并重启后台服务。配置、词库与语音包都会保留。")
+                .size(11)
+                .color(u.muted),
+        );
+        let ver_line = row![
+            text("当前版本").size(12).color(u.muted),
+            text(zime_reg::version_tag()).size(13).color(u.txt),
+            Space::new().width(Length::Fill),
+            button(text(if up.checking { "正在检查…" } else { "检查更新" }).size(12))
+                .padding([5, 12])
+                .style(primary_button)
+                .on_press_maybe(if up.checking || up.installing {
+                    None
+                } else {
+                    Some(Message::CheckUpdate)
+                }),
+        ]
+        .spacing(10)
+        .align_y(iced::Alignment::Center);
+        col = col.push(ver_line);
+
+        if up.checking {
+            col = col.push(text("正在读取更新清单…").size(12).color(u.warn));
+        } else if !up.error.is_empty() {
+            col = col.push(text(format!("检查更新失败：{}", up.error)).size(12).color(u.warn));
+        } else if up.checked && !up.available {
+            col = col.push(
+                text(format!("已是最新版本（V{}）。", zime_reg::display_version()))
+                    .size(12)
+                    .color(u.ok),
+            );
+        } else if up.checked && up.available {
+            let mut nc = column![row![
+                text(format!("发现新版本 V{}", up.latest)).size(14).color(u.txt),
+                Space::new().width(Length::Fill),
+                text(format!("安装包 {} · SHA-256 校验", human_bytes(up.size)))
+                    .size(11)
+                    .color(u.muted),
+            ]
+            .align_y(iced::Alignment::Center)]
+            .spacing(6);
+            if up.notes.trim().is_empty() {
+                nc = nc.push(text("（清单未附更新说明）").size(12).color(u.muted));
+            } else {
+                for line in up.notes.lines() {
+                    if !line.trim().is_empty() {
+                        nc = nc.push(text(format!("• {}", line.trim())).size(12).color(u.txt));
+                    }
+                }
+            }
+            let action: Element<'_, Message> = if up.install_done {
+                button(text("重新打开设置").size(12))
+                    .padding([5, 12])
+                    .style(primary_button)
+                    .on_press(Message::ReopenSettings)
+                    .into()
+            } else if up.installing {
+                text("正在安装…").size(12).color(u.warn).into()
+            } else if up.dl_code == 2 {
+                button(text("安装更新并重启服务").size(12))
+                    .padding([5, 12])
+                    .style(primary_button)
+                    .on_press(Message::InstallUpdate)
+                    .into()
+            } else if up.dl_active {
+                text("下载中…").size(12).color(u.warn).into()
+            } else {
+                button(text(format!("下载更新（{}）", human_bytes(up.size))).size(12))
+                    .padding([5, 12])
+                    .style(primary_button)
+                    .on_press(Message::DownloadUpdate)
+                    .into()
+            };
+            nc = nc.push(row![action].spacing(8));
+            if up.dl_active {
+                nc = nc.push(
+                    text(format!("正在下载更新包… {}", human_bytes(up.dl_got)))
+                        .size(12)
+                        .color(u.warn),
+                );
+            } else if up.dl_code == 2 && !up.dl_msg.is_empty() {
+                nc = nc.push(text(format!("{}。", up.dl_msg)).size(12).color(u.ok));
+            } else if up.dl_code == 3 {
+                nc = nc.push(text(format!("下载失败：{}", up.dl_msg)).size(12).color(u.warn));
+            }
+            if !up.install_note.is_empty() {
+                nc = nc.push(
+                    text(up.install_note.clone())
+                        .size(12)
+                        .color(if up.install_done { u.ok } else { u.warn }),
+                );
+            }
+            let bg = if u.card == Color::WHITE {
+                Color::from_rgb8(0xF6, 0xF9, 0xFF)
+            } else {
+                u.hover
+            };
+            let bd = ACCENT;
+            col = col.push(
+                container(nc)
+                    .padding(12)
+                    .width(Length::Fill)
+                    .style(move |_: &Theme| container::Style {
+                        background: Some(Background::Color(bg)),
+                        border: Border { color: bd, width: 1.0, radius: 10.0.into() },
+                        ..Default::default()
+                    }),
+            );
+        }
+        if !self.upd_url.is_empty() {
+            col = col.push(text(format!("更新源：{}", self.upd_url)).size(11).color(u.muted));
+        }
+        col = col.push(
+            text("更新包发布在项目的 GitHub Releases（公开仓库，无需账号）；检查更新与下载会联网读取清单与安装包，也可在 config.ini 用 update_url= 改成镜像地址。")
+                .size(11)
+                .color(u.muted),
+        );
+        card(col.into(), u)
+    }
+
+    /// 关于：版本、许可、组件与宿主位数。
+    fn view_about(&self, u: Ui) -> Element<'_, Message> {
+        let col = column![
+            section_title("关于 Zime", u),
+            text(format!("Zime 输入法 {}", zime_reg::version_tag())).size(13).color(u.txt),
+            text("许可：GPLv3（GNU General Public License v3.0）").size(12).color(u.muted),
+            text("引擎：librime 1.18 内核 + 内置词库；服务端 / 探针 / 安装器为纯 Rust，设置界面为 iced 0.14。")
+                .size(12)
+                .color(u.muted),
+            text("仅支持 64 位宿主进程（x64）；32 位程序内由系统输入法接管。")
+                .size(12)
+                .color(u.muted),
+            text("登录 Windows 后后台服务自动启动；版本更新在「更新」标签页里检查、下载并安装。")
+                .size(12)
+                .color(u.muted),
+        ]
+        .spacing(6);
+        card(col.into(), u)
+    }
+
+    /// 诊断：导出诊断包 + 打开配置 / 日志 / 崩溃目录。
+    fn view_diag(&self, u: Ui) -> Element<'_, Message> {
+        let btns = row![
+            button(text("导出诊断包").size(12))
+                .padding([5, 12])
+                .style(primary_button)
+                .on_press(Message::ExportDiag),
+            button(text("打开配置目录").size(12))
+                .padding([5, 12])
+                .style(secondary_button)
+                .on_press(Message::OpenDir("config")),
+            button(text("打开日志目录").size(12))
+                .padding([5, 12])
+                .style(secondary_button)
+                .on_press(Message::OpenDir("logs")),
+            button(text("打开崩溃目录").size(12))
+                .padding([5, 12])
+                .style(secondary_button)
+                .on_press(Message::OpenDir("crashes")),
+        ]
+        .spacing(8);
+        let col = column![
+            section_title("诊断", u),
+            btns,
+            text("诊断包（zip）含当前配置、服务/探针日志尾部、崩溃记录与系统信息，排查问题时发给开发者即可。")
+                .size(11)
+                .color(u.muted),
+        ]
+        .spacing(8);
+        card(col.into(), u)
+    }
+
+    fn view_schema(&self, u: Ui) -> Element<'_, Message> {
+        let mut col = column![section_title("输入方案", u)].spacing(8);
+        for (id, title, desc) in SCHEMAS {
+            let selected = self.draft.schema == id;
+            let fg = if selected { Color::WHITE } else { u.txt };
+            let sub = if selected { u.sub_on_accent } else { u.muted };
+            let label = row![
+                text(title).size(14).color(fg),
+                Space::new().width(Length::Fill),
+                text(if selected { "已选" } else { "" }).size(12).color(sub),
+            ]
+            .width(Length::Fill)
+            .align_y(iced::Alignment::Center);
+            let content = column![label, text(desc).size(11).color(sub)].spacing(2);
+            let b = button(content)
+                .width(Length::Fill)
+                .padding([8, 14])
+                .style(move |t: &Theme, status| option_style(t, status, selected));
+            col = col.push(b.on_press(Message::Schema(id)));
+        }
+        card(col.into(), u)
+    }
+
+    /// 模糊音：按类别分组，每对只勾一次（如 in = ing 同时覆盖 in→ing 与 ing→in）。
+    fn view_fuzzy(&self, u: Ui) -> Element<'_, Message> {
+        let full = self.draft.schema == "rime_ice";
+        let mut col = column![section_title("模糊音", u)].spacing(10);
+        for (group, items) in FUZZY_GROUPS {
+            let mut g = column![text(group.to_string()).size(13).color(u.txt)].spacing(6);
+            for pair in items.chunks(2) {
+                let mut r = row![].spacing(8);
+                for it in pair {
+                    let on = self.draft.fuzzy.iter().any(|f| f == it.code);
+                    let cb = checkbox(on).label(it.label);
+                    let el: Element<'_, Message> = if full {
+                        cb.on_toggle(move |v| Message::Fuzzy(it.code, v)).into()
+                    } else {
+                        cb.into()
+                    };
+                    r = r.push(container(el).width(Length::FillPortion(1)));
+                }
+                if pair.len() == 1 {
+                    r = r.push(Space::new().width(Length::FillPortion(1)));
+                }
+                g = g.push(r);
+            }
+            col = col.push(g);
+        }
+        col = col.push(
+            text(if full {
+                "勾选后输入不标准普通话（如把「是」打成 si）也会给出正确候选；应用时需要重编译拼音，约数秒。"
+            } else {
+                "模糊音目前仅支持「全拼」方案；切回全拼后可以勾选。"
+            })
+            .size(11)
+            .color(u.muted),
+        );
+        card(col.into(), u)
+    }
+
+    /// 草稿下候选窗实际会用的（背景色, 文字色）：与服务端 theme::cur() 同一套规则。
+    fn cand_colors(&self, u: Ui) -> (Color, Color) {
+        let bg = if self.draft.cand_bg == "auto" {
+            u.preview_bg
+        } else {
+            parse_hex_color(&self.draft.cand_bg).unwrap_or(u.preview_bg)
+        };
+        let fg = if self.draft.cand_text != "auto" {
+            parse_hex_color(&self.draft.cand_text).unwrap_or(u.txt)
+        } else if self.draft.cand_bg == "auto" {
+            u.txt
+        } else {
+            // 背景自定义、文字自动：按背景明暗配深字或浅字（与服务端一致）
+            let l = 0.299 * bg.r + 0.587 * bg.g + 0.114 * bg.b;
+            if l > 0.6 {
+                Color::from_rgb8(51, 51, 51)
+            } else {
+                Color::from_rgb8(232, 234, 238)
+            }
+        };
+        (bg, fg)
+    }
+
+    /// 首选字（选中项）背景色：默认品牌蓝，可自定义。
+    fn cand_hl_color(&self, _u: Ui) -> Color {
+        if self.draft.cand_hl == "auto" {
+            ACCENT
+        } else {
+            parse_hex_color(&self.draft.cand_hl).unwrap_or(ACCENT)
+        }
+    }
+
+    /// 首选字文字颜色：按选中底色明暗自动配深字 / 白字（与服务端 theme::cur() 一致）。
+    fn on_hl_color(hl: Color) -> Color {
+        let l = 0.299 * hl.r + 0.587 * hl.g + 0.114 * hl.b;
+        if l > 0.6 {
+            Color::from_rgb8(31, 35, 40)
+        } else {
+            Color::WHITE
+        }
+    }
+
+    /// 候选窗实时预览：按草稿里的字号、字重、文字色、背景色、横竖排渲染前几个演示候选。
+    /// 固定在外观页顶部，调整下方任何选项都能立刻看到效果。
+    fn cand_preview(&self, u: Ui) -> Element<'_, Message> {
+        let n = (self.draft.page as usize).clamp(1, DEMO.len());
+        // 预览只放前几候选，避免大字号 / 竖排时把卡片撑破
+        let shown = n.min(if self.draft.vertical { 5 } else { 4 });
+        let (pbg, pfg) = self.cand_colors(u);
+        let phl = self.cand_hl_color(u);
+        let pon = Self::on_hl_color(phl);
+        let fsize = self.draft.font_px as f32;
+        let fw = iced_weight(self.draft.font_weight);
+        let chips: Vec<Element<'_, Message>> = (0..shown)
+            .map(|i| {
+                let active = i == 0;
+                container(
+                    text(format!("{} {}", i + 1, DEMO[i]))
+                        .size(fsize)
+                        .font(iced::Font { weight: fw, ..Default::default() })
+                        .color(if active { pon } else { pfg }),
+                )
+                .padding([4, 10])
+                .style(move |_: &Theme| container::Style {
+                    background: Some(Background::Color(if active { phl } else { pbg })),
+                    border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 6.0.into() },
+                    ..Default::default()
+                })
+                .into()
+            })
+            .collect();
+        let box_ = if self.draft.vertical {
+            container(column(chips).spacing(2)).padding(8)
+        } else {
+            container(row(chips).spacing(2)).padding(8)
+        }
+        .style(move |_: &Theme| preview_box(pbg, u));
+        row![
+            text("实时预览").size(12).color(u.muted),
+            Space::new().width(8),
+            box_,
+        ]
+        .align_y(iced::Alignment::Center)
+        .into()
+    }
+
+    /// 候选窗口：所有多选项统一做成下拉选择框，两列栅格对齐，顶部预览实时反映。
+    fn view_candidates(&self, u: Ui) -> Element<'_, Message> {
+        let layout_opts = vec![
+            Opt::new(false, "横向排列".to_string()),
+            Opt::new(true, "竖向排列".to_string()),
+        ];
+        let page_opts: Vec<Opt<u32>> = PAGES.iter().map(|&p| Opt::new(p, format!("{} 个", p))).collect();
+        let size_opts: Vec<Opt<i32>> = FONT_SIZES
+            .iter()
+            .map(|&(name, px)| Opt::new(px, format!("{}（{} px）", name, px)))
+            .collect();
+        let weight_opts: Vec<Opt<u32>> = FONT_WEIGHTS
+            .iter()
+            .map(|&(name, w)| Opt::new(w, format!("{} · {}", name, w)))
+            .collect();
+        let bg_opts = color_opts(&CAND_BG_OPTS, &self.draft.cand_bg);
+        let text_opts = color_opts(&CAND_TEXT_OPTS, &self.draft.cand_text);
+        let hl_opts = color_opts(&CAND_HL_OPTS, &self.draft.cand_hl);
+        let col = column![
+            section_title("候选窗口", u),
+            checkbox(self.draft.emoji).label("显示 Emoji 候选").on_toggle(Message::Emoji),
+            row![
+                pick_field("候选排列", layout_opts, &self.draft.vertical, Message::Vertical, u),
+                pick_field("每页候选数", page_opts, &self.draft.page, Message::Page, u),
+            ]
+            .spacing(18),
+            row![
+                pick_field("字号", size_opts, &self.draft.font_px, Message::FontPx, u),
+                pick_field("字重", weight_opts, &self.draft.font_weight, Message::FontWeight, u),
+            ]
+            .spacing(18),
+            row![
+                pick_field("候选背景色", bg_opts, &self.draft.cand_bg, Message::CandBg, u),
+                pick_field("候选文字色", text_opts, &self.draft.cand_text, Message::CandText, u),
+            ]
+            .spacing(18),
+            row![
+                pick_field("首选字背景色", hl_opts, &self.draft.cand_hl, Message::CandHl, u),
+                container(Space::new()).width(Length::FillPortion(1)),
+            ]
+            .spacing(18),
+            text("「自动」跟随上面的深浅主题；首选字背景色默认品牌蓝。改选自定义背景色后，文字保持「自动」会按背景明暗自动配深色或浅色字；首选字上的文字也会按选中底色的明暗自动配深 / 白字。点上方预览条会立刻反映效果，点「应用」或「确定」后才会保存并生效。")
+                .size(11)
+                .color(u.muted),
+        ]
+        .spacing(10);
+        card(col.into(), u)
+    }
+
+    /// 外观主题：跟随系统 / 浅色 / 深色（下拉选择，选中即预览，应用后才落盘）。
+    fn view_appearance(&self, u: Ui) -> Element<'_, Message> {
+        let sys_dark = zime_reg::system_prefers_dark();
+        let theme_opts: Vec<Opt<String>> = THEMES
+            .iter()
+            .map(|&(id, title, _)| Opt::new(id.to_string(), title.to_string()))
+            .collect();
+        let desc = THEMES
+            .iter()
+            .find(|(id, _, _)| *id == self.draft.theme)
+            .map(|(_, _, d)| *d)
+            .unwrap_or("");
+        let theme_sel = sel_of(&theme_opts, &self.draft.theme);
+        let col = column![
+            section_title("外观", u),
+            field("外观主题", pick(theme_opts, theme_sel, Message::Theme), u),
+            text(format!(
+                "{}。当前系统：{}。深色同时作用于候选窗、状态栏与设置界面；候选窗的排列、字号、字重与配色可在下方「候选窗口」里单独定制。",
+                desc,
+                if sys_dark { "深色" } else { "浅色" }
+            ))
+            .size(11)
+            .color(u.muted),
+        ]
+        .spacing(10);
+        card(col.into(), u)
+    }
+
+    /// 一行热键：勾选开关 + 标题 + 当前键位 + 「改键」按钮 + 一句说明。
+    fn hot_row(&self, idx: usize, u: Ui) -> Element<'_, Message> {
+        let act = &HOT_ACTS[idx];
+        let recording = self.recording == Some(idx);
+        let key_txt = if recording { "请按下新组合…".to_string() } else { pretty_hot(&self.draft.hot_key[idx]) };
+        let rec_msg = if recording { Message::CancelRecord } else { Message::HotRecord(idx) };
+        let enabled = self.draft.hot_on[idx];
+        column![
+            row![
+                checkbox(enabled).label(act.title).on_toggle(move |v| Message::HotToggle(idx, v)),
+                Space::new().width(Length::Fill),
+                text(key_txt).size(13).color(if recording { ACCENT } else { u.txt }),
+                button(text(if recording { "取消录制" } else { "改键" }).size(12))
+                    .padding([5, 12])
+                    .style(secondary_button)
+                    .on_press(rec_msg),
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center),
+            text(act.desc).size(11).color(u.muted),
+        ]
+        .spacing(2)
+        .into()
+    }
+
+    fn view_shortcuts(&self, u: Ui) -> Element<'_, Message> {
+        let mut col = column![
+            section_title("全局快捷键", u),
+            text("勾选即启用，点「改键」后按下新的组合即可；未勾选的热键不占用任何按键。")
+                .size(11)
+                .color(u.muted),
+        ]
+        .spacing(10);
+        for i in 0..HOT_N {
+            col = col.push(self.hot_row(i, u));
+            if HOT_ACTS[i].id == "voice" {
+                // 语音触发方式：只影响热键；状态栏麦克风按钮始终是点击开始 / 再点结束
+                let opts = vec![
+                    Opt::new("hold".to_string(), "按住说话，松手结束".to_string()),
+                    Opt::new("toggle".to_string(), "按一下开始，再按一下结束".to_string()),
+                ];
+                col = col.push(pick_field(
+                    "语音模式",
+                    opts,
+                    &self.draft.voice_mode,
+                    Message::VoiceMode,
+                    u,
+                ));
+            }
+        }
+        if self.recording.is_some() {
+            col = col.push(
+                text("请按下新的快捷键组合（需含 Ctrl / Alt / Shift / Win 之一，可加字母、数字、方向键、F1–F24 等），Esc 取消。")
+                    .size(11)
+                    .color(ACCENT),
+            );
+        } else if !self.service_ok {
+            col = col.push(
+                text("后台服务未运行：快捷键由服务注册，服务启动（第一次输入时自动拉起）后才生效。")
+                    .size(11)
+                    .color(u.warn),
+            );
+        } else {
+            col = col.push(
+                text("若提示被占用，说明别的程序先注册了这组键，换一组即可；失败时会保留原键位。")
+                    .size(11)
+                    .color(u.muted),
+            );
+        }
+        card(col.into(), u)
+    }
+
+    /// 输入时的固定按键（不可改，给用户当速查表）。
+    fn view_keys_help(&self, u: Ui) -> Element<'_, Message> {
+        let rows: [(&str, &str); 6] = [
+            ("Shift", "切换中 / 英文"),
+            ("空格 / 回车", "选第一候选上屏"),
+            ("数字 1–9", "选对应候选上屏"),
+            ("↑ ↓ / - = / 滚轮", "上一页 / 下一页"),
+            ("Esc", "取消当前输入"),
+            ("Backspace", "删除最后一个拼音字母"),
+        ];
+        let mut col = column![section_title("输入时按键", u)].spacing(8);
+        for (k, v) in rows {
+            col = col.push(
+                row![
+                    text(k.to_string()).size(12).color(u.txt),
+                    Space::new().width(Length::Fill),
+                    text(v.to_string()).size(12).color(u.muted),
+                ]
+                .width(Length::Fill),
+            );
+        }
+        card(col.into(), u)
+    }
+}
+
+/// `ctrl+alt+a` → `Ctrl + Alt + A`
+fn pretty_hot(spec: &str) -> String {
+    spec.split('+')
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| match p.trim() {
+            "ctrl" => "Ctrl".to_string(),
+            "alt" => "Alt".to_string(),
+            "shift" => "Shift".to_string(),
+            "win" => "Win".to_string(),
+            other => other.to_ascii_uppercase(),
+        })
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
+/// 录制：把 iced 的按键事件转成服务端认识的 `ctrl+alt+a` 写法；修饰键单独按下时返回 None。
+fn key_to_spec(key: &Key, mods: Modifiers) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if mods.control() {
+        parts.push("ctrl".into());
+    }
+    if mods.alt() {
+        parts.push("alt".into());
+    }
+    if mods.shift() {
+        parts.push("shift".into());
+    }
+    if mods.logo() {
+        parts.push("win".into());
+    }
+    let k: String = match key {
+        Key::Character(s) => {
+            let c = s.chars().next()?;
+            if !c.is_ascii_alphanumeric() {
+                return None;
+            }
+            c.to_ascii_lowercase().to_string()
+        }
+        Key::Named(n) => match n {
+            Named::F1 => "f1".into(),
+            Named::F2 => "f2".into(),
+            Named::F3 => "f3".into(),
+            Named::F4 => "f4".into(),
+            Named::F5 => "f5".into(),
+            Named::F6 => "f6".into(),
+            Named::F7 => "f7".into(),
+            Named::F8 => "f8".into(),
+            Named::F9 => "f9".into(),
+            Named::F10 => "f10".into(),
+            Named::F11 => "f11".into(),
+            Named::F12 => "f12".into(),
+            Named::F13 => "f13".into(),
+            Named::F14 => "f14".into(),
+            Named::F15 => "f15".into(),
+            Named::F16 => "f16".into(),
+            Named::F17 => "f17".into(),
+            Named::F18 => "f18".into(),
+            Named::F19 => "f19".into(),
+            Named::F20 => "f20".into(),
+            Named::F21 => "f21".into(),
+            Named::F22 => "f22".into(),
+            Named::F23 => "f23".into(),
+            Named::F24 => "f24".into(),
+            Named::ArrowUp => "up".into(),
+            Named::ArrowDown => "down".into(),
+            Named::ArrowLeft => "left".into(),
+            Named::ArrowRight => "right".into(),
+            Named::Space => "space".into(),
+            Named::Tab => "tab".into(),
+            Named::Enter => "enter".into(),
+            Named::Insert => "insert".into(),
+            Named::Delete => "delete".into(),
+            Named::Home => "home".into(),
+            Named::End => "end".into(),
+            Named::PageUp => "pgup".into(),
+            Named::PageDown => "pgdn".into(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if parts.is_empty() {
+        return None; // 至少一个修饰键
+    }
+    parts.push(k);
+    Some(parts.join("+"))
+}
+
+fn label_of(key: &str) -> &'static str {
+    if let Some(rest) = key.strip_prefix("hot_") {
+        let (id, is_key) = match rest.strip_suffix("_key") {
+            Some(id) => (id, true),
+            None => (rest, false),
+        };
+        if hot_act_index(id).is_some() {
+            return match (id, is_key) {
+                ("shot", false) => "截图开关",
+                ("shot", true) => "截图快捷键",
+                ("trad", false) => "简繁开关",
+                ("trad", true) => "简繁快捷键",
+                (_, false) => "快捷键开关",
+                (_, true) => "快捷键",
+            };
+        }
+    }
+    match key {
+        "page" => "每页候选数",
+        "schema" => "输入方案",
+        "emoji" => "Emoji",
+        "layout" => "排列方向",
+        "fuzzy" => "模糊音",
+        "theme" => "外观主题",
+        "fontsize" => "候选窗字号",
+        "fontweight" => "候选窗字重",
+        "cand_bg" => "候选背景色",
+        "cand_text" => "候选文字颜色",
+        "cand_hl" => "首选字背景色",
+        "ascii" => "英文输入",
+        "full" => "全角字符",
+        "punct" => "英文标点",
+        "trad" => "繁体中文",
+        "autostart" => "开机自启",
+        "voice_provider" => "云端识别供应商",
+        "voice_base_url" => "接口地址",
+        "voice_model" => "模型名",
+        "voice_key" => "API Key",
+        "cloud_agree" => "同意发送音频到云端",
+        "voice_mode" => "语音触发方式",
+        "learn" => "用户词典学习",
+        "syncdir" => "同步目录",
+        _ => "设置",
+    }
+}
+
+fn describe_err(key: &str, resp: &str) -> String {
+    if resp.contains("hotkey busy") {
+        format!("{}：已被其他程序占用，已保留原键位", label_of(key))
+    } else if resp.contains("hotkey badspec") {
+        format!("{}：组合无效（需至少一个修饰键）", label_of(key))
+    } else if resp.starts_with("ERR theme") {
+        format!("{}：取值无效（可选 auto / light / dark）", label_of(key))
+    } else if resp.starts_with("ERR fontsize") {
+        format!("{}：取值超出范围（15–32）", label_of(key))
+    } else if resp.starts_with("ERR fontweight") {
+        format!("{}：字重不受支持（400 / 500 / 600 / 700）", label_of(key))
+    } else if resp.starts_with("ERR cand_") {
+        format!("{}：颜色写法无效（需 #RRGGBB）", label_of(key))
+    } else if resp.starts_with("ERR voice_url") {
+        format!("{}：需以 http:// 或 https:// 开头", label_of(key))
+    } else if resp.starts_with("ERR voice_provider") {
+        format!("{}：取值无效（可选 none / openai）", label_of(key))
+    } else if resp.starts_with("ERR voice_key") {
+        format!("{}：加密保存失败", label_of(key))
+    } else if let Some(hex) = resp.strip_prefix("ERR learn") {
+        let detail = unhex_or_empty(hex.trim());
+        if detail.is_empty() {
+            format!("{}：切换失败，已保留原设置", label_of(key))
+        } else {
+            format!("{}：切换失败（{}），已保留原设置", label_of(key), detail)
+        }
+    } else if resp.starts_with("ERR syncdir") {
+        format!("{}：需要填写完整路径（例如 D:\\ZimeSync）", label_of(key))
+    } else {
+        format!("{}：{}", label_of(key), resp)
+    }
+}
+
+/// `#RRGGBB` → iced Color；非法返回 None。
+fn parse_hex_color(s: &str) -> Option<Color> {
+    let t = s.trim().trim_start_matches('#');
+    if t.len() != 6 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&t[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&t[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&t[4..6], 16).ok()?;
+    Some(Color::from_rgb8(r, g, b))
+}
+
+/// 字重数值 → iced 字重（预览条按所选字重显示）。
+fn iced_weight(w: u32) -> iced::font::Weight {
+    match w {
+        700.. => iced::font::Weight::Bold,
+        600 => iced::font::Weight::Semibold,
+        500 => iced::font::Weight::Medium,
+        _ => iced::font::Weight::Normal,
+    }
+}
+
+/// 下拉选项：value 为真实配置值，label 为显示文本（值相同即视为同一项）。
+#[derive(Clone, PartialEq)]
+struct Opt<T> {
+    value: T,
+    label: String,
+}
+
+impl<T> Opt<T> {
+    fn new(value: T, label: impl Into<String>) -> Self {
+        Opt { value, label: label.into() }
+    }
+}
+
+impl<T> std::fmt::Display for Opt<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
+/// 在当前选项里找出与配置值对应的那一项（用作 pick_list 的 selected）。
+fn sel_of<T: Clone + PartialEq>(opts: &[Opt<T>], cur: &T) -> Option<Opt<T>> {
+    opts.iter().find(|o| &o.value == cur).cloned()
+}
+
+/// 颜色预设 → 下拉选项；配置里是预设之外的自定义色时追加一项「自定义 #RRGGBB」。
+fn color_opts(presets: &[ColorOpt], cur: &str) -> Vec<Opt<String>> {
+    let mut v: Vec<Opt<String>> = presets
+        .iter()
+        .map(|p| {
+            let label = if p.value == "auto" {
+                p.label.to_string()
+            } else {
+                format!("{} · {}", p.label, p.value)
+            };
+            Opt::new(p.value.to_string(), label)
+        })
+        .collect();
+    if !v.iter().any(|o| o.value.eq_ignore_ascii_case(cur)) {
+        v.push(Opt::new(cur.to_string(), format!("自定义 · {}", cur)));
+    }
+    v
+}
+
+/// 统一风格的下拉选择框。
+fn pick<'a, T, F>(opts: Vec<Opt<T>>, sel: Option<Opt<T>>, on: F) -> Element<'a, Message>
+where
+    T: ToString + PartialEq + Clone + 'a,
+    F: Fn(T) -> Message + 'a,
+{
+    pick_list(opts, sel, move |o: Opt<T>| on(o.value))
+        .placeholder("请选择")
+        .width(Length::Fill)
+        .padding([7, 10])
+        .text_size(13)
+        .menu_height(Length::Fixed(300.0))
+        .style(pick_style)
+        .menu_style(menu_style)
+        .into()
+}
+
+/// 表单一行：左侧固定宽度的字段名 + 右侧下拉框；外面套 FillPortion(1)，两个一行对齐。
+fn field<'a>(label: &str, control: Element<'a, Message>, u: Ui) -> Element<'a, Message> {
+    container(
+        row![
+            container(text(label.to_string()).size(13).color(u.txt)).width(Length::Fixed(100.0)),
+            control,
+        ]
+        .spacing(6)
+        .align_y(iced::Alignment::Center),
+    )
+    .width(Length::FillPortion(1))
+    .into()
+}
+
+/// 表单一行：左侧固定宽度字段名 + 右侧文本输入框（整行占满）。
+fn input_field<'a>(label: &str, control: Element<'a, Message>, u: Ui) -> Element<'a, Message> {
+    container(
+        row![
+            container(text(label.to_string()).size(13).color(u.txt)).width(Length::Fixed(100.0)),
+            control,
+        ]
+        .spacing(6)
+        .align_y(iced::Alignment::Center),
+    )
+    .width(Length::Fill)
+    .into()
+}
+
+/// 文本输入框样式：与下拉框同一套配色，聚焦时描边转品牌蓝。
+fn text_input_style(t: &Theme, status: text_input::Status) -> text_input::Style {
+    let u = Ui::of_theme(t);
+    let (bg, border) = match status {
+        text_input::Status::Focused { .. } => (u.card, ACCENT),
+        text_input::Status::Hovered => (u.card, ACCENT),
+        _ => (u.card, u.border),
+    };
+    text_input::Style {
+        background: Background::Color(bg),
+        border: Border { color: border, width: 1.0, radius: 8.0.into() },
+        icon: u.muted,
+        placeholder: u.muted,
+        value: u.txt,
+        selection: Color::from_rgba(ACCENT.r, ACCENT.g, ACCENT.b, 0.28),
+    }
+}
+
+fn human_bytes(n: u64) -> String {
+    if n >= 1024 * 1024 {
+        format!("{:.1} MB", n as f64 / 1048576.0)
+    } else if n >= 1024 {
+        format!("{} KB", n / 1024)
+    } else {
+        format!("{} B", n)
+    }
+}
+
+/// 协议字段编码：UTF-8 字节转十六进制；空串用 `-` 占位。
+fn hex_or_dash(s: &str) -> String {
+    if s.is_empty() {
+        return "-".to_string();
+    }
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.as_bytes() {
+        out.push_str(&format!("{:02x}", b));
+    }
+    out
+}
+
+/// 协议字段解码：`-` / 空 → 空串；非法十六进制 → 空串。
+fn unhex_or_empty(h: &str) -> String {
+    let t = h.trim();
+    if t == "-" || t.is_empty() || t.len() % 2 != 0 {
+        return String::new();
+    }
+    let mut out = Vec::with_capacity(t.len() / 2);
+    for i in (0..t.len()).step_by(2) {
+        match u8::from_str_radix(&t[i..i + 2], 16) {
+            Ok(v) => out.push(v),
+            Err(_) => return String::new(),
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// 解析服务端 `VPACKLIST` 回包。
+fn parse_vpacklist(resp: &str) -> Vec<ModelRow> {
+    let t = resp.trim();
+    let Some(rest) = t.strip_prefix("OK vpack ") else {
+        return Vec::new();
+    };
+    let mut it = rest.split_whitespace();
+    let n: usize = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let id = it.next().unwrap_or("").to_string();
+        if id.is_empty() {
+            break;
+        }
+        let kind = it.next().unwrap_or("").to_string();
+        let bytes = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let ok = it.next().unwrap_or("0") == "1";
+        let has_manifest = it.next().unwrap_or("0") == "1";
+        let active = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let name = unhex_or_empty(it.next().unwrap_or("-"));
+        let version = unhex_or_empty(it.next().unwrap_or("-"));
+        let license = unhex_or_empty(it.next().unwrap_or("-"));
+        let problems = unhex_or_empty(it.next().unwrap_or("-"));
+        out.push(ModelRow { id, kind, bytes, ok, has_manifest, active, name, version, license, problems });
+    }
+    out
+}
+
+/// 解析服务端 `VPACKTIERS` 回包。
+fn parse_vpacktiers(resp: &str) -> Vec<TierRow> {
+    let t = resp.trim();
+    let Some(rest) = t.strip_prefix("OK vpacktiers ") else {
+        return Vec::new();
+    };
+    let mut it = rest.split_whitespace();
+    let n: usize = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let key = it.next().unwrap_or("").to_string();
+        if key.is_empty() {
+            break;
+        }
+        let url = unhex_or_empty(it.next().unwrap_or("-"));
+        let id = it.next().unwrap_or("").to_string();
+        let kind = it.next().unwrap_or("").to_string();
+        let name = unhex_or_empty(it.next().unwrap_or("-"));
+        let desc = unhex_or_empty(it.next().unwrap_or("-"));
+        let bytes = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        out.push(TierRow { key, url, id, kind, name, desc, bytes });
+    }
+    out
+}
+
+/// 解析服务端 `UPDATECHECK` 回包：`OK updatecheck <0|1> latest=<ver> size=<n> sha256=<hex> notes=<hex>`。
+/// 返回 (是否有新版本, 最新版本号, 安装包字节数, 更新说明) 或错误文本。
+fn parse_updatecheck(resp: &str) -> Result<(bool, String, u64, String), String> {
+    let t = resp.trim();
+    if t.is_empty() {
+        return Err("服务未响应（后台服务可能未运行）".to_string());
+    }
+    if let Some(hex) = t.strip_prefix("ERR updatecheck ") {
+        return Err(unhex_or_empty(hex));
+    }
+    let Some(rest) = t.strip_prefix("OK updatecheck ") else {
+        return Err(format!("未知响应：{}", t));
+    };
+    let mut it = rest.split_whitespace();
+    let avail = it.next().unwrap_or("0") == "1";
+    let mut latest = String::new();
+    let mut size = 0u64;
+    let mut notes = String::new();
+    for tok in it {
+        if let Some(v) = tok.strip_prefix("latest=") {
+            latest = v.to_string();
+        } else if let Some(v) = tok.strip_prefix("size=") {
+            size = v.parse().unwrap_or(0);
+        } else if let Some(v) = tok.strip_prefix("notes=") {
+            notes = unhex_or_empty(v);
+        }
+    }
+    if latest.is_empty() {
+        return Err("更新清单缺少版本号".to_string());
+    }
+    Ok((avail, latest, size, notes))
+}
+
+/// 协议错误文本：`ERR <cmd> <hex消息>` 解出 hex 消息；空/其它原样（去首尾空白）。
+fn update_err_text(resp: &str) -> String {
+    let t = resp.trim();
+    if t.is_empty() {
+        return "服务未响应".to_string();
+    }
+    if let Some(rest) = t.strip_prefix("ERR ") {
+        let last = rest.split_whitespace().last().unwrap_or("");
+        let msg = unhex_or_empty(last);
+        if !msg.is_empty() {
+            return msg;
+        }
+    }
+    t.to_string()
+}
+
+/// 隐去 URL 里的 `user:pass@`，界面展示更新源时不泄露账号密码。
+fn redact_url(url: &str) -> String {
+    let Some(i) = url.find("://") else {
+        return url.to_string();
+    };
+    let start = i + 3;
+    let end = url[start..].find('/').map(|k| start + k).unwrap_or(url.len());
+    match url[start..end].rfind('@') {
+        Some(at) => format!("{}***@{}", &url[..start], &url[start + at + 1..]),
+        None => url.to_string(),
+    }
+}
+
+fn format_import_result(resp: &str) -> String {
+    let t = resp.trim();
+    if let Some(rest) = t.strip_prefix("OK vpackimport ") {
+        let mut it = rest.split_whitespace();
+        let id = it.next().unwrap_or("");
+        let _kind = it.next().unwrap_or("");
+        let bytes: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        format!("语音包已安装：{}（{}），列表已更新。", id, human_bytes(bytes))
+    } else if let Some(hex) = t.strip_prefix("ERR vpack ") {
+        format!("导入失败：{}", unhex_or_empty(hex))
+    } else if t.is_empty() {
+        "导入失败：服务未响应。".to_string()
+    } else {
+        format!("导入失败：{}", t)
+    }
+}
+
+fn format_cloud_test(resp: &str) -> String {
+    let t = resp.trim();
+    if let Some(rest) = t.strip_prefix("OK vtestcloud ") {
+        let mut it = rest.split_whitespace();
+        let ms = it.next().and_then(|v| v.strip_prefix("ms=")).unwrap_or("?");
+        let text = unhex_or_empty(it.next().and_then(|v| v.strip_prefix("text=")).unwrap_or("-"));
+        if text.is_empty() {
+            format!("连接成功（{} ms）：接口返回空文本（静音测试音频属正常）。", ms)
+        } else {
+            format!("连接成功（{} ms）：接口返回「{}」。", ms, text)
+        }
+    } else if let Some(hex) = t.strip_prefix("ERR cloud ") {
+        format!("连接失败：{}", unhex_or_empty(hex))
+    } else if t.is_empty() {
+        "连接测试失败：服务未响应。".to_string()
+    } else {
+        format!("连接测试失败：{}", t)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 词库标签页：应答解析、结果文案与本地时间
+// ---------------------------------------------------------------------------
+
+/// 概况一行：左侧灰色字段名 + 右侧数值，整行占满。
+fn info_row(u: Ui, k: &str, v: String) -> Element<'static, Message> {
+    row![
+        text(k.to_string()).size(12).color(u.muted),
+        Space::new().width(Length::Fill),
+        text(v).size(12).color(u.txt),
+    ]
+    .width(Length::Fill)
+    .into()
+}
+
+/// 千分位：1873909 → 1,873,909
+fn group_thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Unix 秒 → 本地时间 `YYYY-MM-DD HH:MM`；0 返回「—」。
+fn fmt_unix_local(secs: u64) -> String {
+    if secs == 0 {
+        return "—".to_string();
+    }
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
+    use windows::Win32::System::Time::FileTimeToSystemTime;
+    // FILETIME 以 1601-01-01 UTC 起算、单位 100ns
+    let ticks = secs.saturating_add(11_644_473_600).saturating_mul(10_000_000);
+    let ft = FILETIME { dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    unsafe {
+        let mut lft = FILETIME::default();
+        if FileTimeToLocalFileTime(&ft, &mut lft).is_err() {
+            return "—".to_string();
+        }
+        let mut st = SYSTEMTIME::default();
+        if FileTimeToSystemTime(&lft, &mut st).is_err() {
+            return "—".to_string();
+        }
+        format!("{:04}-{:02}-{:02} {:02}:{:02}", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute)
+    }
+}
+
+fn local_zime_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Zime")
+}
+
+/// 默认同步目录（服务端未给值时兜底显示）：%LOCALAPPDATA%\Zime\rime\sync
+fn default_sync_dir_local() -> String {
+    local_zime_dir().join("rime").join("sync").display().to_string()
+}
+
+/// 用户 Rime 目录（服务端未给值时兜底打开）：%LOCALAPPDATA%\Zime\rime\user
+fn rime_user_dir_local() -> PathBuf {
+    local_zime_dir().join("rime").join("user")
+}
+
+/// 解析服务端 `DICTINFO` 回包。
+fn parse_dictinfo(resp: &str) -> DictInfo {
+    let mut d = DictInfo::default();
+    let t = resp.trim();
+    let Some(rest) = t.strip_prefix("OK dictinfo ") else {
+        return d;
+    };
+    for tok in rest.split_whitespace() {
+        let Some((k, v)) = tok.split_once('=') else {
+            continue;
+        };
+        match k {
+            "main" => d.main = v.parse().unwrap_or(0),
+            "user" => d.user = v.parse().unwrap_or(0),
+            "learn" => d.learn = v == "1",
+            "lastlearn" => d.lastlearn = v.parse().unwrap_or(0),
+            "lastsync" => d.lastsync = v.parse().unwrap_or(0),
+            "has_snap" => d.has_snap = v == "1",
+            "path" => d.path = unhex_or_empty(v),
+            "sync" => d.sync = unhex_or_empty(v),
+            "snap" => d.snap = unhex_or_empty(v),
+            "dict" => d.dict = v.to_string(),
+            _ => {}
+        }
+    }
+    d
+}
+
+/// 解析服务端 `DICTWORDS` 回包 → (总数, 条目列表)。
+fn parse_dictwords(resp: &str) -> (usize, Vec<DictRow>) {
+    let mut rows = Vec::new();
+    let t = resp.trim();
+    let Some(rest) = t.strip_prefix("OK dictwords ") else {
+        return (0, rows);
+    };
+    let mut it = rest.split_whitespace();
+    let total: usize = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let _shown: usize = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    for tok in it {
+        let mut p = tok.split(':');
+        let word = unhex_or_empty(p.next().unwrap_or(""));
+        let code = unhex_or_empty(p.next().unwrap_or(""));
+        let commits: i64 = p.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        if word.is_empty() {
+            continue;
+        }
+        rows.push(DictRow { word, code, commits });
+    }
+    (total, rows)
+}
+
+/// 解析 `OK <head> <数字…>` 形式的回包；头部不符返回 None。
+fn dict_ok_nums(resp: &str, head: &str) -> Option<Vec<u64>> {
+    let rest = resp.trim().strip_prefix(head)?.trim();
+    Some(rest.split_whitespace().map(|x| x.parse().unwrap_or(0)).collect())
+}
+
+/// 统一整理词库操作的失败提示：`ERR <code> <hex原因>` → 「<动作>失败：原因」。
+fn dict_fail(what: &str, code: &str, resp: &str) -> String {
+    let t = resp.trim();
+    if t.is_empty() {
+        return format!("{}失败：服务未响应。", what);
+    }
+    if let Some(rest) = t.strip_prefix(&format!("ERR {} ", code)) {
+        let detail = unhex_or_empty(rest.trim());
+        if !detail.is_empty() {
+            return format!("{}失败：{}", what, detail);
+        }
+    }
+    if t == "ERR dictdel notfound" {
+        return format!("{}失败：词库里找不到这条词（可能已删除）。", what);
+    }
+    format!("{}失败：{}", what, t)
+}
+
+fn format_dictdel_result(word: &str, resp: &str) -> String {
+    if let Some(rest) = resp.trim().strip_prefix("OK dictdel ") {
+        format!("已删除「{}」，当前共有 {} 条用户词。", word, rest.trim())
+    } else {
+        dict_fail(&format!("删除「{}」", word), "dictdel", resp)
+    }
+}
+
+fn format_dictexport_result(name: &str, resp: &str) -> String {
+    if let Some(v) = dict_ok_nums(resp, "OK dictexport ") {
+        let n = v.first().copied().unwrap_or(0);
+        let bytes = v.get(1).copied().unwrap_or(0);
+        format!("已导出 {} 条用户词到 {}（{}）。", group_thousands(n), name, human_bytes(bytes))
+    } else {
+        dict_fail("导出", "dictexport", resp)
+    }
+}
+
+fn format_dictimport_result(name: &str, resp: &str) -> String {
+    if let Some(v) = dict_ok_nums(resp, "OK dictimport ") {
+        let added = v.first().copied().unwrap_or(0);
+        let updated = v.get(1).copied().unwrap_or(0);
+        let total = v.get(2).copied().unwrap_or(0);
+        format!("已从 {} 导入：新增 {} 条，更新 {} 条，当前共 {} 条。", name, added, updated, group_thousands(total))
+    } else {
+        dict_fail("导入", "dictimport", resp)
+    }
+}
+
+fn format_dictclear_result(resp: &str) -> String {
+    if let Some(v) = dict_ok_nums(resp, "OK dictclear ") {
+        let files = v.first().copied().unwrap_or(0);
+        let left = v.get(1).copied().unwrap_or(0);
+        format!("已清空用户词库（删除 {} 个数据文件），当前剩 {} 条；主词库不受影响。", files, left)
+    } else {
+        dict_fail("清空", "dictclear", resp)
+    }
+}
+
+fn format_dictsync_result(resp: &str) -> String {
+    if let Some(v) = dict_ok_nums(resp, "OK dictsync ") {
+        let n = v.first().copied().unwrap_or(0);
+        format!("同步完成：用户词库快照现有 {} 条。", group_thousands(n))
+    } else {
+        dict_fail("同步", "dictsync", resp)
+    }
+}
+
+fn voice_models_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("ZIME_VOICE_MODELS_DIR") {
+        return PathBuf::from(d);
+    }
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Zime")
+        .join("voice")
+        .join("models")
+}
+
+fn lexicon_path() -> PathBuf {
+    if let Ok(d) = std::env::var("ZIME_VOICE_LEXICON") {
+        return PathBuf::from(d);
+    }
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Zime")
+        .join("voice")
+        .join("lexicon.tsv")
+}
+
+fn file_name_of(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string())
+}
+
+/// 系统文件选择框（IFileOpenDialog）的通用实现：选单个文件 → 绝对路径；取消返回 None。
+fn pick_open_file(title: &str, filter_name: &str, filter_spec: &str) -> Option<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
+    let wtitle = zime_reg::wide0(title);
+    let wname = zime_reg::wide0(filter_name);
+    let wspec = zime_reg::wide0(filter_spec);
+    unsafe {
+        let inited = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+        let r = (|| -> Option<String> {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let _ = dialog.SetTitle(PCWSTR(wtitle.as_ptr()));
+            let filters = [COMDLG_FILTERSPEC {
+                pszName: PCWSTR(wname.as_ptr()),
+                pszSpec: PCWSTR(wspec.as_ptr()),
+            }];
+            let _ = dialog.SetFileTypes(&filters);
+            dialog.Show(None).ok()?;
+            let item = dialog.GetResult().ok()?;
+            let pw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let s = pw.to_string().ok();
+            CoTaskMemFree(Some(pw.0 as *const core::ffi::c_void));
+            s.filter(|p| !p.is_empty())
+        })();
+        if inited {
+            CoUninitialize();
+        }
+        r
+    }
+}
+
+/// 选语音包 zip。
+fn pick_zip_file() -> Option<String> {
+    pick_open_file("选择 Zime 语音包", "Zime 语音包 (*.zip)", "*.zip")
+}
+
+/// 选要导入的词库 TSV。
+fn pick_tsv_file() -> Option<String> {
+    pick_open_file("选择要导入的词库 TSV", "词库 TSV (*.tsv;*.txt)", "*.tsv;*.txt")
+}
+
+/// 系统保存对话框（IFileSaveDialog）：选导出词库 TSV 的位置 → 绝对路径；取消返回 None。
+fn pick_tsv_save() -> Option<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{FileSaveDialog, IFileSaveDialog, SIGDN_FILESYSPATH};
+    let wtitle = zime_reg::wide0("导出用户词库 TSV");
+    let wname = zime_reg::wide0("词库 TSV (*.tsv)");
+    let wspec = zime_reg::wide0("*.tsv");
+    let wext = zime_reg::wide0("tsv");
+    let wfile = zime_reg::wide0("Zime-用户词库.tsv");
+    unsafe {
+        let inited = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+        let r = (|| -> Option<String> {
+            let dialog: IFileSaveDialog =
+                CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let _ = dialog.SetTitle(PCWSTR(wtitle.as_ptr()));
+            let filters = [COMDLG_FILTERSPEC {
+                pszName: PCWSTR(wname.as_ptr()),
+                pszSpec: PCWSTR(wspec.as_ptr()),
+            }];
+            let _ = dialog.SetFileTypes(&filters);
+            let _ = dialog.SetDefaultExtension(PCWSTR(wext.as_ptr()));
+            let _ = dialog.SetFileName(PCWSTR(wfile.as_ptr()));
+            dialog.Show(None).ok()?;
+            let item = dialog.GetResult().ok()?;
+            let pw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let s = pw.to_string().ok();
+            CoTaskMemFree(Some(pw.0 as *const core::ffi::c_void));
+            s.filter(|p| !p.is_empty())
+        })();
+        if inited {
+            CoUninitialize();
+        }
+        r
+    }
+}
+
+/// 系统目录选择框（IFileOpenDialog + FOS_PICKFOLDERS）→ 选中的目录；取消返回 None。
+fn pick_folder(title: &str) -> Option<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, FILEOPENDIALOGOPTIONS, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+    };
+    let wtitle = zime_reg::wide0(title);
+    unsafe {
+        let inited = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
+        let r = (|| -> Option<String> {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let _ = dialog.SetTitle(PCWSTR(wtitle.as_ptr()));
+            if let Ok(opts) = dialog.GetOptions() {
+                let _ = dialog.SetOptions(FILEOPENDIALOGOPTIONS(opts.0 | FOS_PICKFOLDERS.0));
+            }
+            dialog.Show(None).ok()?;
+            let item = dialog.GetResult().ok()?;
+            let pw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let s = pw.to_string().ok();
+            CoTaskMemFree(Some(pw.0 as *const core::ffi::c_void));
+            s.filter(|p| !p.is_empty())
+        })();
+        if inited {
+            CoUninitialize();
+        }
+        r
+    }
+}
+
+/// 一行下拉字段：自动从 opts 里按当前值选出 selected。
+fn pick_field<'a, T, F>(label: &str, opts: Vec<Opt<T>>, cur: &T, on: F, u: Ui) -> Element<'a, Message>
+where
+    T: ToString + PartialEq + Clone + 'a,
+    F: Fn(T) -> Message + 'a,
+{
+    let sel = sel_of(&opts, cur);
+    field(label, pick(opts, sel, on), u)
+}
+
+/// 下拉框本体样式：白底 / 浅描边、悬停与展开时描边转品牌蓝。
+fn pick_style(t: &Theme, status: pick_list::Status) -> pick_list::Style {
+    let u = Ui::of_theme(t);
+    let (bg, border) = match status {
+        pick_list::Status::Hovered => (u.hover, ACCENT),
+        pick_list::Status::Opened { .. } => (u.card, ACCENT),
+        _ => (u.card, u.border),
+    };
+    pick_list::Style {
+        text_color: u.txt,
+        placeholder_color: u.muted,
+        handle_color: u.muted,
+        background: Background::Color(bg),
+        border: Border { color: border, width: 1.0, radius: 8.0.into() },
+    }
+}
+
+/// 下拉菜单样式：与卡片同底同描边，选中项品牌蓝底白字。
+fn menu_style(t: &Theme) -> iced::overlay::menu::Style {
+    let u = Ui::of_theme(t);
+    iced::overlay::menu::Style {
+        background: Background::Color(u.card),
+        border: Border { color: u.border, width: 1.0, radius: 8.0.into() },
+        text_color: u.txt,
+        selected_text_color: Color::WHITE,
+        selected_background: Background::Color(ACCENT),
+        shadow: iced::Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, if u.card == Color::WHITE { 0.14 } else { 0.5 }),
+            offset: iced::Vector::new(0.0, 3.0),
+            blur_radius: 10.0,
+        },
+    }
+}
+
+const ACCENT: Color = Color::from_rgb(0.173, 0.42, 0.918);
+const TXT: Color = Color::from_rgb8(0x33, 0x33, 0x33);
+const MUTED: Color = Color::from_rgb8(0x7A, 0x82, 0x90);
+const OK: Color = Color::from_rgb(0.13, 0.62, 0.33);
+const WARN: Color = Color::from_rgb(0.85, 0.55, 0.12);
+
+/// 设置界面的整套配色（浅 / 深两套）：与候选窗/状态栏的 theme token 同思路——
+/// 品牌蓝不变，底色 / 文字 / 边框 / 悬停分档；深色值对齐服务端 theme.rs 的 DARK。
+#[derive(Clone, Copy)]
+struct Ui {
+    bg: Color,
+    card: Color,
+    border: Color,
+    txt: Color,
+    muted: Color,
+    hover: Color,
+    pressed: Color,
+    footer_bg: Color,
+    footer_border: Color,
+    preview_bg: Color,
+    preview_border: Color,
+    ok: Color,
+    warn: Color,
+    sub_on_accent: Color,
+}
+
+impl Ui {
+    fn of(dark: bool) -> Ui {
+        if dark {
+            Ui {
+                bg: Color::from_rgb8(0x1B, 0x1D, 0x21),
+                card: Color::from_rgb8(0x23, 0x25, 0x29),
+                border: Color::from_rgb8(0x33, 0x37, 0x3E),
+                txt: Color::from_rgb8(0xE8, 0xEA, 0xEE),
+                muted: Color::from_rgb8(0x8A, 0x8F, 0x98),
+                hover: Color::from_rgb8(0x2C, 0x30, 0x37),
+                pressed: Color::from_rgb8(0x36, 0x3B, 0x44),
+                footer_bg: Color::from_rgb8(0x1F, 0x21, 0x26),
+                footer_border: Color::from_rgb8(0x33, 0x37, 0x3E),
+                preview_bg: Color::from_rgb8(0x23, 0x25, 0x29),
+                preview_border: Color::from_rgb8(0x3A, 0x3E, 0x46),
+                ok: Color::from_rgb8(0x4C, 0xC3, 0x8A),
+                warn: Color::from_rgb8(0xE3, 0xA4, 0x4F),
+                sub_on_accent: Color::from_rgb8(0xDD, 0xE8, 0xFF),
+            }
+        } else {
+            Ui {
+                bg: Color::WHITE,
+                card: Color::WHITE,
+                border: Color::from_rgb8(0xE3, 0xE7, 0xEE),
+                txt: TXT,
+                muted: MUTED,
+                hover: Color::from_rgb8(0xF4, 0xF7, 0xFB),
+                pressed: Color::from_rgb8(0xEA, 0xEF, 0xF7),
+                footer_bg: Color::from_rgb8(0xF7, 0xF8, 0xFA),
+                footer_border: Color::from_rgb8(0xE3, 0xE7, 0xEE),
+                preview_bg: Color::WHITE,
+                preview_border: Color::from_rgb8(0xE8, 0xEC, 0xF2),
+                ok: OK,
+                warn: WARN,
+                sub_on_accent: Color::from_rgb8(0xDD, 0xE8, 0xFF),
+            }
+        }
+    }
+
+    fn of_theme(t: &Theme) -> Ui {
+        Ui::of(*t == Theme::Dark)
+    }
+}
+
+fn section_title(s: &str, u: Ui) -> Element<'static, Message> {
+    text(s.to_string()).size(15).color(u.txt).into()
+}
+
+fn preview_box(bg: Color, u: Ui) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(bg)),
+        border: Border { color: u.preview_border, width: 1.0, radius: 10.0.into() },
+        shadow: iced::Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, if u.card == Color::WHITE { 0.06 } else { 0.35 }),
+            offset: iced::Vector::new(0.0, 2.0),
+            blur_radius: 6.0,
+        },
+        ..Default::default()
+    }
+}
+
+fn option_style(t: &Theme, status: button::Status, selected: bool) -> button::Style {
+    if selected {
+        return button::Style {
+            background: Some(Background::Color(ACCENT)),
+            text_color: Color::WHITE,
+            border: Border { color: ACCENT, width: 1.0, radius: 10.0.into() },
+            ..Default::default()
+        };
+    }
+    let u = Ui::of_theme(t);
+    let bg = match status {
+        button::Status::Hovered => u.hover,
+        button::Status::Pressed => u.pressed,
+        _ => u.card,
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: u.txt,
+        border: Border { color: u.border, width: 1.0, radius: 10.0.into() },
+        ..Default::default()
+    }
+}
+
+/// 主按钮（确定 / 知道了 / 导出诊断包）：品牌蓝底白字，8px 圆角。
+fn primary_button(_: &Theme, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered => Color::from_rgb(0.14, 0.37, 0.82),
+        button::Status::Pressed => Color::from_rgb(0.11, 0.31, 0.72),
+        button::Status::Disabled => Color::from_rgb8(0xB9, 0xC6, 0xE6),
+        _ => ACCENT,
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: Color::WHITE,
+        border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 8.0.into() },
+        ..Default::default()
+    }
+}
+
+/// 次按钮（取消 / 应用 / 改键 / 打开目录）：与主按钮同高同圆角，描边 + 文字；
+/// 悬停时描边与文字转品牌蓝，不可用时置灰——和「确定」是同一套视觉语言。
+fn secondary_button(t: &Theme, status: button::Status) -> button::Style {
+    let u = Ui::of_theme(t);
+    let (bg, border, txt) = match status {
+        button::Status::Hovered => (u.hover, ACCENT, u.txt),
+        button::Status::Pressed => (u.pressed, ACCENT, u.txt),
+        button::Status::Disabled => (Color::TRANSPARENT, u.border, u.muted),
+        _ => (u.card, u.border, u.txt),
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: txt,
+        border: Border { color: border, width: 1.0, radius: 8.0.into() },
+        ..Default::default()
+    }
+}
+
+/// 弱化文字按钮（恢复默认）：无底无框，悬停才出现浅底，不与右侧操作按钮抢注意力。
+fn ghost_button(t: &Theme, status: button::Status) -> button::Style {
+    let u = Ui::of_theme(t);
+    let (bg, txt) = match status {
+        button::Status::Hovered => (Some(Background::Color(u.hover)), u.txt),
+        button::Status::Pressed => (Some(Background::Color(u.pressed)), u.txt),
+        button::Status::Disabled => (None, u.muted),
+        _ => (None, u.muted),
+    };
+    button::Style {
+        background: bg,
+        text_color: txt,
+        border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 8.0.into() },
+        ..Default::default()
+    }
+}
+
+fn card(content: Element<'_, Message>, u: Ui) -> Element<'_, Message> {
+    container(content)
+        .padding(16)
+        .width(Length::Fill)
+        .style(move |_: &Theme| container::Style {
+            background: Some(Background::Color(u.card)),
+            border: Border { color: u.border, width: 1.0, radius: 12.0.into() },
+            ..Default::default()
+        })
+        .into()
+}
+
+// ---------------------------------------------------------------------------
+// 配置 / 管道
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct Config {
+    entries: Vec<(String, String)>,
+}
+
+impl Config {
+    fn get(&self, k: &str, def: &str) -> String {
+        self.entries.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.clone()).unwrap_or_else(|| def.to_string())
+    }
+    fn set(&mut self, k: &str, v: &str) {
+        if let Some(e) = self.entries.iter_mut().find(|(kk, _)| kk == k) {
+            e.1 = v.to_string();
+        } else {
+            self.entries.push((k.to_string(), v.to_string()));
+        }
+    }
+    fn flag(&self, k: &str, def: bool) -> bool {
+        self.get(k, if def { "1" } else { "0" }).trim() == "1"
+    }
+    fn schema(&self) -> String {
+        self.get("schema", "rime_ice")
+    }
+    fn emoji(&self) -> bool {
+        self.flag("emoji", false)
+    }
+    fn vertical(&self) -> bool {
+        self.get("layout", "horizontal") == "vertical"
+    }
+    fn page(&self) -> u32 {
+        self.get("page", "9").parse().ok().filter(|n| (1..=10).contains(n)).unwrap_or(9)
+    }
+    fn fuzzy(&self) -> Vec<String> {
+        let s = self.get("fuzzy", "");
+        s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()
+    }
+    fn font_px(&self) -> i32 {
+        self.get("fontsize", "21").parse().ok().filter(|n| (15..=32).contains(n)).unwrap_or(21)
+    }
+    fn font_weight(&self) -> u32 {
+        let w: u32 = self.get("fontweight", "400").parse().unwrap_or(400);
+        if [400, 500, 600, 700].contains(&w) { w } else { 400 }
+    }
+    fn cand_bg(&self) -> String {
+        canon_color(&self.get("cand_bg", "auto"))
+    }
+    fn cand_text(&self) -> String {
+        canon_color(&self.get("cand_text", "auto"))
+    }
+    fn cand_hl(&self) -> String {
+        canon_color(&self.get("cand_hl", "auto"))
+    }
+}
+
+/// 颜色配置值规范化：`auto` 或 `#RRGGBB`，非法回落到 `auto`。
+fn canon_color(v: &str) -> String {
+    let t = v.trim();
+    if t.eq_ignore_ascii_case("auto") {
+        return "auto".to_string();
+    }
+    match parse_hex_color(t) {
+        Some(c) => format!(
+            "#{:02X}{:02X}{:02X}",
+            (c.r * 255.0).round() as u8,
+            (c.g * 255.0).round() as u8,
+            (c.b * 255.0).round() as u8
+        ),
+        None => "auto".to_string(),
+    }
+}
+
+/// 读文件尾部最多 max 字节（日志可能很大，只取最近一段）。
+fn read_tail(path: &Path, max: usize) -> Option<Vec<u8>> {
+    let data = std::fs::read(path).ok()?;
+    let start = data.len().saturating_sub(max);
+    Some(data[start..].to_vec())
+}
+
+/// 导出诊断包 zip 到 %LOCALAPPDATA%\Zime\diag\Zime-diag-<stamp>.zip：
+/// config.ini + logs/server.log、logs/probe.log 尾部 64KB + crashes/*.txt（最多 10 份）+ sysinfo.txt。
+fn export_diag() -> Result<PathBuf, String> {
+    use std::io::Write as _;
+
+    let base = zime_reg::data_dir();
+    let diag_dir = base.join("diag");
+    std::fs::create_dir_all(&diag_dir).map_err(|e| format!("创建目录失败: {}", e))?;
+    let stamp = zime_reg::stamp_utc();
+    let out = diag_dir.join(format!("Zime-diag-{}.zip", stamp));
+    let file = std::fs::File::create(&out).map_err(|e| format!("创建压缩包失败: {}", e))?;
+    let mut zw = zip::ZipWriter::new(file);
+    let opt = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    let add = |zw: &mut zip::ZipWriter<std::fs::File>, name: &str, data: &[u8]| -> Result<(), String> {
+        zw.start_file(name, opt).map_err(|e| e.to_string())?;
+        zw.write_all(data).map_err(|e| e.to_string())?;
+        Ok(())
+    };
+
+    if let Ok(b) = std::fs::read(config_path()) {
+        add(&mut zw, "config.ini", &b)?;
+    }
+    let logs = base.join("logs");
+    for name in ["server.log", "probe.log"] {
+        if let Some(b) = read_tail(&logs.join(name), 64 * 1024) {
+            add(&mut zw, &format!("logs/{}", name), &b)?;
+        }
+    }
+    // 崩溃记录：文件名带 UTC 时间戳，倒序取最近 10 份
+    let cdir = zime_reg::crashes_dir();
+    let mut crashes: Vec<PathBuf> = std::fs::read_dir(&cdir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().map(|x| x == "txt").unwrap_or(false))
+                .collect()
+        })
+        .unwrap_or_default();
+    crashes.sort();
+    crashes.reverse();
+    for p in crashes.into_iter().take(10) {
+        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+            if let Ok(b) = std::fs::read(&p) {
+                add(&mut zw, &format!("crashes/{}", name), &b)?;
+            }
+        }
+    }
+    let envv = |k: &str| std::env::var(k).unwrap_or_else(|_| "?".to_string());
+    let sys = format!(
+        "Zime 诊断包\n生成时间(UTC): {}\n版本: {} ({})\nOS: {}\n架构: {}\n逻辑处理器: {}\n自启项: {}\n配置: {}\n数据目录: {}\n",
+        stamp,
+        zime_reg::version_tag(),
+        zime_reg::VERSION,
+        envv("OS"),
+        envv("PROCESSOR_ARCHITECTURE"),
+        envv("NUMBER_OF_PROCESSORS"),
+        zime_reg::autostart_command().unwrap_or_else(|| "(无)".to_string()),
+        config_path().display(),
+        base.display()
+    );
+    add(&mut zw, "sysinfo.txt", sys.as_bytes())?;
+    zw.finish().map_err(|e| format!("写入压缩包失败: {}", e))?;
+    Ok(out)
+}
+
+/// 页脚状态提示最多占用的字数：超出截断加省略号，避免把右侧按钮挤出窗口。
+fn clip_note(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(max).collect::<String>())
+    }
+}
+
+/// 首启欢迎是否待显示：
+/// - 还没有 config.ini（全新安装）→ 显示；
+/// - 配置里明确写了 `welcome=0` → 显示；
+/// - 写了 `welcome=1` → 不显示；
+/// - 老版本留下的配置（没有这个键）→ 不打扰。
+fn welcome_pending() -> bool {
+    match std::fs::read_to_string(config_path()) {
+        Err(_) => true,
+        Ok(s) => {
+            for line in s.lines() {
+                if let Some(v) = line.trim().strip_prefix("welcome=") {
+                    return v.trim() != "1";
+                }
+            }
+            false
+        }
+    }
+}
+
+fn config_path() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Zime")
+        .join("config.ini")
+}
+
+fn load_config() -> Config {
+    let mut c = Config::default();
+    if let Ok(s) = std::fs::read_to_string(config_path()) {
+        for line in s.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                c.set(k.trim(), v.trim());
+            }
+        }
+    }
+    c
+}
+
+fn save_config(c: &Config) -> std::io::Result<()> {
+    let p = config_path();
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let mut out = String::new();
+    for (k, v) in &c.entries {
+        out.push_str(&format!("{}={}\n", k, v));
+    }
+    std::fs::write(&p, out)
+}
+
+fn open_pipe() -> Option<std::fs::File> {
+    for _ in 0..12 {
+        if let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open(PIPE_NAME) {
+            return Some(f);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+    None
+}
+
+fn pipe_batch(commands: &[&str]) -> Option<Vec<String>> {
+    use std::io::{BufRead, BufReader, Write};
+    let mut f = open_pipe()?;
+    f.write_all(format!("HELLO {}\n", PROTO_VERSION).as_bytes()).ok()?;
+    let mut reader = BufReader::new(f.try_clone().ok()?);
+    let mut hello = String::new();
+    reader.read_line(&mut hello).ok()?;
+    if !hello.starts_with(&format!("OK {}", PROTO_VERSION)) {
+        return None;
+    }
+    let mut out = Vec::new();
+    for cmd in commands {
+        f.write_all(format!("{}\n", cmd).as_bytes()).ok()?;
+        let mut resp = String::new();
+        reader.read_line(&mut resp).ok()?;
+        if resp.is_empty() {
+            return None;
+        }
+        out.push(resp);
+    }
+    Some(out)
+}
+
+fn server_request(line: &str) -> Option<String> {
+    let r = pipe_batch(&[line])?.into_iter().next()?;
+    if line == "PING" && r.trim() != "PONG" {
+        return None;
+    }
+    Some(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_thousands_formats() {
+        assert_eq!(group_thousands(0), "0");
+        assert_eq!(group_thousands(999), "999");
+        assert_eq!(group_thousands(1000), "1,000");
+        assert_eq!(group_thousands(1873909), "1,873,909");
+    }
+
+    #[test]
+    fn parse_dictinfo_fields() {
+        let resp = format!(
+            "OK dictinfo main=1873909 user=3 learn=0 lastlearn=1797389290 lastsync=1797389200 has_snap=1 path={} sync={} snap={} dict=rime_ice\n",
+            hex_or_dash(r"C:\u"),
+            hex_or_dash(r"S:\sync"),
+            hex_or_dash(r"S:\sync\rime_ice.userdb.txt")
+        );
+        let d = parse_dictinfo(&resp);
+        assert_eq!(d.main, 1873909);
+        assert_eq!(d.user, 3);
+        assert!(!d.learn);
+        assert_eq!(d.lastlearn, 1797389290);
+        assert_eq!(d.lastsync, 1797389200);
+        assert!(d.has_snap);
+        assert_eq!(d.path, r"C:\u");
+        assert_eq!(d.sync, r"S:\sync");
+        assert_eq!(d.snap, r"S:\sync\rime_ice.userdb.txt");
+        assert_eq!(d.dict, "rime_ice");
+        // 非法 / 失败回包返回默认值，不 panic
+        let e = parse_dictinfo("ERR nope");
+        assert_eq!((e.main, e.user, e.has_snap), (0, 0, false));
+    }
+
+    #[test]
+    fn parse_dictwords_entries() {
+        let resp = format!("OK dictwords 2 1 {}:{}:28:47", hex_or_dash("你好"), hex_or_dash("ni hao"));
+        let (total, rows) = parse_dictwords(&resp);
+        assert_eq!(total, 2);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].word, "你好");
+        assert_eq!(rows[0].code, "ni hao");
+        assert_eq!(rows[0].commits, 28);
+        let (t0, r0) = parse_dictwords("OK dictwords 0 0");
+        assert_eq!((t0, r0.len()), (0, 0));
+        assert_eq!(parse_dictwords("LIST 0").0, 0);
+    }
+
+    #[test]
+    fn format_results() {
+        let del = format_dictdel_result("你好", "OK dictdel 1");
+        assert!(del.contains("1") && del.contains("你好"), "{}", del);
+        assert!(format_dictdel_result("你好", "ERR dictdel notfound").contains("找不到"));
+        let err = format_dictimport_result("a.tsv", &format!("ERR dictimport {}", hex_or_dash("不是 TSV")));
+        assert!(err.contains("导入失败") && err.contains("不是 TSV"), "{}", err);
+        let ok = format_dictimport_result("a.tsv", "OK dictimport 2 1 5");
+        assert!(ok.contains("新增 2") && ok.contains("更新 1") && ok.contains("5"), "{}", ok);
+        let ex = format_dictexport_result("a.tsv", "OK dictexport 12 2048");
+        assert!(ex.contains("12") && ex.contains("2 KB"), "{}", ex);
+        let cl = format_dictclear_result("OK dictclear 3 0");
+        assert!(cl.contains("3") && cl.contains("清空"), "{}", cl);
+        let sy = format_dictsync_result(&format!("ERR dictsync {}", hex_or_dash("坏了")));
+        assert!(sy.contains("同步失败") && sy.contains("坏了"), "{}", sy);
+        assert!(format_dictclear_result("").contains("服务未响应"));
+    }
+
+    #[test]
+    fn unix_local_time() {
+        assert_eq!(fmt_unix_local(0), "—");
+        let s = fmt_unix_local(1_797_389_290);
+        assert_eq!(s.len(), 16, "{}", s);
+        assert!(s.starts_with("2026-12-"), "{}", s);
+    }
+}

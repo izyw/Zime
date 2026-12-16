@@ -1,0 +1,2 @@
+// Zime 图标资源（由 tools/make_icon.py 生成，build.rs 用 Windows SDK rc.exe 编译）
+1 ICON "zime.ico"
