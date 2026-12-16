@@ -40,12 +40,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetSystemMetrics, KillTimer,
-    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, SetWindowPos, ShowWindow,
-    TranslateMessage, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, MSG,
-    SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_TIMER,
-    WNDCLASSW,
+    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes,
+    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST,
+    IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_TIMER, WNDCLASSW,
 };
 
 use crate::gfx::{argb, argb_a, init as gfx_init, round_window, Gfx};
@@ -56,6 +56,13 @@ const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const WM_APP_REFRESH: u32 = WM_APP + 1;
 /// 光标闪烁定时器 id
 const TIMER_CARET: usize = 1;
+/// 出现动效定时器 id
+const TIMER_SHOW: usize = 2;
+/// 候选窗出现动效：120ms 上移 4px + 淡入（#appear）
+const SHOW_MS: u32 = 120;
+const SHOW_RISE: i32 = 4;
+/// 无候选时的占位提示（候选区一行 13px ink-3 小字）
+const EMPTY_HINT: &str = "无候选，回车可上屏拼音";
 /// 与探针约定的"点了某个候选"消息（wParam = 候选下标，0 起）。
 pub const WM_ZIME_CLICK: u32 = 0x8022;
 
@@ -221,6 +228,10 @@ struct Layout {
     foot: RECT,
     /// 候选溢出时的右侧 24px 渐隐区
     fade: RECT,
+    /// 无候选提示态：在 hint_rect 画 EMPTY_HINT（13px ink-3）
+    empty: bool,
+    hint_rect: RECT,
+    font_hint: i32,
     py_rect: RECT,
     py_caret: RECT,
     page_rect: RECT,
@@ -273,6 +284,8 @@ thread_local! {
     /// 光标闪烁相位（true = 显示）
     static CARET: Cell<bool> = const { Cell::new(true) };
     static TIMER_ON: Cell<bool> = const { Cell::new(false) };
+    /// 出现动效起点（None = 未在动画中）
+    static ANIM_T0: RefCell<Option<std::time::Instant>> = RefCell::new(None);
     /// (像素高, 字重, 等宽?, 句柄)：字号与字重只有几档，按组合缓存。
     static FONTS: RefCell<Vec<(i32, u32, u8, HFONT)>> = const { RefCell::new(Vec::new()) };
     /// ((DPI 比例 ×100, 主题代次), 卡片底色画刷)
@@ -508,7 +521,150 @@ fn compute_layout(
     is_last: bool,
 ) -> Layout {
     let mut l = Layout::default();
+    // 无候选态：仍弹出候选窗，候选区画「无候选，回车可上屏拼音」（13px ink-3），
+    // 不弹错误、不报错；拼音串与光标照常显示（形态跟随当前 cand_style）。
     if items.is_empty() {
+        let kind = cur_kind();
+        l.kind = kind;
+        l.empty = true;
+        let px_hint = sc(13);
+        l.font_hint = px_hint;
+        l.font_py = sc(font_px_py());
+        let f_hint = font(px_hint);
+        let f_py = font(l.font_py);
+        let hw = tw(hdc, f_hint, EMPTY_HINT);
+        let cw = caret_w();
+        let ch = sc(12);
+        let item_h = sc(T::ITEM_H);
+        l.py_draw = !spelling.is_empty();
+        let py_w = if l.py_draw { tw(hdc, f_py, spelling) } else { 0 };
+
+        match kind {
+            Kind::Double => {
+                let pad_t = sc(T::D_PAD_T);
+                let pad_l = sc(T::D_PAD_L);
+                let pad_r = sc(T::D_PAD_R);
+                let pad_b = sc(T::D_PAD_B);
+                let top_h = sc(T::D_TOP_H);
+                let vgap = sc(T::D_GAP);
+                let row_h = sc(T::D_ROW_H);
+                let row_top = pad_t + top_h + vgap;
+                let hint_top = row_top + (row_h - item_h) / 2;
+                l.hint_rect = RECT {
+                    left: pad_l + sc(4),
+                    top: hint_top,
+                    right: pad_l + sc(4) + hw + sc(8),
+                    bottom: hint_top + item_h,
+                };
+                l.w = (pad_l + sc(4) + hw + sc(8) + pad_r).max(sc(T::MIN_W));
+                l.h = row_top + row_h + pad_b;
+                l.py_rect = RECT {
+                    left: pad_l,
+                    top: pad_t,
+                    right: pad_l + py_w + sc(2),
+                    bottom: pad_t + top_h,
+                };
+                l.py_caret = RECT {
+                    left: pad_l + py_w + sc(2),
+                    top: pad_t + (top_h - ch) / 2,
+                    right: pad_l + py_w + sc(2) + cw,
+                    bottom: pad_t + (top_h - ch) / 2 + ch,
+                };
+            }
+            Kind::Single => {
+                let pad_t = sc(T::S_PAD_T);
+                let pad_l = sc(T::S_PAD_L);
+                let pad_r = sc(T::S_PAD_R);
+                let pad_b = sc(T::S_PAD_B);
+                let row_h = sc(T::S_ROW_H);
+                let mut x = pad_l;
+                if l.py_draw {
+                    l.py_rect = RECT {
+                        left: pad_l,
+                        top: pad_t,
+                        right: pad_l + py_w + sc(2),
+                        bottom: pad_t + row_h,
+                    };
+                    l.py_caret = RECT {
+                        left: pad_l + py_w + sc(2),
+                        top: pad_t + (row_h - ch) / 2,
+                        right: pad_l + py_w + sc(2) + cw,
+                        bottom: pad_t + (row_h - ch) / 2 + ch,
+                    };
+                    let div_l = pad_l + py_w + sc(T::S_DIV_ML);
+                    let dh = sc(T::S_DIV_H);
+                    let dw = sc(T::S_DIV_W).max(1);
+                    l.div = RECT {
+                        left: div_l,
+                        top: pad_t + (row_h - dh) / 2,
+                        right: div_l + dw,
+                        bottom: pad_t + (row_h - dh) / 2 + dh,
+                    };
+                    x = div_l + dw + sc(T::S_DIV_MR);
+                }
+                let hint_top = pad_t + (row_h - item_h) / 2;
+                l.hint_rect = RECT {
+                    left: x + sc(4),
+                    top: hint_top,
+                    right: x + sc(4) + hw + sc(8),
+                    bottom: hint_top + item_h,
+                };
+                l.w = (x + sc(4) + hw + sc(8) + pad_r).max(sc(T::MIN_W));
+                l.h = pad_t + row_h + pad_b;
+            }
+            Kind::Panel => {
+                let pad_t = sc(T::P_PAD_T);
+                let pad_x = sc(T::P_PAD_X);
+                let cp = sc(T::P_CELL_PAD);
+                let w = sc(T::P_W);
+                let grid_bottom = pad_t + item_h;
+                let foot_top = grid_bottom + sc(T::P_FOOT_MT);
+                let foot_h = sc(T::P_FOOT_H);
+                let h = foot_top + foot_h;
+                l.foot = RECT {
+                    left: pad_x,
+                    top: foot_top,
+                    right: w - pad_x,
+                    bottom: h,
+                };
+                l.hint_rect = RECT {
+                    left: pad_x + cp + sc(4),
+                    top: pad_t,
+                    right: w - pad_x - cp,
+                    bottom: pad_t + item_h,
+                };
+                let cy = (foot_top + 1 + h) / 2;
+                let ftx = pad_x + sc(4);
+                l.py_rect = RECT {
+                    left: ftx,
+                    top: foot_top + 1,
+                    right: ftx + py_w + sc(2),
+                    bottom: h,
+                };
+                l.py_caret = RECT {
+                    left: ftx + py_w + sc(2),
+                    top: cy - ch / 2,
+                    right: ftx + py_w + sc(2) + cw,
+                    bottom: cy - ch / 2 + ch,
+                };
+                l.w = w;
+                l.h = h;
+            }
+            Kind::Vertical => {
+                let pad_x = sc(T::V_PAD_X);
+                let pad_y = sc(T::V_PAD_Y);
+                let row_h = sc(T::V_ROW_H);
+                l.py_draw = false;
+                l.hint_rect = RECT {
+                    left: pad_x + sc(4),
+                    top: pad_y,
+                    right: pad_x + sc(4) + hw + sc(8),
+                    bottom: pad_y + row_h,
+                };
+                l.w = (pad_x + sc(4) + hw + sc(8) + pad_x).max(sc(T::V_MIN_W) + pad_x * 2);
+                l.h = pad_y * 2 + row_h;
+            }
+        }
         return l;
     }
     let kind = cur_kind();
@@ -1203,6 +1359,10 @@ fn paint(h: HWND, dc: HDC) {
             None,
         );
     }
+    // 无候选态：候选区一行 13px ink-3 提示（不弹错误框）
+    if l.empty && l.hint_rect.right > l.hint_rect.left {
+        draw_gdi(dc, EMPTY_HINT, l.hint_rect, font(l.font_hint), t.ink3, DT_LEFT);
+    }
 
     // 候选项：悬停 / 按下 / 选中（朱砂序号 + 加粗 + 2px 批注线）/ 焦点（2px 朱砂外环）
     let bold_w = sel_weight();
@@ -1327,35 +1487,40 @@ fn paint(h: HWND, dc: HDC) {
         }
         Kind::Panel => {
             // 底栏上沿分隔线（1px）
-            g.round_rect(
-                l.foot.left as f32,
-                l.foot.top as f32,
-                l.foot.right as f32,
-                l.foot.top as f32 + 1.0,
-                0.0,
-                Some(argb(t.line)),
-                None,
-            );
-            let can_prev = st.page > 0;
-            let can_next = !st.is_last;
-            draw_pgbtn(
-                &g,
-                t,
-                l.prev,
-                can_prev,
-                st.hover == Hit::PagerPrev,
-                st.pressed == Hit::PagerPrev,
-                false,
-            );
-            draw_pgbtn(
-                &g,
-                t,
-                l.next,
-                can_next,
-                st.hover == Hit::PagerNext,
-                st.pressed == Hit::PagerNext,
-                true,
-            );
+            if l.foot.right > l.foot.left {
+                g.round_rect(
+                    l.foot.left as f32,
+                    l.foot.top as f32,
+                    l.foot.right as f32,
+                    l.foot.top as f32 + 1.0,
+                    0.0,
+                    Some(argb(t.line)),
+                    None,
+                );
+            }
+            // 无候选态不画翻页器
+            if l.pager {
+                let can_prev = st.page > 0;
+                let can_next = !st.is_last;
+                draw_pgbtn(
+                    &g,
+                    t,
+                    l.prev,
+                    can_prev,
+                    st.hover == Hit::PagerPrev,
+                    st.pressed == Hit::PagerPrev,
+                    false,
+                );
+                draw_pgbtn(
+                    &g,
+                    t,
+                    l.next,
+                    can_next,
+                    st.hover == Hit::PagerNext,
+                    st.pressed == Hit::PagerNext,
+                    true,
+                );
+            }
         }
         Kind::Vertical => {
             if l.pager {
@@ -1434,11 +1599,62 @@ fn stop_caret_timer(h: HWND) {
     }
 }
 
+/// 出现动效：120ms 内自下（+4px）上移到位并淡入（ease-out）。
+fn start_show_anim(h: HWND) {
+    ANIM_T0.with(|c| *c.borrow_mut() = Some(std::time::Instant::now()));
+    unsafe {
+        let _ = SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA);
+        SetTimer(Some(h), TIMER_SHOW, 15, None);
+    }
+    tick_show_anim(h);
+}
+
+fn tick_show_anim(h: HWND) {
+    let Some(t0) = ANIM_T0.with(|c| *c.borrow()) else { return };
+    let elapsed = t0.elapsed().as_millis() as u32;
+    let t = (elapsed as f32 / SHOW_MS as f32).clamp(0.0, 1.0);
+    let ease = 1.0 - (1.0 - t) * (1.0 - t);
+    let (base_x, base_y) = WIN_GEO.with(|c| {
+        let c = c.borrow();
+        (c.x, c.y)
+    });
+    let rise = (SHOW_RISE as f64 * scale()).round() as i32;
+    let dy = ((1.0 - ease) * rise as f32).round() as i32;
+    let alpha = (ease * 255.0).round().clamp(0.0, 255.0) as u8;
+    unsafe {
+        let _ = SetLayeredWindowAttributes(h, COLORREF(0), alpha, LWA_ALPHA);
+        let _ = SetWindowPos(
+            h,
+            Some(HWND_TOPMOST),
+            base_x,
+            base_y + dy,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+    }
+    if t >= 1.0 {
+        ANIM_T0.with(|c| *c.borrow_mut() = None);
+        unsafe {
+            let _ = KillTimer(Some(h), TIMER_SHOW);
+        }
+    }
+}
+
+fn stop_show_anim(h: HWND) {
+    ANIM_T0.with(|c| *c.borrow_mut() = None);
+    unsafe {
+        let _ = KillTimer(Some(h), TIMER_SHOW);
+        let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+    }
+}
+
 fn refresh_window() {
     let Some(h) = hwnd() else { return };
     let mut st = STATE.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
-    if !st.visible || st.items.is_empty() {
+    if !st.visible {
         stop_caret_timer(h);
+        stop_show_anim(h);
         let was_shown = WIN_GEO.with(|g| g.borrow().shown);
         if was_shown {
             WIN_GEO.with(|g| g.borrow_mut().shown = false);
@@ -1500,13 +1716,18 @@ fn refresh_window() {
         if y + hgt > wb {
             y = wb - hgt;
         }
-        let (need_pos, need_rgn) = WIN_GEO.with(|cell| {
+        let (fresh, need_pos, need_rgn) = WIN_GEO.with(|cell| {
             let c = cell.borrow();
             (
+                !c.shown,
                 !c.shown || c.x != x || c.y != y || c.w != w || c.h != hgt,
                 c.rgn_w != w || c.rgn_h != hgt,
             )
         });
+        // 从隐藏到显示：先把整窗透明度归零，避免首帧以满不透明闪一下（随后由动效淡入）
+        if fresh {
+            let _ = SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA);
+        }
         if need_pos {
             let _ = SetWindowPos(
                 h,
@@ -1542,6 +1763,9 @@ fn refresh_window() {
             c.rgn_w = w;
             c.rgn_h = hgt;
         });
+        if fresh {
+            start_show_anim(h);
+        }
     }
 }
 
@@ -1607,7 +1831,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             LRESULT(0)
         }
         WM_TIMER => {
-            if wparam.0 == TIMER_CARET {
+            if wparam.0 == TIMER_SHOW {
+                tick_show_anim(h);
+            } else if wparam.0 == TIMER_CARET {
                 CARET.with(|c| c.set(!c.get()));
                 let _ = InvalidateRect(Some(h), None, false);
             }
@@ -1909,7 +2135,7 @@ pub fn start() {
         RegisterClassW(&wc);
         let title = wide_nul("Zime");
         let h = match CreateWindowExW(
-            WINDOW_EX_STYLE(0x0000_0008 | 0x0800_0000), // WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+            WINDOW_EX_STYLE(0x0000_0008 | 0x0800_0000 | 0x0008_0000), // WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED（出现淡入）
             PCWSTR(class_name.as_ptr()),
             PCWSTR(title.as_ptr()),
             WINDOW_STYLE(0x8000_0000 | 0x0004_0000), // WS_POPUP | WS_THICKFRAME（为了 DWM 圆角与投影）
