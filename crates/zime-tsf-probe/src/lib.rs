@@ -21,8 +21,8 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::Com::{CoCreateInstance, IClassFactory, IClassFactory_Impl, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Variant::{VARIANT, VT_I4};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_NEXT, VK_OEM_MINUS, VK_OEM_PLUS,
-    VK_PRIOR, VK_RETURN, VK_SPACE,
+    GetKeyState, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_LEFT, VK_MENU, VK_NEXT, VK_OEM_MINUS,
+    VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::TextServices::{
     IEnumTfDisplayAttributeInfo, IEnumTfDisplayAttributeInfo_Impl, ITfCategoryMgr, ITfComposition,
@@ -64,6 +64,9 @@ struct Host {
     /// 省掉一次「COMMIT 拼写 序号」往返；翻页时由 flip 响应同步更新。
     cached_spelling: String,
     cached_cands: Vec<String>,
+    /// 当前页选中的候选下标（0 起）：←/→/Tab 切换，空格/回车上屏；新输入、翻页、清空时归 0。
+    /// 与服务端候选窗的选中态通过 `SEL <idx>` 保持同步。
+    sel: usize,
     /// 语音通道：当前组合串（与拼音 `spelling` 分开记，互不误清）。
     voice_text: String,
     /// 语音通道是否处于组合态。
@@ -816,10 +819,39 @@ fn flip_candidates(forward: bool) {
                 with_host(|host| {
                     host.cached_spelling = host.spelling.clone();
                     host.cached_cands = list;
+                    host.sel = 0;
                 });
             }
         }
         None => log(&format!("  flip {}: server unreachable", dir)),
+    }
+}
+
+/// 通知服务端候选窗同步选中项（只改高亮，不重排）。
+fn sync_selection(idx: usize) {
+    let _ = server_request(&format!("SEL {}\n", idx));
+}
+
+/// 在当前页候选间移动选中项：`step = ±1`，两端循环（←/→ 与 Shift+Tab/Tab）。
+fn move_selection(step: i32) {
+    let (idx, len) = with_host(|host| {
+        let len = if host.cached_spelling == host.spelling {
+            host.cached_cands.len()
+        } else {
+            0
+        };
+        if len == 0 {
+            host.sel = 0;
+            return (0usize, 0usize);
+        }
+        let cur = host.sel.min(len - 1) as i32;
+        let next = (cur + step).rem_euclid(len as i32) as usize;
+        host.sel = next;
+        (next, len)
+    });
+    if len > 0 {
+        log(&format!("  select {} / {}", idx + 1, len));
+        sync_selection(idx);
     }
 }
 
@@ -1406,6 +1438,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 host.spelling = rest.clone();
                 host.cached_spelling.clear();
                 host.cached_cands.clear();
+                host.sel = 0;
                 host.voice_text.clear();
                 host.voice_host_prefix.clear();
                 host.in_voice = false;
@@ -1441,6 +1474,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 host.spelling.clear();
                 host.cached_spelling.clear();
                 host.cached_cands.clear();
+                host.sel = 0;
                 host.voice_text.clear();
                 host.voice_host_prefix.clear();
                 host.in_voice = false;
@@ -1512,6 +1546,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 host.spelling.clear();
                 host.cached_spelling.clear();
                 host.cached_cands.clear();
+                host.sel = 0;
                 host.voice_text.clear();
                 host.voice_host_prefix.clear();
                 host.in_voice = false;
@@ -1532,6 +1567,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 host.spelling.clear();
                 host.cached_spelling.clear();
                 host.cached_cands.clear();
+                host.sel = 0;
                 host.voice_text.clear();
                 host.voice_host_prefix.clear();
                 host.in_voice = false;
@@ -1819,12 +1855,14 @@ fn show_candidates_at(spelling: &str, x: i32, y: i32) {
             with_host(|host| {
                 host.cached_spelling = spelling.to_string();
                 host.cached_cands = list;
+                host.sel = 0;
             });
         }
         None => {
             with_host(|host| {
                 host.cached_spelling.clear();
                 host.cached_cands.clear();
+                host.sel = 0;
             });
             log("  candidates: server unreachable");
         }
@@ -2141,6 +2179,7 @@ impl ITfTextInputProcessor_Impl for ZimeService_Impl {
             host.spelling.clear();
             host.cached_spelling.clear();
             host.cached_cands.clear();
+            host.sel = 0;
             host.voice_text.clear();
             host.voice_host_prefix.clear();
             host.in_voice = false;
@@ -2246,7 +2285,8 @@ impl ITfKeyEventSink_Impl for ZimeService_Impl {
             let shift_down = unsafe { GetKeyState(0x10) } as u16 & 0x8000 != 0;
             let caps_on = unsafe { GetKeyState(0x14) } as i16 & 1 != 0;
             if !spelling_now.is_empty() && (shift_down || caps_on) {
-                let (cand, _rest) = resolve_commit(context.clone(), 0);
+                let sel = with_host(|host| host.sel);
+                let (cand, _rest) = resolve_commit(context.clone(), sel);
                 if !cand.is_empty() {
                     request_edit(&context, Action::Commit(cand));
                 } else {
@@ -2261,6 +2301,7 @@ impl ITfKeyEventSink_Impl for ZimeService_Impl {
             with_host(|host| {
                 host.context = Some(context.clone());
                 host.spelling.push(ch);
+                host.sel = 0;
             });
             let t_re = std::time::Instant::now();
             request_edit(context, Action::Update);
@@ -2302,10 +2343,26 @@ impl ITfKeyEventSink_Impl for ZimeService_Impl {
                 flip_candidates(true);
                 Ok(BOOL(1))
             }
+            // 选中切换：← 上一个、→ 下一个（当前页内循环，不翻页）
+            v if v == VK_LEFT.0 as u32 => {
+                move_selection(-1);
+                Ok(BOOL(1))
+            }
+            v if v == VK_RIGHT.0 as u32 => {
+                move_selection(1);
+                Ok(BOOL(1))
+            }
+            // Tab 切到下一个候选（Shift+Tab 上一个）
+            v if v == VK_TAB.0 as u32 => {
+                let shift = unsafe { GetKeyState(0x10) } as u16 & 0x8000 != 0;
+                move_selection(if shift { -1 } else { 1 });
+                Ok(BOOL(1))
+            }
             v if v == VK_BACK.0 as u32 => {
                 let empty = with_host(|host| {
                     host.context = Some(context.clone());
                     host.spelling.pop();
+                    host.sel = 0;
                     host.spelling.is_empty()
                 });
                 if empty {
@@ -2323,7 +2380,8 @@ impl ITfKeyEventSink_Impl for ZimeService_Impl {
             }
             v if v == VK_SPACE.0 as u32 => {
                 let t_re = std::time::Instant::now();
-                let (text, rest) = resolve_commit(context.clone(), 0);
+                let sel = with_host(|host| host.sel);
+                let (text, rest) = resolve_commit(context.clone(), sel);
                 let t_res = t_re.elapsed();
                 match rest {
                     Some(r) if !r.is_empty() => {
@@ -2347,12 +2405,18 @@ impl ITfKeyEventSink_Impl for ZimeService_Impl {
                 request_edit(context, Action::Cancel);
                 Ok(BOOL(1))
             }
+            // 回车上屏当前选中候选（与空格一致：部分提交时继续输入剩余拼音）
             v if v == VK_RETURN.0 as u32 => {
-                let text = with_host(|host| {
-                    host.context = Some(context.clone());
-                    host.spelling.clone()
-                });
-                request_edit(context, Action::Commit(text));
+                let sel = with_host(|host| host.sel);
+                let (text, rest) = resolve_commit(context.clone(), sel);
+                match rest {
+                    Some(r) if !r.is_empty() => {
+                        request_edit(context, Action::CommitKeep(text, r));
+                    }
+                    _ => {
+                        request_edit(context, Action::Commit(text));
+                    }
+                }
                 Ok(BOOL(1))
             }
             _ => {
@@ -2367,7 +2431,8 @@ impl ITfKeyEventSink_Impl for ZimeService_Impl {
                             })
                         {
                             if !p.is_empty() {
-                                let (cand, _rest) = resolve_commit(context.clone(), 0);
+                                let sel = with_host(|host| host.sel);
+                                let (cand, _rest) = resolve_commit(context.clone(), sel);
                                 request_edit(context, Action::Commit(format!("{}{}", cand, p)));
                                 return Ok(BOOL(1));
                             }

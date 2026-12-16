@@ -1,19 +1,19 @@
 //! 候选窗（Weasel 式：由服务进程自己画，探针 DLL 只上报拼写与光标位置）。
 //!
-//! 为什么不在 TSF 里用系统候选窗：样式不可控（需求是"简洁、大气"），
-//! 而且把窗口放在服务进程里，改样式只需重启服务，不用动被宿主占用的 TSF DLL。
+//! 视觉规范「素笺 SuJian」默认皮肤（96 DPI 基准，运行时按窗口 DPI 等比缩放）：
+//! - 纸白表面 + 1px 外描边 + 圆角 12；墨色字；唯一朱砂强调色只出现在四处：
+//!   输入光标、选中候选的序号与 2px 批注线、组字串下划线（应用内）、状态栏激活键；
+//! - 选中候选**不铺色块**：序号变朱砂、正文加粗、正文下方 2px 朱砂批注线；
+//! - 候选项四态：悬停（墨 5% 底）、按下（墨 9% 底）、选中（朱砂序号+加粗+批注线）、
+//!   焦点（键盘焦点落在选中项时 2px 朱砂外环，offset 3）；
+//! - 组字串行：拼音 13px 次级墨 + 1.2×12 闪烁朱砂光标；页码等宽小字靠右；
+//! - 更多按钮 28×28（向下折角，点击翻到下一页候选）。
 //!
-//! 视觉规范（微信输入法式浅色卡片，96 DPI 基准，运行时按窗口 DPI 等比缩放）：
-//! - 纯白卡片、无描边；圆角（8）与柔和投影由 Win11 DWM 原生提供（`gfx::round_window`），
-//!   四角是系统级抗锯齿的干净圆角；老系统退回 `SetWindowRgn` 裁剪（椭圆直径 = 2×半径）；
-//! - 正文 21px、序号 17px，文字用 GDI 灰度抗锯齿；
-//! - 选中项：品牌蓝圆角胶囊（#2C6BEA，内缩 1/4、圆角 6）+ 白色正文与序号；
-//! - 未选中：深灰正文（#333）+ 灰色序号（#999）；悬停给极浅灰胶囊；
-//! - 翻页尖角用 2px 圆头折线（矢量，缩放不失真），灰、禁用浅灰。
-//!
-//! 两种排列：
-//! - 横向（默认）：一行多项，右侧尖角翻页；
-//! - 竖向：一项一行，底部尖角翻页（设置界面可切换，配置项 `layout`）。
+//! 三种候选窗形态（设置界面可选，`theme::cand_style()`）：
+//! - 双行 `double`（默认）：上行组字串 + 页码，下行候选 + 更多按钮，高 70；
+//! - 单行 `single`：一行候选（高 44），行首可折叠组字串小字 + 1×14 分隔线（`single_py` 开关）；
+//! - 展开面板 `panel`：宽 392、5 列网格、底栏组字串 + 翻页器 `‹ 1 / 3 ›`。
+//! 竖向列表（`layout=vertical`）继续保留：一项一行，底部尖角翻页。
 
 #![allow(non_snake_case)]
 
@@ -29,28 +29,33 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
     FillRect, GetDC, GetMonitorInfoW, GetTextExtentPoint32W, InvalidateRect, MonitorFromPoint,
     ReleaseDC, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DRAW_TEXT_FORMAT, DT_LEFT, DT_NOPREFIX,
-    DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DRAW_TEXT_FORMAT, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FIXED_PITCH, HBRUSH, HDC, HFONT, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetSystemMetrics, LoadCursorW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage,
-    CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, MSG, SM_CXSCREEN,
-    SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_RBUTTONUP, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetSystemMetrics, KillTimer,
+    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, SetWindowPos, ShowWindow,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, MSG,
+    SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_TIMER,
+    WNDCLASSW,
 };
 
-use crate::gfx::{argb, init as gfx_init, round_window, Gfx};
+use crate::gfx::{argb, argb_a, init as gfx_init, round_window, Gfx};
 use crate::theme;
 
 /// 鼠标离开窗口（windows-rs 把它放在 UI::Controls 模块，直接写字面量免得为它开 feature）。
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const WM_APP_REFRESH: u32 = WM_APP + 1;
+/// 光标闪烁定时器 id
+const TIMER_CARET: usize = 1;
 /// 与探针约定的"点了某个候选"消息（wParam = 候选下标，0 起）。
 pub const WM_ZIME_CLICK: u32 = 0x8022;
 
@@ -81,37 +86,88 @@ fn orient() -> Orient {
     }
 }
 
+/// 候选窗形态（布局分支）。
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+enum Kind {
+    #[default]
+    Double,
+    Single,
+    Panel,
+    Vertical,
+}
+
+fn cur_kind() -> Kind {
+    if orient() == Orient::Vertical {
+        return Kind::Vertical;
+    }
+    match theme::cand_style() {
+        "single" => Kind::Single,
+        "panel" => Kind::Panel,
+        _ => Kind::Double,
+    }
+}
+
 /// 96 DPI 下的设计度量。所有像素值经 `sc()` 按窗口 DPI 等比放大。
 struct T;
 impl T {
-    // 横向
-    const ROW_H: i32 = 40;
-    /// 仅老系统退回区域裁剪时用；Win11 上由 DWM 按系统规范圆角（约 8）
-    const WIN_RADIUS: i32 = 8;
-    const PAD_X: i32 = 6;
-    const ITEM_PAD_X: i32 = 12;
-    const IDX_W: i32 = 11;
-    const IDX_GAP: i32 = 4;
-    const IDX_DY: i32 = 2;
-    /// 置顶钉子图标宽度与其后的间隔（96 DPI）
+    /// 圆角（候选窗 / 面板 12；仅老系统退回区域裁剪时也用它）
+    const WIN_RADIUS: i32 = 12;
+    // —— 通用 ——
+    const MIN_W: i32 = 288;
+    const MAX_W: i32 = 452;
+    const FADE_W: i32 = 24;
+    const ITEM_H: i32 = 32;
+    const ITEM_PAD_X: i32 = 8;
+    const ITEM_RADIUS: i32 = 8;
+    const WORD_GAP: i32 = 4;
     const PIN_W: i32 = 13;
     const PIN_GAP: i32 = 3;
-    const HL_INSET_X: i32 = 1;
-    const HL_INSET_Y: i32 = 4;
-    const HL_RADIUS: i32 = 6;
-    const ARROW_ZONE: i32 = 28;
-    // 竖向
+    // —— 双行 ——
+    const D_PAD_T: i32 = 8;
+    const D_PAD_L: i32 = 12;
+    const D_PAD_R: i32 = 10;
+    const D_PAD_B: i32 = 6;
+    const D_TOP_H: i32 = 20;
+    const D_GAP: i32 = 2;
+    const D_ROW_H: i32 = 34;
+    // —— 更多按钮 ——
+    const MORE: i32 = 28;
+    const MORE_ML: i32 = 4;
+    const MORE_RADIUS: i32 = 8;
+    // —— 单行 ——
+    const S_PAD_T: i32 = 6;
+    const S_PAD_L: i32 = 12;
+    const S_PAD_R: i32 = 10;
+    const S_PAD_B: i32 = 6;
+    const S_ROW_H: i32 = 32;
+    const S_DIV_W: i32 = 1;
+    const S_DIV_H: i32 = 14;
+    const S_DIV_ML: i32 = 9;
+    const S_DIV_MR: i32 = 10;
+    // —— 展开面板 ——
+    const P_W: i32 = 392;
+    const P_PAD_T: i32 = 8;
+    const P_PAD_X: i32 = 8;
+    const P_GRID_GAP: i32 = 2;
+    const P_COLS: usize = 5;
+    const P_CELL_PAD: i32 = 6;
+    const P_FOOT_H: i32 = 36;
+    const P_FOOT_MT: i32 = 4;
+    const P_PGBTN: i32 = 24;
+    const P_PGBTN_RADIUS: i32 = 8;
+    // —— 竖向（兼容保留）——
     const V_ROW_H: i32 = 34;
+    const V_PAD_X: i32 = 6;
     const V_PAD_Y: i32 = 4;
     const V_MIN_W: i32 = 104;
     const V_PAGER_H: i32 = 26;
-    // 尖角
+    // —— 尖角 ——
     const CHEV_W: i32 = 4;
     const CHEV_H: i32 = 10;
     const CHEV_PEN: i32 = 2;
 }
 
-// 配色统一来自 theme token（浅色 = 微信式白卡片无描边 + 品牌蓝选中胶囊；深色见 theme.rs）
+// 配色统一来自 theme token（素笺：纸白/墨夜 + 朱砂；见 theme.rs）
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 static HWND_VAL: AtomicIsize = AtomicIsize::new(0);
@@ -130,35 +186,52 @@ fn pinned_item(spelling: &str, word: &str) -> bool {
     hook.map(|f| f(spelling, word)).unwrap_or(false)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 enum Hit {
     #[default]
     None,
     Item(usize),
     PagerPrev,
     PagerNext,
+    /// 更多按钮（双行/单行：向下折角，点击翻到下一页）
+    More,
 }
 
-/// 一次布局的产物：每项矩形 + 窗口尺寸 + 翻页热区。
+/// 一次布局的产物：每项矩形 / 文本子矩形 + 窗口尺寸 + 按钮热区。
 #[derive(Clone, Default)]
 struct Layout {
+    kind: Kind,
+    /// 候选热区（悬停/按下底、焦点环都以它为准）
     rects: Vec<RECT>,
     /// 每项是否置顶（绘制钉子并加宽该项）
     pinned: Vec<bool>,
+    /// 序号 / 正文的绘制矩形
+    num_rects: Vec<RECT>,
+    word_rects: Vec<RECT>,
+    /// 正文实际宽度（选中批注线的宽度）
+    word_w: Vec<i32>,
+    /// 置顶钉子中心 x（0 = 无钉子）
+    pin_cx: Vec<i32>,
     w: i32,
     h: i32,
     prev: RECT,
     next: RECT,
+    more: RECT,
+    /// 面板底栏（含顶部分隔线，分隔线在 foot.top）
+    foot: RECT,
+    /// 候选溢出时的右侧 24px 渐隐区
+    fade: RECT,
+    py_rect: RECT,
+    py_caret: RECT,
+    page_rect: RECT,
+    div: RECT,
+    py_draw: bool,
+    page_draw: bool,
     pager: bool,
-    idx_dx: i32,
-    text_dx: i32,
-    /// 置顶项正文右移量（钉子宽 + 间隔）
-    pin_shift: i32,
-    inset_x: i32,
-    inset_y: i32,
-    font_text: i32,
-    font_index: i32,
-    idx_w: i32,
+    font_word: i32,
+    font_idx: i32,
+    font_py: i32,
+    font_page: i32,
 }
 
 #[derive(Clone, Default)]
@@ -175,6 +248,9 @@ struct State {
     sink: isize,
     layout: Layout,
     hover: Hit,
+    pressed: Hit,
+    /// 窗口是否持有键盘焦点（焦点态：选中项外圈 2px 朱砂环）
+    focused: bool,
 }
 
 #[derive(Default)]
@@ -194,8 +270,11 @@ thread_local! {
     static DWM_ROUND: Cell<bool> = const { Cell::new(false) };
     static SCALE: Cell<f64> = const { Cell::new(1.0) };
     static TRACKING: Cell<bool> = const { Cell::new(false) };
-    /// (像素高, 字重, 句柄)：字号与字重只有几档，按组合缓存。
-    static FONTS: RefCell<Vec<(i32, u32, HFONT)>> = const { RefCell::new(Vec::new()) };
+    /// 光标闪烁相位（true = 显示）
+    static CARET: Cell<bool> = const { Cell::new(true) };
+    static TIMER_ON: Cell<bool> = const { Cell::new(false) };
+    /// (像素高, 字重, 等宽?, 句柄)：字号与字重只有几档，按组合缓存。
+    static FONTS: RefCell<Vec<(i32, u32, u8, HFONT)>> = const { RefCell::new(Vec::new()) };
     /// ((DPI 比例 ×100, 主题代次), 卡片底色画刷)
     static BG: RefCell<Option<((isize, u64), HBRUSH)>> = RefCell::new(None);
 }
@@ -230,14 +309,42 @@ fn hwnd() -> Option<HWND> {
     }
 }
 
+/// 按比例把 a 混向 b（t=0 → a，t=1 → b）。
+fn mixc(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
+    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
+    (f(a.0, b.0), f(a.1, b.1), f(a.2, b.2))
+}
+
+// ---------------------------------------------------------------- 字号派生
+
+/// 基准字号（默认 21）→ 素笺设计字号：正文 15、序号 11、拼音 13、页码 10.5。
+fn font_px_word() -> i32 {
+    ((theme::font_px() as f64 * 15.0 / 21.0).round() as i32).max(11)
+}
+fn font_px_idx() -> i32 {
+    ((theme::font_px() as f64 * 11.0 / 21.0).round() as i32).max(9)
+}
+fn font_px_py() -> i32 {
+    ((theme::font_px() as f64 * 13.0 / 21.0).round() as i32).max(10)
+}
+fn font_px_page() -> i32 {
+    ((theme::font_px() as f64 * 10.5 / 21.0).round() as i32).max(9)
+}
+/// 选中项正文加粗（设计 650；用户已选粗体时封顶 700）。
+fn sel_weight() -> u32 {
+    (theme::font_weight() + 250).min(700)
+}
+
 // ---------------------------------------------------------------- 字体 / 画刷
 
-fn font(px: i32) -> HFONT {
+fn font_w(px: i32, weight: u32) -> HFONT {
     let px = px.max(8);
-    // 字重来自外观设置（400 常规 / 500 中黑 / 600 半粗 / 700 粗体）
-    let weight = theme::font_weight();
     FONTS.with(|cell| {
-        if let Some((_, _, f)) = cell.borrow().iter().find(|(h, w, _)| *h == px && *w == weight) {
+        if let Some((_, _, _, f)) = cell
+            .borrow()
+            .iter()
+            .find(|(h, w, m, _)| *h == px && *w == weight && *m == 0)
+        {
             return *f;
         }
         let face = wide_nul("Microsoft YaHei UI");
@@ -254,13 +361,52 @@ fn font(px: i32) -> HFONT {
                 DEFAULT_CHARSET,
                 OUT_DEFAULT_PRECIS,
                 CLIP_DEFAULT_PRECIS,
-                // ClearType 子像素渲染：灰度抗锯齿在 18~22px 汉字上会发虚、发灰，这是"字虚"的根源
+                // ClearType 子像素渲染：灰度抗锯齿在小字号汉字上会发虚
                 CLEARTYPE_QUALITY,
                 DEFAULT_PITCH.0 as u32,
                 PCWSTR(face.as_ptr()),
             )
         };
-        cell.borrow_mut().push((px, weight, f));
+        cell.borrow_mut().push((px, weight, 0, f));
+        f
+    })
+}
+
+fn font(px: i32) -> HFONT {
+    font_w(px, theme::font_weight())
+}
+
+/// 等宽字体（页码 / 翻页器数字，设计用等宽字体 + 表格数字）。
+fn mono(px: i32) -> HFONT {
+    let px = px.max(8);
+    FONTS.with(|cell| {
+        if let Some((_, _, _, f)) = cell
+            .borrow()
+            .iter()
+            .find(|(h, w, m, _)| *h == px && *w == 600 && *m == 1)
+        {
+            return *f;
+        }
+        let face = wide_nul("Consolas");
+        let f = unsafe {
+            CreateFontW(
+                -px,
+                0,
+                0,
+                0,
+                500,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                FIXED_PITCH.0 as u32,
+                PCWSTR(face.as_ptr()),
+            )
+        };
+        cell.borrow_mut().push((px, 600, 1, f));
         f
     })
 }
@@ -280,7 +426,7 @@ fn bg_brush() -> HBRUSH {
                 let _ = DeleteObject(old.into());
             }
         }
-        let b = unsafe { CreateSolidBrush(rgb(theme::cur().cand_bg)) };
+        let b = unsafe { CreateSolidBrush(rgb(theme::cur().surface)) };
         *c = Some((key, b));
         b
     })
@@ -303,7 +449,7 @@ fn sync_dpi(h: HWND) -> bool {
     changed
 }
 
-// ---------------------------------------------------------------- 布局
+// ---------------------------------------------------------------- 度量
 
 fn text_width(hdc: HDC, s: &str) -> i32 {
     let w: Vec<u16> = s.encode_utf16().collect();
@@ -314,16 +460,45 @@ fn text_width(hdc: HDC, s: &str) -> i32 {
     size.cx
 }
 
+/// 用指定字体量宽（不改调用方 DC 的当前字体）。
+fn tw(hdc: HDC, f: HFONT, s: &str) -> i32 {
+    if s.is_empty() {
+        return 0;
+    }
+    unsafe {
+        let old = SelectObject(hdc, f.into());
+        let w = text_width(hdc, s);
+        SelectObject(hdc, old);
+        w
+    }
+}
+
 /// 候选项宽度：含 emoji/复杂符号时用 DirectWrite 量宽（与彩色绘制一致），否则走 GDI。
-fn item_width(hdc: HDC, s: &str, px: i32) -> i32 {
+fn item_width(hdc: HDC, s: &str, px: i32, f: HFONT) -> i32 {
     if crate::emojitext::needs(s) {
         let w = crate::emojitext::measure(s, px, theme::font_weight());
         if w > 0 {
             return w;
         }
     }
-    text_width(hdc, s)
+    tw(hdc, f, s)
 }
+
+/// 光标条宽度（1.2px 设计，至少 1 物理像素）。
+fn caret_w() -> i32 {
+    ((1.2 * scale()).round() as i32).max(1)
+}
+
+/// 页码文字：知道总页数（已在最后一页）显示 `p / total`，否则只显示当前页号。
+fn page_text(page: usize, is_last: bool) -> String {
+    if is_last {
+        format!("{} / {}", page + 1, page + 1)
+    } else {
+        format!("{}", page + 1)
+    }
+}
+
+// ---------------------------------------------------------------- 布局
 
 fn compute_layout(
     hdc: HDC,
@@ -336,99 +511,414 @@ fn compute_layout(
     if items.is_empty() {
         return l;
     }
+    let kind = cur_kind();
+    l.kind = kind;
     let pins: Vec<bool> = items.iter().map(|it| pinned_item(spelling, it)).collect();
     l.pinned = pins.clone();
-    let pager = !(page == 0 && is_last);
-    match orient() {
-        Orient::Horizontal => {
-            // 字号可定制（默认 21px）：行高、序号列宽、序号字号随基准字号等比放大/缩小
-            let fs = theme::font_px();
-            let row_h = sc(T::ROW_H.max(fs + 19));
-            let pad = sc(T::PAD_X);
-            let ipad = sc(T::ITEM_PAD_X);
-            let idx_w = sc(((fs as f64 * 0.52).round() as i32).max(T::IDX_W));
-            let gap = sc(T::IDX_GAP);
-            let pin_shift = sc(T::PIN_W) + sc(T::PIN_GAP);
-            let arrow = sc(T::ARROW_ZONE);
-            let pager_w = if pager { arrow * 2 } else { 0 };
-            let mut x = pad;
-            let f = font(sc(fs));
-            unsafe {
-                let old = SelectObject(hdc, f.into());
-                for (i, it) in items.iter().enumerate() {
-                    let extra = if pins[i] { pin_shift } else { 0 };
-                    let w = ipad * 2 + idx_w + gap + extra + item_width(hdc, it, sc(fs));
-                    l.rects.push(RECT {
-                        left: x,
-                        top: 0,
-                        right: x + w,
-                        bottom: row_h,
-                    });
-                    x += w;
-                }
-                SelectObject(hdc, old);
+    let fs = theme::font_px();
+
+    let gap = sc(T::WORD_GAP);
+    let pin_w = sc(T::PIN_W);
+    let pin_gap = sc(T::PIN_GAP);
+    let pad_item = sc(T::ITEM_PAD_X);
+    let item_h = sc(T::ITEM_H);
+    let cw = caret_w();
+    let ch = sc(12);
+    let pager = page > 0 || !is_last;
+    l.pager = pager;
+
+    // 候选项（双行/单行共用）：水平流式排布，超出最大宽度则截断并做右侧渐隐
+    let flow = |l: &mut Layout, x_start: i32, item_top: i32, limit_right: i32, f_idx: HFONT, f_word: HFONT| {
+        let mut x = x_start;
+        let mut trunc = false;
+        for (i, it) in items.iter().enumerate() {
+            let pad_l_i = if i == 0 { 0 } else { pad_item };
+            let extra = if pins[i] { pin_w + pin_gap } else { 0 };
+            let nw = tw(hdc, f_idx, &(i + 1).to_string());
+            let ww = item_width(hdc, it, l.font_word, f_word);
+            let mut total = pad_l_i + nw + gap + extra + ww + pad_item;
+            if i > 0 && x + total > limit_right {
+                trunc = true;
+                break;
             }
-            l.w = x + pad + pager_w;
-            l.h = row_h;
+            if i == 0 && x + total > limit_right {
+                // 第一个候选就超宽：截到可用宽度，文字用省略号收尾
+                total = (limit_right - x).max(pad_l_i + nw + gap + pad_item + sc(12));
+            }
+            let r = RECT {
+                left: x,
+                top: item_top,
+                right: x + total,
+                bottom: item_top + item_h,
+            };
+            let num = RECT {
+                left: x + pad_l_i,
+                top: item_top,
+                right: x + pad_l_i + nw,
+                bottom: item_top + item_h,
+            };
+            let wl = x + pad_l_i + nw + gap + extra;
+            let word_right = (x + total - pad_item).max(wl);
+            let word = RECT {
+                left: wl,
+                top: item_top,
+                right: word_right,
+                bottom: item_top + item_h,
+            };
+            let uw = (ww.min(word_right - wl)).max(0);
+            l.rects.push(r);
+            l.num_rects.push(num);
+            l.word_rects.push(word);
+            l.word_w.push(uw);
+            l.pin_cx.push(if pins[i] {
+                x + pad_l_i + nw + gap + pin_w / 2
+            } else {
+                0
+            });
+            x += total;
+        }
+        (x, trunc)
+    };
+
+    match kind {
+        Kind::Double => {
+            l.font_word = sc(font_px_word());
+            l.font_idx = sc(font_px_idx());
+            l.font_py = sc(font_px_py());
+            l.font_page = sc(font_px_page());
+            let f_idx = font_w(l.font_idx, 500);
+            let f_word = font(l.font_word);
+            let f_py = font(l.font_py);
+            let f_page = mono(l.font_page);
+
+            let pad_t = sc(T::D_PAD_T);
+            let pad_l = sc(T::D_PAD_L);
+            let pad_r = sc(T::D_PAD_R);
+            let pad_b = sc(T::D_PAD_B);
+            let top_h = sc(T::D_TOP_H);
+            let vgap = sc(T::D_GAP);
+            let row_h = sc(T::D_ROW_H);
+            let more_w = sc(T::MORE);
+            let more_ml = sc(T::MORE_ML);
+            let row_top = pad_t + top_h + vgap;
+            let item_top = row_top + (row_h - item_h) / 2;
+            let max_w = sc(T::MAX_W);
+            let limit_right = max_w - pad_r - more_ml - more_w;
+
+            let (x_end, trunc) = flow(&mut l, pad_l, item_top, limit_right, f_idx, f_word);
+            let base_right = if trunc { limit_right } else { x_end };
+            let mut w = base_right + more_ml + more_w + pad_r;
+            w = w.max(sc(T::MIN_W));
+            let more_left = w - pad_r - more_w;
+            let more_top = row_top + (row_h - more_w) / 2;
+            l.more = RECT {
+                left: more_left,
+                top: more_top,
+                right: more_left + more_w,
+                bottom: more_top + more_w,
+            };
+            if trunc {
+                let fr = limit_right.min(more_left - more_ml);
+                l.fade = RECT {
+                    left: (fr - sc(T::FADE_W)).max(pad_l),
+                    top: item_top,
+                    right: fr,
+                    bottom: item_top + item_h,
+                };
+            }
+
+            // 组字串行：拼音 + 朱砂光标
+            l.py_draw = !spelling.is_empty();
+            let py_w = if l.py_draw { tw(hdc, f_py, spelling) } else { 0 };
+            l.py_rect = RECT {
+                left: pad_l,
+                top: pad_t,
+                right: pad_l + py_w + sc(2),
+                bottom: pad_t + top_h,
+            };
+            l.py_caret = RECT {
+                left: pad_l + py_w + sc(2),
+                top: pad_t + (top_h - ch) / 2,
+                right: pad_l + py_w + sc(2) + cw,
+                bottom: pad_t + (top_h - ch) / 2 + ch,
+            };
+
+            // 页码（等宽，靠右；仅多页时出现）
+            l.page_draw = pager;
+            let pt = page_text(page, is_last);
+            let pw = tw(hdc, f_page, &pt);
+            let pr = w - pad_r - sc(2);
+            l.page_rect = RECT {
+                left: pr - pw,
+                top: pad_t,
+                right: pr,
+                bottom: pad_t + top_h,
+            };
+
+            l.w = w;
+            l.h = row_top + row_h + pad_b;
+        }
+        Kind::Single => {
+            l.font_word = sc(font_px_word());
+            l.font_idx = sc(font_px_idx());
+            l.font_py = sc(font_px_py());
+            l.font_page = sc(font_px_page());
+            let f_idx = font_w(l.font_idx, 500);
+            let f_word = font(l.font_word);
+            let f_py = font(l.font_py);
+
+            let pad_t = sc(T::S_PAD_T);
+            let pad_l = sc(T::S_PAD_L);
+            let pad_r = sc(T::S_PAD_R);
+            let pad_b = sc(T::S_PAD_B);
+            let row_h = sc(T::S_ROW_H);
+            let more_w = sc(T::MORE);
+            let more_ml = sc(T::MORE_ML);
+            let max_w = sc(T::MAX_W);
+            let limit_right = max_w - pad_r - more_ml - more_w;
+            let row_top = pad_t;
+
+            let mut x = pad_l;
+            // 行首折叠拼音（可开关）+ 1×14 分隔线
+            l.py_draw = theme::single_py() && !spelling.is_empty();
+            if l.py_draw {
+                let py_w = tw(hdc, f_py, spelling);
+                l.py_rect = RECT {
+                    left: pad_l,
+                    top: row_top,
+                    right: pad_l + py_w + sc(2),
+                    bottom: row_top + row_h,
+                };
+                l.py_caret = RECT {
+                    left: pad_l + py_w + sc(2),
+                    top: row_top + (row_h - ch) / 2,
+                    right: pad_l + py_w + sc(2) + cw,
+                    bottom: row_top + (row_h - ch) / 2 + ch,
+                };
+                let div_l = pad_l + py_w + sc(T::S_DIV_ML);
+                let dh = sc(T::S_DIV_H);
+                let dw = sc(T::S_DIV_W).max(1);
+                l.div = RECT {
+                    left: div_l,
+                    top: row_top + (row_h - dh) / 2,
+                    right: div_l + dw,
+                    bottom: row_top + (row_h - dh) / 2 + dh,
+                };
+                x = div_l + dw + sc(T::S_DIV_MR);
+            }
+
+            let (x_end, trunc) = flow(&mut l, x, row_top, limit_right, f_idx, f_word);
+            let base_right = if trunc { limit_right } else { x_end };
+            let mut w = base_right + more_ml + more_w + pad_r;
+            w = w.max(sc(T::MIN_W));
+            let more_left = w - pad_r - more_w;
+            let more_top = row_top + (row_h - more_w) / 2;
+            l.more = RECT {
+                left: more_left,
+                top: more_top,
+                right: more_left + more_w,
+                bottom: more_top + more_w,
+            };
+            if trunc {
+                let fr = limit_right.min(more_left - more_ml);
+                l.fade = RECT {
+                    left: (fr - sc(T::FADE_W)).max(x),
+                    top: row_top,
+                    right: fr,
+                    bottom: row_top + item_h,
+                };
+            }
+            l.w = w;
+            l.h = row_top + row_h + pad_b;
+        }
+        Kind::Panel => {
+            l.font_word = sc(font_px_word());
+            l.font_idx = sc(font_px_idx());
+            l.font_py = sc(font_px_py());
+            l.font_page = sc(font_px_page());
+            let f_idx = font_w(l.font_idx, 500);
+            let f_word = font(l.font_word);
+            let f_py = font(l.font_py);
+            let f_page = mono(l.font_page);
+
+            let pad_t = sc(T::P_PAD_T);
+            let pad_x = sc(T::P_PAD_X);
+            let ggap = sc(T::P_GRID_GAP);
+            let cols = T::P_COLS;
+            let w = sc(T::P_W);
+            let inner = w - pad_x * 2;
+            let cell_w = (inner - ggap * (cols as i32 - 1)) / cols as i32;
+            let cell_h = item_h;
+            let cp = sc(T::P_CELL_PAD);
+            let rows = (items.len() + cols - 1) / cols;
+
+            for i in 0..items.len() {
+                let r = i / cols;
+                let c = i % cols;
+                let left = pad_x + c as i32 * (cell_w + ggap);
+                let right = if c == cols - 1 {
+                    w - pad_x
+                } else {
+                    left + cell_w
+                };
+                let top = pad_t + r as i32 * (cell_h + ggap);
+                let rect = RECT {
+                    left,
+                    top,
+                    right,
+                    bottom: top + cell_h,
+                };
+                let nw = tw(hdc, f_idx, &(i + 1).to_string());
+                let num = RECT {
+                    left: left + cp,
+                    top,
+                    right: left + cp + nw,
+                    bottom: top + cell_h,
+                };
+                let wl = left + cp + nw + gap;
+                let word = RECT {
+                    left: wl,
+                    top,
+                    right: right - cp,
+                    bottom: top + cell_h,
+                };
+                let ww = item_width(hdc, &items[i], l.font_word, f_word);
+                let uw = (ww.min(word.right - wl)).max(0);
+                l.rects.push(rect);
+                l.num_rects.push(num);
+                l.word_rects.push(word);
+                l.word_w.push(uw);
+                l.pin_cx.push(0);
+            }
+            // 面板网格里不画置顶钉子（只影响排序与宽度计算，面板宽度固定）
+            l.pinned = vec![false; items.len()];
+
+            let grid_bottom =
+                pad_t + rows as i32 * cell_h + (rows as i32 - 1).max(0) * ggap;
+            let foot_top = grid_bottom + sc(T::P_FOOT_MT);
+            let foot_h = sc(T::P_FOOT_H);
+            let h = foot_top + foot_h;
+            l.foot = RECT {
+                left: pad_x,
+                top: foot_top,
+                right: w - pad_x,
+                bottom: h,
+            };
+
+            // 底栏：组字串（左）+ 翻页器（右，始终显示）
+            let cy = (foot_top + 1 + h) / 2;
+            let ftx = pad_x + sc(4);
+            l.py_draw = !spelling.is_empty();
+            let py_w = if l.py_draw { tw(hdc, f_py, spelling) } else { 0 };
+            let py_top = foot_top + 1;
+            l.py_rect = RECT {
+                left: ftx,
+                top: py_top,
+                right: ftx + py_w + sc(2),
+                bottom: h,
+            };
+            l.py_caret = RECT {
+                left: ftx + py_w + sc(2),
+                top: cy - ch / 2,
+                right: ftx + py_w + sc(2) + cw,
+                bottom: cy - ch / 2 + ch,
+            };
+
+            l.pager = true;
+            l.page_draw = true;
+            let pt = page_text(page, is_last);
+            let pw = tw(hdc, f_page, &pt);
+            let btn = sc(T::P_PGBTN);
+            let g4 = sc(4);
+            let right = w - pad_x - sc(2);
+            let total = btn + g4 + pw + g4 + btn;
+            let x0 = right - total;
+            let btop = cy - btn / 2;
             l.prev = RECT {
-                left: l.w - pager_w,
-                top: 0,
-                right: l.w - pager_w + arrow,
-                bottom: row_h,
+                left: x0,
+                top: btop,
+                right: x0 + btn,
+                bottom: btop + btn,
             };
             l.next = RECT {
-                left: l.w - arrow,
-                top: 0,
-                right: l.w,
-                bottom: row_h,
+                left: right - btn,
+                top: btop,
+                right,
+                bottom: btop + btn,
             };
-            l.idx_dx = ipad;
-            l.idx_w = idx_w;
-            l.text_dx = ipad + idx_w + gap;
-            l.pin_shift = pin_shift;
-            l.inset_x = sc(T::HL_INSET_X);
-            l.inset_y = sc(T::HL_INSET_Y);
-            l.font_text = sc(fs);
-            l.font_index = sc(((fs as f64 * 17.0 / 21.0).round() as i32).max(9));
+            l.page_rect = RECT {
+                left: x0 + btn + g4,
+                top: py_top,
+                right: x0 + btn + g4 + pw,
+                bottom: h,
+            };
+
+            l.w = w;
+            l.h = h;
         }
-        Orient::Vertical => {
-            // 竖向字号按基准字号的 19/21 折算（默认 19px），行高（34）同步放宽
-            let fs = theme::font_px();
-            let fs_v = ((fs as f64 * 19.0 / 21.0).round() as i32).max(11);
-            let row_h = sc(T::V_ROW_H.max(fs_v + 15));
-            let pad_x = sc(T::PAD_X);
+        Kind::Vertical => {
+            let word_px = ((fs as f64 * 19.0 / 21.0).round() as i32).max(11);
+            let idx_px = ((word_px as f64 * 15.0 / 19.0).round() as i32).max(8);
+            l.font_word = sc(word_px);
+            l.font_idx = sc(idx_px);
+            l.font_py = sc(font_px_py());
+            l.font_page = sc(11);
+            let f_idx = font_w(l.font_idx, 500);
+            let f_word = font(l.font_word);
+
+            let row_h = sc(T::V_ROW_H.max(word_px + 15));
+            let pad_x = sc(T::V_PAD_X);
             let pad_y = sc(T::V_PAD_Y);
-            let ipad = sc(T::ITEM_PAD_X);
-            let idx_w = sc(((fs_v as f64 * 0.55).round() as i32).max(T::IDX_W));
-            let gap = sc(T::IDX_GAP);
-            let pin_shift = sc(T::PIN_W) + sc(T::PIN_GAP);
+            let ipad = pad_item;
             let pag_h = if pager { sc(T::V_PAGER_H) } else { 0 };
-            let mut max_w = sc(T::V_MIN_W);
-            let f = font(sc(fs_v));
-            unsafe {
-                let old = SelectObject(hdc, f.into());
-                for (i, it) in items.iter().enumerate() {
-                    let extra = if pins[i] { pin_shift } else { 0 };
-                    max_w = max_w.max(ipad * 2 + idx_w + gap + extra + item_width(hdc, it, sc(fs_v)));
-                }
-                SelectObject(hdc, old);
+
+            let mut col_w = sc(T::V_MIN_W);
+            for (i, it) in items.iter().enumerate() {
+                let extra = if pins[i] { pin_w + pin_gap } else { 0 };
+                let nw = tw(hdc, f_idx, &(i + 1).to_string());
+                let ww = item_width(hdc, it, l.font_word, f_word);
+                col_w = col_w.max(ipad * 2 + nw + gap + extra + ww);
             }
-            let col_w = max_w;
             let w = col_w + pad_x * 2;
             let h = pad_y * 2 + row_h * items.len() as i32 + pag_h;
             for i in 0..items.len() {
                 let top = pad_y + row_h * i as i32;
-                l.rects.push(RECT {
+                let r = RECT {
                     left: pad_x,
                     top,
                     right: pad_x + col_w,
                     bottom: top + row_h,
+                };
+                let extra = if pins[i] { pin_w + pin_gap } else { 0 };
+                let nw = tw(hdc, f_idx, &(i + 1).to_string());
+                let ww = item_width(hdc, &items[i], l.font_word, f_word);
+                let wl = r.left + ipad + nw + gap + extra;
+                let num = RECT {
+                    left: r.left + ipad,
+                    top,
+                    right: r.left + ipad + nw,
+                    bottom: top + row_h,
+                };
+                let word = RECT {
+                    left: wl,
+                    top,
+                    right: wl + ww,
+                    bottom: top + row_h,
+                };
+                l.rects.push(r);
+                l.num_rects.push(num);
+                l.word_rects.push(word);
+                l.word_w.push(ww);
+                l.pin_cx.push(if pins[i] {
+                    r.left + ipad + nw + gap + pin_w / 2
+                } else {
+                    0
                 });
             }
             l.w = w;
             l.h = h;
             let cx = w / 2;
-            let zone = sc(T::ARROW_ZONE);
+            let zone = sc(28);
             l.prev = RECT {
                 left: cx - zone,
                 top: h - pag_h,
@@ -441,17 +931,8 @@ fn compute_layout(
                 right: cx + zone,
                 bottom: h,
             };
-            l.idx_dx = ipad;
-            l.idx_w = idx_w;
-            l.text_dx = ipad + idx_w + gap;
-            l.pin_shift = pin_shift;
-            l.inset_x = sc(T::HL_INSET_X);
-            l.inset_y = sc(3);
-            l.font_text = sc(fs_v);
-            l.font_index = sc(((fs_v as f64 * 15.0 / 19.0).round() as i32).max(8));
         }
     }
-    l.pager = pager;
     l
 }
 
@@ -479,12 +960,30 @@ fn hit_test(st: &State, x: i32, y: i32) -> Hit {
     if st.items.is_empty() || l.rects.len() != st.items.len() {
         return Hit::None;
     }
-    if l.pager {
-        if rect_contains(&l.prev, x, y) {
-            return Hit::PagerPrev;
+    match l.kind {
+        Kind::Panel => {
+            // 翻页按钮：不可用时不算命中（不出现悬停底）
+            if st.page > 0 && rect_contains(&l.prev, x, y) {
+                return Hit::PagerPrev;
+            }
+            if !st.is_last && rect_contains(&l.next, x, y) {
+                return Hit::PagerNext;
+            }
         }
-        if rect_contains(&l.next, x, y) {
-            return Hit::PagerNext;
+        Kind::Vertical => {
+            if l.pager {
+                if rect_contains(&l.prev, x, y) {
+                    return Hit::PagerPrev;
+                }
+                if rect_contains(&l.next, x, y) {
+                    return Hit::PagerNext;
+                }
+            }
+        }
+        _ => {
+            if rect_contains(&l.more, x, y) {
+                return Hit::More;
+            }
         }
     }
     for (i, r) in l.rects.iter().enumerate() {
@@ -497,23 +996,78 @@ fn hit_test(st: &State, x: i32, y: i32) -> Hit {
 
 // ---------------------------------------------------------------- 绘制
 
-fn draw_text(dc: HDC, s: &str, rc: &mut RECT, flags: DRAW_TEXT_FORMAT) {
+fn draw_gdi(dc: HDC, s: &str, rc: RECT, f: HFONT, fg: (u8, u8, u8), align: DRAW_TEXT_FORMAT) {
+    let mut r = rc;
     let mut w: Vec<u16> = s.encode_utf16().collect();
+    if w.is_empty() {
+        return;
+    }
     unsafe {
-        DrawTextW(dc, &mut w[..], rc, flags);
+        let old = SelectObject(dc, f.into());
+        SetTextColor(dc, rgb(fg));
+        DrawTextW(
+            dc,
+            &mut w[..],
+            &mut r,
+            DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | align,
+        );
+        SelectObject(dc, old);
     }
 }
 
-/// 一枚尖角：`dir` = -1 左、+1 右，尖点在 (cx, cy)。
-fn chevron(g: &Gfx, cx: i32, cy: i32, dir: i32, color: (u8, u8, u8)) {
-    let w = sc(T::CHEV_W);
-    let hh = sc(T::CHEV_H) / 2;
-    let (cx, cy) = (cx as f32, cy as f32);
-    let tip = cx + (dir * w) as f32 / 2.0;
-    let back = cx - (dir * w) as f32 / 2.0;
-    let pen = sc(T::CHEV_PEN).max(1) as f32;
+/// 候选项正文：Emoji / 复杂符号走 DirectWrite 彩色文本，失败退回 GDI。
+fn draw_word(dc: HDC, item: &str, rc: RECT, f: HFONT, px: i32, weight: u32, fg: (u8, u8, u8)) {
+    let mut r = rc;
+    let mut w: Vec<u16> = item.encode_utf16().collect();
+    if w.is_empty() {
+        return;
+    }
+    unsafe {
+        let old = SelectObject(dc, f.into());
+        SetTextColor(dc, rgb(fg));
+        let colored = crate::emojitext::needs(item)
+            && crate::emojitext::draw(dc, item, r, px, weight, fg);
+        if !colored {
+            DrawTextW(
+                dc,
+                &mut w[..],
+                &mut r,
+                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        }
+        SelectObject(dc, old);
+    }
+}
+
+/// 左右尖角：`dir` = -1 左、+1 右，尖点在 (cx, cy)；`w` 为整体宽度、`hh` 为半高、`pen` 为线宽。
+fn chevron(
+    g: &Gfx,
+    cx: f32,
+    cy: f32,
+    dir: i32,
+    w: f32,
+    hh: f32,
+    pen: f32,
+    color: (u8, u8, u8),
+) {
+    let tip = cx + dir as f32 * w / 2.0;
+    let back = cx - dir as f32 * w / 2.0;
     g.polyline(
-        &[(back, cy - hh as f32), (tip, cy), (back, cy + hh as f32)],
+        &[(back, cy - hh), (tip, cy), (back, cy + hh)],
+        false,
+        None,
+        Some((argb(color), pen.max(1.0))),
+    );
+}
+
+/// 向下折角（「更多」按钮图标）。
+fn chevron_down(g: &Gfx, cx: f32, cy: f32, color: (u8, u8, u8)) {
+    let s = scale() as f32;
+    let hw = 3.5 * s;
+    let hh = 1.8 * s;
+    let pen = (1.3 * s).max(1.0);
+    g.polyline(
+        &[(cx - hw, cy - hh), (cx, cy + hh), (cx + hw, cy - hh)],
         false,
         None,
         Some((argb(color), pen)),
@@ -525,9 +1079,7 @@ fn draw_pin(g: &Gfx, cx: i32, cy: i32, color: (u8, u8, u8), s: f32) {
     let x = cx as f32;
     let y = cy as f32 - 7.4 * s;
     let c = argb(color);
-    // 帽（横向圆角条）
     g.round_rect(x - 5.0 * s, y, x + 5.0 * s, y + 4.0 * s, 2.0 * s, Some(c), None);
-    // 钉身（梯形）
     g.polyline(
         &[
             (x - 2.9 * s, y + 3.4 * s),
@@ -539,8 +1091,52 @@ fn draw_pin(g: &Gfx, cx: i32, cy: i32, color: (u8, u8, u8), s: f32) {
         Some(c),
         None,
     );
-    // 尖针
     g.line(x, y + 9.4 * s, x, y + 14.6 * s, c, 1.5 * s);
+}
+
+/// 展开面板底栏的翻页按钮：24×24、圆角 8；禁用时整枚淡化（35%），无悬停底。
+fn draw_pgbtn(
+    g: &Gfx,
+    t: theme::Tokens,
+    r: RECT,
+    enabled: bool,
+    hover: bool,
+    press: bool,
+    right: bool,
+) {
+    let s = scale() as f32;
+    let rad = sc(T::P_PGBTN_RADIUS) as f32;
+    let bg = if !enabled {
+        None
+    } else if press {
+        Some(t.press)
+    } else if hover {
+        Some(t.hover)
+    } else {
+        None
+    };
+    if let Some(c) = bg {
+        g.round_rect(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32, rad, Some(argb(c)), None);
+    }
+    let col = if !enabled {
+        mixc(t.surface, t.ink2, 0.35)
+    } else if hover || press {
+        t.ink
+    } else {
+        t.ink2
+    };
+    let cx = (r.left + r.right) as f32 / 2.0;
+    let cy = (r.top + r.bottom) as f32 / 2.0;
+    chevron(
+        g,
+        cx,
+        cy,
+        if right { 1 } else { -1 },
+        3.25 * s,
+        3.25 * s,
+        (1.15 * s).max(1.0),
+        col,
+    );
 }
 
 fn paint(h: HWND, dc: HDC) {
@@ -552,137 +1148,297 @@ fn paint(h: HWND, dc: HDC) {
         FillRect(dc, &rc, b);
         SetBkMode(dc, TRANSPARENT);
     }
-    let l = if st.layout.rects.len() == st.items.len() && st.layout.w > 0 {
+    let l = if st.layout.rects.len() == st.items.len()
+        && st.layout.w > 0
+        && st.layout.kind == cur_kind()
+    {
         st.layout.clone()
     } else {
         compute_layout(dc, &st.items, &st.spelling, st.page, st.is_last)
     };
-    // 无描边：白卡片边缘 + DWM 投影就是微信输入法那种干净浮层
     let Some(g) = Gfx::new(dc) else { return };
     let t = theme::cur();
+    let s = scale() as f32;
+    let (ww_win, wh_win) = (rc.right.max(l.w), rc.bottom.max(l.h));
 
-    let mx = if l.inset_x > 0 { l.inset_x } else { sc(3) };
-    let my = if l.inset_y > 0 { l.inset_y } else { sc(4) };
+    // 纸面外描边（1px，圆角 12）
+    g.round_rect(
+        0.5,
+        0.5,
+        ww_win as f32 - 0.5,
+        wh_win as f32 - 0.5,
+        sc(T::WIN_RADIUS) as f32,
+        None,
+        Some((argb(t.border), 1.0)),
+    );
+
+    // 组字串 + 光标（双行上沿 / 单行行首 / 面板底栏）
+    if l.py_draw {
+        draw_gdi(dc, &st.spelling, l.py_rect, font(l.font_py), t.ink2, DT_LEFT);
+        if CARET.with(|c| c.get()) {
+            let c = l.py_caret;
+            g.round_rect(
+                c.left as f32,
+                c.top as f32,
+                c.right as f32,
+                c.bottom as f32,
+                1.0,
+                Some(argb(t.accent)),
+                None,
+            );
+        }
+    }
+    if l.page_draw {
+        let pt = page_text(st.page, st.is_last);
+        draw_gdi(dc, &pt, l.page_rect, mono(l.font_page), t.ink3, DT_RIGHT);
+    }
+    if l.kind == Kind::Single && l.div.right > l.div.left {
+        g.round_rect(
+            l.div.left as f32,
+            l.div.top as f32,
+            l.div.right as f32,
+            l.div.bottom as f32,
+            0.0,
+            Some(argb(t.line)),
+            None,
+        );
+    }
+
+    // 候选项：悬停 / 按下 / 选中（朱砂序号 + 加粗 + 2px 批注线）/ 焦点（2px 朱砂外环）
+    let bold_w = sel_weight();
     for (i, item) in st.items.iter().enumerate() {
         let Some(r) = l.rects.get(i).copied() else { break };
         let sel = i == st.selected;
-        if sel || st.hover == Hit::Item(i) {
+        let is_press = st.pressed == Hit::Item(i);
+        let is_hover = st.hover == Hit::Item(i);
+        if is_press || is_hover {
             g.round_rect(
-                (r.left + mx) as f32,
-                (r.top + my) as f32,
-                (r.right - mx) as f32,
-                (r.bottom - my) as f32,
-                sc(T::HL_RADIUS) as f32,
-                Some(argb(if sel { t.cand_hl_bg } else { t.cand_hover })),
+                r.left as f32,
+                r.top as f32,
+                r.right as f32,
+                r.bottom as f32,
+                sc(T::ITEM_RADIUS) as f32,
+                Some(argb(if is_press { t.press } else { t.hover })),
                 None,
             );
         }
-
-        // 序号：固定列宽 + 居中，1~9 与 10+ 竖直对齐
-        let idx_left = r.left + l.idx_dx;
-        let idx_w = if l.idx_w > 0 { l.idx_w } else { sc(T::IDX_W) };
-        let mut idx_rc = RECT {
-            left: idx_left,
-            top: r.top + sc(T::IDX_DY),
-            right: idx_left + idx_w,
-            bottom: r.bottom,
-        };
-        unsafe {
-            let f = font(l.font_index);
-            let old = SelectObject(dc, f.into());
-            SetTextColor(dc, rgb(if sel { t.cand_on_index } else { t.cand_index }));
-            draw_text(
-                dc,
-                &(i + 1).to_string(),
-                &mut idx_rc,
-                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
-            );
-            SelectObject(dc, old);
+        // 序号（固定 500 字重；选中变朱砂）
+        if let Some(nr) = l.num_rects.get(i).copied() {
+            let fg = if sel { t.accent } else { t.ink3 };
+            draw_gdi(dc, &(i + 1).to_string(), nr, font_w(l.font_idx, 500), fg, DT_LEFT);
         }
-
-        // 置顶钉子：画在序号右侧、正文左侧
+        // 置顶钉子（面板网格内不画）
         let pinned = l.pinned.get(i).copied().unwrap_or(false);
-        if pinned {
-            let gap = sc(T::IDX_GAP);
-            let pin_w = sc(T::PIN_W);
-            let pcx = r.left + l.idx_dx + idx_w + gap + pin_w / 2;
+        if pinned && l.kind != Kind::Panel {
+            let pcx = l.pin_cx.get(i).copied().unwrap_or(0);
             let pcy = (r.top + r.bottom) / 2;
-            let pin_col = if sel { t.cand_on } else { t.cand_hl_bg };
-            draw_pin(&g, pcx, pcy, pin_col, scale() as f32);
+            draw_pin(&g, pcx, pcy, if sel { t.accent } else { t.ink3 }, s);
         }
-
         // 正文
-        let txt_left = r.left + l.text_dx + if pinned { l.pin_shift } else { 0 };
-        let mut t_rc = RECT {
-            left: txt_left,
-            top: r.top,
-            right: r.right - mx - sc(2),
-            bottom: r.bottom,
-        };
-        let fg = if sel { t.cand_on } else { t.cand_text };
-        unsafe {
-            let f = font(l.font_text);
-            let old = SelectObject(dc, f.into());
-            SetTextColor(dc, rgb(fg));
-            // Emoji / 复杂符号走 DirectWrite 彩色文本；失败再退回 GDI
-            let colored = crate::emojitext::needs(item)
-                && crate::emojitext::draw(dc, item, t_rc, l.font_text, theme::font_weight(), fg);
-            if !colored {
-                draw_text(
-                    dc,
-                    item,
-                    &mut t_rc,
-                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+        if let Some(wr) = l.word_rects.get(i).copied() {
+            let f = if sel {
+                font_w(l.font_word, bold_w)
+            } else {
+                font(l.font_word)
+            };
+            let weight = if sel { bold_w } else { theme::font_weight() };
+            draw_word(dc, item, wr, f, l.font_word, weight, t.ink);
+            // 选中批注线：正文下方 2px，圆头
+            if sel {
+                let uw = l.word_w.get(i).copied().unwrap_or(0);
+                if uw > 0 {
+                    let y1 = r.bottom - sc(5);
+                    let y2 = y1 + sc(2).max(1);
+                    g.round_rect(
+                        wr.left as f32,
+                        y1 as f32,
+                        (wr.left + uw) as f32,
+                        y2 as f32,
+                        sc(2) as f32,
+                        Some(argb(t.accent)),
+                        None,
+                    );
+                }
+            }
+            // 焦点环：窗口持有键盘焦点时的选中项（outline 2px accent, offset 1 → 外扩 3）
+            if st.focused && sel {
+                let o = sc(3);
+                let pen = (2.0 * s).max(1.0);
+                g.round_rect(
+                    (r.left - o) as f32,
+                    (r.top - o) as f32,
+                    (r.right + o) as f32,
+                    (r.bottom + o) as f32,
+                    (sc(T::ITEM_RADIUS) + o) as f32,
+                    None,
+                    Some((argb(t.accent), pen)),
                 );
             }
-            SelectObject(dc, old);
         }
     }
 
-    if l.pager {
-        let can_prev = st.page > 0;
-        let can_next = !st.is_last;
-        let pc = (
-            (l.prev.left + l.prev.right) / 2,
-            (l.prev.top + l.prev.bottom) / 2,
-        );
-        let nc = (
-            (l.next.left + l.next.right) / 2,
-            (l.next.top + l.next.bottom) / 2,
-        );
-        if can_prev && st.hover == Hit::PagerPrev {
+    // 溢出渐隐（超出最大宽度时最后 24px 淡出到表面色）
+    if l.fade.right > l.fade.left {
+        let fw = l.fade.right - l.fade.left;
+        let n = (fw / 2).max(2);
+        for k in 0..n {
+            let x0 = l.fade.left + k * fw / n;
+            let x1 = l.fade.left + (k + 1) * fw / n;
+            let ratio = (k + 1) as f32 / n as f32;
+            let a = ((ratio.powf(1.8)) * 236.0) as u8;
             g.round_rect(
-                l.prev.left as f32,
-                (l.prev.top + sc(4)) as f32,
-                l.prev.right as f32,
-                (l.prev.bottom - sc(4)) as f32,
-                sc(6) as f32,
-                Some(argb(t.cand_hover)),
+                x0 as f32,
+                l.fade.top as f32,
+                (x1 + 1) as f32,
+                l.fade.bottom as f32,
+                0.0,
+                Some(argb_a(a, t.surface)),
                 None,
             );
         }
-        if can_next && st.hover == Hit::PagerNext {
+    }
+
+    match l.kind {
+        Kind::Double | Kind::Single => {
+            // 更多按钮：向下折角
+            let r = l.more;
+            if r.right > r.left {
+                let hov = st.hover == Hit::More;
+                let pr = st.pressed == Hit::More;
+                if hov || pr {
+                    g.round_rect(
+                        r.left as f32,
+                        r.top as f32,
+                        r.right as f32,
+                        r.bottom as f32,
+                        sc(T::MORE_RADIUS) as f32,
+                        Some(argb(if pr { t.press } else { t.hover })),
+                        None,
+                    );
+                }
+                let col = if hov || pr { t.ink } else { t.ink3 };
+                chevron_down(
+                    &g,
+                    (r.left + r.right) as f32 / 2.0,
+                    (r.top + r.bottom) as f32 / 2.0,
+                    col,
+                );
+            }
+        }
+        Kind::Panel => {
+            // 底栏上沿分隔线（1px）
             g.round_rect(
-                l.next.left as f32,
-                (l.next.top + sc(4)) as f32,
-                l.next.right as f32,
-                (l.next.bottom - sc(4)) as f32,
-                sc(6) as f32,
-                Some(argb(t.cand_hover)),
+                l.foot.left as f32,
+                l.foot.top as f32,
+                l.foot.right as f32,
+                l.foot.top as f32 + 1.0,
+                0.0,
+                Some(argb(t.line)),
                 None,
             );
+            let can_prev = st.page > 0;
+            let can_next = !st.is_last;
+            draw_pgbtn(
+                &g,
+                t,
+                l.prev,
+                can_prev,
+                st.hover == Hit::PagerPrev,
+                st.pressed == Hit::PagerPrev,
+                false,
+            );
+            draw_pgbtn(
+                &g,
+                t,
+                l.next,
+                can_next,
+                st.hover == Hit::PagerNext,
+                st.pressed == Hit::PagerNext,
+                true,
+            );
         }
-        chevron(&g, pc.0, pc.1, -1, if can_prev { t.cand_arrow } else { t.cand_arrow_off });
-        chevron(&g, nc.0, nc.1, 1, if can_next { t.cand_arrow } else { t.cand_arrow_off });
+        Kind::Vertical => {
+            if l.pager {
+                let can_prev = st.page > 0;
+                let can_next = !st.is_last;
+                let off = mixc(t.surface, t.ink3, 0.38);
+                if can_prev && st.hover == Hit::PagerPrev {
+                    g.round_rect(
+                        l.prev.left as f32,
+                        l.prev.top as f32,
+                        l.prev.right as f32,
+                        l.prev.bottom as f32,
+                        sc(8) as f32,
+                        Some(argb(t.hover)),
+                        None,
+                    );
+                }
+                if can_next && st.hover == Hit::PagerNext {
+                    g.round_rect(
+                        l.next.left as f32,
+                        l.next.top as f32,
+                        l.next.right as f32,
+                        l.next.bottom as f32,
+                        sc(8) as f32,
+                        Some(argb(t.hover)),
+                        None,
+                    );
+                }
+                let pc = ((l.prev.left + l.prev.right) / 2, (l.prev.top + l.prev.bottom) / 2);
+                let nc = ((l.next.left + l.next.right) / 2, (l.next.top + l.next.bottom) / 2);
+                let cw = sc(T::CHEV_W) as f32;
+                let chh = sc(T::CHEV_H) as f32 / 2.0;
+                let cpen = sc(T::CHEV_PEN).max(1) as f32;
+                chevron(
+                    &g,
+                    pc.0 as f32,
+                    pc.1 as f32,
+                    -1,
+                    cw,
+                    chh,
+                    cpen,
+                    if can_prev { t.ink2 } else { off },
+                );
+                chevron(
+                    &g,
+                    nc.0 as f32,
+                    nc.1 as f32,
+                    1,
+                    cw,
+                    chh,
+                    cpen,
+                    if can_next { t.ink2 } else { off },
+                );
+            }
+        }
     }
 }
 
 // ---------------------------------------------------------------- 刷新窗口
 
+fn start_caret_timer(h: HWND) {
+    if !TIMER_ON.with(|c| c.get()) {
+        unsafe {
+            SetTimer(Some(h), TIMER_CARET, 530, None);
+        }
+        TIMER_ON.with(|c| c.set(true));
+    }
+}
+
+fn stop_caret_timer(h: HWND) {
+    if TIMER_ON.with(|c| c.get()) {
+        unsafe {
+            let _ = KillTimer(Some(h), TIMER_CARET);
+        }
+        TIMER_ON.with(|c| c.set(false));
+    }
+}
+
 fn refresh_window() {
     let Some(h) = hwnd() else { return };
     let mut st = STATE.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
     if !st.visible || st.items.is_empty() {
+        stop_caret_timer(h);
         let was_shown = WIN_GEO.with(|g| g.borrow().shown);
         if was_shown {
             WIN_GEO.with(|g| g.borrow_mut().shown = false);
@@ -693,7 +1449,10 @@ fn refresh_window() {
         return;
     }
     sync_dpi(h);
-    if st.layout.rects.len() != st.items.len() || st.layout.w == 0 {
+    if st.layout.rects.len() != st.items.len()
+        || st.layout.w == 0
+        || st.layout.kind != cur_kind()
+    {
         let l = measure(&st);
         if let Ok(mut g) = STATE.lock() {
             if let Some(s) = g.as_mut() {
@@ -708,6 +1467,7 @@ fn refresh_window() {
     if w <= 0 || hgt <= 0 {
         return;
     }
+    start_caret_timer(h);
     unsafe {
         // 以光标所在的显示器为准（多屏时不再只看主屏）：限定在该显示器的可用工作区
         // （扣掉任务栏），放不下就贴边 / 翻到光标上方。
@@ -759,11 +1519,10 @@ fn refresh_window() {
             );
         }
         // 布局/位置随 DPI 或边界钳制变化后，把实际屏幕矩形写回 STATE（右键菜单/测试定位用）
-        let (rx, ry) = (x, y);
         if let Ok(mut g) = STATE.lock() {
             if let Some(s) = g.as_mut() {
-                s.x = rx;
-                s.y = ry;
+                s.x = x;
+                s.y = y;
             }
         }
         // 老系统兜底：区域裁剪（CreateRoundRectRgn 的后两个参数是椭圆直径，要 2×半径才对得上绘制的圆角）
@@ -804,6 +1563,25 @@ fn work_area(x: i32, y: i32) -> (i32, i32, i32, i32) {
 
 // ---------------------------------------------------------------- 窗口过程
 
+fn set_focused(on: bool) {
+    let changed = if let Ok(mut g) = STATE.lock() {
+        if let Some(s) = g.as_mut() {
+            let c = s.focused != on;
+            s.focused = on;
+            c
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if changed {
+        if let Some(h) = hwnd() {
+            let _ = unsafe { InvalidateRect(Some(h), None, false) };
+        }
+    }
+}
+
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_APP_REFRESH => {
@@ -826,6 +1604,21 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             if theme::refresh_auto() {
                 let _ = InvalidateRect(Some(h), None, true);
             }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_CARET {
+                CARET.with(|c| c.set(!c.get()));
+                let _ = InvalidateRect(Some(h), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_SETFOCUS => {
+            set_focused(true);
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            set_focused(false);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -852,13 +1645,21 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 };
                 if s.visible && !s.items.is_empty() {
                     // 布局还没算过（刚 show，刷新消息尚未处理）：这里补算一次，命中才准
-                    if s.layout.rects.len() != s.items.len() || s.layout.w == 0 {
+                    if s.layout.rects.len() != s.items.len()
+                        || s.layout.w == 0
+                        || s.layout.kind != cur_kind()
+                    {
                         let l = measure(s);
                         s.layout = l;
                     }
                     let hit = hit_test(s, x, y);
-                    let changed = hit != s.hover;
+                    let mut changed = hit != s.hover;
                     s.hover = hit;
+                    // 按住后拖出目标区：取消按下态
+                    if s.pressed != Hit::None && s.pressed != hit {
+                        s.pressed = Hit::None;
+                        changed = true;
+                    }
                     changed
                 } else {
                     false
@@ -876,7 +1677,6 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 let forward = delta < 0;
                 let hook = FLIP_HOOK.lock().ok().and_then(|g| *g);
                 if let Some(f) = hook {
-                    // 不持 STATE 锁调 hook（hook 会锁引擎并回写窗口状态）
                     let _ = f(forward);
                 }
             }
@@ -886,8 +1686,54 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             TRACKING.with(|c| c.set(false));
             let changed = if let Ok(mut g) = STATE.lock() {
                 if let Some(s) = g.as_mut() {
-                    let was = s.hover != Hit::None;
+                    let was = s.hover != Hit::None || s.pressed != Hit::None;
                     s.hover = Hit::None;
+                    s.pressed = Hit::None;
+                    was
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if changed {
+                let _ = InvalidateRect(Some(h), None, false);
+            }
+            LRESULT(0)
+        }
+        // 按下：记录按下态（候选项/更多/翻页按钮出现 9% 墨色底）
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let st = STATE.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
+            if !st.visible || st.items.is_empty() {
+                return LRESULT(0);
+            }
+            let mut probe = st.clone();
+            if probe.layout.rects.len() != probe.items.len()
+                || probe.layout.w == 0
+                || probe.layout.kind != cur_kind()
+            {
+                probe.layout = measure(&probe);
+            }
+            let hit = hit_test(&probe, x, y);
+            if hit != Hit::None {
+                if let Ok(mut g) = STATE.lock() {
+                    if let Some(s) = g.as_mut() {
+                        s.pressed = hit;
+                        s.hover = hit;
+                    }
+                }
+                let _ = InvalidateRect(Some(h), None, false);
+                let _ = SetCapture(h);
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            let changed = if let Ok(mut g) = STATE.lock() {
+                if let Some(s) = g.as_mut() {
+                    let was = s.pressed != Hit::None;
+                    s.pressed = Hit::None;
                     was
                 } else {
                     false
@@ -901,14 +1747,24 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            let _ = ReleaseCapture();
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let st = STATE.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
-            if st.items.is_empty() {
+            // 收掉按下态
+            if let Ok(mut g) = STATE.lock() {
+                if let Some(s) = g.as_mut() {
+                    s.pressed = Hit::None;
+                }
+            }
+            if st.items.is_empty() || !st.visible {
                 return LRESULT(0);
             }
             let mut probe = st.clone();
-            if probe.layout.rects.len() != probe.items.len() {
+            if probe.layout.rects.len() != probe.items.len()
+                || probe.layout.w == 0
+                || probe.layout.kind != cur_kind()
+            {
                 probe.layout = measure(&probe);
             }
             match hit_test(&probe, x, y) {
@@ -917,11 +1773,21 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                     let forward = hit == Hit::PagerNext;
                     let hook = FLIP_HOOK.lock().ok().and_then(|g| *g);
                     if let Some(f) = hook {
-                        // 注意：不要在持 STATE 锁时调 hook（hook 会锁引擎并再进窗口状态）
                         let _ = f(forward);
                     }
+                    let _ = InvalidateRect(Some(h), None, false);
                 }
-                // 2) 点候选项：通知探针提交，同时先把窗口收起
+                // 2) 点「更多」：翻到下一页（已是最后一页则无动作）
+                Hit::More => {
+                    if !st.is_last {
+                        let hook = FLIP_HOOK.lock().ok().and_then(|g| *g);
+                        if let Some(f) = hook {
+                            let _ = f(true);
+                        }
+                    }
+                    let _ = InvalidateRect(Some(h), None, false);
+                }
+                // 3) 点候选项：通知探针提交，同时先把窗口收起
                 Hit::Item(i) => {
                     let sink = st.sink;
                     if let Ok(mut g) = STATE.lock() {
@@ -929,6 +1795,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                             s.selected = i;
                             s.visible = false;
                             s.hover = Hit::None;
+                            s.pressed = Hit::None;
                         }
                     }
                     // 立刻在本线程把窗收起：探针收到 WM_ZIME_CLICK 后会走 Commit，
@@ -944,7 +1811,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                         );
                     }
                 }
-                Hit::None => {}
+                Hit::None => {
+                    let _ = InvalidateRect(Some(h), None, false);
+                }
             }
             LRESULT(0)
         }
@@ -982,8 +1851,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
 
 // ---------------------------------------------------------------- 对外接口
 
-/// 注入翻页回调：点击窗内尖角时调用，返回是否真的翻了页。
-/// 主题切换后请求重绘（bg_brush 缓存键含主题代次，会自动重建底色刷）。
+/// 主题/配色切换后请求重绘（bg_brush 缓存键含主题代次，会自动重建底色刷）。
 pub fn apply_theme() {
     if let Some(h) = hwnd() {
         let _ = unsafe { InvalidateRect(Some(h), None, true) };
@@ -1031,8 +1899,6 @@ pub fn start() {
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
         let class_name = wide_nul("ZimeCandidateWindow");
         let wc = WNDCLASSW {
-            // 不要 CS_DROPSHADOW：系统阴影是矩形，圆角窗口会在四个角（尤其右下）留下一圈
-            // 灰色方块阴影。柔和阴影改由自绘解决，这里只留干净的区域裁剪。
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wndproc),
             hInstance: hinst,
@@ -1050,7 +1916,7 @@ pub fn start() {
             0,
             0,
             100,
-            T::ROW_H,
+            70,
             None,
             None,
             Some(hinst),
@@ -1093,8 +1959,11 @@ pub fn show(
             sink,
             layout: Layout::default(),
             hover: Hit::None,
+            pressed: Hit::None,
+            focused: false,
         });
     }
+    CARET.with(|c| c.set(true));
     if let Some(h) = hwnd() {
         unsafe {
             let _ = PostMessageW(Some(h), WM_APP_REFRESH, WPARAM(0), LPARAM(0));
@@ -1104,9 +1973,9 @@ pub fn show(
 
 /// 更新候选内容与页信息（翻页/右键菜单刷新时用），保持当前位置与可见状态。
 pub fn update_items(spelling: String, items: Vec<String>, page: usize, is_last: bool) {
-    if let Ok(mut g) = STATE.lock() {
+    let changed = if let Ok(mut g) = STATE.lock() {
         if let Some(s) = g.as_mut() {
-            let changed = s.items != items || s.spelling != spelling;
+            let c = s.items != items || s.spelling != spelling;
             s.spelling = spelling;
             s.items = items;
             s.selected = 0;
@@ -1114,11 +1983,18 @@ pub fn update_items(spelling: String, items: Vec<String>, page: usize, is_last: 
             s.page = page;
             s.is_last = is_last;
             s.hover = Hit::None;
-            if changed {
-                s.layout = Layout::default();
-            }
+            s.pressed = Hit::None;
+            // 页信息会改变分页指示/多按钮位置，一律重算布局
+            s.layout = Layout::default();
+            c
+        } else {
+            false
         }
-    }
+    } else {
+        false
+    };
+    let _ = changed;
+    CARET.with(|c| c.set(true));
     if let Some(h) = hwnd() {
         unsafe {
             let _ = PostMessageW(Some(h), WM_APP_REFRESH, WPARAM(0), LPARAM(0));
@@ -1126,7 +2002,28 @@ pub fn update_items(spelling: String, items: Vec<String>, page: usize, is_last: 
     }
 }
 
-/// 排列方向等外观变化后调用：重算布局并重画。
+/// 同步键盘选中项（探针 ←/→ 移动选中时通过 `SEL` 命令调用）：只改高亮，不重置布局。
+pub fn set_selected(idx: usize) {
+    let changed = if let Ok(mut g) = STATE.lock() {
+        if let Some(s) = g.as_mut() {
+            let i = idx.min(s.items.len().saturating_sub(1));
+            let c = s.selected != i;
+            s.selected = i;
+            c
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if changed {
+        if let Some(h) = hwnd() {
+            let _ = unsafe { InvalidateRect(Some(h), None, false) };
+        }
+    }
+}
+
+/// 排列方向 / 形态等外观变化后调用：重算布局并重画。
 pub fn refresh() {
     if let Ok(mut g) = STATE.lock() {
         if let Some(s) = g.as_mut() {
@@ -1147,6 +2044,7 @@ pub fn hide() {
             let was = s.visible;
             s.visible = false;
             s.hover = Hit::None;
+            s.pressed = Hit::None;
             was
         } else {
             false

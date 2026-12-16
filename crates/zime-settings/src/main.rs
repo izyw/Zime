@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use iced::keyboard::{key::Named, Key, Modifiers};
 use iced::widget::{
-    button, checkbox, column, container, pick_list, row, scrollable, text, text_input, Space,
+    button, checkbox, column, container, pick_list, row, scrollable, stack, text, text_input, Space,
 };
 use iced::{Background, Border, Color, Element, Length, Subscription, Task, Theme};
 
@@ -104,8 +104,8 @@ fn fuzzy_legacy_codes(code: &str) -> &'static [&'static str] {
 const PAGES: [u32; 8] = [3, 4, 5, 6, 7, 8, 9, 10];
 const THEMES: [(&str, &str, &str); 3] = [
     ("auto", "跟随系统", "随 Windows 的浅色 / 深色设置自动切换"),
-    ("light", "浅色", "白卡片 + 品牌蓝，默认皮肤"),
-    ("dark", "深色", "深灰浮层，夜间不刺眼"),
+    ("light", "浅色", "白纸素笺 + 朱砂点睛，默认皮肤「素笺」"),
+    ("dark", "深色", "暖墨纸面 + 朱砂，夜间不刺眼"),
 ];
 const DEMO: [&str; 9] = ["你好", "拟好", "你", "尼", "泥", "拟", "妮", "腻", "倪"];
 
@@ -159,7 +159,7 @@ const CAND_TEXT_OPTS: [ColorOpt; 16] = [
     ColorOpt { value: "#7A828F", label: "浅灰" },
     ColorOpt { value: "#9CA3AF", label: "银灰" },
     ColorOpt { value: "#475569", label: "石板灰" },
-    ColorOpt { value: "#2C6BEA", label: "品牌蓝" },
+    ColorOpt { value: "#C2462C", label: "素笺朱砂" },
     ColorOpt { value: "#0F766E", label: "墨绿" },
     ColorOpt { value: "#B91C1C", label: "朱红" },
     ColorOpt { value: "#B45309", label: "琥珀棕" },
@@ -168,10 +168,11 @@ const CAND_TEXT_OPTS: [ColorOpt; 16] = [
     ColorOpt { value: "#E5E7EB", label: "云白" },
     ColorOpt { value: "#FFFFFF", label: "纯白" },
 ];
-/// 首选字（选中项）背景色预设：默认品牌蓝。
-const CAND_HL_OPTS: [ColorOpt; 25] = [
-    ColorOpt { value: "auto", label: "默认（品牌蓝）" },
-    ColorOpt { value: "#2C6BEA", label: "品牌蓝" },
+/// 强调色（输入光标、选中候选的序号与批注线、状态栏激活键）预设：默认朱砂。
+const CAND_HL_OPTS: [ColorOpt; 26] = [
+    ColorOpt { value: "auto", label: "默认（朱砂）" },
+    ColorOpt { value: "#C2462C", label: "素笺朱砂 · 浅色" },
+    ColorOpt { value: "#EC6A4C", label: "素笺朱砂 · 深色" },
     ColorOpt { value: "#1D4ED8", label: "深蓝" },
     ColorOpt { value: "#3B82F6", label: "亮蓝" },
     ColorOpt { value: "#0EA5E9", label: "天蓝" },
@@ -292,7 +293,7 @@ fn main() -> iced::Result {
             cfg.get(&format!("hot_{}_key", act.id), act.default_key)
         };
         println!(
-            "配置：{} schema={} emoji={} layout={} page={} fuzzy={} hot_shot_key={} hot_trad_key={} hot_ascii_key={} hot_full_key={} hot_punct_key={} hot_bar_key={} hot_settings_key={} hot_voice_key={} theme={} fontsize={} fontweight={} cand_bg={} cand_text={} cand_hl={} ascii={} full={} punct={} trad={} welcome={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={} update_url={}",
+            "配置：{} schema={} emoji={} layout={} page={} fuzzy={} hot_shot_key={} hot_trad_key={} hot_ascii_key={} hot_full_key={} hot_punct_key={} hot_bar_key={} hot_settings_key={} hot_voice_key={} theme={} fontsize={} fontweight={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} ascii={} full={} punct={} trad={} welcome={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={} update_url={}",
             config_path().display(),
             cfg.schema(),
             cfg.emoji() as u8,
@@ -313,6 +314,8 @@ fn main() -> iced::Result {
             cfg.cand_bg(),
             cfg.cand_text(),
             cfg.cand_hl(),
+            cfg.cand_style(),
+            cfg.single_py() as u8,
             cfg.flag("ascii", false) as u8,
             cfg.flag("full", false) as u8,
             cfg.flag("punct", false) as u8,
@@ -366,10 +369,14 @@ struct Draft {
     font_px: i32,
     /// 候选窗字重（400 / 500 / 600 / 700）
     font_weight: u32,
-    /// 候选窗背景色 / 文字色 / 首选字背景色：`auto` 或 `#RRGGBB`
+    /// 候选窗背景色 / 文字色 / 强调色：`auto` 或 `#RRGGBB`
     cand_bg: String,
     cand_text: String,
     cand_hl: String,
+    /// 候选窗形态：double（双行，默认）/ single（单行紧凑）/ panel（展开面板）
+    cand_style: String,
+    /// 单行形态下是否在候选前显示拼音（默认开）
+    single_py: bool,
     /// [voice] 云端自备识别：provider（none/openai）、接口地址、模型名
     voice_provider: String,
     voice_base_url: String,
@@ -535,10 +542,13 @@ enum Message {
     /// 候选窗字号 / 字重（96 DPI 设计像素 / lfWeight）
     FontPx(i32),
     FontWeight(u32),
-    /// 候选窗背景色 / 文字色 / 首选字背景色：`auto` 或 `#RRGGBB`
+    /// 候选窗背景色 / 文字色 / 强调色：`auto` 或 `#RRGGBB`
     CandBg(String),
     CandText(String),
     CandHl(String),
+    /// 候选窗形态（double / single / panel）与单行是否显示拼音
+    CandStyle(String),
+    SinglePy(bool),
     /// 导出诊断包（zip）并打开所在目录
     ExportDiag,
     /// 打开本机目录：config / logs / crashes / models
@@ -655,6 +665,8 @@ impl Draft {
             cand_bg: c.cand_bg(),
             cand_text: c.cand_text(),
             cand_hl: c.cand_hl(),
+            cand_style: c.cand_style(),
+            single_py: c.single_py(),
             voice_provider: match c.get("voice_provider", "none").as_str() {
                 "openai" => "openai",
                 _ => "none",
@@ -692,6 +704,8 @@ impl Draft {
             cand_bg: "auto".to_string(),
             cand_text: "auto".to_string(),
             cand_hl: "auto".to_string(),
+            cand_style: "double".to_string(),
+            single_py: true,
             voice_provider: "none".to_string(),
             voice_base_url: String::new(),
             voice_model: String::new(),
@@ -889,6 +903,12 @@ impl App {
         if d.cand_hl != s.cand_hl {
             changes.push(("cand_hl".into(), d.cand_hl.clone()));
         }
+        if d.cand_style != s.cand_style {
+            changes.push(("cand_style".into(), d.cand_style.clone()));
+        }
+        if d.single_py != s.single_py {
+            changes.push(("single_py".into(), (d.single_py as u8).to_string()));
+        }
         // 云端识别（[voice]）：provider / base_url（hex）/ model（hex）/ key（hex 明文，服务端 DPAPI 加密存盘）/ cloud_agree
         if d.voice_provider != s.voice_provider {
             changes.push(("voice_provider".into(), d.voice_provider.clone()));
@@ -1003,6 +1023,8 @@ impl App {
             Message::CandBg(v) => self.draft.cand_bg = v,
             Message::CandText(v) => self.draft.cand_text = v,
             Message::CandHl(v) => self.draft.cand_hl = v,
+            Message::CandStyle(v) => self.draft.cand_style = v,
+            Message::SinglePy(on) => self.draft.single_py = on,
             Message::ExportDiag => match export_diag() {
                 Ok(p) => {
                     if let Some(dir) = p.parent() {
@@ -1695,7 +1717,7 @@ impl App {
             .width(Length::Fill)
             .style(move |_: &Theme| container::Style {
                 background: Some(Background::Color(u.card)),
-                border: Border { color: ACCENT, width: 1.5, radius: 12.0.into() },
+                border: Border { color: u.accent, width: 1.5, radius: 12.0.into() },
                 ..Default::default()
             })
             .into()
@@ -1715,7 +1737,7 @@ impl App {
             let installed = self.models.iter().find(|m| m.id == t.id && m.ok);
             let in_use = installed.map(|m| m.active > 0).unwrap_or(false);
             let (kind_txt, kind_col) = match t.kind.as_str() {
-                "streaming" => ("流式", ACCENT),
+                "streaming" => ("流式", u.accent),
                 _ => ("精修", Color::from_rgb8(0x0E, 0x9F, 0x6E)),
             };
             let target = if installed.is_some() { "已安装".to_string() } else { format!("约 {}", human_bytes(t.bytes)) };
@@ -1780,7 +1802,7 @@ impl App {
         }
         for m in &self.models {
             let (kind_txt, kind_col) = match m.kind.as_str() {
-                "streaming" => ("流式", ACCENT),
+                "streaming" => ("流式", u.accent),
                 "refine" => ("精修", Color::from_rgb8(0x0E, 0x9F, 0x6E)),
                 _ => ("未知", u.muted),
             };
@@ -2270,11 +2292,11 @@ impl App {
                 );
             }
             let bg = if u.card == Color::WHITE {
-                Color::from_rgb8(0xF6, 0xF9, 0xFF)
+                Color::from_rgb8(0xFC, 0xF6, 0xF4)
             } else {
                 u.hover
             };
-            let bd = ACCENT;
+            let bd = u.accent;
             col = col.push(
                 container(nc)
                     .padding(12)
@@ -2409,83 +2431,163 @@ impl App {
         card(col.into(), u)
     }
 
-    /// 草稿下候选窗实际会用的（背景色, 文字色）：与服务端 theme::cur() 同一套规则。
-    fn cand_colors(&self, u: Ui) -> (Color, Color) {
-        let bg = if self.draft.cand_bg == "auto" {
-            u.preview_bg
+    /// 草稿下候选窗的实际配色（与服务端 theme::cur() 同一套推导规则）：
+    /// 表面色 → 墨色、次级墨、悬停底、分隔线、描边、强调色。
+    fn preview_palette(&self, u: Ui) -> Pv {
+        let bg_custom = self.draft.cand_bg != "auto";
+        let bg = if bg_custom {
+            parse_hex_color(&self.draft.cand_bg).unwrap_or(u.paper)
         } else {
-            parse_hex_color(&self.draft.cand_bg).unwrap_or(u.preview_bg)
+            u.paper
         };
-        let fg = if self.draft.cand_text != "auto" {
+        let ink = if self.draft.cand_text != "auto" {
             parse_hex_color(&self.draft.cand_text).unwrap_or(u.txt)
-        } else if self.draft.cand_bg == "auto" {
+        } else if !bg_custom {
             u.txt
         } else {
-            // 背景自定义、文字自动：按背景明暗配深字或浅字（与服务端一致）
+            // 背景自定义、文字自动：按背景明暗配墨色或纸白（与服务端一致）
             let l = 0.299 * bg.r + 0.587 * bg.g + 0.114 * bg.b;
             if l > 0.6 {
-                Color::from_rgb8(51, 51, 51)
+                Color::from_rgb8(0x1B, 0x1A, 0x18)
             } else {
-                Color::from_rgb8(232, 234, 238)
+                Color::from_rgb8(0xF3, 0xF1, 0xEC)
             }
         };
-        (bg, fg)
-    }
-
-    /// 首选字（选中项）背景色：默认品牌蓝，可自定义。
-    fn cand_hl_color(&self, _u: Ui) -> Color {
-        if self.draft.cand_hl == "auto" {
-            ACCENT
+        let accent = if self.draft.cand_hl == "auto" {
+            u.accent
         } else {
-            parse_hex_color(&self.draft.cand_hl).unwrap_or(ACCENT)
+            parse_hex_color(&self.draft.cand_hl).unwrap_or(u.accent)
+        };
+        let fw = self.draft.font_weight;
+        Pv {
+            bg,
+            ink,
+            ink2: mixc(bg, ink, 0.68),
+            ink3: mixc(bg, ink, 0.60),
+            hover: mixc(bg, ink, 0.05),
+            line: mixc(bg, ink, 0.10),
+            border: if bg_custom { mixc(bg, ink, 0.08) } else { u.preview_border },
+            accent,
+            w: iced_weight(fw),
+            sel_w: iced_weight(fw.saturating_add(250).min(700)),
         }
     }
 
-    /// 首选字文字颜色：按选中底色明暗自动配深字 / 白字（与服务端 theme::cur() 一致）。
-    fn on_hl_color(hl: Color) -> Color {
-        let l = 0.299 * hl.r + 0.587 * hl.g + 0.114 * hl.b;
-        if l > 0.6 {
-            Color::from_rgb8(31, 35, 40)
-        } else {
-            Color::WHITE
-        }
-    }
-
-    /// 候选窗实时预览：按草稿里的字号、字重、文字色、背景色、横竖排渲染前几个演示候选。
-    /// 固定在外观页顶部，调整下方任何选项都能立刻看到效果。
+    /// 素笺实时预览：随草稿里的形态（双行 / 单行 / 展开）、排列、单行拼音开关、
+    /// 字号、字重与配色实时变化；亮 / 暗主题与自定义颜色按服务端同一套规则推导。
     fn cand_preview(&self, u: Ui) -> Element<'_, Message> {
-        let n = (self.draft.page as usize).clamp(1, DEMO.len());
-        // 预览只放前几候选，避免大字号 / 竖排时把卡片撑破
-        let shown = n.min(if self.draft.vertical { 5 } else { 4 });
-        let (pbg, pfg) = self.cand_colors(u);
-        let phl = self.cand_hl_color(u);
-        let pon = Self::on_hl_color(phl);
-        let fsize = self.draft.font_px as f32;
-        let fw = iced_weight(self.draft.font_weight);
-        let chips: Vec<Element<'_, Message>> = (0..shown)
-            .map(|i| {
-                let active = i == 0;
-                container(
-                    text(format!("{} {}", i + 1, DEMO[i]))
-                        .size(fsize)
-                        .font(iced::Font { weight: fw, ..Default::default() })
-                        .color(if active { pon } else { pfg }),
-                )
-                .padding([4, 10])
-                .style(move |_: &Theme| container::Style {
-                    background: Some(Background::Color(if active { phl } else { pbg })),
-                    border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 6.0.into() },
-                    ..Default::default()
-                })
-                .into()
-            })
-            .collect();
-        let box_ = if self.draft.vertical {
-            container(column(chips).spacing(2)).padding(8)
+        let pv = self.preview_palette(u);
+        let base = self.draft.font_px as f32;
+        let word_px = (base * 15.0 / 21.0).max(11.0);
+        let idx_px = (base * 11.0 / 21.0).max(9.0);
+        let py_px = (base * 13.0 / 21.0).max(10.0);
+        let page_px = (base * 10.5 / 21.0).max(8.5);
+        let style = self.draft.cand_style.as_str();
+        let page = (self.draft.page as usize).clamp(1, DEMO.len());
+
+        let (inner, w_fixed): (Element<'_, Message>, Option<f32>) = if self.draft.vertical {
+            // 竖向排列：单列列表（不区分形态）
+            let n = page.min(5);
+            let mut col = column![].spacing(0);
+            for i in 0..n {
+                col = col.push(pv_chip(&pv, i, DEMO[i], i == 0, idx_px, word_px, 6.0, true));
+            }
+            (container(col).padding([4, 6]).into(), None)
+        } else if style == "single" {
+            // 单行 · 紧凑：拼音（可隐藏）+ 分隔线 + 一行候选
+            let mut r = row![].spacing(0).align_y(iced::Alignment::Center);
+            if self.draft.single_py {
+                r = r.push(pv_pinyin("ni hao", py_px, pv.ink3));
+                r = r.push(Space::new().width(4));
+                r = r.push(pv_caret(&pv, py_px));
+                r = r.push(Space::new().width(9));
+                r = r.push(pv_divider(&pv));
+                r = r.push(Space::new().width(10));
+            }
+            let n = page.min(4);
+            for i in 0..n {
+                r = r.push(pv_chip(&pv, i, DEMO[i], i == 0, idx_px, word_px, 6.0, i == 0));
+            }
+            let b = container(r).padding(iced::Padding { top: 6.0, right: 10.0, bottom: 6.0, left: 12.0 });
+            (b.into(), None)
+        } else if style == "panel" {
+            // 展开面板：固定 392 宽，5 列网格 + 底部拼音 / 翻页栏
+            let n = page.min(10);
+            let mut grid = column![].spacing(2);
+            let mut i = 0usize;
+            while i < n {
+                let mut r = row![].spacing(2).width(Length::Fill);
+                let mut placed = 0;
+                while placed < 5 && i < n {
+                    let cell = pv_chip(&pv, i, DEMO[i], i == 0, idx_px, word_px, 6.0, true);
+                    r = r.push(container(cell).width(Length::FillPortion(1)));
+                    i += 1;
+                    placed += 1;
+                }
+                while placed < 5 {
+                    r = r.push(container(Space::new()).width(Length::FillPortion(1)));
+                    placed += 1;
+                }
+                grid = grid.push(r);
+            }
+            let foot = row![
+                pv_pinyin("ni hao", py_px, pv.ink2),
+                Space::new().width(4),
+                pv_caret(&pv, py_px),
+                Space::new().width(Length::Fill),
+                pv_pager(&pv, page_px),
+            ]
+            .align_y(iced::Alignment::Center);
+            let body = column![
+                container(grid).padding(iced::Padding { top: 8.0, right: 8.0, bottom: 4.0, left: 8.0 }),
+                pv_hline(&pv),
+                container(foot)
+                    .height(Length::Fixed(34.0))
+                    .padding(iced::Padding { top: 0.0, right: 6.0, bottom: 0.0, left: 10.0 })
+                    .align_y(iced::Alignment::Center),
+            ];
+            (body.into(), Some(392.0))
         } else {
-            container(row(chips).spacing(2)).padding(8)
+            // 双行（默认）：上行拼音 + 光标 + 页码，下行候选
+            let mut top = row![
+                pv_pinyin("ni hao", py_px, pv.ink2),
+                Space::new().width(4),
+                pv_caret(&pv, py_px),
+                Space::new().width(Length::Fill),
+            ]
+            .align_y(iced::Alignment::Center);
+            // 多页时才显示页码（与真实窗口一致：单页不占位）
+            if page < DEMO.len() {
+                top = top.push(text("1").size(page_px).color(pv.ink3));
+            }
+            let n = page.min(4);
+            let mut r = row![].spacing(0).align_y(iced::Alignment::Center);
+            for i in 0..n {
+                r = r.push(pv_chip(&pv, i, DEMO[i], i == 0, idx_px, word_px, 6.0, i == 0));
+            }
+            let body = column![
+                top,
+                Space::new().height(2),
+                r,
+            ];
+            let b = container(body).padding(iced::Padding { top: 8.0, right: 10.0, bottom: 6.0, left: 12.0 });
+            // 双行窗口实际宽度是 288–452 的内容自适应宽，预览取典型宽度示意
+            (b.into(), Some(300.0))
+        };
+
+        let mut box_ = container(inner).style(move |_: &Theme| container::Style {
+            background: Some(Background::Color(pv.bg)),
+            border: Border { color: pv.border, width: 1.0, radius: 12.0.into() },
+            shadow: iced::Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, if u.card == Color::WHITE { 0.07 } else { 0.35 }),
+                offset: iced::Vector::new(0.0, 3.0),
+                blur_radius: 10.0,
+            },
+            ..Default::default()
+        });
+        if let Some(w) = w_fixed {
+            box_ = box_.width(Length::Fixed(w));
         }
-        .style(move |_: &Theme| preview_box(pbg, u));
         row![
             text("实时预览").size(12).color(u.muted),
             Space::new().width(8),
@@ -2501,6 +2603,11 @@ impl App {
             Opt::new(false, "横向排列".to_string()),
             Opt::new(true, "竖向排列".to_string()),
         ];
+        let style_opts = vec![
+            Opt::new("double".to_string(), "双行 · 默认".to_string()),
+            Opt::new("single".to_string(), "单行 · 紧凑".to_string()),
+            Opt::new("panel".to_string(), "展开面板".to_string()),
+        ];
         let page_opts: Vec<Opt<u32>> = PAGES.iter().map(|&p| Opt::new(p, format!("{} 个", p))).collect();
         let size_opts: Vec<Opt<i32>> = FONT_SIZES
             .iter()
@@ -2513,34 +2620,80 @@ impl App {
         let bg_opts = color_opts(&CAND_BG_OPTS, &self.draft.cand_bg);
         let text_opts = color_opts(&CAND_TEXT_OPTS, &self.draft.cand_text);
         let hl_opts = color_opts(&CAND_HL_OPTS, &self.draft.cand_hl);
-        let col = column![
+
+        let mut col = column![
             section_title("候选窗口", u),
             checkbox(self.draft.emoji).label("显示 Emoji 候选").on_toggle(Message::Emoji),
+        ]
+        .spacing(10);
+
+        // 形态与排列：横向时可选双行 / 单行 / 展开面板；竖向固定单列列表
+        if self.draft.vertical {
+            col = col.push(pick_field("候选排列", layout_opts, &self.draft.vertical, Message::Vertical, u));
+            col = col.push(
+                text("竖向排列固定为单列列表，不区分双行 / 单行 / 展开形态；想用这三种形态请先切回横向排列。")
+                    .size(11)
+                    .color(u.muted),
+            );
+        } else {
+            col = col.push(
+                row![
+                    pick_field("候选窗形态", style_opts, &self.draft.cand_style, Message::CandStyle, u),
+                    pick_field("候选排列", layout_opts, &self.draft.vertical, Message::Vertical, u),
+                ]
+                .spacing(18),
+            );
+            if self.draft.cand_style == "single" {
+                let desc = if self.draft.single_py {
+                    "单行形态把拼音缩到行首当提示，不显示时整行只留候选，更紧凑。"
+                } else {
+                    "已隐藏拼音：单行只显示候选，输入内容仍以组字串形式显示在光标处。"
+                };
+                col = col.push(
+                    column![
+                        checkbox(self.draft.single_py)
+                            .label("单行时在行首显示拼音")
+                            .on_toggle(Message::SinglePy),
+                        text(desc).size(11).color(u.muted),
+                    ]
+                    .spacing(4),
+                );
+            }
+        }
+
+        col = col.push(
             row![
-                pick_field("候选排列", layout_opts, &self.draft.vertical, Message::Vertical, u),
                 pick_field("每页候选数", page_opts, &self.draft.page, Message::Page, u),
-            ]
-            .spacing(18),
-            row![
                 pick_field("字号", size_opts, &self.draft.font_px, Message::FontPx, u),
-                pick_field("字重", weight_opts, &self.draft.font_weight, Message::FontWeight, u),
             ]
             .spacing(18),
+        );
+        col = col.push(
+            row![
+                pick_field("字重", weight_opts, &self.draft.font_weight, Message::FontWeight, u),
+                container(Space::new()).width(Length::FillPortion(1)),
+            ]
+            .spacing(18),
+        );
+        col = col.push(
             row![
                 pick_field("候选背景色", bg_opts, &self.draft.cand_bg, Message::CandBg, u),
                 pick_field("候选文字色", text_opts, &self.draft.cand_text, Message::CandText, u),
             ]
             .spacing(18),
+        );
+        col = col.push(
             row![
-                pick_field("首选字背景色", hl_opts, &self.draft.cand_hl, Message::CandHl, u),
+                pick_field("强调色", hl_opts, &self.draft.cand_hl, Message::CandHl, u),
                 container(Space::new()).width(Length::FillPortion(1)),
             ]
             .spacing(18),
-            text("「自动」跟随上面的深浅主题；首选字背景色默认品牌蓝。改选自定义背景色后，文字保持「自动」会按背景明暗自动配深色或浅色字；首选字上的文字也会按选中底色的明暗自动配深 / 白字。点上方预览条会立刻反映效果，点「应用」或「确定」后才会保存并生效。")
+        );
+        col = col.push(
+            text("「自动」跟随上面的深浅主题。强调色只用在四处：输入光标、拼音下划线、选中候选的序号与词下 2px 批注线、状态栏激活键——选中候选不铺底色。改选自定义背景色后，文字保持「自动」会按背景明暗自动配墨色或纸白。上方预览会立刻反映效果，点「应用」或「确定」后才会保存并生效。")
                 .size(11)
                 .color(u.muted),
-        ]
-        .spacing(10);
+        );
         card(col.into(), u)
     }
 
@@ -2583,7 +2736,7 @@ impl App {
             row![
                 checkbox(enabled).label(act.title).on_toggle(move |v| Message::HotToggle(idx, v)),
                 Space::new().width(Length::Fill),
-                text(key_txt).size(13).color(if recording { ACCENT } else { u.txt }),
+                text(key_txt).size(13).color(if recording { u.accent } else { u.txt }),
                 button(text(if recording { "取消录制" } else { "改键" }).size(12))
                     .padding([5, 12])
                     .style(secondary_button)
@@ -2626,7 +2779,7 @@ impl App {
             col = col.push(
                 text("请按下新的快捷键组合（需含 Ctrl / Alt / Shift / Win 之一，可加字母、数字、方向键、F1–F24 等），Esc 取消。")
                     .size(11)
-                    .color(ACCENT),
+                    .color(u.accent),
             );
         } else if !self.service_ok {
             col = col.push(
@@ -2646,9 +2799,10 @@ impl App {
 
     /// 输入时的固定按键（不可改，给用户当速查表）。
     fn view_keys_help(&self, u: Ui) -> Element<'_, Message> {
-        let rows: [(&str, &str); 6] = [
+        let rows: [(&str, &str); 7] = [
             ("Shift", "切换中 / 英文"),
-            ("空格 / 回车", "选第一候选上屏"),
+            ("← → / Tab", "在当前页候选间切换选中项"),
+            ("空格 / 回车", "选中的候选上屏（默认第一候选）"),
             ("数字 1–9", "选对应候选上屏"),
             ("↑ ↓ / - = / 滚轮", "上一页 / 下一页"),
             ("Esc", "取消当前输入"),
@@ -2784,7 +2938,9 @@ fn label_of(key: &str) -> &'static str {
         "fontweight" => "候选窗字重",
         "cand_bg" => "候选背景色",
         "cand_text" => "候选文字颜色",
-        "cand_hl" => "首选字背景色",
+        "cand_hl" => "强调色",
+        "cand_style" => "候选窗形态",
+        "single_py" => "单行显示拼音",
         "ascii" => "英文输入",
         "full" => "全角字符",
         "punct" => "英文标点",
@@ -2813,6 +2969,10 @@ fn describe_err(key: &str, resp: &str) -> String {
         format!("{}：取值超出范围（15–32）", label_of(key))
     } else if resp.starts_with("ERR fontweight") {
         format!("{}：字重不受支持（400 / 500 / 600 / 700）", label_of(key))
+    } else if resp.starts_with("ERR cand_style") {
+        format!("{}：取值无效（可选 double / single / panel）", label_of(key))
+    } else if resp.starts_with("ERR single_py") {
+        format!("{}：取值无效（可选 0 / 1）", label_of(key))
     } else if resp.starts_with("ERR cand_") {
         format!("{}：颜色写法无效（需 #RRGGBB）", label_of(key))
     } else if resp.starts_with("ERR voice_url") {
@@ -2847,11 +3007,146 @@ fn parse_hex_color(s: &str) -> Option<Color> {
     Some(Color::from_rgb8(r, g, b))
 }
 
+/// 素笺预览用的调色板（与服务端 theme::cur() 同源）。
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+struct Pv {
+    bg: Color,
+    ink: Color,
+    ink2: Color,
+    ink3: Color,
+    hover: Color,
+    line: Color,
+    border: Color,
+    accent: Color,
+    w: iced::font::Weight,
+    sel_w: iced::font::Weight,
+}
+
+/// 预览里的拼音文本（双行在行首、单行在分隔线左侧、面板在底栏左侧）。
+fn pv_pinyin<'a>(s: &str, px: f32, col: Color) -> Element<'a, Message> {
+    text(s.to_string()).size(px).color(col).into()
+}
+
+/// 预览里的朱砂输入光标：2px 宽圆角竖条，高度约等于字号。
+fn pv_caret(pv: &Pv, px: f32) -> Element<'static, Message> {
+    let acc = pv.accent;
+    let h = (px * 0.92).round().max(8.0);
+    container(Space::new())
+        .width(Length::Fixed(2.0))
+        .height(Length::Fixed(h))
+        .style(move |_: &Theme| container::Style {
+            background: Some(Background::Color(acc)),
+            border: Border { radius: 1.0.into(), ..Default::default() },
+            ..Default::default()
+        })
+        .into()
+}
+
+/// 预览里的单行分隔线：1×14。
+fn pv_divider(pv: &Pv) -> Element<'static, Message> {
+    let line = pv.line;
+    container(Space::new())
+        .width(Length::Fixed(1.0))
+        .height(Length::Fixed(14.0))
+        .style(move |_: &Theme| container::Style {
+            background: Some(Background::Color(line)),
+            ..Default::default()
+        })
+        .into()
+}
+
+/// 预览里的面板底栏上沿分隔线：通栏 1px。
+fn pv_hline(pv: &Pv) -> Element<'static, Message> {
+    let line = pv.line;
+    container(Space::new())
+        .width(Length::Fill)
+        .height(Length::Fixed(1.0))
+        .style(move |_: &Theme| container::Style {
+            background: Some(Background::Color(line)),
+            ..Default::default()
+        })
+        .into()
+}
+
+/// 预览里的面板翻页器：‹ 页码 ›（真实窗口里是 24×24 圆角按钮 + 等宽页码）。
+fn pv_pager(pv: &Pv, px: f32) -> Element<'static, Message> {
+    row![
+        text("‹").size(px + 5.0).color(pv.ink2),
+        Space::new().width(6),
+        text("1").size(px).color(pv.ink3),
+        Space::new().width(6),
+        text("›").size(px + 5.0).color(pv.ink2),
+    ]
+    .align_y(iced::Alignment::Center)
+    .into()
+}
+
+/// 预览里的单个候选项：序号 + 词条。
+/// 选中态 = 朱砂序号 + 词条加粗（字重 +250，封顶 700）+ 词条下方 2px 朱砂批注线；不铺底色。
+fn pv_chip(
+    pv: &Pv,
+    i: usize,
+    word: &'static str,
+    selected: bool,
+    idx_px: f32,
+    word_px: f32,
+    pad_x: f32,
+    first: bool,
+) -> Element<'static, Message> {
+    let pv = *pv;
+    let idx_col = if selected { pv.accent } else { pv.ink3 };
+    let num: Element<'static, Message> = text(format!("{}", i + 1))
+        .size(idx_px)
+        .font(iced::Font { weight: iced_weight(500), ..Default::default() })
+        .color(idx_col)
+        .into();
+    let wtxt: Element<'static, Message> = text(word.to_string())
+        .size(word_px)
+        .font(iced::Font { weight: if selected { pv.sel_w } else { pv.w }, ..Default::default() })
+        .color(pv.ink)
+        .into();
+    let word_el: Element<'static, Message> = if selected {
+        let bar_w = (word.chars().count() as f32 * word_px).round().max(4.0);
+        let acc = pv.accent;
+        let bar: Element<'static, Message> = container(
+            container(Space::new())
+                .width(Length::Fixed(bar_w))
+                .height(Length::Fixed(2.0))
+                .style(move |_: &Theme| container::Style {
+                    background: Some(Background::Color(acc)),
+                    border: Border { radius: 1.0.into(), ..Default::default() },
+                    ..Default::default()
+                }),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_y(iced::Alignment::End)
+        .padding(iced::Padding { top: 0.0, right: 0.0, bottom: 1.0, left: 0.0 })
+        .into();
+        stack(vec![wtxt, bar]).into()
+    } else {
+        wtxt
+    };
+    container(
+        row![num, Space::new().width(4.0), word_el].align_y(iced::Alignment::Center),
+    )
+    .height(Length::Fixed((word_px + 17.0).max(32.0)))
+    .padding(iced::Padding {
+        top: 0.0,
+        right: pad_x,
+        bottom: 0.0,
+        left: if first { 0.0 } else { pad_x },
+    })
+    .align_y(iced::Alignment::Center)
+    .into()
+}
+
 /// 字重数值 → iced 字重（预览条按所选字重显示）。
 fn iced_weight(w: u32) -> iced::font::Weight {
     match w {
         700.. => iced::font::Weight::Bold,
-        600 => iced::font::Weight::Semibold,
+        600..700 => iced::font::Weight::Semibold,
         500 => iced::font::Weight::Medium,
         _ => iced::font::Weight::Normal,
     }
@@ -2949,8 +3244,8 @@ fn input_field<'a>(label: &str, control: Element<'a, Message>, u: Ui) -> Element
 fn text_input_style(t: &Theme, status: text_input::Status) -> text_input::Style {
     let u = Ui::of_theme(t);
     let (bg, border) = match status {
-        text_input::Status::Focused { .. } => (u.card, ACCENT),
-        text_input::Status::Hovered => (u.card, ACCENT),
+        text_input::Status::Focused { .. } => (u.card, u.accent),
+        text_input::Status::Hovered => (u.card, u.accent),
         _ => (u.card, u.border),
     };
     text_input::Style {
@@ -2959,7 +3254,7 @@ fn text_input_style(t: &Theme, status: text_input::Status) -> text_input::Style 
         icon: u.muted,
         placeholder: u.muted,
         value: u.txt,
-        selection: Color::from_rgba(ACCENT.r, ACCENT.g, ACCENT.b, 0.28),
+        selection: Color::from_rgba(u.accent.r, u.accent.g, u.accent.b, 0.26),
     }
 }
 
@@ -3512,8 +3807,8 @@ where
 fn pick_style(t: &Theme, status: pick_list::Status) -> pick_list::Style {
     let u = Ui::of_theme(t);
     let (bg, border) = match status {
-        pick_list::Status::Hovered => (u.hover, ACCENT),
-        pick_list::Status::Opened { .. } => (u.card, ACCENT),
+        pick_list::Status::Hovered => (u.hover, u.accent),
+        pick_list::Status::Opened { .. } => (u.card, u.accent),
         _ => (u.card, u.border),
     };
     pick_list::Style {
@@ -3525,7 +3820,7 @@ fn pick_style(t: &Theme, status: pick_list::Status) -> pick_list::Style {
     }
 }
 
-/// 下拉菜单样式：与卡片同底同描边，选中项品牌蓝底白字。
+/// 下拉菜单样式：与卡片同底同描边，选中项朱砂底白字。
 fn menu_style(t: &Theme) -> iced::overlay::menu::Style {
     let u = Ui::of_theme(t);
     iced::overlay::menu::Style {
@@ -3542,14 +3837,16 @@ fn menu_style(t: &Theme) -> iced::overlay::menu::Style {
     }
 }
 
-const ACCENT: Color = Color::from_rgb(0.173, 0.42, 0.918);
-const TXT: Color = Color::from_rgb8(0x33, 0x33, 0x33);
-const MUTED: Color = Color::from_rgb8(0x7A, 0x82, 0x90);
+/// 素笺 SuJian 朱砂强调色（浅色用 #C2462C，深色自动换 #EC6A4C，见 Ui::accent）。
+const ACCENT: Color = Color::from_rgb8(0xC2, 0x46, 0x2C);
+const ACCENT_ON_DARK: Color = Color::from_rgb8(0xEC, 0x6A, 0x4C);
+const TXT: Color = Color::from_rgb8(0x1B, 0x1A, 0x18);
+const MUTED: Color = Color::from_rgb8(0x7A, 0x76, 0x6E);
 const OK: Color = Color::from_rgb(0.13, 0.62, 0.33);
 const WARN: Color = Color::from_rgb(0.85, 0.55, 0.12);
 
-/// 设置界面的整套配色（浅 / 深两套）：与候选窗/状态栏的 theme token 同思路——
-/// 品牌蓝不变，底色 / 文字 / 边框 / 悬停分档；深色值对齐服务端 theme.rs 的 DARK。
+/// 设置界面的整套配色（浅 / 深两套）：与素笺 SuJian 的 theme token 同源——
+/// 纸白 / 暖墨底、中性边框与分档悬停；强调色只有一处朱砂（浅 #C2462C / 深 #EC6A4C）。
 #[derive(Clone, Copy)]
 struct Ui {
     bg: Color,
@@ -3561,48 +3858,53 @@ struct Ui {
     pressed: Color,
     footer_bg: Color,
     footer_border: Color,
-    preview_bg: Color,
     preview_border: Color,
     ok: Color,
     warn: Color,
     sub_on_accent: Color,
+    /// 朱砂强调色（浅色 / 深色各一档）
+    accent: Color,
+    /// 素笺预览用的纸面色（与 bg 同：候选窗表面）
+    paper: Color,
 }
 
 impl Ui {
     fn of(dark: bool) -> Ui {
         if dark {
             Ui {
-                bg: Color::from_rgb8(0x1B, 0x1D, 0x21),
-                card: Color::from_rgb8(0x23, 0x25, 0x29),
-                border: Color::from_rgb8(0x33, 0x37, 0x3E),
-                txt: Color::from_rgb8(0xE8, 0xEA, 0xEE),
-                muted: Color::from_rgb8(0x8A, 0x8F, 0x98),
-                hover: Color::from_rgb8(0x2C, 0x30, 0x37),
-                pressed: Color::from_rgb8(0x36, 0x3B, 0x44),
-                footer_bg: Color::from_rgb8(0x1F, 0x21, 0x26),
-                footer_border: Color::from_rgb8(0x33, 0x37, 0x3E),
-                preview_bg: Color::from_rgb8(0x23, 0x25, 0x29),
-                preview_border: Color::from_rgb8(0x3A, 0x3E, 0x46),
-                ok: Color::from_rgb8(0x4C, 0xC3, 0x8A),
+                bg: Color::from_rgb8(0x1B, 0x1B, 0x19),
+                card: Color::from_rgb8(0x23, 0x23, 0x21),
+                border: Color::from_rgb8(0x33, 0x33, 0x2F),
+                txt: Color::from_rgb8(0xF3, 0xF1, 0xEC),
+                muted: Color::from_rgb8(0x9B, 0x97, 0x8D),
+                hover: Color::from_rgb8(0x2C, 0x2C, 0x29),
+                pressed: Color::from_rgb8(0x38, 0x38, 0x35),
+                footer_bg: Color::from_rgb8(0x1F, 0x1F, 0x1D),
+                footer_border: Color::from_rgb8(0x33, 0x33, 0x2F),
+                preview_border: Color::from_rgb8(0x38, 0x38, 0x34),
+                ok: Color::from_rgb8(0x5C, 0xC9, 0x94),
                 warn: Color::from_rgb8(0xE3, 0xA4, 0x4F),
-                sub_on_accent: Color::from_rgb8(0xDD, 0xE8, 0xFF),
+                sub_on_accent: Color::from_rgb8(0xFF, 0xE9, 0xE2),
+                accent: ACCENT_ON_DARK,
+                paper: Color::from_rgb8(0x1B, 0x1B, 0x19),
             }
         } else {
             Ui {
                 bg: Color::WHITE,
                 card: Color::WHITE,
-                border: Color::from_rgb8(0xE3, 0xE7, 0xEE),
+                border: Color::from_rgb8(0xE7, 0xE5, 0xE0),
                 txt: TXT,
                 muted: MUTED,
-                hover: Color::from_rgb8(0xF4, 0xF7, 0xFB),
-                pressed: Color::from_rgb8(0xEA, 0xEF, 0xF7),
-                footer_bg: Color::from_rgb8(0xF7, 0xF8, 0xFA),
-                footer_border: Color::from_rgb8(0xE3, 0xE7, 0xEE),
-                preview_bg: Color::WHITE,
-                preview_border: Color::from_rgb8(0xE8, 0xEC, 0xF2),
+                hover: Color::from_rgb8(0xF5, 0xF4, 0xF2),
+                pressed: Color::from_rgb8(0xEC, 0xEA, 0xE6),
+                footer_bg: Color::from_rgb8(0xFA, 0xF9, 0xF7),
+                footer_border: Color::from_rgb8(0xE7, 0xE5, 0xE0),
+                preview_border: Color::from_rgb8(0xEA, 0xEA, 0xE9),
                 ok: OK,
                 warn: WARN,
-                sub_on_accent: Color::from_rgb8(0xDD, 0xE8, 0xFF),
+                sub_on_accent: Color::from_rgb8(0xFF, 0xE9, 0xE2),
+                accent: ACCENT,
+                paper: Color::WHITE,
             }
         }
     }
@@ -3614,19 +3916,6 @@ impl Ui {
 
 fn section_title(s: &str, u: Ui) -> Element<'static, Message> {
     text(s.to_string()).size(15).color(u.txt).into()
-}
-
-fn preview_box(bg: Color, u: Ui) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(bg)),
-        border: Border { color: u.preview_border, width: 1.0, radius: 10.0.into() },
-        shadow: iced::Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.0, if u.card == Color::WHITE { 0.06 } else { 0.35 }),
-            offset: iced::Vector::new(0.0, 2.0),
-            blur_radius: 6.0,
-        },
-        ..Default::default()
-    }
 }
 
 fn option_style(t: &Theme, status: button::Status, selected: bool) -> button::Style {
@@ -3652,12 +3941,21 @@ fn option_style(t: &Theme, status: button::Status, selected: bool) -> button::St
     }
 }
 
-/// 主按钮（确定 / 知道了 / 导出诊断包）：品牌蓝底白字，8px 圆角。
+/// 两色线性混色（a → b，t ∈ [0, 1]）。
+fn mixc(a: Color, b: Color, t: f32) -> Color {
+    Color::from_rgb(
+        a.r + (b.r - a.r) * t,
+        a.g + (b.g - a.g) * t,
+        a.b + (b.b - a.b) * t,
+    )
+}
+
+/// 主按钮（确定 / 知道了 / 导出诊断包）：朱砂底白字，8px 圆角。
 fn primary_button(_: &Theme, status: button::Status) -> button::Style {
     let bg = match status {
-        button::Status::Hovered => Color::from_rgb(0.14, 0.37, 0.82),
-        button::Status::Pressed => Color::from_rgb(0.11, 0.31, 0.72),
-        button::Status::Disabled => Color::from_rgb8(0xB9, 0xC6, 0xE6),
+        button::Status::Hovered => mixc(ACCENT, Color::BLACK, 0.12),
+        button::Status::Pressed => mixc(ACCENT, Color::BLACK, 0.24),
+        button::Status::Disabled => mixc(ACCENT, Color::WHITE, 0.55),
         _ => ACCENT,
     };
     button::Style {
@@ -3669,12 +3967,12 @@ fn primary_button(_: &Theme, status: button::Status) -> button::Style {
 }
 
 /// 次按钮（取消 / 应用 / 改键 / 打开目录）：与主按钮同高同圆角，描边 + 文字；
-/// 悬停时描边与文字转品牌蓝，不可用时置灰——和「确定」是同一套视觉语言。
+/// 悬停时描边转朱砂，不可用时置灰——和「确定」是同一套视觉语言。
 fn secondary_button(t: &Theme, status: button::Status) -> button::Style {
     let u = Ui::of_theme(t);
     let (bg, border, txt) = match status {
-        button::Status::Hovered => (u.hover, ACCENT, u.txt),
-        button::Status::Pressed => (u.pressed, ACCENT, u.txt),
+        button::Status::Hovered => (u.hover, u.accent, u.txt),
+        button::Status::Pressed => (u.pressed, u.accent, u.txt),
         button::Status::Disabled => (Color::TRANSPARENT, u.border, u.muted),
         _ => (u.card, u.border, u.txt),
     };
@@ -3769,6 +4067,17 @@ impl Config {
     }
     fn cand_hl(&self) -> String {
         canon_color(&self.get("cand_hl", "auto"))
+    }
+    fn cand_style(&self) -> String {
+        match self.get("cand_style", "double").trim().to_ascii_lowercase().as_str() {
+            "single" => "single",
+            "panel" => "panel",
+            _ => "double",
+        }
+        .to_string()
+    }
+    fn single_py(&self) -> bool {
+        self.flag("single_py", true)
     }
 }
 

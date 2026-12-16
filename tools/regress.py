@@ -75,7 +75,8 @@ KEY_DEFAULT = {
 KEY_ON_DEFAULT = {"shot": 1, "trad": 1, "ascii": 0, "full": 0, "punct": 0, "bar": 0, "settings": 0, "voice": 0}
 CHECK_FIELDS = (
     ["schema=", "emoji=", "layout=", "page=", "fuzzy=", "theme=", "fontsize=", "fontweight=",
-     "cand_bg=", "cand_text=", "cand_hl=", "ascii=", "full=", "punct=", "trad=", "welcome=",
+     "cand_bg=", "cand_text=", "cand_hl=", "cand_style=", "single_py=",
+     "ascii=", "full=", "punct=", "trad=", "welcome=",
      "autostart=", "voice_provider=", "voice_base_url=", "voice_model=", "voice_key_set=",
      "cloud_agree=", "voice_mode=", "learn=", "syncdir=", "update_url="]
     + ["hot_%s_key=" % i for i in IDS]
@@ -202,7 +203,7 @@ def sec_proto(r, srv):
 
     kv = conf(srv)
     need = ["schema", "emoji", "layout", "page", "fuzzy", "theme", "fontsize", "fontweight",
-            "cand_bg", "cand_text", "cand_hl", "autostart",
+            "cand_bg", "cand_text", "cand_hl", "cand_style", "single_py", "autostart",
             "voice_provider", "voice_base_url", "voice_model", "voice_key_set", "cloud_agree",
             "voice_mode", "learn", "syncdir", "update_url"] + \
         ["hot_%s" % i for i in IDS] + ["hot_%s_key" % i for i in IDS]
@@ -345,6 +346,20 @@ def sec_set(r, srv):
     r.eq("非法首选色不改配置", conf(srv).get("cand_hl"), "#F59E0B")
     r.eq("SET cand_hl auto", srv.rq("SET cand_hl auto"), "OK cand_hl auto")
     r.eq("CONF cand_hl=auto", conf(srv).get("cand_hl"), "auto")
+
+    # 候选窗形态（双行 / 单行 / 展开面板）与单行拼音开关
+    r.eq("SET cand_style single", srv.rq("SET cand_style single"), "OK cand_style single")
+    r.eq("CONF cand_style=single", conf(srv).get("cand_style"), "single")
+    r.eq("SET cand_style panel", srv.rq("SET cand_style panel"), "OK cand_style panel")
+    r.eq("CONF cand_style=panel", conf(srv).get("cand_style"), "panel")
+    r.eq("SET cand_style bogus 拒绝", srv.rq("SET cand_style bogus"), "ERR cand_style")
+    r.eq("非法形态不改配置", conf(srv).get("cand_style"), "panel")
+    r.eq("SET cand_style double", srv.rq("SET cand_style double"), "OK cand_style double")
+    r.eq("CONF cand_style=double", conf(srv).get("cand_style"), "double")
+    r.eq("SET single_py 0", srv.rq("SET single_py 0"), "OK single_py 0")
+    r.eq("CONF single_py=0", conf(srv).get("single_py"), "0")
+    r.eq("SET single_py 1", srv.rq("SET single_py 1"), "OK single_py 1")
+    r.eq("CONF single_py=1", conf(srv).get("single_py"), "1")
 
     # 输入方案
     r.eq("SET schema 不存在拒绝", srv.rq("SET schema nope_schema"), "ERR schema nope_schema")
@@ -582,6 +597,7 @@ def sec_check(r, srv):
     kv = conf(srv)
     for f in ("schema=", "emoji=", "page=", "fuzzy=", "theme=", "autostart=",
               "fontsize=", "fontweight=", "cand_bg=", "cand_text=", "cand_hl=",
+              "cand_style=", "single_py=",
               "voice_provider=", "voice_key_set=", "cloud_agree=", "voice_mode=", "learn="):
         token = f + kv.get(f[:-1], "")
         r.check("--check %s 与 CONF 一致" % f[:-1], token in out, "期望包含 %r" % token)
@@ -1028,6 +1044,8 @@ def sec_ui(r, srv, update):
     srv.rq("SET cand_bg auto")
     srv.rq("SET cand_text auto")
     srv.rq("SET cand_hl auto")
+    srv.rq("SET cand_style double")
+    srv.rq("SET single_py 1")
 
     # 状态栏现在只在 Zime 激活（前台窗口进程在用本输入法）时显示：截图前按当前前台进程/线程上报激活，
     # 结束撤回；否则状态栏窗口隐藏、find_window 找不到。
@@ -1114,7 +1132,7 @@ def restore(srv, snap):
         steps.append("SET schema %s" % snap["schema"])
         steps.append("SET emoji %s" % snap.get("emoji", "0"))
     for k in ("emoji", "layout", "page", "theme", "fontsize", "fontweight", "cand_bg", "cand_text",
-              "cand_hl", "autostart", "fuzzy", "voice_mode"):
+              "cand_hl", "cand_style", "single_py", "autostart", "fuzzy", "voice_mode"):
         if cur.get(k) != snap.get(k):
             steps.append("SET %s %s" % (k, snap.get(k, "")))
     # 词库：学习开关（CONF 里是 0/1）与同步目录（CONF 里是 hex 或 `-`，可直接回填）

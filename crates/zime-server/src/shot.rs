@@ -40,7 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::gfx::{argb, Gfx};
 
 const CF_DIB: u32 = 8;
-const ACCENT: (u8, u8, u8) = (44, 107, 234);
+const ACCENT: (u8, u8, u8) = (236, 106, 76); // 素笺朱砂（深色强调色，压暗遮罩上更醒目）
 /// 遮罩变暗度（0..255）
 const DIM_ALPHA: u8 = 110;
 

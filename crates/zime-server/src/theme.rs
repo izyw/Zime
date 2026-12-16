@@ -1,80 +1,67 @@
-//! 主题 token（浅色 / 深色）与主题模式解析。
+//! 主题 token（浅色 / 深色）与形态设置。
 //!
-//! 候选窗与状态栏共用同一份 token：
-//! - `light` 与此前"微信式浅色皮肤"逐值一致（白卡片 + 品牌蓝选中胶囊）；
-//! - `dark` 是深灰浮层（#232529 底）+ 同一品牌蓝（#2C6BEA）作选中胶囊/开关态，
-//!   正文浅灰白、序号与关闭态中灰、悬停更深一档；
-//! - 模式 `auto` 跟随系统「应用使用浅色主题」（AppsUseLightTheme），
-//!   系统切换时两扇窗收到 WM_SETTINGCHANGE 后调用 `refresh_auto()` 即时换肤。
+//! 默认皮肤「素笺 SuJian」：纸白表面 + 墨色字 + 唯一朱砂强调色。
+//! - `light`：表面 #FFFFFF、墨 #1B1A18、次级墨 #67645E、三级墨 #78746C、朱砂 #C2462C；
+//! - `dark`：表面 #1B1B19、墨 #F3F1EC、次级墨 #A6A29A、三级墨 #8E8A82、朱砂 #EC6A4C；
+//! - 朱砂只出现在四处：输入光标、组字串下划线、选中候选的序号与 2px 批注线、状态栏激活键。
+//!   选中候选不铺色块，悬停/按下只叠一层极浅的墨色（hover 5%、press 9%）。
+//! - 模式 `auto` 跟随系统「应用使用浅色主题」，系统切换时两扇窗收到 WM_SETTINGCHANGE
+//!   后调用 `refresh_auto()` 即时换肤。
 //!
-//! `gen()` 是"已解析深浅"的代次：每次深浅翻转 +1，窗口背景画刷缓存把它并进 key，
-//! 换成深色后不会复用到旧的白刷子。
+//! 候选窗形态：`double`（双行，默认）/ `single`（单行紧凑）/ `panel`（展开面板）；
+//! 单行形态可单独开关「行首显示拼音」(`single_py`)。
+//!
+//! `gen()` 是"已解析深浅 / 覆盖色变化"的代次：每次变化 +1，窗口画刷缓存把它并进 key。
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 /// 一套完整配色（GDI 用 (r,g,b) 元组，与 gfx::argb / rgb 直接对接）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tokens {
-    // —— 候选窗 ——
-    pub cand_bg: (u8, u8, u8),
-    pub cand_text: (u8, u8, u8),
-    pub cand_index: (u8, u8, u8),
-    /// 选中项正文 / 序号
-    pub cand_on: (u8, u8, u8),
-    pub cand_on_index: (u8, u8, u8),
-    /// 选中胶囊底色（品牌蓝）
-    pub cand_hl_bg: (u8, u8, u8),
-    pub cand_hover: (u8, u8, u8),
-    pub cand_arrow: (u8, u8, u8),
-    pub cand_arrow_off: (u8, u8, u8),
-    // —— 状态栏 ——
-    pub bar_bg: (u8, u8, u8),
-    pub bar_sep: (u8, u8, u8),
-    pub bar_hover: (u8, u8, u8),
-    pub bar_on: (u8, u8, u8),
-    pub bar_off: (u8, u8, u8),
-    pub bar_logo: (u8, u8, u8),
-    pub bar_white: (u8, u8, u8),
+    /// 表面：候选窗 / 状态栏 / 面板底色
+    pub surface: (u8, u8, u8),
+    /// 外描边（浮层 1px 边）
+    pub border: (u8, u8, u8),
+    /// 分隔线（候选窗顶栏下沿 / 状态栏分隔线）
+    pub line: (u8, u8, u8),
+    /// 悬停底色（墨 5% 叠在表面上）
+    pub hover: (u8, u8, u8),
+    /// 按下底色（墨 9%）
+    pub press: (u8, u8, u8),
+    /// 主文字（墨）
+    pub ink: (u8, u8, u8),
+    /// 次级文字（拼音串、页码、未激活按钮文字）
+    pub ink2: (u8, u8, u8),
+    /// 三级文字（序号、弱提示、禁用）
+    pub ink3: (u8, u8, u8),
+    /// 唯一强调色：朱砂
+    pub accent: (u8, u8, u8),
 }
 
-/// 浅色：历史值原样保留。
+/// 浅色：纸白。
 pub const LIGHT: Tokens = Tokens {
-    cand_bg: (255, 255, 255),
-    cand_text: (51, 51, 51),
-    cand_index: (153, 153, 153),
-    cand_on: (255, 255, 255),
-    cand_on_index: (255, 255, 255),
-    cand_hl_bg: (44, 107, 234),
-    cand_hover: (240, 244, 252),
-    cand_arrow: (153, 153, 153),
-    cand_arrow_off: (214, 216, 220),
-    bar_bg: (255, 255, 255),
-    bar_sep: (236, 238, 241),
-    bar_hover: (240, 244, 252),
-    bar_on: (44, 107, 234),
-    bar_off: (140, 140, 140),
-    bar_logo: (44, 107, 234),
-    bar_white: (255, 255, 255),
+    surface: (255, 255, 255),
+    border: (237, 237, 236),
+    line: (234, 234, 234),
+    hover: (244, 244, 243),
+    press: (234, 234, 234),
+    ink: (27, 26, 24),
+    ink2: (103, 100, 94),
+    ink3: (120, 116, 108),
+    accent: (194, 70, 44),
 };
 
-/// 深色：浮层深灰底 + 同品牌蓝。
+/// 深色：墨夜。
 pub const DARK: Tokens = Tokens {
-    cand_bg: (35, 37, 41),
-    cand_text: (232, 234, 238),
-    cand_index: (138, 143, 152),
-    cand_on: (255, 255, 255),
-    cand_on_index: (255, 255, 255),
-    cand_hl_bg: (44, 107, 234),
-    cand_hover: (52, 56, 64),
-    cand_arrow: (150, 155, 165),
-    cand_arrow_off: (78, 82, 90),
-    bar_bg: (35, 37, 41),
-    bar_sep: (58, 62, 70),
-    bar_hover: (52, 56, 64),
-    bar_on: (44, 107, 234),
-    bar_off: (112, 117, 126),
-    bar_logo: (44, 107, 234),
-    bar_white: (255, 255, 255),
+    surface: (27, 27, 25),
+    border: (48, 48, 46),
+    line: (50, 50, 48),
+    hover: (43, 43, 41),
+    press: (54, 54, 53),
+    ink: (243, 241, 236),
+    ink2: (166, 162, 154),
+    ink3: (142, 138, 130),
+    accent: (236, 106, 76),
 };
 
 const M_AUTO: u8 = 0;
@@ -85,10 +72,72 @@ static MODE: AtomicU8 = AtomicU8::new(M_AUTO);
 static RESOLVED_DARK: AtomicBool = AtomicBool::new(false);
 static GEN: AtomicU64 = AtomicU64::new(0);
 
+// ---------------------------------------------------------------- 候选窗形态
+//
+// double（双行，默认）：上行组字串 + 光标 + 页码，下行候选 + 更多按钮；
+// single（单行紧凑）：候选排一行，行首可选折入组字串小字；
+// panel （展开面板）：5 列 × 2 行大面板，底栏组字串 + 翻页器。
+
+pub const CAND_STYLES: [&str; 3] = ["double", "single", "panel"];
+const STYLE_DOUBLE: u8 = 0;
+const STYLE_SINGLE: u8 = 1;
+const STYLE_PANEL: u8 = 2;
+
+static CAND_STYLE: AtomicU8 = AtomicU8::new(STYLE_DOUBLE);
+static SINGLE_PY: AtomicBool = AtomicBool::new(true);
+
+/// 解析形态写法（大小写/空白容忍）；非法返回 None。
+pub fn parse_cand_style(s: &str) -> Option<&'static str> {
+    let low = s.trim().to_ascii_lowercase();
+    CAND_STYLES.iter().copied().find(|m| *m == low)
+}
+
+fn style_code(canon: &str) -> u8 {
+    match canon {
+        "single" => STYLE_SINGLE,
+        "panel" => STYLE_PANEL,
+        _ => STYLE_DOUBLE,
+    }
+}
+
+/// 设置候选窗形态。返回规范化后的形态名；非法返回 None 且不改状态。
+pub fn set_cand_style(s: &str) -> Option<&'static str> {
+    let canon = parse_cand_style(s)?;
+    let code = style_code(canon);
+    if CAND_STYLE.swap(code, Ordering::SeqCst) != code {
+        bump();
+    }
+    Some(canon)
+}
+
+/// 当前候选窗形态（"double" / "single" / "panel"），默认 "double"。
+pub fn cand_style() -> &'static str {
+    match CAND_STYLE.load(Ordering::SeqCst) {
+        STYLE_SINGLE => "single",
+        STYLE_PANEL => "panel",
+        _ => "double",
+    }
+}
+
+/// 单行形态是否在行首显示折叠拼音；返回是否真的变了。
+pub fn set_single_py(on: bool) -> bool {
+    if SINGLE_PY.swap(on, Ordering::SeqCst) != on {
+        bump();
+        true
+    } else {
+        false
+    }
+}
+
+/// 单行形态是否显示行首拼音（默认显示）。
+pub fn single_py() -> bool {
+    SINGLE_PY.load(Ordering::SeqCst)
+}
+
 // ---------------------------------------------------------------- 外观自定义
 //
-// 在深/浅主题之上，允许用户单独定制候选窗的字号、字重、文字色与背景色。
-// 任一改动都会推进 GEN，窗口背景刷与状态栏缓存随之失效并重绘。
+// 在深/浅主题之上，允许用户单独定制候选窗的字号、字重、背景色、文字色与强调色。
+// 任一改动都会推进 GEN，窗口背景刷与缓存随之失效并重绘。
 // 颜色用 0xRRGGBB 存，`AUTO_COLOR` 表示"跟随主题"。
 
 pub type Rgb = (u8, u8, u8);
@@ -104,7 +153,7 @@ pub const FONT_WEIGHTS: [u32; 4] = [400, 500, 600, 700];
 
 static CAND_BG: AtomicU32 = AtomicU32::new(AUTO_COLOR);
 static CAND_TEXT: AtomicU32 = AtomicU32::new(AUTO_COLOR);
-/// 首选字（选中项）背景色；AUTO_COLOR = 跟随主题（品牌蓝）。
+/// 强调色（朱砂位）；AUTO_COLOR = 跟随主题。
 static CAND_HL: AtomicU32 = AtomicU32::new(AUTO_COLOR);
 static FONT_PX: AtomicU32 = AtomicU32::new(0);
 static FONT_WEIGHT: AtomicU32 = AtomicU32::new(0);
@@ -172,7 +221,7 @@ pub fn cand_text() -> Option<Rgb> {
     unpack(CAND_TEXT.load(Ordering::SeqCst))
 }
 
-/// 首选字背景色：`Some` 自定义、`None` 恢复跟随主题（品牌蓝）。返回是否真的变了。
+/// 强调色（选中序号/批注线、输入光标、组字下划线）：`Some` 自定义、`None` 跟随主题。返回是否真的变了。
 pub fn set_cand_hl(v: Option<Rgb>) -> bool {
     let nv = v.map(pack).unwrap_or(AUTO_COLOR);
     if CAND_HL.swap(nv, Ordering::SeqCst) != nv {
@@ -307,47 +356,47 @@ pub fn is_dark() -> bool {
     RESOLVED_DARK.load(Ordering::SeqCst)
 }
 
-/// 当前生效的 token 集合：在深/浅基础色上叠加用户自定义（背景色 / 文字色），
-/// 并派生序号、悬停、翻页尖角的颜色，保证任意配色下层次都清楚。
+/// 当前生效的 token 集合：在深/浅基础色上叠加用户自定义（背景色 / 文字色 / 强调色），
+/// 派生次级墨、三级墨、悬停、按下、分隔与描边，保证任意配色下层次都清楚。
 pub fn cur() -> Tokens {
     let mut t = if is_dark() { DARK } else { LIGHT };
     let bg = cand_bg();
     let text = cand_text();
-    let hl = cand_hl();
-    if bg.is_none() && text.is_none() && hl.is_none() {
+    let accent = cand_hl();
+    if bg.is_none() && text.is_none() && accent.is_none() {
         return t;
     }
     if let Some(b) = bg {
-        t.cand_bg = b;
+        t.surface = b;
     }
-    t.cand_text = match text {
+    t.ink = match text {
         Some(c) => c,
-        // 背景自定义而文字仍自动：按背景亮度选深/浅文字
-        None => {
-            if lum(t.cand_bg) > 0.6 {
-                (51, 51, 51)
+        // 背景自定义而文字仍自动：按背景亮度选深/浅墨色
+        None if bg.is_some() => {
+            if lum(t.surface) > 0.6 {
+                (27, 26, 24)
             } else {
-                (232, 234, 238)
+                (243, 241, 236)
             }
         }
+        None => t.ink,
     };
-    t.cand_index = mix(t.cand_bg, t.cand_text, 0.42);
-    t.cand_hover = mix(t.cand_bg, t.cand_text, 0.08);
-    t.cand_arrow = mix(t.cand_bg, t.cand_text, 0.45);
-    t.cand_arrow_off = mix(t.cand_bg, t.cand_text, 0.22);
-    // 首选字（选中项）胶囊：默认品牌蓝，可自定义；白/深色文字按胶囊底色亮度自适应
-    t.cand_hl_bg = hl.unwrap_or(LIGHT.cand_hl_bg);
-    let on = if lum(t.cand_hl_bg) > 0.6 {
-        (31, 35, 40)
-    } else {
-        (255, 255, 255)
+    t.ink2 = mix(t.surface, t.ink, 0.68);
+    t.ink3 = mix(t.surface, t.ink, 0.60);
+    t.hover = mix(t.surface, t.ink, 0.05);
+    t.press = mix(t.surface, t.ink, 0.09);
+    t.line = mix(t.surface, t.ink, 0.10);
+    t.border = match bg {
+        Some(_) => mix(t.surface, t.ink, 0.08),
+        None => t.border,
     };
-    t.cand_on = on;
-    t.cand_on_index = on;
+    if let Some(a) = accent {
+        t.accent = a;
+    }
     t
 }
 
-/// 深浅代次：翻转一次 +1，用于窗口背景刷缓存失效。
+/// 深浅 / 覆盖色代次：变化一次 +1，用于窗口画刷与缓存失效。
 pub fn gen() -> u64 {
     GEN.load(Ordering::SeqCst)
 }
@@ -366,23 +415,31 @@ mod tests {
     }
 
     #[test]
-    fn tokens_are_distinct_and_brand_blue_kept() {
-        assert_eq!(LIGHT.cand_hl_bg, (44, 107, 234));
-        assert_eq!(DARK.cand_hl_bg, LIGHT.cand_hl_bg);
-        assert_eq!(DARK.bar_on, LIGHT.bar_on);
-        assert_eq!(DARK.bar_logo, LIGHT.bar_logo);
-        assert_ne!(LIGHT.cand_bg, DARK.cand_bg);
-        assert_ne!(LIGHT.bar_bg, DARK.bar_bg);
-        assert_ne!(LIGHT.cand_text, DARK.cand_text);
-        // 浅色底比深色底亮
-        assert!(LIGHT.cand_bg.0 > DARK.cand_bg.0);
+    fn sujian_tokens_light_and_dark() {
+        // 朱砂强调：亮 #C2462C / 暗 #EC6A4C
+        assert_eq!(LIGHT.accent, (194, 70, 44));
+        assert_eq!(DARK.accent, (236, 106, 76));
+        // 表面：纸白 / 墨夜
+        assert_eq!(LIGHT.surface, (255, 255, 255));
+        assert_eq!(DARK.surface, (27, 27, 25));
+        assert_eq!(LIGHT.ink, (27, 26, 24));
+        assert_eq!(DARK.ink, (243, 241, 236));
+        assert!(lum(LIGHT.surface) > lum(LIGHT.ink));
+        assert!(lum(DARK.surface) < lum(DARK.ink));
+        // 同一配色内层次单调：ink > ink2 > ink3（按与表面的对比）
+        let contrast = |a: Rgb, b: Rgb| (lum(a) - lum(b)).abs();
+        assert!(contrast(LIGHT.ink, LIGHT.surface) > contrast(LIGHT.ink2, LIGHT.surface));
+        assert!(contrast(LIGHT.ink2, LIGHT.surface) > contrast(LIGHT.ink3, LIGHT.surface));
+        // 悬停 / 按下只比表面深一点点，不是色块
+        assert!(contrast(LIGHT.hover, LIGHT.surface) < 0.06);
+        assert!(contrast(LIGHT.press, LIGHT.surface) < 0.12);
     }
 
     #[test]
     fn parse_hex_colors() {
-        assert_eq!(parse_color("#2C6BEA"), Some((44, 107, 234)));
+        assert_eq!(parse_color("#C2462C"), Some((194, 70, 44)));
         assert_eq!(parse_color("ff0000"), Some((255, 0, 0)));
-        assert_eq!(format_color((44, 107, 234)), "#2C6BEA");
+        assert_eq!(format_color((194, 70, 44)), "#C2462C");
         assert_eq!(parse_color("#fff"), None);
         assert_eq!(parse_color("zzzzzz"), None);
     }
@@ -390,33 +447,26 @@ mod tests {
     #[test]
     fn overrides_apply_and_reset() {
         let _ = set_mode("light");
-        assert_eq!(cur().cand_bg, LIGHT.cand_bg);
+        assert_eq!(cur().surface, LIGHT.surface);
         assert!(set_cand_bg(Some((100, 10, 20))));
         assert!(!set_cand_bg(Some((100, 10, 20))));
         let t = cur();
-        assert_eq!(t.cand_bg, (100, 10, 20));
-        assert!(lum(t.cand_text) > 0.6); // 深底自动配浅字
-        assert_ne!(t.cand_index, t.cand_text);
+        assert_eq!(t.surface, (100, 10, 20));
+        assert!(lum(t.ink) > 0.6); // 深底自动配浅字
+        assert_ne!(t.ink2, t.ink);
+        assert_ne!(t.ink3, t.ink);
         assert!(set_cand_text(Some((250, 200, 10))));
-        assert_eq!(cur().cand_text, (250, 200, 10));
-        // 首选字背景色：自定义后选中文字色按亮度自适应
-        assert!(set_cand_hl(Some((250, 230, 180))));
-        let th = cur();
-        assert_eq!(th.cand_hl_bg, (250, 230, 180));
-        assert!(lum(th.cand_on) < 0.3);
-        set_cand_hl(Some((20, 40, 80)));
-        let td = cur();
-        assert_eq!(td.cand_hl_bg, (20, 40, 80));
-        assert_eq!(td.cand_on, (255, 255, 255));
-        assert!(!set_cand_hl(Some((20, 40, 80))));
+        assert_eq!(cur().ink, (250, 200, 10));
+        // 强调色：自定义后生效，重置恢复主题朱砂
+        assert!(set_cand_hl(Some((20, 120, 90))));
+        assert_eq!(cur().accent, (20, 120, 90));
+        assert!(!set_cand_hl(Some((20, 120, 90))));
         set_cand_hl(None);
-        let t0 = cur();
-        assert_eq!(t0.cand_hl_bg, LIGHT.cand_hl_bg);
-        assert_eq!(t0.cand_on, (255, 255, 255));
+        assert_eq!(cur().accent, LIGHT.accent);
         assert!(set_cand_bg(None));
         assert!(set_cand_text(None));
-        assert_eq!(cur().cand_bg, LIGHT.cand_bg);
-        assert_eq!(cur().cand_text, LIGHT.cand_text);
+        assert_eq!(cur().surface, LIGHT.surface);
+        assert_eq!(cur().ink, LIGHT.ink);
         assert_eq!(set_font_px(10), None);
         assert_eq!(set_font_px(32), Some(32));
         assert_eq!(font_px(), 32);
@@ -426,6 +476,31 @@ mod tests {
         assert_eq!(font_weight(), 700);
         set_font_weight(FONT_WEIGHT_DEFAULT);
         assert_eq!(font_weight(), 400);
+    }
+
+    #[test]
+    fn cand_style_roundtrip() {
+        assert_eq!(cand_style(), "double");
+        assert_eq!(parse_cand_style(" Single "), Some("single"));
+        assert_eq!(parse_cand_style("PANEL"), Some("panel"));
+        assert_eq!(parse_cand_style("grid"), None);
+        let g0 = gen();
+        assert_eq!(set_cand_style("single"), Some("single"));
+        assert_eq!(cand_style(), "single");
+        assert_ne!(gen(), g0);
+        assert_eq!(set_cand_style("single"), Some("single"));
+        assert_eq!(set_cand_style("bogus"), None);
+        assert_eq!(cand_style(), "single");
+        assert_eq!(set_cand_style("panel"), Some("panel"));
+        assert_eq!(cand_style(), "panel");
+        assert_eq!(set_cand_style("double"), Some("double"));
+        // 单行拼音开关默认开
+        assert!(single_py());
+        assert!(set_single_py(false));
+        assert!(!single_py());
+        assert!(!set_single_py(false));
+        assert!(set_single_py(true));
+        assert!(single_py());
     }
 
     #[test]

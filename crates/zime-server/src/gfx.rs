@@ -42,6 +42,11 @@ pub fn argb(c: (u8, u8, u8)) -> u32 {
     0xFF00_0000 | ((c.0 as u32) << 16) | ((c.1 as u32) << 8) | (c.2 as u32)
 }
 
+/// 带透明度的 ARGB 颜色（用于渐隐叠层等）。
+pub fn argb_a(a: u8, c: (u8, u8, u8)) -> u32 {
+    ((a as u32) << 24) | ((c.0 as u32) << 16) | ((c.1 as u32) << 8) | (c.2 as u32)
+}
+
 /// 一次绘制期间复用的 GDI+ 上下文（绑定到某个 HDC）。
 pub struct Gfx {
     g: *mut GpGraphics,

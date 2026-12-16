@@ -102,8 +102,13 @@ struct Config {
     font_weight: u32,
     cand_bg: String,
     cand_text: String,
-    /// 首选字（选中项）背景色："auto" 跟随主题（品牌蓝），或 "#RRGGBB"
+    /// 强调色（选中候选的序号与批注线、输入光标、状态栏激活键）："auto" 跟随主题（朱砂），或 "#RRGGBB"
     cand_hl: String,
+    /// 候选窗形态：double（双行，默认）/ single（单行紧凑）/ panel（展开面板）
+    /// 仅在候选横向排布（layout=horizontal）时生效；layout=vertical 时沿用旧式竖排
+    cand_style: String,
+    /// 单行形态下是否在候选前显示当前拼音（默认开）
+    single_py: bool,
     /// 首启欢迎是否已看过（设置界面写入；服务端只负责原样保留）
     welcome: bool,
     /// 开机自动启动后台服务（写/删 HKCU\...\Run\Zime），默认开启
@@ -154,6 +159,8 @@ impl Default for Config {
             cand_bg: "auto".to_string(),
             cand_text: "auto".to_string(),
             cand_hl: "auto".to_string(),
+            cand_style: "double".to_string(),
+            single_py: true,
             welcome: false,
             autostart: true,
             voice_provider: "none".to_string(),
@@ -246,6 +253,12 @@ fn load_config() -> Config {
                 c.cand_text = canon_color(v);
             } else if let Some(v) = line.strip_prefix("cand_hl=") {
                 c.cand_hl = canon_color(v);
+            } else if let Some(v) = line.strip_prefix("cand_style=") {
+                if let Some(s) = theme::parse_cand_style(v) {
+                    c.cand_style = s.to_string();
+                }
+            } else if let Some(v) = line.strip_prefix("single_py=") {
+                c.single_py = truthy(v);
             } else if let Some(v) = line.strip_prefix("welcome=") {
                 c.welcome = truthy(v);
             } else if let Some(v) = line.strip_prefix("autostart=") {
@@ -332,13 +345,15 @@ fn sane_cand_pos(x: i32, y: i32) -> (i32, i32) {
     }
 }
 
-/// 把配置里的外观自定义（字号 / 字重 / 候选背景色 / 文字色）灌进 theme。
+/// 把配置里的外观自定义（字号 / 字重 / 配色 / 候选窗形态）灌进 theme。
 fn apply_style(c: &Config) {
     theme::set_font_px(c.font_px);
     theme::set_font_weight(c.font_weight);
     theme::set_cand_bg(if c.cand_bg == "auto" { None } else { theme::parse_color(&c.cand_bg) });
     theme::set_cand_text(if c.cand_text == "auto" { None } else { theme::parse_color(&c.cand_text) });
     theme::set_cand_hl(if c.cand_hl == "auto" { None } else { theme::parse_color(&c.cand_hl) });
+    theme::set_cand_style(&c.cand_style);
+    theme::set_single_py(c.single_py);
 }
 
 fn save_config(c: &Config) -> std::io::Result<()> {
@@ -357,7 +372,7 @@ fn save_config(c: &Config) -> std::io::Result<()> {
     std::fs::write(
         &p,
         format!(
-            "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nfuzzy={}\n{}theme={}\nfontsize={}\nfontweight={}\ncand_bg={}\ncand_text={}\ncand_hl={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\n",
+            "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nfuzzy={}\n{}theme={}\nfontsize={}\nfontweight={}\ncand_bg={}\ncand_text={}\ncand_hl={}\ncand_style={}\nsingle_py={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\n",
             c.schema,
             c.emoji as u8,
             c.ascii as u8,
@@ -376,6 +391,8 @@ fn save_config(c: &Config) -> std::io::Result<()> {
             c.cand_bg,
             c.cand_text,
             c.cand_hl,
+            c.cand_style,
+            c.single_py as u8,
             c.welcome as u8,
             c.autostart as u8,
             c.voice_provider,
@@ -2911,6 +2928,12 @@ fn handle_line(line: &str) -> (String, bool) {
             window::hide();
             ("OK\n".to_string(), false)
         }
+        // SEL <idx>：探针用 ←/→/Tab 切换当前页的选中项（只改高亮、不重排候选窗）→ OK
+        "SEL" => {
+            let idx: usize = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            window::set_selected(idx);
+            ("OK\n".to_string(), false)
+        }
         // SINK <hwnd>：探针激活/获焦时上报隐藏窗口句柄（语音组合通道的投递目标）→ OK sink <hwnd>
         "SINK" => {
             let h: isize = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -3154,7 +3177,7 @@ fn handle_line(line: &str) -> (String, bool) {
             }
             (
                 format!(
-                    "CONF schema={} emoji={} layout={} page={} fuzzy={} theme={} fontsize={} fontweight={} cand_bg={} cand_text={} cand_hl={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={}{} update_url={}\n",
+                    "CONF schema={} emoji={} layout={} page={} fuzzy={} theme={} fontsize={} fontweight={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={}{} update_url={}\n",
                     c.schema,
                     c.emoji as u8,
                     if c.vertical { "vertical" } else { "horizontal" },
@@ -3166,6 +3189,8 @@ fn handle_line(line: &str) -> (String, bool) {
                     c.cand_bg,
                     c.cand_text,
                     c.cand_hl,
+                    c.cand_style,
+                    c.single_py as u8,
                     c.autostart as u8,
                     c.voice_provider,
                     hex_or_dash(&c.voice_base_url),
@@ -3520,6 +3545,29 @@ fn handle_line(line: &str) -> (String, bool) {
                             (format!("OK {} {}\n", key, canon), false)
                         }
                     }
+                }
+                // SET cand_style <double|single|panel>：候选窗形态（双行 / 单行 / 展开面板）→ 立即重排重绘 + 落盘
+                "cand_style" => match theme::set_cand_style(val) {
+                    Some(name) => {
+                        let mut c = load_config();
+                        c.cand_style = name.to_string();
+                        let _ = save_config(&c);
+                        window::refresh();
+                        log(&format!("SET cand_style={}", name));
+                        (format!("OK cand_style {}\n", name), false)
+                    }
+                    None => ("ERR cand_style\n".to_string(), false),
+                },
+                // SET single_py <0|1>：单行形态下是否在候选前显示拼音 → 立即重排重绘 + 落盘
+                "single_py" => {
+                    let on = truthy(val);
+                    theme::set_single_py(on);
+                    let mut c = load_config();
+                    c.single_py = on;
+                    let _ = save_config(&c);
+                    window::refresh();
+                    log(&format!("SET single_py={}", on as u8));
+                    (format!("OK single_py {}\n", on as u8), false)
                 }
                 _ => ("ERR badarg\n".to_string(), false),
             }

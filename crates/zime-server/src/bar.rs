@@ -1,14 +1,13 @@
-//! 输入法状态栏（浮条）：品牌标识 + 中/英、半/全角、中英标点、简/繁 四个真实状态开关 + 麦克风按钮。
+//! 输入法状态栏（浮条）——素笺 SuJian 默认皮肤。
 //!
-//! 为什么放在服务进程而不是 TSF：与候选窗同源——改样式只重启服务，不动被宿主占用的 DLL；
-//! 而且状态（rime option）本来就活在服务里，点一下直接在服务内改，不需要跨进程序列化。
-//!
-//! 视觉规范（96 DPI 基准，按 DPI 缩放）：窗高 38、圆角 8、内边距 7；
-//! 左侧 24×24 品牌标识（品牌蓝圆角方块 + 白色 "Z" 折线，点击打开设置）；
-//! 分隔线 1×18；右侧 4 枚 32×28 胶囊按钮（圆角 8，间隔 4）；
-//! 再右侧分隔线 + 32×28 麦克风按钮（点击开始/结束语音输入，会话进行中 = 品牌蓝胶囊 + 白图标）；
-//! 开启态 = 品牌蓝胶囊 + 白色字形，关闭态 = 透明底 + 中灰字形，悬停给浅底/加深胶囊；
-//! 汉字字形用 DirectWrite 居中抗锯齿绘制（失败退回 GDI），标点与麦克风图标为自绘矢量。图形层走 GDI+。
+//! 视觉规范（96 DPI 基准，按 DPI 缩放）：高 36、圆角 8、内边距 3；
+//! 纸面底（surface）+ 1px 外描边（border），无彩色 Logo 块；
+//! 左侧四枚文字开关 30×28（圆角 8，内边距 7，字 12.5px/500）：
+//! 中/英、全/半、。，/,。、简/繁；随后 1×14 分隔线（左右各留 3）；
+//! 右侧两枚 30×28 线性图标按钮（16px 线性、线宽 1.7）：麦克风（语音输入会话中 = 朱砂）
+//! 与齿轮（打开设置，替代旧版品牌方块）。
+//! 文字开关三态：悬停 = 墨 5% 底 + 墨色字；按下 = 墨 9% 底；激活 = 朱砂字（不铺色块）。
+//! 关闭态 = 中性次级墨（ink2）。汉字用 DirectWrite 居中抗锯齿绘制（失败退回 GDI），图标为 GDI+ 矢量。
 //!
 //! 交互：常驻浮条，不跟候选窗走——固定在自己记住的位置（默认屏幕右下、任务栏上方），
 //! 始终置顶；按住拖动可移动，松手后位置落盘，下次启动回到原处；
@@ -21,12 +20,13 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, BeginPaint, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
-    FillRect, InvalidateRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, ANTIALIASED_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE,
-    DT_VCENTER, HBRUSH, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
+    BeginPaint, ClientToScreen, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteObject,
+    DrawTextW, EndPaint, FillRect, GetDC, GetTextExtentPoint32W, InvalidateRect, ReleaseDC,
+    SelectObject, SetBkMode, SetTextColor, SetWindowRgn, ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC,
+    HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -35,14 +35,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, LoadCursorW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowPos,
-    IsWindowVisible, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    HWND_TOPMOST, IDC_ARROW, SW_HIDE, SW_SHOWNOACTIVATE,
-    MA_NOACTIVATE, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SM_CXSCREEN,
-    SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NULL,
-    WM_PAINT, WM_RBUTTONUP, WNDCLASSW,
+    DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, IsWindowVisible, LoadCursorW,
+    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MF_CHECKED,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SM_CXSCREEN, SM_CYSCREEN,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NULL, WM_PAINT, WM_RBUTTONUP, WNDCLASSW, MA_NOACTIVATE,
 };
 
 use crate::gfx::{argb, init as gfx_init, round_window, Gfx};
@@ -56,27 +55,24 @@ const DRAG_SLOP: i32 = 3;
 
 struct T;
 impl T {
-    const H: i32 = 40;
-    /// 仅老系统兜底区域裁剪用；Win11 由 DWM 圆角（约 8）
-    const RADIUS: i32 = 12;
-    const PAD: i32 = 8;
-    const LOGO: i32 = 24;
-    const LOGO_RADIUS: i32 = 7;
-    const GAP: i32 = 8;
-    const BTN_W: i32 = 34;
-    const BTN_H: i32 = 30;
-    /// 胶囊圆角（按钮高度一半）
-    const BTN_RADIUS: i32 = 15;
+    const H: i32 = 36;
+    /// 仅老系统兜底区域裁剪用；Win11 由 DWM 圆角
+    const RADIUS: i32 = 8;
+    const PAD: i32 = 3;
+    const BTN_H: i32 = 28;
+    const BTN_MIN_W: i32 = 30;
+    const BTN_PADX: i32 = 7;
+    const BTN_RADIUS: i32 = 8;
     const BTN_GAP: i32 = 2;
-    const FONT: i32 = 16;
-    const Z_PEN: i32 = 3;
-    const BTN_BLOCK: i32 = T::BTN_W * 4 + T::BTN_GAP * 3;
-    /// 麦克风按钮左边界：logo + 间隔 + 四开关 + 间隔（无分隔线）
-    const MIC_LEFT: i32 = T::PAD + T::LOGO + T::GAP + T::BTN_BLOCK + T::GAP;
-    const W: i32 = T::MIC_LEFT + T::BTN_W + T::PAD;
+    const FONT: i32 = 13;
+    const FONT_W: u32 = 500;
+    const ICON: i32 = 16;
+    const ICON_PEN: f32 = 1.7;
+    const SEP_H: i32 = 14;
+    const SEP_M: i32 = 3;
 }
 
-// 配色统一来自 theme token（浅色 = 微信式白卡片无描边 + 品牌蓝；深色见 theme.rs）
+// 配色统一来自 theme token（素笺：纸面 + 墨 + 朱砂；见 theme.rs）
 
 /// 四个开关的当前状态（true = "中文侧 / 开启"）。
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -119,13 +115,31 @@ pub enum Cmd {
     Theme(&'static str),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+/// 状态栏里的按钮种类（按视觉顺序）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Btn {
+    Ascii,
+    Full,
+    Punct,
+    Trad,
+    Voice,
+    Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 enum Zone {
-    Logo,
     Btn(usize),
-    Mic,
     #[default]
     None,
+}
+
+/// 一次布局的产物：窗口尺寸 + 每枚按钮的矩形 + 分隔线。
+#[derive(Clone, Default)]
+struct BarLayout {
+    w: i32,
+    h: i32,
+    btns: Vec<(Btn, RECT)>,
+    sep: RECT,
 }
 
 /// 按钮文案（当前状态的字符）。
@@ -162,7 +176,7 @@ fn label(i: usize, st: &Status) -> &'static str {
     }
 }
 
-/// 按钮是否处于"中文侧 / 开启"——决定蓝色还是灰色。
+/// 按钮是否处于"激活"——决定朱砂还是次级墨。
 fn is_on(i: usize, st: &Status) -> bool {
     match i {
         0 => !st.ascii,
@@ -170,17 +184,6 @@ fn is_on(i: usize, st: &Status) -> bool {
         2 => !st.punct,
         _ => st.trad,
     }
-}
-
-/// 第 i 枚按钮的横向范围（相对窗口左边）。
-fn btn_range(i: i32) -> (i32, i32) {
-    let left = T::PAD + T::LOGO + T::GAP + i * (T::BTN_W + T::BTN_GAP);
-    (left, left + T::BTN_W)
-}
-
-/// 麦克风按钮的横向范围（相对窗口左边）。
-fn mic_range() -> (i32, i32) {
-    (T::MIC_LEFT, T::MIC_LEFT + T::BTN_W)
 }
 
 // ---------------------------------------------------------------- 状态
@@ -230,6 +233,8 @@ struct Geo {
     rgn_w: i32,
     rgn_h: i32,
     hover: Zone,
+    /// 按下中的按钮（按下态底色）
+    pressed: Zone,
     tracking: bool,
     /// 左键按下在拖动中
     dragging: bool,
@@ -245,7 +250,6 @@ thread_local! {
     /// Win11 DWM 是否接管了圆角（true = 不再设窗口区域）
     static DWM_ROUND: Cell<bool> = const { Cell::new(false) };
     static SCALE: Cell<f64> = const { Cell::new(1.0) };
-    /// (DPI 比例 ×100, 字体句柄)
     /// (DPI 比例×100×1000 + 字号×10 + 字重档, 字体句柄)
     static FONT: RefCell<Vec<(isize, HFONT)>> = RefCell::new(Vec::new());
     /// ((DPI 比例 ×100, 主题代次), 卡片底色画刷)
@@ -323,7 +327,7 @@ fn bg_brush() -> HBRUSH {
                 let _ = DeleteObject(old.into());
             }
         }
-        let b = unsafe { CreateSolidBrush(rgb(theme::cur().bar_bg)) };
+        let b = unsafe { CreateSolidBrush(rgb(theme::cur().surface)) };
         *c = Some((k, b));
         b
     })
@@ -343,214 +347,274 @@ fn sync_dpi(h: HWND) {
     }
 }
 
-// ---------------------------------------------------------------- 绘制
+fn tw(hdc: HDC, f: HFONT, s: &str) -> i32 {
+    let w: Vec<u16> = s.encode_utf16().collect();
+    let mut size = SIZE::default();
+    unsafe {
+        let old = SelectObject(hdc, f.into());
+        let _ = GetTextExtentPoint32W(hdc, &w, &mut size);
+        SelectObject(hdc, old);
+    }
+    size.cx
+}
+
+// ---------------------------------------------------------------- 布局
+
+/// 文字按钮宽：取两种文案里较宽的 + 左右内边距，最小 30（宽度与状态无关，状态切换不抖）。
+fn btn_width(hdc: HDC, f: HFONT, a: &str, b: &str) -> i32 {
+    let w = tw(hdc, f, a).max(tw(hdc, f, b));
+    (w + sc(T::BTN_PADX) * 2 + sc(2)).max(sc(T::BTN_MIN_W))
+}
+
+fn compute_bar(hdc: HDC, _st: &Status) -> BarLayout {
+    let hgt = sc(T::H);
+    let bh = sc(T::BTN_H);
+    let btop = (hgt - bh) / 2;
+    let cy = hgt / 2;
+    let gap = sc(T::BTN_GAP);
+    let pad = sc(T::PAD);
+    let f = font(T::FONT, T::FONT_W);
+    let mut x = pad;
+    let mut btns: Vec<(Btn, RECT)> = Vec::with_capacity(6);
+
+    let text_btns = [
+        (Btn::Ascii, btn_width(hdc, f, "中", "英")),
+        (Btn::Full, btn_width(hdc, f, "全", "半")),
+        (Btn::Punct, btn_width(hdc, f, "。，", ",.")),
+        (Btn::Trad, btn_width(hdc, f, "繁", "简")),
+    ];
+    for (b, w) in text_btns {
+        btns.push((
+            b,
+            RECT {
+                left: x,
+                top: btop,
+                right: x + w,
+                bottom: btop + bh,
+            },
+        ));
+        x += w + gap;
+    }
+
+    // 分隔线：1×14，左右各留 3（外加 flex gap 2）
+    let sep_l = x + sc(T::SEP_M);
+    let sh = sc(T::SEP_H);
+    let sep = RECT {
+        left: sep_l,
+        top: cy - sh / 2,
+        right: sep_l + 1,
+        bottom: cy - sh / 2 + sh,
+    };
+    x = sep_l + 1 + gap + sc(T::SEP_M);
+
+    let w_icon = (sc(T::ICON) + sc(T::BTN_PADX) * 2).max(sc(T::BTN_MIN_W));
+    for b in [Btn::Voice, Btn::Settings] {
+        btns.push((
+            b,
+            RECT {
+                left: x,
+                top: btop,
+                right: x + w_icon,
+                bottom: btop + bh,
+            },
+        ));
+        x += w_icon + gap;
+    }
+    BarLayout {
+        w: x - gap + pad,
+        h: hgt,
+        btns,
+        sep,
+    }
+}
+
+fn layout_now() -> BarLayout {
+    let st = status();
+    match hwnd() {
+        Some(h) => unsafe {
+            let dc = GetDC(Some(h));
+            let l = compute_bar(dc, &st);
+            ReleaseDC(Some(h), dc);
+            l
+        },
+        None => BarLayout::default(),
+    }
+}
 
 fn zone_at(x: i32) -> Zone {
-    let pad = sc(T::PAD);
-    if x >= pad && x < pad + sc(T::LOGO) {
-        return Zone::Logo;
-    }
-    for i in 0..4i32 {
-        let (l, r) = btn_range(i);
-        if x >= sc(l) && x < sc(r) {
-            return Zone::Btn(i as usize);
+    let l = layout_now();
+    for (i, (_, r)) in l.btns.iter().enumerate() {
+        if x >= r.left && x < r.right {
+            return Zone::Btn(i);
         }
-    }
-    let (ml, mr) = mic_range();
-    if x >= sc(ml) && x < sc(mr) {
-        return Zone::Mic;
     }
     Zone::None
 }
+
+// ---------------------------------------------------------------- 绘制
 
 unsafe fn paint(h: HWND, dc: HDC) {
     let st = status();
     let mut rc = RECT::default();
     let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(h, &mut rc);
-    let hgt = rc.bottom;
-    let hover = GEO.with(|g| g.borrow().hover);
+    let hgt = rc.bottom.max(sc(T::H));
+    let (hover, pressed) = GEO.with(|g| {
+        let c = g.borrow();
+        (c.hover, c.pressed)
+    });
 
     let b = bg_brush();
     FillRect(dc, &rc, b);
     SetBkMode(dc, TRANSPARENT);
     let Some(g) = Gfx::new(dc) else { return };
     let t = theme::cur();
+    let l = compute_bar(dc, &st);
+    let ww = rc.right.max(l.w);
 
-    // 品牌标识：品牌蓝圆角方块 + 白色 "Z" 折线
-    let pad = sc(T::PAD);
-    let logo = sc(T::LOGO);
-    let lt = (hgt - logo) / 2;
+    // 纸面外描边（1px，圆角 8）
     g.round_rect(
-        pad as f32,
-        lt as f32,
-        (pad + logo) as f32,
-        (lt + logo) as f32,
-        sc(T::LOGO_RADIUS) as f32,
-        Some(argb(t.bar_logo)),
+        0.5,
+        0.5,
+        ww as f32 - 0.5,
+        hgt as f32 - 0.5,
+        sc(T::RADIUS) as f32,
         None,
-    );
-    let inset = logo * 3 / 10;
-    let (x0, x1) = ((pad + inset) as f32, (pad + logo - inset) as f32);
-    let (y0, y1) = ((lt + inset) as f32, (lt + logo - inset) as f32);
-    g.polyline(
-        &[(x0, y0), (x1, y0), (x0, y1), (x1, y1)],
-        false,
-        None,
-        Some((argb(t.bar_white), sc(T::Z_PEN).max(1) as f32)),
+        Some((argb(t.border), 1.0)),
     );
 
-    // 四枚状态按钮（微信式：无分隔线、线性图标横排）：
-    // 悬停 = 浅灰胶囊底；开启 = 品牌蓝字/图标；关闭 = 中性灰。不再用大色块压住字形。
-    let bht = sc(T::BTN_H);
-    let btop = (hgt - bht) / 2;
+    // 分隔线
+    g.round_rect(
+        l.sep.left as f32,
+        l.sep.top as f32,
+        l.sep.right as f32,
+        l.sep.bottom as f32,
+        0.0,
+        Some(argb(t.line)),
+        None,
+    );
+
     let br = sc(T::BTN_RADIUS) as f32;
     let fpx = sc(T::FONT);
-    for i in 0..4usize {
-        let (l, r) = btn_range(i as i32);
-        let (l, r) = (sc(l), sc(r));
-        let on = is_on(i, &st);
+    let von = VOICE_ON.load(Ordering::SeqCst);
+    for (i, (b, r)) in l.btns.iter().enumerate() {
         let hov = hover == Zone::Btn(i);
-        let mut tr = RECT {
-            left: l,
-            top: btop,
-            right: r,
-            bottom: btop + bht,
-        };
-        if hov {
+        let pr = pressed == Zone::Btn(i);
+        // 悬停 / 按下底（墨 5% / 墨 9%）
+        if hov || pr {
             g.round_rect(
-                l as f32,
-                btop as f32,
-                r as f32,
-                (btop + bht) as f32,
+                r.left as f32,
+                r.top as f32,
+                r.right as f32,
+                r.bottom as f32,
                 br,
-                Some(argb(t.bar_hover)),
+                Some(argb(if pr { t.press } else { t.hover })),
                 None,
             );
         }
-        let col = if on { t.bar_logo } else { t.bar_off };
-        if i == 2 {
-            // 标点按钮用自绘图标：字体的全角「。，」只有左下角一小点，放大后仍显得又小又细
-            draw_punct_icon(&g, l, btop, r, btop + bht, col, st.punct);
-            continue;
-        }
-        let txt = label(i, &st);
-        // 汉字用 DirectWrite 居中抗锯齿绘制（比 GDI 汉字更匀净）；失败退回 GDI
-        if !crate::emojitext::draw_center(dc, txt, tr, fpx, 600, col) {
-            SetTextColor(dc, rgb(col));
-            let mut buf: Vec<u16> = txt.encode_utf16().collect();
-            let f = font(T::FONT, 600);
-            let old = SelectObject(dc, f.into());
-            DrawTextW(
-                dc,
-                &mut buf[..],
-                &mut tr,
-                DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
-            );
-            SelectObject(dc, old);
-        }
-    }
-
-    // 麦克风按钮：无分隔线；悬停浅底；语音会话进行中 = 淡品牌蓝胶囊 + 品牌蓝图标
-    let (ml, mr) = mic_range();
-    let (mlp, mrp) = (sc(ml), sc(mr));
-    let von = VOICE_ON.load(Ordering::SeqCst);
-    let vhov = hover == Zone::Mic;
-    let vbg = if von {
-        Some(if vhov {
-            mix_rgb(t.bar_logo, (255, 255, 255), 0.80)
+        let on = match b {
+            Btn::Ascii => is_on(0, &st),
+            Btn::Full => is_on(1, &st),
+            Btn::Punct => is_on(2, &st),
+            Btn::Trad => is_on(3, &st),
+            Btn::Voice => von,
+            Btn::Settings => false,
+        };
+        // 激活 = 朱砂字/图标；否则次级墨，悬停/按下时加深为墨
+        let col = if on {
+            t.accent
+        } else if hov || pr {
+            t.ink
         } else {
-            mix_rgb(t.bar_logo, (255, 255, 255), 0.88)
-        })
-    } else if vhov {
-        Some(t.bar_hover)
-    } else {
-        None
-    };
-    if let Some(f) = vbg {
-        g.round_rect(
-            mlp as f32,
-            btop as f32,
-            mrp as f32,
-            (btop + bht) as f32,
-            br,
-            Some(argb(f)),
-            None,
-        );
+            t.ink2
+        };
+        match b {
+            Btn::Ascii | Btn::Full | Btn::Punct | Btn::Trad => {
+                let idx = match b {
+                    Btn::Ascii => 0,
+                    Btn::Full => 1,
+                    Btn::Punct => 2,
+                    _ => 3,
+                };
+                let txt = label(idx, &st);
+                let mut tr = *r;
+                // 汉字 / 标点用 DirectWrite 居中抗锯齿绘制；失败退回 GDI
+                if !crate::emojitext::draw_center(dc, txt, tr, fpx, T::FONT_W, col) {
+                    SetTextColor(dc, rgb(col));
+                    let mut buf: Vec<u16> = txt.encode_utf16().collect();
+                    let f = font(T::FONT, T::FONT_W);
+                    let old = SelectObject(dc, f.into());
+                    DrawTextW(
+                        dc,
+                        &mut buf[..],
+                        &mut tr,
+                        DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+                    );
+                    SelectObject(dc, old);
+                }
+            }
+            Btn::Voice => draw_mic_icon(&g, r, col),
+            Btn::Settings => draw_gear_icon(&g, r, col),
+        }
     }
-    let vcol = if von { t.bar_logo } else { t.bar_off };
-    draw_mic_icon(&g, mlp, btop, mrp, btop + bht, vcol);
 }
 
-/// 麦克风图标（自绘矢量，96 DPI 下 32×28 按钮居中）：胶囊话筒头 + U 形支架 + 竖杆底座。
-fn draw_mic_icon(g: &Gfx, l: i32, t: i32, r: i32, b: i32, col: (u8, u8, u8)) {
-    let cx = (l + r) as f32 / 2.0;
-    let cy = (t + b) as f32 / 2.0;
-    // 按按钮高度等比缩放（28 为 96 DPI 设计高度）
-    let u = (b - t) as f32 / 28.0;
+/// 16px 网格线性图标统一缩放：按钮中心 (cx, cy) 为原点，`u` = 图标 1px。
+fn icon_unit(r: &RECT) -> (f32, f32, f32) {
+    let cx = (r.left + r.right) as f32 / 2.0;
+    let cy = (r.top + r.bottom) as f32 / 2.0;
+    let u = sc(T::ICON) as f32 / 16.0;
+    (cx, cy, u)
+}
+
+/// 麦克风图标（16px 线性，线宽 1.7）：胶囊话筒头 + U 形支架 + 竖杆底座。
+fn draw_mic_icon(g: &Gfx, r: &RECT, col: (u8, u8, u8)) {
+    let (cx, cy, u) = icon_unit(r);
     let c = argb(col);
-    let pen = (c, (1.9 * u).max(1.0));
-    // 话筒头：竖向圆角胶囊
-    let hw = 2.9 * u;
-    g.round_rect(cx - hw, cy - 7.6 * u, cx + hw, cy + 1.8 * u, hw, Some(c), None);
-    // U 形支架：圆心 (cx, cy + 0.4u)、半径 6.6u 的下半圆（16 段折线近似，圆头描边）
-    let (ux, uy, rad) = (cx, cy + 0.4 * u, 6.6 * u);
-    let mut pts: Vec<(f32, f32)> = Vec::with_capacity(17);
-    for i in 0..=16 {
-        let th = std::f32::consts::PI * (1.0 - i as f32 / 16.0);
+    let pen = (T::ICON_PEN * u).max(1.0);
+    // 话筒头：竖向圆角胶囊（实心）
+    let hw = 2.2 * u;
+    g.round_rect(cx - hw, cy - 6.2 * u, cx + hw, cy + 1.6 * u, hw, Some(c), None);
+    // U 形支架：圆心 (cx, cy - 0.2u)、半径 5u 的下半圆（12 段折线近似，圆头描边）
+    let (ux, uy, rad) = (cx, cy - 0.2 * u, 5.0 * u);
+    let mut pts: Vec<(f32, f32)> = Vec::with_capacity(13);
+    for i in 0..=12 {
+        let th = std::f32::consts::PI * (1.0 - i as f32 / 12.0);
         pts.push((ux + rad * th.cos(), uy + rad * th.sin()));
     }
-    g.polyline(&pts, false, None, Some(pen));
+    g.polyline(&pts, false, None, Some((c, pen)));
     // 竖杆 + 底座横线
-    let ybase = uy + rad + 2.4 * u;
-    g.polyline(&[(cx, uy + rad), (cx, ybase)], false, None, Some(pen));
-    g.polyline(&[(cx - 4.2 * u, ybase), (cx + 4.2 * u, ybase)], false, None, Some(pen));
+    g.polyline(&[(cx, uy + rad), (cx, cy + 6.3 * u)], false, None, Some((c, pen)));
+    g.polyline(
+        &[(cx - 3.2 * u, cy + 6.3 * u), (cx + 3.2 * u, cy + 6.3 * u)],
+        false,
+        None,
+        Some((c, pen)),
+    );
 }
 
-/// 颜色线性混合（t=0 → a，t=1 → b）。
-fn mix_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
-    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
-    (f(a.0, b.0), f(a.1, b.1), f(a.2, b.2))
-}
-
-/// 标点按钮图标：中文标点 = 空心句号 + 带尾逗号；英文标点 = 句点 + 逗号。
-/// 逗号尾巴用填充三角形收尖，比等宽线段更像真正的标点轮廓。
-fn draw_punct_icon(g: &Gfx, l: i32, t: i32, r: i32, b: i32, col: (u8, u8, u8), en: bool) {
-    let cx = (l + r) as f32 / 2.0;
-    let cy = (t + b) as f32 / 2.0;
+/// 齿轮图标（16px 线性，线宽 1.7）：外环 + 8 枚齿 + 中心轴点。
+fn draw_gear_icon(g: &Gfx, r: &RECT, col: (u8, u8, u8)) {
+    let (cx, cy, u) = icon_unit(r);
     let c = argb(col);
-    if !en {
-        // 「。」空心环（外径 7.0 / 线宽 1.9）
-        let (dx, dy) = (cx - 6.0, cy + 1.8);
-        g.round_rect(dx - 3.5, dy - 3.5, dx + 3.5, dy + 3.5, 3.5, None, Some((c, 1.9)));
-        // 「，」实心点 + 向左下收尖的尾巴
-        let (px, py) = (cx + 5.0, cy - 1.6);
-        g.round_rect(px - 2.4, py - 2.4, px + 2.4, py + 2.4, 2.4, Some(c), None);
+    let pen = (T::ICON_PEN * u).max(1.0);
+    // 外环
+    let rr = 4.1 * u;
+    g.round_rect(cx - rr, cy - rr, cx + rr, cy + rr, rr, None, Some((c, pen)));
+    // 中心轴点
+    let dr = 1.15 * u;
+    g.round_rect(cx - dr, cy - dr, cx + dr, cy + dr, dr, Some(c), None);
+    // 8 枚齿：从 r=4.7 到 r=6.6 的短径向线（圆头）
+    for k in 0..8 {
+        let th = std::f32::consts::PI * 2.0 * k as f32 / 8.0;
+        let (c0, s0) = (th.cos(), th.sin());
         g.polyline(
             &[
-                (px - 1.0, py + 0.8),
-                (px + 1.6, py + 1.4),
-                (px - 0.4, py + 6.4),
+                (cx + 4.7 * u * c0, cy + 4.7 * u * s0),
+                (cx + 6.6 * u * c0, cy + 6.6 * u * s0),
             ],
-            true,
-            Some(c),
+            false,
             None,
-        );
-    } else {
-        // 「.」实心小圆
-        let (dx, dy) = (cx - 6.2, cy + 4.8);
-        g.round_rect(dx - 2.0, dy - 2.0, dx + 2.0, dy + 2.0, 2.0, Some(c), None);
-        // 「,」实心点 + 向下收尖的尾巴
-        let (px, py) = (cx + 4.4, cy + 1.0);
-        g.round_rect(px - 2.2, py - 2.2, px + 2.2, py + 2.2, 2.2, Some(c), None);
-        g.polyline(
-            &[
-                (px - 1.0, py + 1.4),
-                (px + 1.4, py + 1.8),
-                (px - 0.8, py + 6.2),
-            ],
-            true,
-            Some(c),
-            None,
+            Some((c, pen)),
         );
     }
 }
@@ -586,8 +650,9 @@ fn show_bar(h: HWND) {
 /// 仅当状态栏当时已处于激活态（如服务重启时探针已上报过）才立即显示。
 fn show_initial() {
     let Some(h) = hwnd() else { return };
-    let w = sc(T::W);
-    let hgt = sc(T::H);
+    let l = layout_now();
+    let w = l.w.max(1);
+    let hgt = l.h.max(1);
     let (bx, by) = match START_POS.lock().ok().and_then(|g| *g) {
         Some((x, y)) => (x, y),
         None => default_pos(w, hgt),
@@ -700,8 +765,13 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             let zone = zone_at(x);
             let (changed, tracking) = GEO.with(|g| {
                 let mut c = g.borrow_mut();
-                let changed = c.hover != zone;
+                let mut changed = c.hover != zone;
                 c.hover = zone;
+                // 按住后移出原按钮：取消按下态
+                if c.pressed != Zone::None && c.pressed != zone {
+                    c.pressed = Zone::None;
+                    changed = true;
+                }
                 (changed, c.tracking)
             });
             if !tracking {
@@ -725,11 +795,13 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 let mut c = g.borrow_mut();
                 c.tracking = false;
                 c.hover = Zone::None;
+                c.pressed = Zone::None;
             });
             let _ = InvalidateRect(Some(h), None, false);
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
             // 按在任何地方都先记为潜在拖动；松手时没位移才算点击
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -737,14 +809,19 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 let c = g.borrow();
                 (c.x, c.y)
             });
+            let zone = zone_at(x);
             GEO.with(|g| {
                 let mut c = g.borrow_mut();
                 c.dragging = true;
                 c.moved = false;
+                c.pressed = zone;
                 c.drag_dx = pt.x - wx;
                 c.drag_dy = pt.y - wy;
             });
             let _ = SetCapture(h);
+            if zone != Zone::None {
+                let _ = InvalidateRect(Some(h), None, false);
+            }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
@@ -754,6 +831,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 let d = (c.dragging, c.moved, c.x, c.y);
                 c.dragging = false;
                 c.moved = false;
+                c.pressed = Zone::None;
                 d
             });
             if was_drag.0 {
@@ -769,12 +847,12 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             }
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let which = match zone_at(x) {
-                Zone::Logo => Some(Toggle::Settings),
                 Zone::Btn(0) => Some(Toggle::Ascii),
                 Zone::Btn(1) => Some(Toggle::Full),
                 Zone::Btn(2) => Some(Toggle::Punct),
                 Zone::Btn(3) => Some(Toggle::Trad),
-                Zone::Mic => Some(Toggle::Voice),
+                Zone::Btn(4) => Some(Toggle::Voice),
+                Zone::Btn(5) => Some(Toggle::Settings),
                 _ => None,
             };
             if let Some(t) = which {
@@ -821,7 +899,6 @@ pub fn set_hook(f: fn(Cmd) -> Option<Status>) {
     }
 }
 
-/// 主题切换后请求重绘（bg_brush 缓存键含主题代次，会自动重建底色刷）。
 /// 当前记录的 Zime 激活态（供前台为自己窗口时保持显隐不变）。
 pub fn is_ime_active() -> bool {
     IME_ACTIVE.load(Ordering::SeqCst)
@@ -915,7 +992,7 @@ const PAGES: [u32; 4] = [3, 5, 7, 9];
 unsafe fn popup_menu(h: HWND, lparam: LPARAM) {
     let Ok(m) = CreatePopupMenu() else { return };
     // 菜单坐标是屏幕坐标，lparam 给的是客户区坐标
-    let mut pt = windows::Win32::Foundation::POINT {
+    let mut pt = POINT {
         x: (lparam.0 & 0xFFFF) as i16 as i32,
         y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
     };
@@ -946,7 +1023,7 @@ unsafe fn popup_menu(h: HWND, lparam: LPARAM) {
         let _ = AppendMenuW(m, MF_POPUP, sub.0 as usize, w!("外观"));
     }
 
-    // 每页候选数：子菜单里用「•」标明当前档位（原生菜单的 radio 勾需要额外分组，这里用勾选更稳）
+    // 每页候选数：子菜单里用勾选标明当前档位
     if let Ok(sub) = CreatePopupMenu() {
         for n in PAGES {
             let _ = AppendMenuW(
@@ -1013,8 +1090,6 @@ pub fn start() {
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
         let class_name = wide_nul("ZimeStatusBar");
         let wc = WNDCLASSW {
-            // 不要 CS_DROPSHADOW：系统阴影是矩形，圆角窗口会在四个角（尤其右下）留下一圈
-            // 灰色方块阴影。柔和阴影改由自绘解决，这里只留干净的区域裁剪。
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wndproc),
             hInstance: hinst,
@@ -1031,7 +1106,7 @@ pub fn start() {
             WINDOW_STYLE(0x8000_0000 | 0x0004_0000), // WS_POPUP | WS_THICKFRAME（为了 DWM 圆角与投影）
             0,
             0,
-            T::W,
+            230,
             T::H,
             None,
             None,
