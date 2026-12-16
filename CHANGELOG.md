@@ -4,20 +4,20 @@
 
 ## [V1.2.7] — 2026-12-16
 
-版本号 `1.2.6 → 1.2.7`；安装包 `dist\Zime-1.2.7-setup.exe`（64,324,331 B，SHA-256 `ee354cd707016e3a51451407bdad863b371cb7ff260ec7a99911b8a380ceff0f`）；开源首发，仓库 <https://github.com/izyw/zime>。
+版本号 `1.2.6 → 1.2.7`；安装包 `dist\Zime-1.2.7-setup.exe`（64,326,811 B，SHA-256 `fcbf1cc639f56d8727f9edcc736c21ab5cecb94382616bad13da5bd3f4e3c3a0`）；开源首发，仓库 <https://github.com/izyw/zime>。
 
 ### 修改
 
 - **在线更新与语音包默认源改为 GitHub Releases**：`zime-server` 内置默认地址改指向公开仓库（无需账号、不含任何凭据）：`DEFAULT_UPDATE_URL = https://github.com/izyw/zime/releases/latest/download/manifest.txt`（每次发版把 `manifest.txt` 与安装包作为同一 Release 的附件，`latest/download/` 恒指向最新正式版）、`DEFAULT_VPACK_URL = https://github.com/izyw/zime/releases/download/voicepack-2026-06-05/Zime-voicepack-streaming-2026-06-05.zip`、`VPACK_DIR_URL` 为同前缀目录；仍可用 `config.ini` 的 `update_url=` / `vpack_url` 覆盖为自建镜像。网盘源与回退本轮暂不接入（后续可再作为备选）。
 - **移除内嵌网盘账号密码**：1.2.6 及更早版本编译进二进制的 WebDAV 地址含明文账号密码，已从源码全部删除；已释出的旧安装包仍含旧凭据，网盘密码须更换、旧共享须清理。
-- **下载策略改为「直连优先，失败回退系统代理」**：`cloud.rs` `http_get_to_file` 拆为 `http_get_via(…, use_proxy, connect_ms)`——先 `NO_PROXY`（连接超时 8 s），失败（服务端已可达但返回非 200 的除外）删半成品后以 `AUTOMATIC_PROXY`（连接超时 20 s）重试一次；服务端非 200 直接报错不重试。兼容直连 GitHub 不通但系统代理可用的网络。
+- **下载策略改为「直连优先，失败回退系统代理」+ 断点续传与自动重试**：`cloud.rs` `http_get_to_file` 两阶段循环——直连（`NO_PROXY`，连接超时 8 s，最多 3 次；收到非 200 明确响应直接报错不换代理）→ 系统自动代理（`AUTOMATIC_PROXY`，连接超时 20 s，最多 6 次）。每次断流/出错后按已落盘字节发 `Range: bytes=<offset>-` 续传（206 追加写、200 自动从头覆盖、HTTP 416 丢弃残片重试），按 `Content-Length` 判定是否读满，连续两次无新增字节才放弃。兼容直连 GitHub 不通但系统代理可用的网络，并解决慢速代理中途断开导致整包下载失败的问题。
 - **设置「更新」页文案**：改为指向项目 GitHub Releases（公开仓库、无需账号），并提示可在 `config.ini` 用 `update_url=` 改成镜像地址。
 - **新增单测** `default_sources_are_public_github_without_credentials`：三个默认地址须为 `https://github.com/izyw/zime/releases/…` 且不含 `@`（无内嵌凭据）。
 
 ### 测试与出包
 
 - `cargo test`：zime-server 28、zime-voice 16、zime-settings 5 全通过。
-- 出包 `python tools\pack.py`：release 构建 → `dist\Zime-1.2.7-setup.exe`（64,324,331 B，SHA-256 见上）；核对 `zime-server.exe` 内含 GitHub 默认源且不含旧网盘域名。
+- 出包 `python tools\pack.py`：release 构建 → `dist\Zime-1.2.7-setup.exe`（64,326,811 B，SHA-256 见上，含下载续传修复的终版）；核对 `zime-server.exe` 内含 GitHub 默认源且不含旧网盘域名。
 - 实机部署 → `HELLO 5 → OK 5 zime-server-1.2.7`；全量重录 18 张 UI 基线后 `tools\regress.py` 全量通过（详见 memory）。
 - GitHub 仓库首次推送（`main` 分支）与 Releases：`v1.2.7`（`Zime-1.2.7-setup.exe` + `manifest.txt`）、`voicepack-2026-06-05`（`Zime-voicepack-streaming-2026-06-05.zip`）；实机验证 `UPDATECHECK`/`UPDATEURL` 走 GitHub 与下载回退。
 

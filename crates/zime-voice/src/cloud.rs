@@ -7,10 +7,11 @@
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{LocalFree, HLOCAL};
 use windows::Win32::Networking::WinHttp::{
-    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
-    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetCredentials,
-    WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-    WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_AUTH_SCHEME_BASIC, WINHTTP_AUTH_TARGET_SERVER,
+    WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WinHttpSetCredentials, WinHttpSetOption, WinHttpSetTimeouts,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
+    WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_AUTH_SCHEME_BASIC, WINHTTP_AUTH_TARGET_SERVER,
     WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_REDIRECT_POLICY,
     WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
     WINHTTP_QUERY_STATUS_CODE,
@@ -440,11 +441,13 @@ fn pct_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// GET 下载到本地文件（流式写盘，自动跟随重定向）；返回写入字节数。
-/// `progress(已读字节, 总字节)`：总字节为 0 表示服务端未给 Content-Length。
+/// GET 下载到本地文件（流式写盘，自动跟随重定向）；返回落盘字节数。
+/// `progress(已落盘字节, 总字节)`：总字节为 0 表示服务端未给 Content-Length。
 /// 先直连（不走系统代理，速度最快、自建源不被拖慢）；直连失败（连接被阻断等）再改用系统
-/// 自动代理重试一次——GitHub Releases 等境外源在必须走代理的网络里由此回退。
-/// URL 可带 `user:pass@` 走 HTTP Basic 认证（如 Cloudreve WebDAV 直链）。
+/// 自动代理重试——GitHub Releases 等境外源在必须走代理的网络里由此回退。
+/// 连接中途断开（代理/CDN 常见）时按已落盘字节发 `Range` 续传，直连/代理阶段各自多次重试，
+/// 连续两次没有新增字节才放弃；服务端返回 200（不支持 Range）则自动从头覆盖重下。
+/// URL 可带 `user:pass@` 走 HTTP Basic 认证（如自建 WebDAV 直链）。
 pub fn http_get_to_file(
     url: &str,
     dst: &std::path::Path,
@@ -452,22 +455,74 @@ pub fn http_get_to_file(
 ) -> Result<u64, String> {
     let (clean_url, creds) = split_userinfo(url);
     let (secure, host, port, path) = parse_url(&clean_url)?;
-    match http_get_via(&host, port, &path, secure, &creds, dst, progress, false, 8000) {
-        Ok(n) => Ok(n),
-        // 服务端已可达但返回非 200（404 等）：换代理也一样，直接报错
-        Err(e) if e.starts_with("服务器返回 HTTP ") => Err(e),
-        Err(e_direct) => {
-            let _ = std::fs::remove_file(dst);
-            match http_get_via(&host, port, &path, secure, &creds, dst, progress, true, 20000) {
-                Ok(n) => Ok(n),
-                Err(e_proxy) => {
-                    Err(format!("直连失败：{}；改用系统代理重试失败：{}", e_direct, e_proxy))
+    // 阶段 1：直连（NO_PROXY），断流有进展时续传，最多 3 次
+    let mut direct_err = String::from("直连失败");
+    for _ in 0..3 {
+        let have = std::fs::metadata(dst).map(|m| m.len()).unwrap_or(0);
+        match http_get_via(&host, port, &path, secure, &creds, dst, have, progress, false, 8000) {
+            Ok((got, true)) => return Ok(got),
+            Ok((got, false)) => {
+                direct_err = format!("连接提前结束（已下载 {} 字节）", got);
+                if got <= have {
+                    break;
+                }
+            }
+            Err(e) => {
+                // 直连已收到明确的非 200 响应（如 404）：换代理也一样，直接报错
+                if e.starts_with("服务器返回 HTTP ") {
+                    return Err(e);
+                }
+                direct_err = e;
+                let now = std::fs::metadata(dst).map(|m| m.len()).unwrap_or(0);
+                if now <= have {
+                    break;
                 }
             }
         }
     }
+    // 阶段 2：系统自动代理（AUTOMATIC_PROXY），从已落盘字节续传，最多 6 次
+    let mut last_err = direct_err.clone();
+    let mut stall = 0u32;
+    for _ in 0..6 {
+        let have = std::fs::metadata(dst).map(|m| m.len()).unwrap_or(0);
+        match http_get_via(&host, port, &path, secure, &creds, dst, have, progress, true, 20000) {
+            Ok((got, true)) => return Ok(got),
+            Ok((got, false)) => {
+                last_err = format!("直连失败：{}；系统代理连接提前结束（已下载 {} 字节）", direct_err, got);
+                if got > have {
+                    stall = 0;
+                } else {
+                    stall += 1;
+                }
+            }
+            Err(e) if e.starts_with("服务器返回 HTTP 416") => {
+                // 续传偏移不被接受：丢弃残片从头再试
+                let _ = std::fs::remove_file(dst);
+                last_err = format!("直连失败：{}；系统代理续传被拒（HTTP 416）", direct_err);
+                stall += 1;
+            }
+            Err(e) if e.starts_with("服务器返回 HTTP ") => {
+                return Err(format!("直连失败：{}；系统代理失败：{}", direct_err, e));
+            }
+            Err(e) => {
+                last_err = format!("直连失败：{}；系统代理失败：{}", direct_err, e);
+                let now = std::fs::metadata(dst).map(|m| m.len()).unwrap_or(0);
+                if now > have {
+                    stall = 0;
+                } else {
+                    stall += 1;
+                }
+            }
+        }
+        if stall >= 2 {
+            break;
+        }
+    }
+    Err(last_err)
 }
 
+/// 发一次 GET 请求把响应写到 `dst`（`offset > 0` 时带 `Range: bytes=<offset>-` 续传）。
+/// 返回 `(落盘后文件总字节, 是否已读满 Content-Length)`；服务端非 200/206 报 `服务器返回 HTTP <code>`。
 #[allow(clippy::too_many_arguments)]
 fn http_get_via(
     host: &str,
@@ -476,10 +531,11 @@ fn http_get_via(
     secure: bool,
     creds: &Option<(String, String)>,
     dst: &std::path::Path,
+    offset: u64,
     progress: &dyn Fn(u64, u64),
     use_proxy: bool,
     connect_ms: i32,
-) -> Result<u64, String> {
+) -> Result<(u64, bool), String> {
     use std::io::Write;
     let agent = wide(&format!("Zime/{}", env!("CARGO_PKG_VERSION")));
     let hostw = wide(host);
@@ -523,7 +579,16 @@ fn http_get_via(
             close_all();
             return Err("WinHttpOpenRequest 失败".into());
         }
-        // URL 里带 user:pass@ 时走 Basic 认证（Cloudreve WebDAV 等）
+        // 续传：文件已有部分内容时带 Range，从断点继续（WinHTTP 跟随重定向时会保留该请求头）
+        if offset > 0 {
+            let hdr = wide(&format!("Range: bytes={}-\r\n", offset));
+            let _ = WinHttpAddRequestHeaders(
+                req as *mut core::ffi::c_void,
+                &hdr[..hdr.len() - 1],
+                WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
+            );
+        }
+        // URL 里带 user:pass@ 时走 Basic 认证（自建 WebDAV 等）
         if let Some((u, p)) = creds {
             let uw = wide(u);
             let pw = wide(p);
@@ -539,7 +604,7 @@ fn http_get_via(
                 return Err(format!("设置下载认证失败: {}", e));
             }
         }
-        let r = (|| -> Result<u64, String> {
+        let r = (|| -> Result<(u64, bool), String> {
             // 跟随 301/302/303/307/308 重定向
             let pol: u32 = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
             let _ = WinHttpSetOption(
@@ -561,21 +626,37 @@ fn http_get_via(
                 &mut len,
                 std::ptr::null_mut(),
             );
-            if status != 200 {
-                return Err(format!("服务器返回 HTTP {}", status));
-            }
-            let mut total: u32 = 0;
+            // 206 = 服务端接受 Range 续传（追加写）；200 = 未接受 Range 或全新下载（从头覆盖写）
+            let append = match (status, offset) {
+                (206, off) if off > 0 => true,
+                (200, _) => false,
+                _ => return Err(format!("服务器返回 HTTP {}", status)),
+            };
+            let start = if append { offset } else { 0u64 };
+            let mut clen: u32 = 0;
             let mut len = std::mem::size_of::<u32>() as u32;
-            let _ = WinHttpQueryHeaders(
+            let has_len = WinHttpQueryHeaders(
                 req,
                 WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
                 PCWSTR::null(),
-                Some(&mut total as *mut u32 as *mut core::ffi::c_void),
+                Some(&mut clen as *mut u32 as *mut core::ffi::c_void),
                 &mut len,
                 std::ptr::null_mut(),
-            );
-            let mut f = std::fs::File::create(dst).map_err(|e| format!("创建文件失败: {}", e))?;
-            let mut got: u64 = 0;
+            )
+            .is_ok();
+            // 落盘后的期望总字节（服务端没给 Content-Length 时为 0，表示长度未知）
+            let expected: u64 = if has_len { start + clen as u64 } else { 0 };
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).write(true);
+            if append {
+                opts.append(true);
+            } else {
+                opts.truncate(true);
+            }
+            let mut f = opts
+                .open(dst)
+                .map_err(|e| format!("创建文件失败: {}", e))?;
+            let mut received: u64 = 0;
             let mut chunk = [0u8; 64 * 1024];
             loop {
                 let mut n: u32 = 0;
@@ -589,14 +670,24 @@ fn http_get_via(
                     Ok(()) => {
                         f.write_all(&chunk[..n as usize])
                             .map_err(|e| format!("写文件失败: {}", e))?;
-                        got += n as u64;
-                        progress(got, total as u64);
+                        received += n as u64;
+                        progress(start + received, expected);
                     }
-                    Err(e) => return Err(format!("读取响应失败: {}", e)),
+                    Err(e) => {
+                        let _ = f.flush();
+                        return Err(format!(
+                            "读取响应失败: {}（已落盘 {} 字节，可续传）",
+                            e,
+                            start + received
+                        ));
+                    }
                 }
             }
             f.flush().map_err(|e| format!("写文件失败: {}", e))?;
-            Ok(got)
+            let got = start + received;
+            // 有 Content-Length 时必须读满；否则（chunked/未知长度）以连接正常结束为准
+            let complete = expected == 0 || got == expected;
+            Ok((got, complete))
         })();
         close_all();
         r
@@ -770,5 +861,98 @@ mod tests {
             OpenAiCompat::new(&c).unwrap().endpoint(),
             "https://api.example.com/v1/audio/transcriptions"
         );
+    }
+
+    /// 本地 HTTP 服务模拟「首次响应带 Content-Length 但只发一半就断开」，
+    /// 验证 http_get_to_file 会按已落盘字节发 Range 续传、拼回完整文件。
+    #[test]
+    fn http_get_to_file_resumes_with_range_after_truncated_body() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let total = 200_000usize;
+        let cut = 80_000usize;
+        let body: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let reqs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let reqs2 = reqs.clone();
+        let body2 = body.clone();
+        std::thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok((mut s, _)) = listener.accept() else { break };
+                let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 512];
+                loop {
+                    match s.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let req = String::from_utf8_lossy(&buf).to_string();
+                let start = req.lines().find_map(|l| {
+                    let l = l.trim();
+                    if l.to_ascii_lowercase().starts_with("range:") {
+                        l.split("bytes=")
+                            .nth(1)
+                            .and_then(|r| r.split('-').next())
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    } else {
+                        None
+                    }
+                });
+                reqs2.lock().unwrap().push(req);
+                if let Some(st) = start.filter(|st| *st > 0 && *st < body2.len()) {
+                    let rem = &body2[st..];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                        rem.len(),
+                        st,
+                        body2.len() - 1,
+                        body2.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(rem);
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body2.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    // 有 Content-Length 但只发一部分就关闭连接（模拟代理/CDN 断流）
+                    let _ = s.write_all(&body2[..cut.min(body2.len())]);
+                }
+                let _ = s.flush();
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("zime_cloud_resume_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let dst = dir.join("resume.bin");
+        let _ = std::fs::remove_file(&dst);
+        let url = format!("http://127.0.0.1:{}/pkg.bin", port);
+        let got = http_get_to_file(&url, &dst, &|_g, _t| {}).unwrap();
+        assert_eq!(got as usize, total);
+        let data = std::fs::read(&dst).unwrap();
+        assert_eq!(data.len(), total);
+        assert!(data == body, "续传后文件内容应与原文件一致");
+        let all = reqs.lock().unwrap();
+        assert!(all.len() >= 2, "应至少请求两次（首次断流 + 续传），实际 {}", all.len());
+        assert!(
+            all.iter().any(|r| r.to_ascii_lowercase().contains(&format!("range: bytes={}-", cut))),
+            "续传请求应带 Range: bytes={}-，实际请求：{:?}",
+            cut,
+            &*all
+        );
+        let _ = std::fs::remove_file(&dst);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
