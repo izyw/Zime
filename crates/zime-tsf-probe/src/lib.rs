@@ -2142,7 +2142,16 @@ impl ITfTextInputProcessor_Impl for ZimeService_Impl {
                 spawn_server();
             }
             if sink_h != 0 {
-                let r = server_request(&format!("SINK {}\n", sink_h));
+                // 服务刚拉起 / 正重启时首次 SINK 可能拿不到响应（resp=None）：
+                // 在后台线程多试几次，避免注册丢失后点麦克风报「请先在输入框里点一下」。
+                let mut r = server_request(&format!("SINK {}\n", sink_h));
+                for _ in 0..12 {
+                    if r.as_deref().map(|s| s.contains("OK sink")).unwrap_or(false) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    r = server_request(&format!("SINK {}\n", sink_h));
+                }
                 log(&format!(
                     "  register sink hwnd=0x{:X} resp={:?}",
                     sink_h,

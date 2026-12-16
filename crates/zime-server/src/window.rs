@@ -1231,23 +1231,38 @@ fn chevron_down(g: &Gfx, cx: f32, cy: f32, color: (u8, u8, u8)) {
 }
 
 /// 图钉图标（置顶标记）：横帽 + 上宽下窄钉身 + 竖直尖针。`cx` 为水平中心，`cy` 为垂直中心。
+/// 置顶小钉：11×12 的细线图钉（线宽 1.15，无实心块），中性墨色——
+/// 朱砂只留给输入光标、组字下划线、选中候选的序号/批注线、状态栏激活键，钉子不抢色。
+/// 造型：扁圆角钉帽（描边）+ 收窄的钉身（描边）+ 细针尖，居中放在序号与词之间。
 fn draw_pin(g: &Gfx, cx: i32, cy: i32, color: (u8, u8, u8), s: f32) {
     let x = cx as f32;
-    let y = cy as f32 - 7.4 * s;
+    let y = cy as f32;
     let c = argb(color);
-    g.round_rect(x - 5.0 * s, y, x + 5.0 * s, y + 4.0 * s, 2.0 * s, Some(c), None);
+    let pen = (1.15 * s).max(1.0);
+    // 钉帽：扁圆角胶囊（描边，高 3.2、宽 9）
+    g.round_rect(
+        x - 4.5 * s,
+        y - 5.9 * s,
+        x + 4.5 * s,
+        y - 2.7 * s,
+        1.5 * s,
+        None,
+        Some((c, pen)),
+    );
+    // 钉身：上宽下窄的梯形（描边，上沿接在钉帽下沿）
     g.polyline(
         &[
-            (x - 2.9 * s, y + 3.4 * s),
-            (x + 2.9 * s, y + 3.4 * s),
-            (x + 1.2 * s, y + 9.8 * s),
-            (x - 1.2 * s, y + 9.8 * s),
+            (x - 2.5 * s, y - 2.7 * s),
+            (x - 1.1 * s, y + 2.5 * s),
+            (x + 1.1 * s, y + 2.5 * s),
+            (x + 2.5 * s, y - 2.7 * s),
         ],
-        true,
-        Some(c),
+        false,
         None,
+        Some((c, pen)),
     );
-    g.line(x, y + 9.4 * s, x, y + 14.6 * s, c, 1.5 * s);
+    // 针尖：短竖线
+    g.line(x, y + 2.5 * s, x, y + 5.9 * s, c, pen);
 }
 
 /// 展开面板底栏的翻页按钮：24×24、圆角 8；禁用时整枚淡化（35%），无悬停底。
@@ -1392,7 +1407,7 @@ fn paint(h: HWND, dc: HDC) {
         if pinned && l.kind != Kind::Panel {
             let pcx = l.pin_cx.get(i).copied().unwrap_or(0);
             let pcy = (r.top + r.bottom) / 2;
-            draw_pin(&g, pcx, pcy, if sel { t.accent } else { t.ink3 }, s);
+            draw_pin(&g, pcx, pcy, if sel { t.ink2 } else { t.ink3 }, s);
         }
         // 正文
         if let Some(wr) = l.word_rects.get(i).copied() {

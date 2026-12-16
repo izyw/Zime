@@ -2117,16 +2117,88 @@ fn hex_decode(h: &str) -> Option<String> {
 /// VOICE_WAIT 单槽位，并发投递会互相覆盖序号，所以一次只允许一条命令在途。
 static VOICE_CMD_LOCK: Mutex<()> = Mutex::new(());
 
-/// 探针最近上报的隐藏窗口句柄（0 = 尚无宿主）。
+/// 探针在宿主 TSF 线程里创建的 message-only 窗口类名（见 zime-tsf-probe `ensure_sink_window`）。
+const PROBE_SINK_CLASS: &str = "ZimeProbeSink";
+
+/// 解析当前焦点宿主的探针隐藏窗口（语音组合通道的投递目标）。
+/// 不能只信 `VOICE_SINK` 缓存：服务重启后 / 探针上报时服务还没起 / 多线程宿主切换焦点，
+/// 缓存都可能是 0 或指向别的进程（之前点状态栏麦克风常报「请先在输入框里点一下」就是这个）。
+/// 缓存无效时枚举 message-only 里的 `ZimeProbeSink`，取属于前台窗口进程的那个：
+/// 前台窗口所在线程 > 激活集合里的线程 > 同进程任意线程；找到后写回缓存。
 pub(crate) fn voice_sink() -> isize {
-    VOICE_SINK.load(Ordering::SeqCst)
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, GetForegroundWindow, GetWindowThreadProcessId, HWND_MESSAGE,
+    };
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return 0;
+        }
+        let mut fg_pid = 0u32;
+        let fg_tid = GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        if fg_pid == 0 {
+            return 0;
+        }
+        let cached = VOICE_SINK.load(Ordering::SeqCst);
+        if cached != 0 {
+            let mut p = 0u32;
+            GetWindowThreadProcessId(HWND(cached as *mut core::ffi::c_void), Some(&mut p));
+            if p == fg_pid {
+                return cached;
+            }
+        }
+        let cls: Vec<u16> = PROBE_SINK_CLASS
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let active: Vec<(u32, u32)> = IME_THREADS.lock().map(|g| g.clone()).unwrap_or_default();
+        let mut best = 0isize;
+        let mut best_score = 0u8;
+        let mut prev: Option<HWND> = None;
+        loop {
+            let h = match FindWindowExW(
+                Some(HWND_MESSAGE),
+                prev,
+                windows::core::PCWSTR(cls.as_ptr()),
+                None,
+            ) {
+                Ok(h) if !h.0.is_null() => h,
+                _ => break,
+            };
+            prev = Some(h);
+            let mut pid = 0u32;
+            let tid = GetWindowThreadProcessId(h, Some(&mut pid));
+            if pid == fg_pid && tid != 0 {
+                let score = if tid == fg_tid {
+                    3
+                } else if active.iter().any(|&(t, p)| t == tid && p == pid) {
+                    2
+                } else {
+                    1
+                };
+                if score > best_score {
+                    best_score = score;
+                    best = h.0 as isize;
+                }
+            }
+        }
+        if best != 0 {
+            VOICE_SINK.store(best, Ordering::SeqCst);
+            log(&format!(
+                "VOICE sink resolve hwnd={} pid={} tid={} score={}",
+                best, fg_pid, fg_tid, best_score
+            ));
+        }
+        best
+    }
 }
 
 /// 向当前焦点宿主投递一条语音组合命令并等探针执行完（同步，最多等 3 秒）。
 /// 成功返回 `OK voice <seq>`；失败返回错误码：`nosink` / `post` / `timeout` / `voice <seq>`。
 pub(crate) fn voice_send_cmd(op: &str, hex: &str) -> Result<String, String> {
     let _serial = VOICE_CMD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let sink = VOICE_SINK.load(Ordering::SeqCst);
+    let sink = voice_sink();
     if sink == 0 {
         return Err("nosink".into());
     }

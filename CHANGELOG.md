@@ -23,6 +23,13 @@
 - 候选窗度量按素笺重排：宽 288–452、内边距 `8/10/6/12`、圆角 12、候选项高 32 圆角 8、序号 11px、词 15px、拼音 13px、页码等宽 10.5px、单行高 44、状态栏按钮字 12.5px。
 - `gfx.rs` 新增 `argb_a`（渐隐叠层用）；修复竖排候选词宽按 DC 当前字体量宽被截成省略号的问题（`item_width` 改为显式传入词字体）。
 - `theme.rs` 单测更新为素笺 token 断言，新增 `cand_style_roundtrip` 等，共 6 项。
+- **候选置顶钉子重绘**（`window.rs` `draw_pin`）：由实心大块改为 11×12 细线描边图钉（扁圆角胶囊钉帽 + 上宽下窄梯形钉身 + 短针尖，1.15px 描边），颜色改中性墨色（未选中 `ink3`、选中 `ink2`），不再用朱砂也不再铺实心块；面板网格内不绘制；占位 `PIN_W=13` / `PIN_GAP=3` 不变。
+
+### 修复
+
+- **点击状态栏麦克风误报「请先在文本输入框里点一下、激活 Zime」**：根因是服务端 `voice_sink()` 只读 `VOICE_SINK` 缓存——服务未启动时探针的 `SINK` 注册会丢失（`resp=None`），或缓存停留在旧宿主进程的句柄上，`voice::start()` 判 `sink==0` / `!sink_ok(sink)` 失败后 `toggle()` 弹出该引导文案，即便光标实际就在输入框中。修复：
+  - `zime-server/src/main.rs`：`voice_sink()` 先校验缓存句柄的进程是否仍为前台窗口进程；否则枚举全部 message-only 的 `ZimeProbeSink` 窗口，按进程号匹配前台窗口，候选按「同线程 3 > 激活输入线程 2 > 同进程 1」择优，回写缓存并记 `VOICE sink resolve hwnd=… pid=… tid=… score=…`；`voice_send_cmd` 改用动态解析。
+  - `zime-tsf-probe/src/lib.rs`：`Activate` 后台线程注册 `SINK` 增加最多 12 次 ×150ms 重试（服务刚拉起 / 重启时不再注册丢失）。
 
 ### 验证
 
@@ -31,6 +38,7 @@
 - 部署到 `C:\Program Files\Zime`（旧文件备份为 `.old_*`）后 `tools/regress.py --update-baseline` 重录 18 张 UI 基线，再全量 `tools/regress.py`：**272 项全部通过（PASS 272 / FAIL 0）**；新截图同步到 `docs/screenshots/`（候选窗、状态栏、设置界面 7 个浅色标签页与深色外观页）。
 - 框选截图遮罩强调色 `shot.rs` `ACCENT` 由品牌蓝改为朱砂 `(236,106,76)`（压暗遮罩上更醒目）。
 - 隔离测试环境实测空候选态（Light/Dark、双行 288×70、单行 288×44、面板 392×80）与出现动效（窗口从 y+4 经约 100ms 归位），桌面实拍确认圆角与投影正常。
+- 语音 sink 修复：隔离环境用假前台进程 + `ZimeProbeSink` 窗口实测服务日志出现 `VOICE sink resolve hwnd=… pid=… tid=… score=3`，`VOICE ping` 返回 `ERR timeout`（不再走 `nosink` 弹窗分支）；改动后重新 release 构建并部署 `zime-server.exe` / `zime_tsf_probe.dll`（旧文件 `.old_*` 备份），重启真实服务 `HELLO 5 → OK 5 zime-server-1.2.7`，全量 `tools/regress.py` **272 PASS / 0 FAIL**，`cargo test -p zime-server` 29 passed。置顶钉子改动在隔离环境（`pinned.tsv` 写入 `你好 / 拟好`）放大 4 倍截图确认小巧不抢眼，不影响无置顶环境的 18 张 UI 基线。注：`zime_tsf_probe.dll` 已更新的部分需宿主应用重新加载（重启应用或重新切换输入法）后生效。
 
 ## [V1.2.7] — 2026-12-16
 
