@@ -6,6 +6,8 @@
 
 ### 新增
 
+- **语音输入胶囊**（`zime-server/src/capsule.rs`，豆包输入法风格）：开启语音输入后屏幕下方居中弹出黑色圆角胶囊（128×34 逻辑像素、距工作区底 14px、按 `GetDpiForWindow/96` 缩放、定位到前台窗口所在显示器 `rcWork`），内含 19 根点状竖线；静音为小圆点，说话时按实时电平拉高起伏，颜色自青 `(54,216,206)` 渐变至蓝紫 `(96,108,255)`。三条入口均触发——状态栏麦克风按钮、hotkey toggle（再按关闭）、hotkey hold（按住说话，松手提交），以及 `Esc` 取消——均在 `voice::start()` / `stop()` 中统一 `capsule::show()` / `hide()`。采集回调每帧以 RMS 经 `level_from_rms = (rms*4.5).clamp(0,1).powf(0.65)` 驱动电平（起音 35 ms / 回落 160 ms 平滑，`set_level` 线程安全）。实现为独立顶层窗口线程 `ZimeVoiceCapsule`：`WS_POPUP` + `WS_EX_LAYERED|TRANSPARENT|NOACTIVATE|TOOLWINDOW|TOPMOST`（点击穿透、不抢焦点），`CreateDIBSection` 预乘 BGRA + SDF 圆角解析抗锯齿，`UpdateLayeredWindow` 合成，`SetTimer(16ms)` 60fps 动画，隐藏即停表。新增单测 7 项（DPI 缩放、电平映射、静音底色与渐变、电平越高竖线越高、波形随时间变化、高 DPI 不出界、缓冲区复用）。
+
 - **默认皮肤「素笺 SuJian」**（替换原微信式品牌蓝皮肤）：语义 token 重写 `theme.rs`——亮色纸白表面 + 墨色字、暗色暖墨 `#1B1B19` + 纸白字 `#F3F1EC`；唯一强调色朱砂（亮 `#C2462C` / 暗 `#EC6A4C`），只用于输入光标、组字串下划线、选中候选的序号与词下 2px 批注线、状态栏激活键；悬停为墨色 5%、按下为墨色 9% 的叠层；选中不铺底色，只靠朱砂序号 + 字重加粗 + 批注线；次级 / 弱化文字由表面与墨色按 68% / 60% 派生。自定义 `cand_bg` / `cand_text` 时自动按同规则派生整套配色。
 - **候选项四态**（`window.rs`）：悬停 / 按下（`SetCapture` 捕获，移出即取消）/ 选中 / 焦点（窗口获焦时选中项外绘 2px 朱砂圆角焦点环）；组字串光标改为 1.2×12 朱砂细竖条，约 1 秒周期闪烁（530ms 定时器）。
 - **无候选态与出现动效**（`window.rs`）：候选为空时不再静默收起，而是照常弹窗并在候选区显示 13px `ink-3` 提示「无候选，回车可上屏拼音」（双行 / 单行 / 面板 / 竖排均适配，拼音串与光标照常显示，面板不显示翻页器）；候选窗由隐藏转为显示时 120ms 内自下上移 4px 并淡入（`WS_EX_LAYERED` + 15ms 定时器，ease-out），首帧不闪白，隐藏时复位不透明度。设计稿中的「加载中骨架条」未接入：候选由服务端同步返回，协议里没有进行中状态，实际不会出现加载阶段。
@@ -33,6 +35,7 @@
 
 ### 验证
 
+- 语音胶囊：`cargo test -p zime-server` 36 passed（语音胶囊 7 项）；release 构建含 `capsule.rs` 的终版 `zime-server.exe` 部署到 `C:\Program Files\Zime`；`target/step7_capsule.py` 56/56 PASS（状态栏点击 / hotkey toggle / hotkey hold 三入口：尺寸 128×34、水平居中、底边距 14、`ex=0x080800A8`、静音 `hmax=4` → 说话峰值 18–22 且高度档 ≥3 个、亮度峰值 > 静音 1.5 倍、前台窗口不失焦、日志含 `CAPSULE show/hide`、结束后胶囊隐藏）；`target/step5_mic.py` 46/46 PASS（更新为素笺 217×36 几何与当前模型输出）；`tools/regress.py` 261/272（11 项 FAIL 均为环境漂移：用户词库条数 80→108 的 `词库`/`DICTSYNC`/`DICTINFO`/`DICTEXPORT`/`TSV`/`DICTIMPORT` 6 项，及依赖词库与语音模型列表状态的 4 张设置页截图 + `cand_light/cand_dark` 基线误差，与胶囊无关，未重录基线）。
 - `cargo build --release -p zime-server -p zime-settings -p zime-tsf-probe` 通过；`cargo test -p zime-server` 29 项通过（含 `theme` 6 项）；`zime-settings` 0 警告。
 - 隔离环境实机验证（测试 `LOCALAPPDATA` + 测试 rime 目录，未污染真实安装与用户配置）：双行亮 / 暗、单行亮（有 / 无拼音）、展开面板亮 / 暗、状态栏亮 / 暗、悬停 / 按下 / 焦点环 / `SEL` 移动选中、设置界面外观页亮 / 暗。
 - 部署到 `C:\Program Files\Zime`（旧文件备份为 `.old_*`）后 `tools/regress.py --update-baseline` 重录 18 张 UI 基线，再全量 `tools/regress.py`：**272 项全部通过（PASS 272 / FAIL 0）**；新截图同步到 `docs/screenshots/`（候选窗、状态栏、设置界面 7 个浅色标签页与深色外观页）。

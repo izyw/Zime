@@ -485,7 +485,16 @@ pub fn start() -> Result<(), String> {
     let cap_join = std::thread::Builder::new()
         .name("zime-voice-cap".into())
         .spawn(move || {
-            let r = capture::capture(src, stop_c, |f| tx.send(f.to_vec()).is_ok());
+            let r = capture::capture(src, stop_c, |f| {
+                // 实时 RMS 喂给语音胶囊：每帧约 10ms，窗口线程据此驱动点状竖线起伏
+                let rms = if f.is_empty() {
+                    0.0
+                } else {
+                    (f.iter().map(|v| v * v).sum::<f32>() / f.len() as f32).sqrt()
+                };
+                crate::capsule::set_level(rms);
+                tx.send(f.to_vec()).is_ok()
+            });
             if let Err(e) = r {
                 crate::log(&format!("VOICE capture error: {}", e));
             }
@@ -518,6 +527,7 @@ pub fn start() -> Result<(), String> {
         if src == Source::Loopback { "loopback" } else { "input" }
     ));
     crate::bar::set_voice(true);
+    crate::capsule::show();
     Ok(())
 }
 
@@ -543,6 +553,7 @@ pub fn stop(cancel: bool) -> Result<(), String> {
         STOPPING.store(false, Ordering::SeqCst);
     }
     crate::bar::set_voice(false);
+    crate::capsule::hide();
     crate::log("VOICE stopped");
     Ok(())
 }

@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 mod bar;
+mod capsule;
 mod correct;
 mod dict;
 mod emojitext;
@@ -4002,6 +4003,7 @@ fn main() {
         }
     }
     bar::start();
+    capsule::start();
     std::thread::spawn(ime_watcher);
     {
         let c = load_config();
