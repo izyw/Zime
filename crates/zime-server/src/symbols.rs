@@ -69,3 +69,58 @@ pub fn lookup(spelling: &str) -> &'static [&'static str] {
         None => &[],
     }
 }
+
+/// 成对符号表：左半字符 → 右半字符。
+const PAIRS: &[(char, char)] = &[
+    ('(', ')'),
+    ('（', '）'),
+    ('[', ']'),
+    ('［', '］'),
+    ('【', '】'),
+    ('{', '}'),
+    ('｛', '｝'),
+    ('<', '>'),
+    ('〈', '〉'),
+    ('《', '》'),
+    ('「', '」'),
+    ('『', '』'),
+    ('〔', '〕'),
+    ('〖', '〗'),
+    ('“', '”'),
+    ('‘', '’'),
+    ('〝', '〞'),
+    ('"', '"'),
+    ('\'', '\''),
+];
+
+/// 输入单个左半符号时补全成一对返回（如 `（` → `（）`、`“` → `“”`、`(` → `()`）；
+/// 已经是右半符号或非成对符号返回 None。
+pub fn pair_complete(s: &str) -> Option<String> {
+    let mut it = s.chars();
+    match (it.next(), it.next()) {
+        (Some(a), None) => PAIRS
+            .iter()
+            .find(|&&(o, _)| o == a)
+            .map(|&(o, c)| format!("{}{}", o, c)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pair_complete_works() {
+        assert_eq!(pair_complete("（").as_deref(), Some("（）"));
+        assert_eq!(pair_complete("【").as_deref(), Some("【】"));
+        assert_eq!(pair_complete("“").as_deref(), Some("“”"));
+        assert_eq!(pair_complete("《").as_deref(), Some("《》"));
+        assert_eq!(pair_complete("(").as_deref(), Some("()"));
+        assert_eq!(pair_complete("\"").as_deref(), Some("\"\""));
+        assert_eq!(pair_complete("）"), None);
+        assert_eq!(pair_complete("。"), None);
+        assert_eq!(pair_complete("（）"), None);
+        assert_eq!(pair_complete(""), None);
+    }
+}

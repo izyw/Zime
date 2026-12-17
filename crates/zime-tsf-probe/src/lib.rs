@@ -123,7 +123,11 @@ enum Action {
     /// 部分提交：先上屏 `text`（如「特」），再用剩余拼写 `rest`（如 "langpu"）开新组合继续输入。
     CommitKeep(String, String),
     /// 不建组合、直接插入一段文本（标点映射等场景）。
+    #[allow(dead_code)]
     InsertText(String),
+    /// 标点直接插入：`dot` 时若光标前是数字则把句号改成英文 `.`；
+    /// `mid` 时若插入的是两个字符的成对符号，插完把光标移到两个符号中间。
+    InsertPunct { text: String, dot: bool, mid: bool },
     /// 取消：清空并结束组合。
     Cancel,
     /// 语音通道：开始或改写预编辑串；已有组合时只重写稳定前缀之后的差异段。
@@ -409,6 +413,128 @@ fn read_range_text(range: &ITfRange, ec: u32) -> (String, usize) {
         }
         Err(e) => (format!("<GetText 0x{:08X}>", e.code().0 as u32), 0),
     }
+}
+
+/// 读光标前一个字符（不移动光标、不改文档）。
+fn char_before_caret(context: &ITfContext, ec: u32) -> Option<char> {
+    let mut sel: [TF_SELECTION; 1] = unsafe { zeroed() };
+    let mut fetched = 0u32;
+    if unsafe { context.GetSelection(ec, TF_DEFAULT_SELECTION, &mut sel, &mut fetched) }.is_err()
+        || fetched == 0
+    {
+        return None;
+    }
+    let range = match &*sel[0].range {
+        Some(r) => r.clone(),
+        None => {
+            unsafe { ManuallyDrop::drop(&mut sel[0].range) };
+            return None;
+        }
+    };
+    unsafe { ManuallyDrop::drop(&mut sel[0].range) };
+    if unsafe { range.Collapse(ec, TF_ANCHOR_END) }.is_err() {
+        return None;
+    }
+    let mut shifted = 0i32;
+    if unsafe { range.ShiftStart(ec, -1, &mut shifted, ptr::null()) }.is_err() || shifted == 0 {
+        return None;
+    }
+    let (t, _) = read_range_text(&range, ec);
+    t.chars().last()
+}
+
+/// 读光标后一个字符（不移动光标、不改文档）。
+fn char_after_caret(context: &ITfContext, ec: u32) -> Option<char> {
+    let mut sel: [TF_SELECTION; 1] = unsafe { zeroed() };
+    let mut fetched = 0u32;
+    if unsafe { context.GetSelection(ec, TF_DEFAULT_SELECTION, &mut sel, &mut fetched) }.is_err()
+        || fetched == 0
+    {
+        return None;
+    }
+    let range = match &*sel[0].range {
+        Some(r) => r.clone(),
+        None => {
+            unsafe { ManuallyDrop::drop(&mut sel[0].range) };
+            return None;
+        }
+    };
+    unsafe { ManuallyDrop::drop(&mut sel[0].range) };
+    if unsafe { range.Collapse(ec, TF_ANCHOR_END) }.is_err() {
+        return None;
+    }
+    let mut shifted = 0i32;
+    if unsafe { range.ShiftEnd(ec, 1, &mut shifted, ptr::null()) }.is_err() || shifted == 0 {
+        return None;
+    }
+    let (t, _) = read_range_text(&range, ec);
+    t.chars().next()
+}
+
+/// 光标向后跳过 1 个字符（遇到已自动补全的右括号 / 右引号时用）。
+fn move_caret_over_next(context: &ITfContext, ec: u32) -> bool {
+    let mut sel: [TF_SELECTION; 1] = unsafe { zeroed() };
+    let mut fetched = 0u32;
+    if unsafe { context.GetSelection(ec, TF_DEFAULT_SELECTION, &mut sel, &mut fetched) }.is_err()
+        || fetched == 0
+    {
+        return false;
+    }
+    let range = match &*sel[0].range {
+        Some(r) => r.clone(),
+        None => {
+            unsafe { ManuallyDrop::drop(&mut sel[0].range) };
+            return false;
+        }
+    };
+    unsafe { ManuallyDrop::drop(&mut sel[0].range) };
+    if unsafe { range.Collapse(ec, TF_ANCHOR_END) }.is_err() {
+        return false;
+    }
+    let mut shifted = 0i32;
+    if unsafe { range.ShiftEnd(ec, 1, &mut shifted, ptr::null()) }.is_err() || shifted == 0 {
+        return false;
+    }
+    if unsafe { range.Collapse(ec, TF_ANCHOR_END) }.is_err() {
+        return false;
+    }
+    set_selection_at(context, ec, range);
+    true
+}
+
+/// 右半闭符号（右括号 / 右引号）。
+fn is_closing_pair(c: char) -> bool {
+    matches!(
+        c,
+        ')' | '）' | ']' | '］' | '】' | '}' | '｝' | '>' | '〉' | '》' | '」' | '』' | '〕' | '〗'
+            | '”' | '’' | '〞' | '"' | '\''
+    )
+}
+
+/// 两个字符是否构成一对左右符号（如 （） () “” ""）。
+fn is_pair_of(o: char, c: char) -> bool {
+    matches!(
+        (o, c),
+        ('(', ')')
+            | ('（', '）')
+            | ('[', ']')
+            | ('［', '］')
+            | ('【', '】')
+            | ('{', '}')
+            | ('｛', '｝')
+            | ('<', '>')
+            | ('〈', '〉')
+            | ('《', '》')
+            | ('「', '」')
+            | ('『', '』')
+            | ('〔', '〕')
+            | ('〖', '〗')
+            | ('“', '”')
+            | ('‘', '’')
+            | ('〝', '〞')
+            | ('"', '"')
+            | ('\'', '\'')
+    )
 }
 
 /// 语音组合通道的命令处理（在 TSF 线程上执行）：
@@ -1073,6 +1199,11 @@ fn wants_key(vk: u32) -> bool {
 
 /// 是否为需要走 Rime 标点映射的标点键（主键盘 OEM 标点 + 小键盘运算符）。
 fn punct_vk(vk: u32) -> bool {
+    // Shift+9 / Shift+0：美式键盘上的圆括号 ( )，按下 Shift 时当标点键接管
+    if vk == 0x39 || vk == 0x30 {
+        let shift = unsafe { GetKeyState(0x10) } as u16 & 0x8000 != 0;
+        return shift;
+    }
     matches!(
         vk,
         0xBA | 0xBB | 0xBC | 0xBD | 0xBE | 0xBF | 0xC0 | 0xDB | 0xDC | 0xDD | 0xDE | 0x6A | 0x6B
@@ -1083,6 +1214,12 @@ fn punct_vk(vk: u32) -> bool {
 /// 标点键 + Shift 状态 → ASCII 码（US 布局；Rime punctuator 的 keysym 就是字符码）。
 fn punct_keysym(vk: u32) -> Option<i32> {
     let shift = unsafe { GetKeyState(0x10) } as u16 & 0x8000 != 0;
+    if vk == 0x39 {
+        return if shift { Some('(' as i32) } else { None };
+    }
+    if vk == 0x30 {
+        return if shift { Some(')' as i32) } else { None };
+    }
     let (lo, hi) = match vk {
         0xBA => (';', ':'),
         0xBB => ('=', '+'),
@@ -1406,6 +1543,68 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
             }
             Ok(())
         }
+        Action::InsertPunct { text, dot, mid } => {
+            // 数字后紧跟句号：直接上屏英文 `.`（不参与中文标点 / 全角映射）
+            let mut out = text.clone();
+            if *dot {
+                if let Some(prev) = char_before_caret(&context, ec) {
+                    if prev.is_ascii_digit() {
+                        out = ".".to_string();
+                    }
+                }
+            }
+            // 自动补全的右半符号就在光标后面时（如已插入「（）」光标在中间，用户又按了「）」），
+            // 不重复插入，直接把光标跳过这个右符号。
+            let chars: Vec<char> = out.chars().collect();
+            let skip_close = match chars.as_slice() {
+                [c] if is_closing_pair(*c) => Some(*c),
+                [o, c] if is_pair_of(*o, *c) => Some(*c),
+                _ => None,
+            };
+            if let Some(close) = skip_close {
+                if char_after_caret(&context, ec) == Some(close) && move_caret_over_next(&context, ec)
+                {
+                    log(&format!("  InsertPunct {:?} skip over {:?}", text, close));
+                    return Ok(());
+                }
+            }
+            let w = wide(&out);
+            let ias: ITfInsertAtSelection =
+                step!(context.cast(), "cast ITfInsertAtSelection(punct)");
+            let r = step!(
+                unsafe { ias.InsertTextAtSelection(ec, INSERT_TEXT_AT_SELECTION_FLAGS(0), &w) },
+                "InsertTextAtSelection(punct)"
+            );
+            let pair_len = out.chars().count() == 2 && w.len() == 2;
+            if *mid && pair_len {
+                // 成对符号：把插入结果 range 的结束收缩 1 个码元再折叠到末尾 → 光标落在两符号之间
+                let moved = (|| -> bool {
+                    let caret = match unsafe { r.Clone() } {
+                        Ok(c) => c,
+                        Err(_) => return false,
+                    };
+                    let mut shifted = 0i32;
+                    if unsafe { caret.ShiftEnd(ec, -1, &mut shifted, ptr::null()) }.is_err() {
+                        return false;
+                    }
+                    if unsafe { caret.Collapse(ec, TF_ANCHOR_END) }.is_err() {
+                        return false;
+                    }
+                    set_selection_at(&context, ec, caret);
+                    true
+                })();
+                if !moved {
+                    set_caret_end(&context, ec, &r);
+                }
+            } else {
+                set_caret_end(&context, ec, &r);
+            }
+            log(&format!(
+                "  InsertPunct {:?} dot={} mid={} final={:?}",
+                text, dot, mid, out
+            ));
+            Ok(())
+        }
         Action::InsertText(text) => {
             // 不建组合、直接插入（标点映射）：和语音定稿一样用 ITfInsertAtSelection 写入
             let w = wide(&text);
@@ -1467,7 +1666,18 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 // 提交完成后把光标放到刚上屏文本的末尾，下一轮预编辑才从正确位置开始。
                 set_caret_end(&context, ec, &range);
             } else {
-                log("  Commit: no composition!");
+                log("  Commit: no composition! 退而用 InsertTextAtSelection 插入");
+                if !text.is_empty() {
+                    let ias: ITfInsertAtSelection =
+                        step!(context.cast(), "cast ITfInsertAtSelection(commit)");
+                    let r = step!(
+                        unsafe {
+                            ias.InsertTextAtSelection(ec, INSERT_TEXT_AT_SELECTION_FLAGS(0), &w)
+                        },
+                        "InsertTextAtSelection(commit)"
+                    );
+                    set_caret_end(&context, ec, &r);
+                }
             }
             with_host(|host| {
                 host.composition = None;
@@ -2325,15 +2535,28 @@ impl ITfKeyEventSink_Impl for ZimeService_Impl {
             if punct_vk(vk) {
                 if let Some(ks) = punct_keysym(vk) {
                     if let Some(resp) = server_request(&format!("PUNCT {}\n", ks)) {
-                        if let Some(t) = resp
-                            .trim()
-                            .strip_prefix("TEXT ")
-                            .and_then(|h| hex_decode(h))
-                        {
-                            if !t.is_empty() {
-                                log(&format!("  punct vk=0x{:02X} ks=0x{:X} -> {:?}", vk, ks, t));
-                                request_edit(context, Action::InsertText(t));
-                                return Ok(BOOL(1));
+                        let line = resp.trim();
+                        if let Some(rest) = line.strip_prefix("TEXT ") {
+                            let mut toks = rest.split_whitespace();
+                            if let Some(t) = toks.next().and_then(hex_decode) {
+                                // `TEXT <hex> [MID 1]`：MID 1 表示成对符号且设置要求光标移到中间
+                                let mid =
+                                    toks.next() == Some("MID") && toks.next() == Some("1");
+                                if !t.is_empty() {
+                                    log(&format!(
+                                        "  punct vk=0x{:02X} ks=0x{:X} mid={} -> {:?}",
+                                        vk, ks, mid as u8, t
+                                    ));
+                                    request_edit(
+                                        context,
+                                        Action::InsertPunct {
+                                            text: t,
+                                            dot: ks == 0x2E,
+                                            mid,
+                                        },
+                                    );
+                                    return Ok(BOOL(1));
+                                }
                             }
                         }
                     }
@@ -2414,17 +2637,15 @@ impl ITfKeyEventSink_Impl for ZimeService_Impl {
                 request_edit(context, Action::Cancel);
                 Ok(BOOL(1))
             }
-            // 回车上屏当前选中候选（与空格一致：部分提交时继续输入剩余拼音）
+            // 回车：把当前这串拼音的英文原文直接上屏（不取候选栏第一个词）
             v if v == VK_RETURN.0 as u32 => {
-                let sel = with_host(|host| host.sel);
-                let (text, rest) = resolve_commit(context.clone(), sel);
-                match rest {
-                    Some(r) if !r.is_empty() => {
-                        request_edit(context, Action::CommitKeep(text, r));
-                    }
-                    _ => {
-                        request_edit(context, Action::Commit(text));
-                    }
+                let text = with_host(|host| {
+                    host.context = Some(context.clone());
+                    host.spelling.clone()
+                });
+                log(&format!("  Enter commit spelling={:?}", text));
+                if !text.is_empty() {
+                    request_edit(context, Action::Commit(text));
                 }
                 Ok(BOOL(1))
             }

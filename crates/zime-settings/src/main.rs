@@ -293,7 +293,7 @@ fn main() -> iced::Result {
             cfg.get(&format!("hot_{}_key", act.id), act.default_key)
         };
         println!(
-            "配置：{} schema={} emoji={} layout={} page={} fuzzy={} hot_shot_key={} hot_trad_key={} hot_ascii_key={} hot_full_key={} hot_punct_key={} hot_bar_key={} hot_settings_key={} hot_voice_key={} theme={} fontsize={} fontweight={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} ascii={} full={} punct={} trad={} welcome={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={} update_url={}",
+            "配置：{} schema={} emoji={} layout={} page={} fuzzy={} hot_shot_key={} hot_trad_key={} hot_ascii_key={} hot_full_key={} hot_punct_key={} hot_bar_key={} hot_settings_key={} hot_voice_key={} theme={} fontsize={} fontweight={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sym_mid={} ascii={} full={} punct={} trad={} welcome={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={} update_url={}",
             config_path().display(),
             cfg.schema(),
             cfg.emoji() as u8,
@@ -316,6 +316,7 @@ fn main() -> iced::Result {
             cfg.cand_hl(),
             cfg.cand_style(),
             cfg.single_py() as u8,
+            cfg.flag("sym_mid", true) as u8,
             cfg.flag("ascii", false) as u8,
             cfg.flag("full", false) as u8,
             cfg.flag("punct", false) as u8,
@@ -377,6 +378,8 @@ struct Draft {
     cand_style: String,
     /// 单行形态下是否在候选前显示拼音（默认开）
     single_py: bool,
+    /// 输入成对符号（括号、引号等）后是否把光标移到两个符号中间（默认开）
+    sym_mid: bool,
     /// [voice] 云端自备识别：provider（none/openai）、接口地址、模型名
     voice_provider: String,
     voice_base_url: String,
@@ -549,6 +552,7 @@ enum Message {
     /// 候选窗形态（double / single / panel）与单行是否显示拼音
     CandStyle(String),
     SinglePy(bool),
+    SymMid(bool),
     /// 导出诊断包（zip）并打开所在目录
     ExportDiag,
     /// 打开本机目录：config / logs / crashes / models
@@ -582,6 +586,8 @@ enum Message {
     ReloadModels,
     /// 词库标签页：学习开关（走草稿，点「应用」生效）
     Learn(bool),
+    /// 启动时后台拉取的服务数据已到（服务状态 / 语音包 / 词库概况 / 更新源）
+    Booted(Vec<String>),
     /// 重新读取词库概况与用户词条列表
     ReloadDict,
     /// 展开 / 收起用户词条列表
@@ -667,6 +673,7 @@ impl Draft {
             cand_hl: c.cand_hl(),
             cand_style: c.cand_style(),
             single_py: c.single_py(),
+            sym_mid: c.flag("sym_mid", true),
             voice_provider: match c.get("voice_provider", "none").as_str() {
                 "openai" => "openai",
                 _ => "none",
@@ -706,6 +713,7 @@ impl Draft {
             cand_hl: "auto".to_string(),
             cand_style: "double".to_string(),
             single_py: true,
+            sym_mid: true,
             voice_provider: "none".to_string(),
             voice_base_url: String::new(),
             voice_model: String::new(),
@@ -734,7 +742,7 @@ impl App {
             "about" => Tab::About,
             _ => Tab::General,
         };
-        let mut app = App {
+        let app = App {
             saved: d.clone(),
             draft: d,
             service_ok: false,
@@ -760,11 +768,15 @@ impl App {
             upd: UpdState::default(),
             upd_url: String::new(),
         };
-        app.probe();
-        app.reload_models();
-        app.reload_dict();
-        app.reload_update_url();
-        (app, Task::none())
+        // 窗口先出来，服务状态 / 语音包 / 词库 / 更新源在后台线程取回后再填（见 Message::Booted），
+        // 不再在首帧前同步做 8 次命名管道往返。
+        (
+            app,
+            Task::perform(
+                async { fetch_boot_responses() },
+                Message::Booted,
+            ),
+        )
     }
 
     /// 从服务端拉取词库概况与用户词条列表（词库标签页用）。
@@ -909,6 +921,9 @@ impl App {
         if d.single_py != s.single_py {
             changes.push(("single_py".into(), (d.single_py as u8).to_string()));
         }
+        if d.sym_mid != s.sym_mid {
+            changes.push(("sym_mid".into(), (d.sym_mid as u8).to_string()));
+        }
         // 云端识别（[voice]）：provider / base_url（hex）/ model（hex）/ key（hex 明文，服务端 DPAPI 加密存盘）/ cloud_agree
         if d.voice_provider != s.voice_provider {
             changes.push(("voice_provider".into(), d.voice_provider.clone()));
@@ -986,6 +1001,37 @@ impl App {
 
     fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
+            Message::Booted(raw) => {
+                let g = |i: usize| raw.get(i).map(|s| s.as_str()).unwrap_or("");
+                self.service_ok = g(0).trim() == "PONG";
+                if self.service_ok {
+                    self.models = parse_vpacklist(g(1));
+                    self.tiers = parse_vpacktiers(g(2));
+                    self.models_dir = g(3)
+                        .trim()
+                        .strip_prefix("OK vpackdir ")
+                        .map(unhex_or_empty)
+                        .unwrap_or_default();
+                    // 槽位 4 首次 DICTINFO；有未同步的学习记录时槽位 5 是 DICTSYNC、槽位 6 是同步后的 DICTINFO
+                    let synced = raw
+                        .get(5)
+                        .map(|r| r.trim().starts_with("OK"))
+                        .unwrap_or(false);
+                    self.dict = if synced {
+                        parse_dictinfo(g(6))
+                    } else {
+                        parse_dictinfo(g(4))
+                    };
+                    let (total, rows) = parse_dictwords(g(7));
+                    self.dict_total = total;
+                    self.dict_rows = rows;
+                    self.upd_url = g(8)
+                        .trim()
+                        .strip_prefix("OK updateurl ")
+                        .map(|hex| redact_url(&unhex_or_empty(hex)))
+                        .unwrap_or_default();
+                }
+            }
             Message::Tab(t) => {
                 self.tab = t;
                 self.recording = None;
@@ -1025,6 +1071,7 @@ impl App {
             Message::CandHl(v) => self.draft.cand_hl = v,
             Message::CandStyle(v) => self.draft.cand_style = v,
             Message::SinglePy(on) => self.draft.single_py = on,
+            Message::SymMid(on) => self.draft.sym_mid = on,
             Message::ExportDiag => match export_diag() {
                 Ok(p) => {
                     if let Some(dir) = p.parent() {
@@ -1665,6 +1712,7 @@ impl App {
                 }
                 items.push(self.view_schema(u));
                 items.push(self.view_fuzzy(u));
+                items.push(self.view_symbols(u));
             }
             Tab::Appearance => {
                 items.push(self.view_appearance(u));
@@ -2394,6 +2442,23 @@ impl App {
         card(col.into(), u)
     }
 
+    /// 符号输入：成对符号插入后光标是否居中；数字后句号自动用英文点。
+    fn view_symbols(&self, u: Ui) -> Element<'_, Message> {
+        let mut col = column![
+            section_title("符号输入", u),
+            checkbox(self.draft.sym_mid)
+                .label("输入括号、引号等对称符号时自动补全另一半，并把光标停在两个符号中间")
+                .on_toggle(Message::SymMid),
+        ]
+        .spacing(10);
+        col = col.push(
+            text("开启后按下「(」自动上屏「（）」、光标停在中间，再按「)」直接跳过右括号；「“”」「【】」「《》」等同理。关闭则只输入单个符号，光标自然在符号后面。另外，输入数字后按句号始终上屏英文「.」，不受此处设置影响。")
+                .size(11)
+                .color(u.muted),
+        );
+        card(col.into(), u)
+    }
+
     /// 模糊音：按类别分组，每对只勾一次（如 in = ing 同时覆盖 in→ing 与 ing→in）。
     fn view_fuzzy(&self, u: Ui) -> Element<'_, Message> {
         let full = self.draft.schema == "rime_ice";
@@ -2941,6 +3006,7 @@ fn label_of(key: &str) -> &'static str {
         "cand_hl" => "强调色",
         "cand_style" => "候选窗形态",
         "single_py" => "单行显示拼音",
+        "sym_mid" => "对称符号后光标居中",
         "ascii" => "英文输入",
         "full" => "全角字符",
         "punct" => "英文标点",
@@ -2972,6 +3038,8 @@ fn describe_err(key: &str, resp: &str) -> String {
     } else if resp.starts_with("ERR cand_style") {
         format!("{}：取值无效（可选 double / single / panel）", label_of(key))
     } else if resp.starts_with("ERR single_py") {
+        format!("{}：取值无效（可选 0 / 1）", label_of(key))
+    } else if resp.starts_with("ERR sym_mid") {
         format!("{}：取值无效（可选 0 / 1）", label_of(key))
     } else if resp.starts_with("ERR cand_") {
         format!("{}：颜色写法无效（需 #RRGGBB）", label_of(key))
@@ -4273,6 +4341,70 @@ fn server_request(line: &str) -> Option<String> {
         return None;
     }
     Some(r)
+}
+
+/// 单条连接上的命名管道会话：启动时批量取数据只握手一次、开一次管道。
+struct PipeConn {
+    f: std::fs::File,
+    r: std::io::BufReader<std::fs::File>,
+}
+
+impl PipeConn {
+    fn open() -> Option<Self> {
+        use std::io::BufRead;
+        let mut f = open_pipe()?;
+        let mut r = std::io::BufReader::new(f.try_clone().ok()?);
+        {
+            use std::io::Write;
+            f.write_all(format!("HELLO {}\n", PROTO_VERSION).as_bytes()).ok()?;
+            let mut hello = String::new();
+            r.read_line(&mut hello).ok()?;
+            if !hello.starts_with(&format!("OK {}", PROTO_VERSION)) {
+                return None;
+            }
+        }
+        Some(Self { f, r })
+    }
+
+    fn req(&mut self, line: &str) -> Option<String> {
+        use std::io::{BufRead, Write};
+        self.f.write_all(format!("{}\n", line).as_bytes()).ok()?;
+        let mut resp = String::new();
+        self.r.read_line(&mut resp).ok()?;
+        if resp.is_empty() {
+            return None;
+        }
+        Some(resp)
+    }
+}
+
+/// 后台线程里一次连管道取齐启动数据，按固定槽位返回（失败的位置为空串）：
+/// 0 PING / 1 VPACKLIST / 2 VPACKTIERS / 3 VPACKDIR / 4 DICTINFO /
+/// 5 DICTSYNC（仅需要同步时）/ 6 同步后的 DICTINFO / 7 DICTWORDS 300 / 8 UPDATEURL
+fn fetch_boot_responses() -> Vec<String> {
+    let mut out: Vec<String> = vec![String::new(); 9];
+    let Some(mut c) = PipeConn::open() else {
+        return out;
+    };
+    let ping = c.req("PING").unwrap_or_default();
+    out[0] = ping.clone();
+    if ping.trim() != "PONG" {
+        return out;
+    }
+    out[1] = c.req("VPACKLIST").unwrap_or_default();
+    out[2] = c.req("VPACKTIERS").unwrap_or_default();
+    out[3] = c.req("VPACKDIR").unwrap_or_default();
+    out[4] = c.req("DICTINFO").unwrap_or_default();
+    let info = parse_dictinfo(&out[4]);
+    if info.lastlearn > info.lastsync {
+        out[5] = c.req("DICTSYNC").unwrap_or_default();
+        if out[5].trim().starts_with("OK") {
+            out[6] = c.req("DICTINFO").unwrap_or_default();
+        }
+    }
+    out[7] = c.req("DICTWORDS 300").unwrap_or_default();
+    out[8] = c.req("UPDATEURL").unwrap_or_default();
+    out
 }
 
 #[cfg(test)]

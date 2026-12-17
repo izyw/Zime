@@ -60,6 +60,13 @@ static LAST_ACTIVE: Mutex<Option<Instant>> = Mutex::new(None);
 static STOPPING: AtomicBool = AtomicBool::new(false);
 /// 正在启动会话（首次加载流式引擎可能 3 秒）：防止连点/连按并发 `start()`。
 static STARTING: AtomicBool = AtomicBool::new(false);
+/// 启动过程中用户又点了一次（想结束）：启动完成后立即取消并收起反馈。
+static START_CANCEL: AtomicBool = AtomicBool::new(false);
+/// 流式引擎加载串行化（启动预热线程与会话线程可能同时触发懒加载）。
+static ENGINE_LOCK: Mutex<()> = Mutex::new(());
+/// 最近一次会话采集音频的峰值 RMS 与总帧数（诊断「麦克风没有声音」用）。
+static LAST_PEAK_RMS: AtomicU32 = AtomicU32::new(0);
+static LAST_FRAMES: AtomicU32 = AtomicU32::new(0);
 
 /// `STARTING` 守卫：`start()` 任何路径返回都会复位（成功时 worker 已就位，失败时允许重试）。
 struct StartGuard;
@@ -68,8 +75,9 @@ impl Drop for StartGuard {
         STARTING.store(false, Ordering::SeqCst);
     }
 }
-/// 闲置释放阈值（秒），默认 300；`ZIME_VOICE_IDLE_SECS` 可覆盖（测试用）。
-const IDLE_RELEASE_DEFAULT_SECS: u64 = 300;
+/// 闲置释放阈值（秒），默认 24 小时；`ZIME_VOICE_IDLE_SECS` 可覆盖（测试用）。
+/// 默认常驻：释放后下次按键要重新加载模型（约 4 秒），体验上就是「按了没反应」。
+const IDLE_RELEASE_DEFAULT_SECS: u64 = 24 * 3600;
 
 fn lock_g() -> std::sync::MutexGuard<'static, Global> {
     G.lock().unwrap_or_else(|e| e.into_inner())
@@ -358,6 +366,10 @@ fn ensure_engine() -> Result<Arc<Engine>, String> {
     if let Some(e) = lock_g().engine.clone() {
         return Ok(e);
     }
+    let _guard = ENGINE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(e) = lock_g().engine.clone() {
+        return Ok(e);
+    }
     let dir = model_dir();
     if !model_ready(&dir, "streaming") {
         return Err(format!(
@@ -381,6 +393,34 @@ fn ensure_engine() -> Result<Arc<Engine>, String> {
 
 /// 闲置释放引擎：懒加载 + 闲置（默认 5 分钟）无语音活动且没有会话在跑时释放流式/精修模型，
 /// 回到待命时只剩内存占用，下次按住说话再懒加载（约 3s / 1s，后台线程会预热精修）。
+/// 服务启动后在后台预热流式引擎（约 4 秒）：提前准备好后，第一次按语音热键 / 点麦克风
+/// 可以立刻开始采集与识别，不再出现「按了半天没反应」。
+pub fn spawn_warmup() {
+    std::thread::Builder::new()
+        .name("zime-voice-warm".into())
+        .spawn(|| {
+            let dir = model_dir();
+            if !model_ready(&dir, "streaming") {
+                crate::log("VOICE warmup skip: streaming model not installed");
+                return;
+            }
+            let t0 = Instant::now();
+            match ensure_engine() {
+                Ok(_) => crate::log(&format!(
+                    "VOICE warmup ready ms={:.0}",
+                    t0.elapsed().as_secs_f64() * 1000.0
+                )),
+                Err(e) => crate::log(&format!("VOICE warmup fail: {}", e)),
+            }
+            if refine_enabled() {
+                if let Err(e) = ensure_offline() {
+                    crate::log(&format!("VOICE warmup offline unavailable: {}", e));
+                }
+            }
+        })
+        .ok();
+}
+
 pub fn spawn_idle_watcher() {
     let limit_secs = std::env::var("ZIME_VOICE_IDLE_SECS")
         .ok()
@@ -449,13 +489,18 @@ pub fn is_running() -> bool {
 
 /// 开始一次语音会话（非阻塞）。`sink` 取自 `VOICE_SINK`。
 pub fn start() -> Result<(), String> {
-    if is_running() {
-        return Err("already".into());
-    }
     if STARTING.swap(true, Ordering::SeqCst) {
         return Err("starting".into());
     }
     let _start_guard = StartGuard;
+    start_inner()
+}
+
+/// `start()` 的主体：调用方必须已持有 `STARTING`（见 `StartGuard`）。
+fn start_inner() -> Result<(), String> {
+    if is_running() {
+        return Err("already".into());
+    }
     let sink = crate::voice_sink();
     if sink == 0 {
         return Err("nosink".into());
@@ -552,9 +597,24 @@ pub fn stop(cancel: bool) -> Result<(), String> {
         let _g = lock_g();
         STOPPING.store(false, Ordering::SeqCst);
     }
-    crate::bar::set_voice(false);
-    crate::capsule::hide();
+    feedback_off();
     crate::log("VOICE stopped");
+    // 麦克风完全没信号（未接麦克风 / 被静音 / 系统禁止访问）：明确提示，避免「点了没反应」
+    let peak = f32::from_bits(LAST_PEAK_RMS.load(Ordering::SeqCst));
+    let frames = LAST_FRAMES.load(Ordering::SeqCst);
+    let final_empty = FINAL_TEXT
+        .lock()
+        .map(|t| t.trim().is_empty())
+        .unwrap_or(true);
+    if !cancel && final_empty && frames >= 150 && peak < 0.002 {
+        crate::log(&format!(
+            "VOICE no mic signal peak_rms={:.5} frames={} -> alert",
+            peak, frames
+        ));
+        std::thread::spawn(|| {
+            alert("没有检测到麦克风声音。\n请检查系统默认麦克风是否已连接、没有被静音，并允许应用使用麦克风后重试。");
+        });
+    }
     Ok(())
 }
 
@@ -578,6 +638,28 @@ fn alert(msg: &str) {
     }
 }
 
+/// 开始/取消启动时的可见反馈：胶囊与状态栏麦克风高亮立即出现，不等引擎与麦克风就绪。
+fn feedback_on() {
+    crate::capsule::show();
+    crate::bar::set_voice(true);
+}
+
+fn feedback_off() {
+    crate::bar::set_voice(false);
+    crate::capsule::hide();
+}
+
+/// 启动失败时给用户看得见的提示（不是只写日志）。
+fn start_err_msg(e: &str) -> String {
+    if e.contains("语音包") || e.contains("模型") {
+        "还没有安装离线语音包。\n请打开 设置 → 语音 → 下载语音包，装好后再点麦克风。".to_string()
+    } else if e.contains("sink") || e.contains("前台") || e.contains("nosink") {
+        "请先在文本输入框里点一下、激活 Zime（看到光标/候选后再试）。".to_string()
+    } else {
+        format!("语音输入暂时无法开始：{}", e)
+    }
+}
+
 pub fn toggle() {
     if is_running() {
         crate::log("VOICE toggle -> stop");
@@ -588,25 +670,40 @@ pub fn toggle() {
             });
         return;
     }
-    if STARTING.load(Ordering::SeqCst) {
-        crate::log("VOICE toggle ignored: starting");
+    // 正在启动（首次加载模型 / 预热尚未完成）：再点一次就是「我要停」，等启动返回后立即取消
+    if STARTING.swap(true, Ordering::SeqCst) {
+        START_CANCEL.store(true, Ordering::SeqCst);
+        crate::log("VOICE toggle -> cancel pending start");
         return;
     }
+    START_CANCEL.store(false, Ordering::SeqCst);
+    // 点击后立刻出现胶囊与高亮，给用户明确反馈
+    feedback_on();
     let _ = std::thread::Builder::new()
         .name("zime-voice-tog".into())
         .spawn(|| {
-            if let Err(e) = start() {
+            let res = {
+                let _start_guard = StartGuard;
+                start_inner()
+            };
+            if START_CANCEL.load(Ordering::SeqCst) {
+                START_CANCEL.store(false, Ordering::SeqCst);
+                if res.is_ok() {
+                    let _ = stop(true);
+                }
+                feedback_off();
+                crate::log("VOICE toggle cancelled during start");
+                return;
+            }
+            if let Err(e) = res {
                 crate::log(&format!("VOICE toggle start fail: {}", e));
-                // 失败不能只写日志：给用户看得见的提示并指路
-                let msg = if e.contains("语音包") || e.contains("模型") {
-                    "还没有安装离线语音包。\n请打开 设置 → 语音 → 下载语音包，装好后再点麦克风。"
-                        .to_string()
-                } else if e.contains("sink") || e.contains("前台") || e.contains("nosink") {
-                    "请先在文本输入框里点一下、激活 Zime（看到光标/候选后再试）。".to_string()
-                } else {
-                    format!("语音输入暂时无法开始：{}", e)
-                };
-                alert(&msg);
+                if e == "already" {
+                    return;
+                }
+                feedback_off();
+                let msg = start_err_msg(&e);
+                // 独立线程弹提示，不卡住语音线程
+                std::thread::spawn(move || alert(&msg));
                 return;
             }
             crate::log("VOICE toggle begin");
@@ -640,13 +737,38 @@ pub fn state_line() -> String {
 
 /// 热键回调：按下开始，松开主键提交，期间按 Esc 取消。阻塞热键线程直到会话结束。
 pub fn on_hotkey() {
-    if let Err(e) = start() {
+    // 按下立即出现胶囊与状态栏高亮（不等引擎 / 麦克风初始化）
+    feedback_on();
+    let res = if STARTING.swap(true, Ordering::SeqCst) {
+        Err("starting".to_string())
+    } else {
+        let _start_guard = StartGuard;
+        start_inner()
+    };
+    if let Err(e) = res {
         crate::log(&format!("HOTKEY voice start fail: {}", e));
+        if e == "starting" || e == "already" {
+            return;
+        }
+        feedback_off();
+        let msg = start_err_msg(&e);
+        std::thread::spawn(move || alert(&msg));
+        return;
+    }
+    if START_CANCEL.swap(false, Ordering::SeqCst) {
+        let _ = stop(true);
+        crate::log("HOTKEY voice cancel during start");
         return;
     }
     let cfg = crate::load_config();
     let idx = crate::hotkey::index_of("voice").unwrap_or(0);
     let vk = crate::hotkey::parse(&cfg.hot_key[idx]).map(|h| h.vk).unwrap_or(b'V' as u32);
+    // 启动完成时主键已松开（快速点按 / 模型尚未预热完）：取消会话，不提交空草稿
+    if !key_down(vk) {
+        let _ = stop(true);
+        crate::log("HOTKEY voice cancel: released before ready");
+        return;
+    }
     crate::log(&format!("HOTKEY voice begin vk=0x{:02X}", vk));
     loop {
         std::thread::sleep(Duration::from_millis(15));
@@ -782,6 +904,19 @@ fn run_decode(
         }
     }
     let _ = cap_join.join();
+    // 采集电平诊断：整段音频的峰值 RMS 与帧数（10ms/帧），用于判断麦克风是否真的收到声音
+    let peak_rms = audio
+        .chunks(capture::FRAME_SAMPLES)
+        .map(|c| (c.iter().map(|v| v * v).sum::<f32>() / c.len().max(1) as f32).sqrt())
+        .fold(0.0f32, f32::max);
+    LAST_PEAK_RMS.store(peak_rms.to_bits(), Ordering::SeqCst);
+    LAST_FRAMES.store((audio.len() / capture::FRAME_SAMPLES) as u32, Ordering::SeqCst);
+    crate::log(&format!(
+        "VOICE audio frames={} dur_ms={:.0} peak_rms={:.5}",
+        audio.len() / capture::FRAME_SAMPLES,
+        audio.len() as f64 * 1000.0 / capture::TARGET_RATE as f64,
+        peak_rms
+    ));
     if reason.load(Ordering::SeqCst) == 1 {
         if begun {
             let _ = crate::voice_send_cmd("cancel", "");

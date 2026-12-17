@@ -1,8 +1,10 @@
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护语义化三段（当前 `1.2.7`），对外显示为 `V1.2.7`。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护语义化三段（当前 `1.2.8`），对外显示为 `V1.2.8`。
 
-## [未发布]
+## [V1.2.8] — 2026-12-17
+
+版本号 `1.2.7 → 1.2.8`；安装包 `dist\Zime-1.2.8-setup.exe`（64,378,739 B，SHA-256 `43130ebacdd28fd0cf5156a05787ba3e5456aa5b78a2749faa3e65afea46aba9`）。本版含素笺皮肤 / 候选窗三形态 / 语音输入胶囊，以及用户反馈的 7 项输入体验修复。
 
 ### 新增
 
@@ -33,6 +35,15 @@
   - `zime-server/src/main.rs`：`voice_sink()` 先校验缓存句柄的进程是否仍为前台窗口进程；否则枚举全部 message-only 的 `ZimeProbeSink` 窗口，按进程号匹配前台窗口，候选按「同线程 3 > 激活输入线程 2 > 同进程 1」择优，回写缓存并记 `VOICE sink resolve hwnd=… pid=… tid=… score=…`；`voice_send_cmd` 改用动态解析。
   - `zime-tsf-probe/src/lib.rs`：`Activate` 后台线程注册 `SINK` 增加最多 12 次 ×150ms 重试（服务刚拉起 / 重启时不再注册丢失）。
 
+- **数字后按句号仍上屏「。」**：`zime-tsf-probe` 新增 `char_before_caret`（读光标前一个字符），`InsertPunct.dot` 为真且前一字符是 ASCII 数字时直接上屏英文 `.`，不再交给 Rime 中文标点；中文句末标点、英文模式行为不变。
+- **长串拼音按回车上了首选词**：`VK_RETURN` 改为 `Action::Commit(host.spelling)`，有组合 / 无候选时都把当前拼音原样（英文）上屏，不再输出候选栏第一个词；记事本实测输入 `nihao` 回车 → 文档 `nihao`。
+- **纠错矫枉过正**：`zime-server/src/correct.rs` 改为先按拼音音节表校验拼写——`jiucuo` / `caijian` / `yinhao` / `kuohao` / `duicheng` / `shejigao` / `huxian` / `anni` 等合法拼音直接放行，不再被模糊「纠」成 举措 / 财经 / 一号；仅对非法拼写（`baiidu` → 百度、`shejih` → 设计、`zhuangtail` → 状态）纠错。新增 `syllable_count` 与单测 `valid_pinyin_never_corrected` / `invalid_pinyin_typo_still_corrected`。
+- **词库里有词却先显示单字**：`rank_items` 新增词/字层级（按 `syllable_count` 判定）：多音节拼写时完整覆盖音节的词 > 不足音节的词 > 单字，同层级内才按选词次数/引擎顺序；`anniu` 不再把「按」排在最前（现为「按钮」等词在前），`shurufa` 仍「输入法」优先。
+- **对称符号自动配对与光标居中**（设置项 `sym_mid`，默认开）：新增 `symbols::pair_complete`；服务端 `PUNCT` 在 `sym_mid` 开启时把左半符号补全成对（`（`→`（）`、`【`→`【】`、`“`→`“”`、`《`→`《》`、`(`→`()`、`"`→`""` 等）并回 `TEXT <hex> MID 1`；探针 `InsertPunct` 插入后把光标移到两符号中间，随后输入右半符号且光标后已是该右符号时跳过不重复插入（`skip over`）；探针新增 Shift+9 / Shift+0 圆括号键识别（`punct_keysym` 映射 `(` `)`）。`SET sym_mid 0|1`、`CONF` / `zime-settings --check` 输出 `sym_mid=`；设置「常用」页新增「符号输入」卡片：输入括号、引号等对称符号时自动补全另一半并把光标停在中间（关闭则只输入单个符号）。
+- **按语音快捷键 / 状态栏麦克风没反应**：`voice.rs` 根因修复——① 闲置自动释放引擎 300s → 24h 常驻，服务启动即后台 `spawn_warmup()` 预热流式模型（避免首次按键同步加载 ~4s）；② `toggle()` 改为立即展示反馈（显示胶囊 + 状态栏麦克风高亮），后台线程加载 / 启动，启动中再按一次即取消（`START_CANCEL`）；③ hold 模式松键早于启动完成时取消并不提交空草稿；④ 启动失败或全程无有效音频时 `alert` 明确提示（含「没有检测到麦克风声音，请检查系统默认麦克风…」）；⑤ 日志新增 `VOICE warmup ready/skip`、`VOICE audio frames=… dur_ms=… peak_rms=…`。
+- **点状态栏齿轮弹出设置界面太慢**：`zime-settings` 启动改为异步——首帧不再同步做管道探测 / 语音包 / 词库 / 更新地址 9 次请求（原每次新开命名管道往返），改为 `Task::perform(fetch_boot_responses)` 首帧后单连接批量拉取再回填 `Message::Booted`；`open_settings()` 先 `FindWindowW("Zime 设置")`，已打开则还原置前不再重复冷启进程。实测弹出耗时 ~2223 ms → ~350 ms。
+- **候选窗四角灰色弧形线 + 页码费解**：根因是 GDI+ 自绘 1px 抗锯齿描边（`border=(237,237,236)`）叠在 Win11 DWM 系统圆角之外，重绘后露出灰弧；Win11 改用 `DWMWA_BORDER_COLOR`（属性 34，`COLORREF 0x00BBGGRR`）由 DWM 统一画圆角与描边，仅老系统保留 `SetWindowRgn` + 自绘边框（`paint` 只在 `!DWM_ROUND` 时画边框）；状态栏同步改 `round_window(h, None)`。页码由 `1` 改为 `-1-`（`window.rs` `page_text`）。
+
 ### 验证
 
 - 语音胶囊：`cargo test -p zime-server` 36 passed（语音胶囊 7 项）；release 构建含 `capsule.rs` 的终版 `zime-server.exe` 部署到 `C:\Program Files\Zime`；`target/step7_capsule.py` 56/56 PASS（状态栏点击 / hotkey toggle / hotkey hold 三入口：尺寸 128×34、水平居中、底边距 14、`ex=0x080800A8`、静音 `hmax=4` → 说话峰值 18–22 且高度档 ≥3 个、亮度峰值 > 静音 1.5 倍、前台窗口不失焦、日志含 `CAPSULE show/hide`、结束后胶囊隐藏）；`target/step5_mic.py` 46/46 PASS（更新为素笺 217×36 几何与当前模型输出）；`tools/regress.py` 261/272（11 项 FAIL 均为环境漂移：用户词库条数 80→108 的 `词库`/`DICTSYNC`/`DICTINFO`/`DICTEXPORT`/`TSV`/`DICTIMPORT` 6 项，及依赖词库与语音模型列表状态的 4 张设置页截图 + `cand_light/cand_dark` 基线误差，与胶囊无关，未重录基线）。
@@ -42,6 +53,15 @@
 - 框选截图遮罩强调色 `shot.rs` `ACCENT` 由品牌蓝改为朱砂 `(236,106,76)`（压暗遮罩上更醒目）。
 - 隔离测试环境实测空候选态（Light/Dark、双行 288×70、单行 288×44、面板 392×80）与出现动效（窗口从 y+4 经约 100ms 归位），桌面实拍确认圆角与投影正常。
 - 语音 sink 修复：隔离环境用假前台进程 + `ZimeProbeSink` 窗口实测服务日志出现 `VOICE sink resolve hwnd=… pid=… tid=… score=3`，`VOICE ping` 返回 `ERR timeout`（不再走 `nosink` 弹窗分支）；改动后重新 release 构建并部署 `zime-server.exe` / `zime_tsf_probe.dll`（旧文件 `.old_*` 备份），重启真实服务 `HELLO 5 → OK 5 zime-server-1.2.7`，全量 `tools/regress.py` **272 PASS / 0 FAIL**，`cargo test -p zime-server` 29 passed。置顶钉子改动在隔离环境（`pinned.tsv` 写入 `你好 / 拟好`）放大 4 倍截图确认小巧不抢眼，不影响无置顶环境的 18 张 UI 基线。注：`zime_tsf_probe.dll` 已更新的部分需宿主应用重新加载（重启应用或重新切换输入法）后生效。
+- **1.2.8 输入体验修复验证**：
+  - `cargo test --workspace` 全通过（`zime-server` 40、`zime-voice` 17、`zime-settings` 5、`zime-reg` 2、`zime-bench` 2；新增单测：合法拼音不纠错 / 非法拼写仍纠错 / `pair_complete` / `syllable_count`）。
+  - 记事本实机 TSF 路径：`12.` → `12.`（日志 `punct vk=0xBE ks=0x2E`、`InsertPunct "。" dot=true … final="."`）；`nihao`+回车 → 文档 `nihao`（`Enter commit spelling="nihao"`）；`(` → `（）` 且 `InsertPunct "（）" mid=true`，再按 `)` 日志 `skip over '）'` 不重复；`"` → `“”` 且再按 `"` `skip over '”'`；`SET sym_mid 0` 后 `(` → 单个 `（`。
+  - 候选协议：`CAND jiucuo` 首选「纠错」、`caijian` 首选「裁剪」、`shurufa` 首选「输入法」、`anniu` 词候选排在单字「按」之前（不再首显示「按」）、`yinhao` 不再出现「一号」（「引号」回到候选）；`PUNCT 40` 在 `sym_mid=1` 回 `TEXT <hex(（）)> MID 1`、`sym_mid=0` 回单个 `TEXT <hex(（)>`。
+  - 设置界面弹出耗时：旧版 `zime-settings.exe` 实测 ~2223 ms，新版 ~350 ms（4 次 347–354 ms）；`zime-settings --check` 含 `sym_mid=1` 且与 `CONF` 一致；「常用」页新增「符号输入」卡片。
+  - 真实桌面截屏（浅 / 深色）：候选窗圆角由 DWM 绘制，四角无灰色弧形残留；页码显示 `-1-`。
+  - 语音回归：`target/step5_mic.py` 46/46 PASS、`target/step7_capsule.py` 56/56 PASS（`start_voice_server.py` loopback 隔离服务：状态栏麦克风 / 热键 toggle / hold 三入口录音、草稿滚动、定稿上屏、胶囊显示隐藏与波形起伏）；本机默认录音端点无声时日志出现 `VOICE no mic signal peak_rms=…` 并弹窗提示检查麦克风。
+  - 回归套件：`tools/regress.py` 新增 `sym_mid` 字段 / `PUNCT` 断言 / `SET sym_mid` 往返 / `emoji` 还原，全量 **279 项 PASS / 0 FAIL**（18 张 UI 基线已按 1.2.8 重录）。
+  - 出包 `python tools\pack.py` → `dist\Zime-1.2.8-setup.exe`（64,378,739 B，SHA-256 `43130ebacdd28fd0cf5156a05787ba3e5456aa5b78a2749faa3e65afea46aba9`）；部署到 `C:\Program Files\Zime` 后 `HELLO 5 → OK 5 zime-server-1.2.8`、`PING → PONG`；GitHub `main` 推送与 Release `v1.2.8` 见下。
 
 ## [V1.2.7] — 2026-12-16
 

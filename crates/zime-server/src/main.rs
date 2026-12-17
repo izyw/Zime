@@ -110,6 +110,8 @@ struct Config {
     cand_style: String,
     /// 单行形态下是否在候选前显示当前拼音（默认开）
     single_py: bool,
+    /// 输入成对符号（括号、引号等）后是否把光标移到两个符号中间（默认开）
+    sym_mid: bool,
     /// 首启欢迎是否已看过（设置界面写入；服务端只负责原样保留）
     welcome: bool,
     /// 开机自动启动后台服务（写/删 HKCU\...\Run\Zime），默认开启
@@ -162,6 +164,7 @@ impl Default for Config {
             cand_hl: "auto".to_string(),
             cand_style: "double".to_string(),
             single_py: true,
+            sym_mid: true,
             welcome: false,
             autostart: true,
             voice_provider: "none".to_string(),
@@ -260,6 +263,8 @@ fn load_config() -> Config {
                 }
             } else if let Some(v) = line.strip_prefix("single_py=") {
                 c.single_py = truthy(v);
+            } else if let Some(v) = line.strip_prefix("sym_mid=") {
+                c.sym_mid = truthy(v);
             } else if let Some(v) = line.strip_prefix("welcome=") {
                 c.welcome = truthy(v);
             } else if let Some(v) = line.strip_prefix("autostart=") {
@@ -373,7 +378,7 @@ fn save_config(c: &Config) -> std::io::Result<()> {
     std::fs::write(
         &p,
         format!(
-            "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nfuzzy={}\n{}theme={}\nfontsize={}\nfontweight={}\ncand_bg={}\ncand_text={}\ncand_hl={}\ncand_style={}\nsingle_py={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\n",
+            "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nfuzzy={}\n{}theme={}\nfontsize={}\nfontweight={}\ncand_bg={}\ncand_text={}\ncand_hl={}\ncand_style={}\nsingle_py={}\nsym_mid={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\n",
             c.schema,
             c.emoji as u8,
             c.ascii as u8,
@@ -394,6 +399,7 @@ fn save_config(c: &Config) -> std::io::Result<()> {
             c.cand_hl,
             c.cand_style,
             c.single_py as u8,
+            c.sym_mid as u8,
             c.welcome as u8,
             c.autostart as u8,
             c.voice_provider,
@@ -1054,8 +1060,9 @@ fn inject_words(spelling: &str, items: &[String]) -> Vec<String> {
     out
 }
 
-/// 按人工偏好与选词次数稳定重排：置顶 > 自定义词库 > 使用次数降序 > 引擎原顺序。
-/// `items` 与 `orig`（每项对应的引擎原始下标）同步重排返回。
+/// 按人工偏好与选词次数稳定重排：置顶 > 自定义词库 > 词/字层级 > 使用次数降序 > 引擎原顺序。
+/// 多音节拼写（如 anniu）时，多字词（按钮）固定排在单字（按）之前，选词次数只在同层级内重排，
+/// 避免单字因为几次选词记录被顶到词库词前面。`items` 与 `orig` 同步重排返回。
 fn rank_items(spelling: &str, items: &[String], orig: &[usize]) -> (Vec<String>, Vec<usize>) {
     if items.len() <= 1 {
         return (items.to_vec(), orig.to_vec());
@@ -1066,17 +1073,38 @@ fn rank_items(spelling: &str, items: &[String], orig: &[usize]) -> (Vec<String>,
     if freq.is_empty() && pinned.is_empty() && custom.is_empty() {
         return (items.to_vec(), orig.to_vec());
     }
+    let syllables = correct::syllable_count(spelling);
+    let multi_syllable = syllables >= 2;
+    // 词/字层级：多音节拼写时，完整覆盖全部音节的词最高（shurufa → 输入法），
+    // 其次是不足音节的词（anniu → 按钮/按牛），单字最低（按）。选词次数只在同层级内生效。
+    let word_tier = |w: &str| -> u8 {
+        if multi_syllable && is_han_word(w) {
+            let n = w.chars().count();
+            if n >= syllables {
+                2
+            } else if n >= 2 {
+                1
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    };
     let mut order: Vec<usize> = (0..items.len()).collect();
     order.sort_by(|&a, &b| {
-        let score = |i: usize| -> (u8, u8, u32) {
+        let score = |i: usize| -> (u8, u8, u8, u32) {
             let w = &items[i];
             let p = pinned.iter().any(|(s, x)| x == w && pair_matches(s, spelling)) as u8;
             let c = custom.iter().any(|(s, x)| x == w && pair_matches(s, spelling)) as u8;
-            (p, c, freq.get(w).copied().unwrap_or(0))
+            (p, c, word_tier(w), freq.get(w).copied().unwrap_or(0))
         };
-        let (pa, ca, fa) = score(a);
-        let (pb, cb, fb) = score(b);
-        pb.cmp(&pa).then(cb.cmp(&ca)).then(fb.cmp(&fa))
+        let (pa, ca, ka, fa) = score(a);
+        let (pb, cb, kb, fb) = score(b);
+        pb.cmp(&pa)
+            .then(cb.cmp(&ca))
+            .then(kb.cmp(&ka))
+            .then(fb.cmp(&fa))
     });
     (
         order.iter().map(|&i| items[i].clone()).collect(),
@@ -1909,7 +1937,12 @@ fn about_box() {
 }
 
 /// 拉起设置界面（与本进程同目录的 zime-settings.exe）。
+/// 已经开着设置窗口时直接把它提到前台，避免每次点齿轮都冷启动一个新进程。
 fn open_settings() {
+    if focus_settings_window() {
+        log("SETTINGS focus existing");
+        return;
+    }
     let exe = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("zime-settings.exe")));
@@ -1923,6 +1956,26 @@ fn open_settings() {
             log("SETTINGS open");
         }
         _ => log("SETTINGS missing zime-settings.exe"),
+    }
+}
+
+/// 找到已打开的「Zime 设置」窗口并还原/置前；没有则返回 false。
+fn focus_settings_window() -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+    let title: Vec<u16> = "Zime 设置".encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let Ok(h) = FindWindowW(None, PCWSTR(title.as_ptr())) else {
+            return false;
+        };
+        if h.0.is_null() || !IsWindowVisible(h).as_bool() {
+            return false;
+        }
+        let _ = ShowWindow(h, SW_RESTORE);
+        let _ = SetForegroundWindow(h);
+        true
     }
 }
 
@@ -3250,7 +3303,7 @@ fn handle_line(line: &str) -> (String, bool) {
             }
             (
                 format!(
-                    "CONF schema={} emoji={} layout={} page={} fuzzy={} theme={} fontsize={} fontweight={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={}{} update_url={}\n",
+                    "CONF schema={} emoji={} layout={} page={} fuzzy={} theme={} fontsize={} fontweight={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sym_mid={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={}{} update_url={}\n",
                     c.schema,
                     c.emoji as u8,
                     if c.vertical { "vertical" } else { "horizontal" },
@@ -3264,6 +3317,7 @@ fn handle_line(line: &str) -> (String, bool) {
                     c.cand_hl,
                     c.cand_style,
                     c.single_py as u8,
+                    c.sym_mid as u8,
                     c.autostart as u8,
                     c.voice_provider,
                     hex_or_dash(&c.voice_base_url),
@@ -3506,6 +3560,7 @@ fn handle_line(line: &str) -> (String, bool) {
                     let _ = save_config(&c);
                     // 释放已加载引擎：下次语音会话 / 精修按新选择重新加载
                     voice::release_engines();
+                    voice::spawn_warmup();
                     log(&format!("SET {}={}", key, if id.is_empty() { "auto" } else { id }));
                     (format!("OK {} {}\n", key, hex_or_dash(id)), false)
                 }
@@ -3641,6 +3696,15 @@ fn handle_line(line: &str) -> (String, bool) {
                     window::refresh();
                     log(&format!("SET single_py={}", on as u8));
                     (format!("OK single_py {}\n", on as u8), false)
+                }
+                // SET sym_mid <0|1>：输入成对符号（括号/引号等）后光标是否移到两符号中间 → 落盘
+                "sym_mid" => {
+                    let on = truthy(val);
+                    let mut c = load_config();
+                    c.sym_mid = on;
+                    let _ = save_config(&c);
+                    log(&format!("SET sym_mid={}", on as u8));
+                    (format!("OK sym_mid {}\n", on as u8), false)
                 }
                 _ => ("ERR badarg\n".to_string(), false),
             }
@@ -3780,11 +3844,27 @@ fn handle_line(line: &str) -> (String, bool) {
                             None => base,
                         }
                     };
+                    // 光标居中设置开启时：按左括号 / 左引号自动补全另一半（如 （ → （）、“ → “”），
+                    // 由探针在插入后把光标移到两符号中间；关闭时只输入单个符号（光标自然在后面）。
+                    let sym_mid = load_config().sym_mid;
+                    let out = if sym_mid {
+                        symbols::pair_complete(&t).unwrap_or_else(|| t.clone())
+                    } else {
+                        t.clone()
+                    };
+                    let mid = sym_mid && out.chars().count() == 2 && out != t;
                     log(&format!(
-                        "PUNCT 0x{:X} ascii={} full={} punct={} -> {:?}",
-                        ks, st.ascii as u8, st.full as u8, st.punct as u8, t
+                        "PUNCT 0x{:X} ascii={} full={} punct={} sym_mid={} mid={} -> {:?}",
+                        ks, st.ascii as u8, st.full as u8, st.punct as u8, sym_mid as u8, mid as u8, out
                     ));
-                    (format!("TEXT {}\n", hex_encode(&t)), false)
+                    (
+                        if mid {
+                            format!("TEXT {} MID 1\n", hex_encode(&out))
+                        } else {
+                            format!("TEXT {}\n", hex_encode(&out))
+                        },
+                        false,
+                    )
                 }
             }
         }
@@ -4012,6 +4092,7 @@ fn main() {
     }
     init_engine();
     voice::spawn_idle_watcher();
+    voice::spawn_warmup();
     // 多实例并发：每个工作线程保留一个命名管道实例，可同时服务多个客户端。
     // 引擎访问由 ENGINE 互斥串行化（librime 非线程安全），窗口状态自带锁。
     for _ in 0..WORKERS {

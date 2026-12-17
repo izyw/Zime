@@ -48,7 +48,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_TIMER, WNDCLASSW,
 };
 
-use crate::gfx::{argb, argb_a, init as gfx_init, round_window, Gfx};
+use crate::gfx::{argb, argb_a, init as gfx_init, round_window, set_border_color, Gfx};
 use crate::theme;
 
 /// 鼠标离开窗口（windows-rs 把它放在 UI::Controls 模块，直接写字面量免得为它开 feature）。
@@ -502,13 +502,9 @@ fn caret_w() -> i32 {
     ((1.2 * scale()).round() as i32).max(1)
 }
 
-/// 页码文字：知道总页数（已在最后一页）显示 `p / total`，否则只显示当前页号。
-fn page_text(page: usize, is_last: bool) -> String {
-    if is_last {
-        format!("{} / {}", page + 1, page + 1)
-    } else {
-        format!("{}", page + 1)
-    }
+/// 页码文字：始终显示成 `-当前页-`（如 `-1-`），比单独一个数字更明确是页码。
+fn page_text(page: usize, _is_last: bool) -> String {
+    format!("-{}-", page + 1)
 }
 
 // ---------------------------------------------------------------- 布局
@@ -1332,16 +1328,19 @@ fn paint(h: HWND, dc: HDC) {
     let s = scale() as f32;
     let (ww_win, wh_win) = (rc.right.max(l.w), rc.bottom.max(l.h));
 
-    // 纸面外描边（1px，圆角 12）
-    g.round_rect(
-        0.5,
-        0.5,
-        ww_win as f32 - 0.5,
-        wh_win as f32 - 0.5,
-        sc(T::WIN_RADIUS) as f32,
-        None,
-        Some((argb(t.border), 1.0)),
-    );
+    // 纸面外描边（1px，圆角 12）：Win11 上由 DWM 按系统圆角描边（见 round_window），
+    // 这里只在老系统（无 DWM 圆角，靠 SetWindowRgn 裁剪）时自绘，避免两套圆角叠出灰弧。
+    if !DWM_ROUND.with(|c| c.get()) {
+        g.round_rect(
+            0.5,
+            0.5,
+            ww_win as f32 - 0.5,
+            wh_win as f32 - 0.5,
+            sc(T::WIN_RADIUS) as f32,
+            None,
+            Some((argb(t.border), 1.0)),
+        );
+    }
 
     // 组字串 + 光标（双行上沿 / 单行行首 / 面板底栏）
     if l.py_draw {
@@ -2095,6 +2094,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
 /// 主题/配色切换后请求重绘（bg_brush 缓存键含主题代次，会自动重建底色刷）。
 pub fn apply_theme() {
     if let Some(h) = hwnd() {
+        if DWM_ROUND.with(|c| c.get()) {
+            set_border_color(h, theme::cur().border);
+        }
         let _ = unsafe { InvalidateRect(Some(h), None, true) };
     }
 }
@@ -2167,7 +2169,7 @@ pub fn start() {
             Err(_) => return,
         };
         HWND_VAL.store(h.0 as isize, Ordering::Release);
-        DWM_ROUND.with(|c| c.set(round_window(h)));
+        DWM_ROUND.with(|c| c.set(round_window(h, Some(theme::cur().border))));
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);

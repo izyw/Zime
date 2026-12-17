@@ -75,7 +75,7 @@ KEY_DEFAULT = {
 KEY_ON_DEFAULT = {"shot": 1, "trad": 1, "ascii": 0, "full": 0, "punct": 0, "bar": 0, "settings": 0, "voice": 0}
 CHECK_FIELDS = (
     ["schema=", "emoji=", "layout=", "page=", "fuzzy=", "theme=", "fontsize=", "fontweight=",
-     "cand_bg=", "cand_text=", "cand_hl=", "cand_style=", "single_py=",
+     "cand_bg=", "cand_text=", "cand_hl=", "cand_style=", "single_py=", "sym_mid=",
      "ascii=", "full=", "punct=", "trad=", "welcome=",
      "autostart=", "voice_provider=", "voice_base_url=", "voice_model=", "voice_key_set=",
      "cloud_agree=", "voice_mode=", "learn=", "syncdir=", "update_url="]
@@ -197,13 +197,13 @@ class Runner:
 
 def sec_proto(r, srv):
     print("\n[proto] 协议基础")
-    r.eq("HELLO 5", srv.rq("HELLO 5"), "OK 5 zime-server-%s" % os.environ.get("ZIME_VER", "1.2.7"))
+    r.eq("HELLO 5", srv.rq("HELLO 5"), "OK 5 zime-server-%s" % os.environ.get("ZIME_VER", "1.2.8"))
     r.eq("HELLO 4 拒绝", srv.rq("HELLO 4"), "ERR version expect 5")
     r.eq("PING", srv.rq("PING"), "PONG")
 
     kv = conf(srv)
     need = ["schema", "emoji", "layout", "page", "fuzzy", "theme", "fontsize", "fontweight",
-            "cand_bg", "cand_text", "cand_hl", "cand_style", "single_py", "autostart",
+            "cand_bg", "cand_text", "cand_hl", "cand_style", "single_py", "sym_mid", "autostart",
             "voice_provider", "voice_base_url", "voice_model", "voice_key_set", "cloud_agree",
             "voice_mode", "learn", "syncdir", "update_url"] + \
         ["hot_%s" % i for i in IDS] + ["hot_%s_key" % i for i in IDS]
@@ -279,6 +279,14 @@ def sec_proto(r, srv):
     r.eq("非法 hex COMMIT", srv.rq("COMMIT zz 0"), "ERR badarg")
     r.eq("未知命令", srv.rq("WAT"), "ERR unknown")
     r.eq("未知 SET 键", srv.rq("SET nope 1"), "ERR badarg")
+
+    # 对称符号：sym_mid 开启时左括号自动补全成对并带 MID 1；关闭时只输出单个符号
+    r.eq("SET sym_mid 1", srv.rq("SET sym_mid 1"), "OK sym_mid 1")
+    r.eq("PUNCT 40 sym_mid=1 → （） MID 1", srv.rq("PUNCT 40"), "TEXT %s MID 1" % hx("（）"))
+    r.eq("PUNCT 41 右括号不补全 → ）", srv.rq("PUNCT 41"), "TEXT %s" % hx("）"))
+    r.eq("SET sym_mid 0", srv.rq("SET sym_mid 0"), "OK sym_mid 0")
+    r.eq("PUNCT 40 sym_mid=0 → 单个（", srv.rq("PUNCT 40"), "TEXT %s" % hx("（"))
+    r.eq("SET sym_mid 1", srv.rq("SET sym_mid 1"), "OK sym_mid 1")
 
     # 全角开关：英文模式（ascii=1）上屏原始 ASCII，再经 to_fullwidth 转全角
     srv.rq("SET ascii 1")
@@ -381,6 +389,7 @@ def sec_set(r, srv):
         r.check("SET %s 0 → STAT %s=0" % (k, k), s2.get(resp_key) == "0", s2)
 
     # Emoji 开关：emoji=1 时 rime-ice 会给 xiao 补充 emoji 词条（😄/😊 等）
+    emoji0 = conf(srv).get("emoji", "1")
     srv.rq("SET emoji 0")
     c0 = cands(srv, "xiao")
     r.eq("SET emoji 1", srv.rq("SET emoji 1"), "OK emoji 1")
@@ -392,6 +401,7 @@ def sec_set(r, srv):
     r.eq("CONF emoji=0", conf(srv).get("emoji"), "0")
     c2 = cands(srv, "xiao")
     r.check("emoji=0 复原候选", c2 == c0, c2)
+    srv.rq("SET emoji %s" % emoji0)
     srv.rq("HIDE")
 
     # 开机自启（注册表实测）
@@ -597,7 +607,7 @@ def sec_check(r, srv):
     kv = conf(srv)
     for f in ("schema=", "emoji=", "page=", "fuzzy=", "theme=", "autostart=",
               "fontsize=", "fontweight=", "cand_bg=", "cand_text=", "cand_hl=",
-              "cand_style=", "single_py=",
+              "cand_style=", "single_py=", "sym_mid=",
               "voice_provider=", "voice_key_set=", "cloud_agree=", "voice_mode=", "learn="):
         token = f + kv.get(f[:-1], "")
         r.check("--check %s 与 CONF 一致" % f[:-1], token in out, "期望包含 %r" % token)
@@ -1132,7 +1142,7 @@ def restore(srv, snap):
         steps.append("SET schema %s" % snap["schema"])
         steps.append("SET emoji %s" % snap.get("emoji", "0"))
     for k in ("emoji", "layout", "page", "theme", "fontsize", "fontweight", "cand_bg", "cand_text",
-              "cand_hl", "cand_style", "single_py", "autostart", "fuzzy", "voice_mode"):
+              "cand_hl", "cand_style", "single_py", "sym_mid", "autostart", "fuzzy", "voice_mode"):
         if cur.get(k) != snap.get(k):
             steps.append("SET %s %s" % (k, snap.get(k, "")))
     # 词库：学习开关（CONF 里是 0/1）与同步目录（CONF 里是 hex 或 `-`，可直接回填）

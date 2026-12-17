@@ -170,10 +170,12 @@ impl Gfx {
 }
 
 
-/// 让 Win11 的 DWM 给窗口做原生圆角 + 柔和投影 + 去掉 1px 系统描边。
+/// 让 Win11 的 DWM 给窗口做原生圆角 + 柔和投影 + 主题色 1px 描边。
 /// 成功后四角由系统按 alpha 抗锯齿裁出，比 `SetWindowRgn` 的硬裁剪干净得多。
-/// 老系统（Win10 及更早）返回 false，调用方退回 `SetWindowRgn`。
-pub fn round_window(h: HWND) -> bool {
+/// 描边交给 DWM 画（会严格贴合系统圆角），调用方不要再自己 GDI+ 描外框，
+/// 否则两条半径不一致的圆角叠在一起，四角会露出一圈「裁剪不干净」的灰色弧线。
+/// 老系统（Win10 及更早）返回 false，调用方退回 `SetWindowRgn` + 自行描边。
+pub fn round_window(h: HWND, border: Option<(u8, u8, u8)>) -> bool {
     unsafe {
         // DWMWA_WINDOW_CORNER_PREFERENCE(33) = DWMWCP_ROUND(2)
         let pref: i32 = 2;
@@ -187,15 +189,34 @@ pub fn round_window(h: HWND) -> bool {
         {
             return false;
         }
-        // DWMWA_BORDER_COLOR(34) = DWMWA_COLOR_NONE(0xFFFFFFFE)：不画描边
-        let none: u32 = 0xFFFF_FFFE;
+        match border {
+            Some(c) => set_border_color(h, c),
+            None => {
+                // DWMWA_BORDER_COLOR(34) = DWMWA_COLOR_NONE(0xFFFFFFFE)：不画描边
+                let none: u32 = 0xFFFF_FFFE;
+                let _ = DwmSetWindowAttribute(
+                    h,
+                    DWMWINDOWATTRIBUTE(34),
+                    &none as *const u32 as *const core::ffi::c_void,
+                    4,
+                );
+            }
+        }
+        true
+    }
+}
+
+/// 设置 DWM 绘制的 1px 窗口描边颜色（COLORREF = 0x00BBGGRR）。
+pub fn set_border_color(h: HWND, border: (u8, u8, u8)) {
+    let color: u32 = (border.0 as u32) | ((border.1 as u32) << 8) | ((border.2 as u32) << 16);
+    unsafe {
+        // DWMWA_BORDER_COLOR(34)
         let _ = DwmSetWindowAttribute(
             h,
             DWMWINDOWATTRIBUTE(34),
-            &none as *const u32 as *const core::ffi::c_void,
+            &color as *const u32 as *const core::ffi::c_void,
             4,
         );
-        true
     }
 }
 

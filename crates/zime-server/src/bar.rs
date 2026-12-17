@@ -1117,7 +1117,7 @@ pub fn start() {
             Err(_) => return,
         };
         HWND_VAL.store(h.0 as isize, Ordering::Release);
-        DWM_ROUND.with(|c| c.set(round_window(h)));
+        DWM_ROUND.with(|c| c.set(round_window(h, None)));
         show_initial();
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
