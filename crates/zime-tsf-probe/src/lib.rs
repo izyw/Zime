@@ -762,7 +762,7 @@ fn spawn_server() {
     use windows::core::PCWSTR;
     use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW};
     use windows::Win32::System::Threading::{
-        CreateProcessW, CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTUPINFOW,
+        CreateProcessW, CREATE_NO_WINDOW, NORMAL_PRIORITY_CLASS, PROCESS_INFORMATION, STARTUPINFOW,
     };
     unsafe {
         let addr = spawn_server as *const () as *const c_void;
@@ -811,7 +811,7 @@ fn spawn_server() {
             None,
             None,
             false,
-            CREATE_NO_WINDOW,
+            CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS,
             None,
             PCWSTR::null(),
             &si,
@@ -874,11 +874,12 @@ fn server_request(line: &str) -> Option<String> {
                 }
             }
         }
-        waited_ms += 20;
+        // 拉起后 4ms 粒度轮询管道就绪（原 20ms：服务 ≈100ms 起来，平均白等 10ms）
+        waited_ms += 4;
         if waited_ms > 1500 {
             return None;
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(std::time::Duration::from_millis(4));
     }
 }
 

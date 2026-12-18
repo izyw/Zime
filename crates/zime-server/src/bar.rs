@@ -1085,7 +1085,9 @@ unsafe fn popup_menu(h: HWND, lparam: LPARAM) {
 
 /// 启动状态栏窗口线程（初始隐藏）。
 pub fn start() {
-    std::thread::spawn(|| unsafe {
+    let _ = std::thread::Builder::new()
+        .name("zime-bar".into())
+        .spawn(|| unsafe {
         gfx_init();
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
         let class_name = wide_nul("ZimeStatusBar");
@@ -1129,13 +1131,25 @@ pub fn start() {
 }
 
 /// 更新四个开关的显示状态（由 main 在 CAND / SET 之后调用）。
+/// 状态未变时不触发重绘：CAND 每键都会调用这里，而状态栏一帧要画 4 个 DirectWrite
+/// 文字 + 2 个 GDI+ 图标，无条件重绘会让每次按键都白白烧掉一段状态栏绘制。
 pub fn update(st: Status) {
-    if let Ok(mut g) = STATE.lock() {
-        *g = st;
-    }
-    if let Some(h) = hwnd() {
-        unsafe {
-            let _ = PostMessageW(Some(h), WM_APP_REFRESH, WPARAM(0), LPARAM(0));
+    let changed = match STATE.lock() {
+        Ok(mut g) => {
+            if *g == st {
+                false
+            } else {
+                *g = st;
+                true
+            }
+        }
+        Err(_) => false,
+    };
+    if changed {
+        if let Some(h) = hwnd() {
+            unsafe {
+                let _ = PostMessageW(Some(h), WM_APP_REFRESH, WPARAM(0), LPARAM(0));
+            }
         }
     }
 }

@@ -48,7 +48,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_TIMER, WNDCLASSW,
 };
 
-use crate::gfx::{argb, argb_a, init as gfx_init, round_window, set_border_color, Gfx};
+use crate::gfx::{argb, init as gfx_init, round_window, set_border_color, Gfx};
+use crate::shapes::{self, Key as SKey};
 use crate::theme;
 
 /// 鼠标离开窗口（windows-rs 把它放在 UI::Controls 模块，直接写字面量免得为它开 feature）。
@@ -283,6 +284,10 @@ thread_local! {
     static TRACKING: Cell<bool> = const { Cell::new(false) };
     /// 光标闪烁相位（true = 显示）
     static CARET: Cell<bool> = const { Cell::new(true) };
+    /// 最近一次绘制时的光标矩形（空 = 无光标）：闪烁定时器只失效这一小块
+    static CARET_RC: Cell<RECT> = const { Cell::new(RECT { left: 0, top: 0, right: 0, bottom: 0 }) };
+    /// 出现动效上一帧的位移（dy 未变时不再调用 SetWindowPos）
+    static ANIM_DY: Cell<i32> = const { Cell::new(-999) };
     static TIMER_ON: Cell<bool> = const { Cell::new(false) };
     /// 出现动效起点（None = 未在动画中）
     static ANIM_T0: RefCell<Option<std::time::Instant>> = RefCell::new(None);
@@ -1148,6 +1153,19 @@ fn hit_test(st: &State, x: i32, y: i32) -> Hit {
 
 // ---------------------------------------------------------------- 绘制
 
+/// 纯色矩形填充（GDI）：光标竖线、选中批注线这类 1~2px 高的直条用 GDI 直接填，
+/// 避免每帧为它付一次 GDI+ 路径调用（首次 ≈0.85ms、其余 ≈0.3ms）。
+fn fill_rect_color(dc: HDC, r: &RECT, c: (u8, u8, u8)) {
+    if r.right <= r.left || r.bottom <= r.top {
+        return;
+    }
+    unsafe {
+        let br = CreateSolidBrush(rgb(c));
+        FillRect(dc, r, br);
+        let _ = DeleteObject(br.into());
+    }
+}
+
 fn draw_gdi(dc: HDC, s: &str, rc: RECT, f: HFONT, fg: (u8, u8, u8), align: DRAW_TEXT_FORMAT) {
     let mut r = rc;
     let mut w: Vec<u16> = s.encode_utf16().collect();
@@ -1168,7 +1186,17 @@ fn draw_gdi(dc: HDC, s: &str, rc: RECT, f: HFONT, fg: (u8, u8, u8), align: DRAW_
 }
 
 /// 候选项正文：Emoji / 复杂符号走 DirectWrite 彩色文本，失败退回 GDI。
-fn draw_word(dc: HDC, item: &str, rc: RECT, f: HFONT, px: i32, weight: u32, fg: (u8, u8, u8)) {
+/// `bg` 为该项底色（有悬停/按下底色时传 None）：同底色下 emoji 结果走位图缓存。
+fn draw_word(
+    dc: HDC,
+    item: &str,
+    rc: RECT,
+    f: HFONT,
+    px: i32,
+    weight: u32,
+    fg: (u8, u8, u8),
+    bg: Option<(u8, u8, u8)>,
+) {
     let mut r = rc;
     let mut w: Vec<u16> = item.encode_utf16().collect();
     if w.is_empty() {
@@ -1178,7 +1206,7 @@ fn draw_word(dc: HDC, item: &str, rc: RECT, f: HFONT, px: i32, weight: u32, fg: 
         let old = SelectObject(dc, f.into());
         SetTextColor(dc, rgb(fg));
         let colored = crate::emojitext::needs(item)
-            && crate::emojitext::draw(dc, item, r, px, weight, fg);
+            && crate::emojitext::draw_bg(dc, item, r, px, weight, fg, bg);
         if !colored {
             DrawTextW(
                 dc,
@@ -1191,9 +1219,59 @@ fn draw_word(dc: HDC, item: &str, rc: RECT, f: HFONT, px: i32, weight: u32, fg: 
     }
 }
 
-/// 左右尖角：`dir` = -1 左、+1 右，尖点在 (cx, cy)；`w` 为整体宽度、`hh` 为半高、`pen` 为线宽。
-fn chevron(
-    g: &Gfx,
+// —— 小图形位图缓存（shapes.rs）：候选窗每帧要画的小图形（悬停底、焦点环、折角、图钉）
+// 首帧用 GDI+ 渲染进 DIB 缓存，之后每帧一次 BitBlt，热路径不再有任何 GDI+ 调用 ——
+
+const SK_ROUND_FILL: u8 = 1;
+const SK_ROUND_STROKE: u8 = 2;
+const SK_CHEV: u8 = 3;
+const SK_PIN: u8 = 4;
+
+/// 浮点几何参数按 1/16 像素量化入缓存键
+fn q16(v: f32) -> i32 {
+    (v * 16.0).round() as i32
+}
+
+/// 圆角纯色底（悬停/按下/按钮底）：底色是窗口表面色，圆角外像素与表面色一致。
+fn round_fill(dc: HDC, r: RECT, radius: i32, color: (u8, u8, u8), bg: (u8, u8, u8)) {
+    let w = r.right - r.left;
+    let h = r.bottom - r.top;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let key = SKey::new(SK_ROUND_FILL, &[radius], color, bg);
+    shapes::shape(dc, r.left, r.top, w, h, key, |g| {
+        g.round_rect(0.0, 0.0, w as f32, h as f32, radius as f32, Some(argb(color)), None);
+    });
+}
+
+/// 圆角描边（焦点环）：`pen_q` = 线宽×4；位图四周留 2px，避免抗锯齿边缘被裁。
+fn round_stroke(dc: HDC, r: RECT, radius: i32, pen_q: i32, color: (u8, u8, u8), bg: (u8, u8, u8)) {
+    let pad = 2;
+    let w0 = r.right - r.left;
+    let h0 = r.bottom - r.top;
+    if w0 <= 0 || h0 <= 0 {
+        return;
+    }
+    let (w, h) = (w0 + pad * 2, h0 + pad * 2);
+    let key = SKey::new(SK_ROUND_STROKE, &[radius, pen_q], color, bg);
+    shapes::shape(dc, r.left - pad, r.top - pad, w, h, key, |g| {
+        g.round_rect(
+            pad as f32,
+            pad as f32,
+            (pad + w0) as f32,
+            (pad + h0) as f32,
+            radius as f32,
+            None,
+            Some((argb(color), pen_q as f32 / 4.0)),
+        );
+    });
+}
+
+/// 折角/尖角图标（`dir` = -1 左尖角、+1 右尖角、0 向下折角）；(cx, cy) 为尖角中心，
+/// 半像素偏移入缓存键以保持与直接 GDI+ 绘制相同的子像素位置。
+fn chevron_bitmap(
+    dc: HDC,
     cx: f32,
     cy: f32,
     dir: i32,
@@ -1201,38 +1279,44 @@ fn chevron(
     hh: f32,
     pen: f32,
     color: (u8, u8, u8),
+    bg: (u8, u8, u8),
 ) {
-    let tip = cx + dir as f32 * w / 2.0;
-    let back = cx - dir as f32 * w / 2.0;
-    g.polyline(
-        &[(back, cy - hh), (tip, cy), (back, cy + hh)],
-        false,
-        None,
-        Some((argb(color), pen.max(1.0))),
-    );
+    let span_x = if dir == 0 { 2.0 * w } else { w };
+    let bw = (span_x + pen).ceil() as i32 + 3;
+    let bh = (2.0 * hh + pen).ceil() as i32 + 3;
+    let x0 = (cx - bw as f32 / 2.0).floor() as i32;
+    let y0 = (cy - bh as f32 / 2.0).floor() as i32;
+    let fx = ((cx - x0 as f32) * 2.0).round() as i32;
+    let fy = ((cy - y0 as f32) * 2.0).round() as i32;
+    let key = SKey::new(SK_CHEV, &[dir, fx, fy, q16(w), q16(hh), q16(pen)], color, bg);
+    shapes::shape(dc, x0, y0, bw, bh, key, |g| {
+        let rcx = fx as f32 / 2.0;
+        let rcy = fy as f32 / 2.0;
+        let pts: [(f32, f32); 3] = if dir == 0 {
+            [(rcx - w, rcy - hh), (rcx, rcy + hh), (rcx + w, rcy - hh)]
+        } else {
+            let tip = rcx + dir as f32 * w / 2.0;
+            let back = rcx - dir as f32 * w / 2.0;
+            [(back, rcy - hh), (tip, rcy), (back, rcy + hh)]
+        };
+        g.polyline(&pts, false, None, Some((argb(color), pen.max(1.0))));
+    });
 }
 
 /// 向下折角（「更多」按钮图标）。
-fn chevron_down(g: &Gfx, cx: f32, cy: f32, color: (u8, u8, u8)) {
+fn chevron_down_bitmap(dc: HDC, cx: f32, cy: f32, color: (u8, u8, u8), bg: (u8, u8, u8)) {
     let s = scale() as f32;
     let hw = 3.5 * s;
     let hh = 1.8 * s;
     let pen = (1.3 * s).max(1.0);
-    g.polyline(
-        &[(cx - hw, cy - hh), (cx, cy + hh), (cx + hw, cy - hh)],
-        false,
-        None,
-        Some((argb(color), pen)),
-    );
+    chevron_bitmap(dc, cx, cy, 0, hw, hh, pen, color, bg);
 }
 
 /// 图钉图标（置顶标记）：横帽 + 上宽下窄钉身 + 竖直尖针。`cx` 为水平中心，`cy` 为垂直中心。
 /// 置顶小钉：11×12 的细线图钉（线宽 1.15，无实心块），中性墨色——
 /// 朱砂只留给输入光标、组字下划线、选中候选的序号/批注线、状态栏激活键，钉子不抢色。
 /// 造型：扁圆角钉帽（描边）+ 收窄的钉身（描边）+ 细针尖，居中放在序号与词之间。
-fn draw_pin(g: &Gfx, cx: i32, cy: i32, color: (u8, u8, u8), s: f32) {
-    let x = cx as f32;
-    let y = cy as f32;
+fn draw_pin_gfx(g: &Gfx, x: f32, y: f32, color: (u8, u8, u8), s: f32) {
     let c = argb(color);
     let pen = (1.15 * s).max(1.0);
     // 钉帽：扁圆角胶囊（描边，高 3.2、宽 9）
@@ -1261,9 +1345,24 @@ fn draw_pin(g: &Gfx, cx: i32, cy: i32, color: (u8, u8, u8), s: f32) {
     g.line(x, y + 2.5 * s, x, y + 5.9 * s, c, pen);
 }
 
+/// 整枚图钉画进一张小位图缓存（中心 (cx, cy) 为整数像素）。
+fn pin_bitmap(dc: HDC, cx: i32, cy: i32, color: (u8, u8, u8), s: f32, bg: (u8, u8, u8)) {
+    let pen = (1.15 * s).max(1.0);
+    let hw = 4.5 * s + pen / 2.0 + 1.5;
+    let hh = 5.9 * s + pen / 2.0 + 1.5;
+    let bw = (hw * 2.0).ceil() as i32;
+    let bh = (hh * 2.0).ceil() as i32;
+    let x0 = cx - bw / 2;
+    let y0 = cy - bh / 2;
+    let key = SKey::new(SK_PIN, &[q16(s)], color, bg);
+    shapes::shape(dc, x0, y0, bw, bh, key, |g| {
+        draw_pin_gfx(g, (cx - x0) as f32, (cy - y0) as f32, color, s);
+    });
+}
+
 /// 展开面板底栏的翻页按钮：24×24、圆角 8；禁用时整枚淡化（35%），无悬停底。
 fn draw_pgbtn(
-    g: &Gfx,
+    dc: HDC,
     t: theme::Tokens,
     r: RECT,
     enabled: bool,
@@ -1272,7 +1371,7 @@ fn draw_pgbtn(
     right: bool,
 ) {
     let s = scale() as f32;
-    let rad = sc(T::P_PGBTN_RADIUS) as f32;
+    let rad = sc(T::P_PGBTN_RADIUS);
     let bg = if !enabled {
         None
     } else if press {
@@ -1283,8 +1382,9 @@ fn draw_pgbtn(
         None
     };
     if let Some(c) = bg {
-        g.round_rect(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32, rad, Some(argb(c)), None);
+        round_fill(dc, r, rad, c, t.surface);
     }
+    let under = bg.unwrap_or(t.surface);
     let col = if !enabled {
         mixc(t.surface, t.ink2, 0.35)
     } else if hover || press {
@@ -1294,8 +1394,8 @@ fn draw_pgbtn(
     };
     let cx = (r.left + r.right) as f32 / 2.0;
     let cy = (r.top + r.bottom) as f32 / 2.0;
-    chevron(
-        g,
+    chevron_bitmap(
+        dc,
         cx,
         cy,
         if right { 1 } else { -1 },
@@ -1303,10 +1403,20 @@ fn draw_pgbtn(
         3.25 * s,
         (1.15 * s).max(1.0),
         col,
+        under,
     );
 }
 
+/// 候选窗绘制剖析开关：环境变量 ZIME_PROFILE 存在时，每帧把各段耗时写进 server.log
+/// （`WINP refresh ...` / `WINP paint ...`）。默认关闭，一次 OnceLock 读取。
+fn prof_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ZIME_PROFILE").is_some())
+}
+
 fn paint(h: HWND, dc: HDC) {
+    let timing = prof_on();
+    let t0 = timing.then(std::time::Instant::now);
     let st = STATE.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
     let mut rc = RECT::default();
     unsafe {
@@ -1315,15 +1425,22 @@ fn paint(h: HWND, dc: HDC) {
         FillRect(dc, &rc, b);
         SetBkMode(dc, TRANSPARENT);
     }
-    let l = if st.layout.rects.len() == st.items.len()
+    // 借用 st 中的布局（原先每帧 clone 整份 Layout＝10 个 Vec 的复制）
+    let computed;
+    let l: &Layout = if st.layout.rects.len() == st.items.len()
         && st.layout.w > 0
         && st.layout.kind == cur_kind()
     {
-        st.layout.clone()
+        &st.layout
     } else {
-        compute_layout(dc, &st.items, &st.spelling, st.page, st.is_last)
+        computed = compute_layout(dc, &st.items, &st.spelling, st.page, st.is_last);
+        &computed
     };
-    let Some(g) = Gfx::new(dc) else { return };
+    let t_layout = t0.map(|t| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
+    // 热路径不再创建 GpGraphics、不再调用 GDI+（小图形走 shapes.rs 位图缓存）
+    let t_gfx = t_layout;
+    let mut t_word = 0.0f64;
+    let mut t_emoji = 0.0f64;
     let t = theme::cur();
     let s = scale() as f32;
     let (ww_win, wh_win) = (rc.right.max(l.w), rc.bottom.max(l.h));
@@ -1331,53 +1448,43 @@ fn paint(h: HWND, dc: HDC) {
     // 纸面外描边（1px，圆角 12）：Win11 上由 DWM 按系统圆角描边（见 round_window），
     // 这里只在老系统（无 DWM 圆角，靠 SetWindowRgn 裁剪）时自绘，避免两套圆角叠出灰弧。
     if !DWM_ROUND.with(|c| c.get()) {
-        g.round_rect(
-            0.5,
-            0.5,
-            ww_win as f32 - 0.5,
-            wh_win as f32 - 0.5,
-            sc(T::WIN_RADIUS) as f32,
-            None,
-            Some((argb(t.border), 1.0)),
-        );
+        let r = RECT {
+            left: 0,
+            top: 0,
+            right: ww_win,
+            bottom: wh_win,
+        };
+        round_stroke(dc, r, sc(T::WIN_RADIUS), 4, t.border, t.surface);
     }
 
     // 组字串 + 光标（双行上沿 / 单行行首 / 面板底栏）
     if l.py_draw {
+        CARET_RC.with(|c| c.set(l.py_caret));
         draw_gdi(dc, &st.spelling, l.py_rect, font(l.font_py), t.ink2, DT_LEFT);
         if CARET.with(|c| c.get()) {
-            let c = l.py_caret;
-            g.round_rect(
-                c.left as f32,
-                c.top as f32,
-                c.right as f32,
-                c.bottom as f32,
-                1.0,
-                Some(argb(t.accent)),
-                None,
-            );
+            fill_rect_color(dc, &l.py_caret, t.accent);
         }
+    } else {
+        CARET_RC.with(|c| c.set(RECT::default()));
     }
     if l.page_draw {
         let pt = page_text(st.page, st.is_last);
         draw_gdi(dc, &pt, l.page_rect, mono(l.font_page), t.ink3, DT_RIGHT);
     }
     if l.kind == Kind::Single && l.div.right > l.div.left {
-        g.round_rect(
-            l.div.left as f32,
-            l.div.top as f32,
-            l.div.right as f32,
-            l.div.bottom as f32,
-            0.0,
-            Some(argb(t.line)),
-            None,
-        );
+        // 纯色直角细线：GDI FillRect 与 GDI+ radius=0 填充视觉一致，省一次 GDI+ 调用（约 0.3ms/帧）
+        unsafe {
+            let br = CreateSolidBrush(rgb(t.line));
+            FillRect(dc, &l.div, br);
+            let _ = DeleteObject(br.into());
+        }
     }
     // 无候选态：候选区一行 13px ink-3 提示（不弹错误框）
     if l.empty && l.hint_rect.right > l.hint_rect.left {
         draw_gdi(dc, EMPTY_HINT, l.hint_rect, font(l.font_hint), t.ink3, DT_LEFT);
     }
 
+    let t_pre = t0.map(|t| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
     // 候选项：悬停 / 按下 / 选中（朱砂序号 + 加粗 + 2px 批注线）/ 焦点（2px 朱砂外环）
     let bold_w = sel_weight();
     for (i, item) in st.items.iter().enumerate() {
@@ -1386,14 +1493,12 @@ fn paint(h: HWND, dc: HDC) {
         let is_press = st.pressed == Hit::Item(i);
         let is_hover = st.hover == Hit::Item(i);
         if is_press || is_hover {
-            g.round_rect(
-                r.left as f32,
-                r.top as f32,
-                r.right as f32,
-                r.bottom as f32,
-                sc(T::ITEM_RADIUS) as f32,
-                Some(argb(if is_press { t.press } else { t.hover })),
-                None,
+            round_fill(
+                dc,
+                r,
+                sc(T::ITEM_RADIUS),
+                if is_press { t.press } else { t.hover },
+                t.surface,
             );
         }
         // 序号（固定 500 字重；选中变朱砂）
@@ -1406,7 +1511,14 @@ fn paint(h: HWND, dc: HDC) {
         if pinned && l.kind != Kind::Panel {
             let pcx = l.pin_cx.get(i).copied().unwrap_or(0);
             let pcy = (r.top + r.bottom) / 2;
-            draw_pin(&g, pcx, pcy, if sel { t.ink2 } else { t.ink3 }, s);
+            let under = if is_press {
+                t.press
+            } else if is_hover {
+                t.hover
+            } else {
+                t.surface
+            };
+            pin_bitmap(dc, pcx, pcy, if sel { t.ink2 } else { t.ink3 }, s, under);
         }
         // 正文
         if let Some(wr) = l.word_rects.get(i).copied() {
@@ -1416,60 +1528,58 @@ fn paint(h: HWND, dc: HDC) {
                 font(l.font_word)
             };
             let weight = if sel { bold_w } else { theme::font_weight() };
-            draw_word(dc, item, wr, f, l.font_word, weight, t.ink);
-            // 选中批注线：正文下方 2px，圆头
+            let item_bg = if is_press || is_hover {
+                None
+            } else {
+                Some(t.surface)
+            };
+            if timing {
+                let tw = std::time::Instant::now();
+                draw_word(dc, item, wr, f, l.font_word, weight, t.ink, item_bg);
+                let dt = tw.elapsed().as_secs_f64() * 1000.0;
+                if crate::emojitext::needs(item) {
+                    t_emoji += dt;
+                } else {
+                    t_word += dt;
+                }
+            } else {
+                draw_word(dc, item, wr, f, l.font_word, weight, t.ink, item_bg);
+            }
+            // 选中批注线：正文下方 2px 直条（GDI 填充，省一次 GDI+ 调用）
             if sel {
                 let uw = l.word_w.get(i).copied().unwrap_or(0);
                 if uw > 0 {
                     let y1 = r.bottom - sc(5);
                     let y2 = y1 + sc(2).max(1);
-                    g.round_rect(
-                        wr.left as f32,
-                        y1 as f32,
-                        (wr.left + uw) as f32,
-                        y2 as f32,
-                        sc(2) as f32,
-                        Some(argb(t.accent)),
-                        None,
-                    );
+                    let ur = RECT {
+                        left: wr.left,
+                        top: y1,
+                        right: wr.left + uw,
+                        bottom: y2,
+                    };
+                    fill_rect_color(dc, &ur, t.accent);
                 }
             }
             // 焦点环：窗口持有键盘焦点时的选中项（outline 2px accent, offset 1 → 外扩 3）
             if st.focused && sel {
                 let o = sc(3);
-                let pen = (2.0 * s).max(1.0);
-                g.round_rect(
-                    (r.left - o) as f32,
-                    (r.top - o) as f32,
-                    (r.right + o) as f32,
-                    (r.bottom + o) as f32,
-                    (sc(T::ITEM_RADIUS) + o) as f32,
-                    None,
-                    Some((argb(t.accent), pen)),
-                );
+                let pen_q = (((2.0 * s).max(1.0)) * 4.0).round() as i32;
+                let rr = RECT {
+                    left: r.left - o,
+                    top: r.top - o,
+                    right: r.right + o,
+                    bottom: r.bottom + o,
+                };
+                round_stroke(dc, rr, sc(T::ITEM_RADIUS) + o, pen_q, t.accent, t.surface);
             }
         }
     }
 
+    let t_loop = t0.map(|t| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
     // 溢出渐隐（超出最大宽度时最后 24px 淡出到表面色）
     if l.fade.right > l.fade.left {
-        let fw = l.fade.right - l.fade.left;
-        let n = (fw / 2).max(2);
-        for k in 0..n {
-            let x0 = l.fade.left + k * fw / n;
-            let x1 = l.fade.left + (k + 1) * fw / n;
-            let ratio = (k + 1) as f32 / n as f32;
-            let a = ((ratio.powf(1.8)) * 236.0) as u8;
-            g.round_rect(
-                x0 as f32,
-                l.fade.top as f32,
-                (x1 + 1) as f32,
-                l.fade.bottom as f32,
-                0.0,
-                Some(argb_a(a, t.surface)),
-                None,
-            );
-        }
+        // 预乘 alpha 位图 + AlphaBlend（按宽高缓存），热路径不再走 GDI+ 渐变
+        shapes::fade(dc, l.fade, t.surface, 0, 236);
     }
 
     match l.kind {
@@ -1479,45 +1589,43 @@ fn paint(h: HWND, dc: HDC) {
             if r.right > r.left {
                 let hov = st.hover == Hit::More;
                 let pr = st.pressed == Hit::More;
+                let under = if pr {
+                    t.press
+                } else if hov {
+                    t.hover
+                } else {
+                    t.surface
+                };
                 if hov || pr {
-                    g.round_rect(
-                        r.left as f32,
-                        r.top as f32,
-                        r.right as f32,
-                        r.bottom as f32,
-                        sc(T::MORE_RADIUS) as f32,
-                        Some(argb(if pr { t.press } else { t.hover })),
-                        None,
-                    );
+                    round_fill(dc, r, sc(T::MORE_RADIUS), under, t.surface);
                 }
                 let col = if hov || pr { t.ink } else { t.ink3 };
-                chevron_down(
-                    &g,
+                chevron_down_bitmap(
+                    dc,
                     (r.left + r.right) as f32 / 2.0,
                     (r.top + r.bottom) as f32 / 2.0,
                     col,
+                    under,
                 );
             }
         }
         Kind::Panel => {
-            // 底栏上沿分隔线（1px）
+            // 底栏上沿分隔线（1px，纯色直角，GDI 填充）
             if l.foot.right > l.foot.left {
-                g.round_rect(
-                    l.foot.left as f32,
-                    l.foot.top as f32,
-                    l.foot.right as f32,
-                    l.foot.top as f32 + 1.0,
-                    0.0,
-                    Some(argb(t.line)),
-                    None,
-                );
+                let sr = RECT {
+                    left: l.foot.left,
+                    top: l.foot.top,
+                    right: l.foot.right,
+                    bottom: l.foot.top + 1,
+                };
+                fill_rect_color(dc, &sr, t.line);
             }
             // 无候选态不画翻页器
             if l.pager {
                 let can_prev = st.page > 0;
                 let can_next = !st.is_last;
                 draw_pgbtn(
-                    &g,
+                    dc,
                     t,
                     l.prev,
                     can_prev,
@@ -1526,7 +1634,7 @@ fn paint(h: HWND, dc: HDC) {
                     false,
                 );
                 draw_pgbtn(
-                    &g,
+                    dc,
                     t,
                     l.next,
                     can_next,
@@ -1541,35 +1649,21 @@ fn paint(h: HWND, dc: HDC) {
                 let can_prev = st.page > 0;
                 let can_next = !st.is_last;
                 let off = mixc(t.surface, t.ink3, 0.38);
-                if can_prev && st.hover == Hit::PagerPrev {
-                    g.round_rect(
-                        l.prev.left as f32,
-                        l.prev.top as f32,
-                        l.prev.right as f32,
-                        l.prev.bottom as f32,
-                        sc(8) as f32,
-                        Some(argb(t.hover)),
-                        None,
-                    );
+                let prev_hov = can_prev && st.hover == Hit::PagerPrev;
+                let next_hov = can_next && st.hover == Hit::PagerNext;
+                if prev_hov {
+                    round_fill(dc, l.prev, sc(8), t.hover, t.surface);
                 }
-                if can_next && st.hover == Hit::PagerNext {
-                    g.round_rect(
-                        l.next.left as f32,
-                        l.next.top as f32,
-                        l.next.right as f32,
-                        l.next.bottom as f32,
-                        sc(8) as f32,
-                        Some(argb(t.hover)),
-                        None,
-                    );
+                if next_hov {
+                    round_fill(dc, l.next, sc(8), t.hover, t.surface);
                 }
                 let pc = ((l.prev.left + l.prev.right) / 2, (l.prev.top + l.prev.bottom) / 2);
                 let nc = ((l.next.left + l.next.right) / 2, (l.next.top + l.next.bottom) / 2);
                 let cw = sc(T::CHEV_W) as f32;
                 let chh = sc(T::CHEV_H) as f32 / 2.0;
                 let cpen = sc(T::CHEV_PEN).max(1) as f32;
-                chevron(
-                    &g,
+                chevron_bitmap(
+                    dc,
                     pc.0 as f32,
                     pc.1 as f32,
                     -1,
@@ -1577,9 +1671,10 @@ fn paint(h: HWND, dc: HDC) {
                     chh,
                     cpen,
                     if can_prev { t.ink2 } else { off },
+                    if prev_hov { t.hover } else { t.surface },
                 );
-                chevron(
-                    &g,
+                chevron_bitmap(
+                    dc,
                     nc.0 as f32,
                     nc.1 as f32,
                     1,
@@ -1587,9 +1682,32 @@ fn paint(h: HWND, dc: HDC) {
                     chh,
                     cpen,
                     if can_next { t.ink2 } else { off },
+                    if next_hov { t.hover } else { t.surface },
                 );
             }
         }
+    }
+    if let Some(t0) = t0 {
+        let (gdi_first, gdi_rest, gdi_n) = crate::gfx::prof_take();
+        let (sk_hit, sk_miss) = shapes::prof_take();
+        let (emo_hit, emo_miss) = crate::emojitext::prof_totals();
+        crate::log(&format!(
+            "WINP paint total={:.3} layout={:.3} gfx={:.3} pre={:.3} loop={:.3} word={:.3} emoji={:.3} gdi1={:.3} gdir={:.3} gdi_n={} sk_hit={} sk_miss={} emo_hit={} emo_miss={}",
+            t0.elapsed().as_secs_f64() * 1000.0,
+            t_layout,
+            t_gfx - t_layout,
+            t_pre,
+            t_loop - t_pre,
+            t_word,
+            t_emoji,
+            gdi_first,
+            gdi_rest,
+            gdi_n,
+            sk_hit,
+            sk_miss,
+            emo_hit,
+            emo_miss
+        ));
     }
 }
 
@@ -1616,6 +1734,7 @@ fn stop_caret_timer(h: HWND) {
 /// 出现动效：120ms 内自下（+4px）上移到位并淡入（ease-out）。
 fn start_show_anim(h: HWND) {
     ANIM_T0.with(|c| *c.borrow_mut() = Some(std::time::Instant::now()));
+    ANIM_DY.with(|c| c.set(-999));
     unsafe {
         let _ = SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA);
         SetTimer(Some(h), TIMER_SHOW, 15, None);
@@ -1637,15 +1756,18 @@ fn tick_show_anim(h: HWND) {
     let alpha = (ease * 255.0).round().clamp(0.0, 255.0) as u8;
     unsafe {
         let _ = SetLayeredWindowAttributes(h, COLORREF(0), alpha, LWA_ALPHA);
-        let _ = SetWindowPos(
-            h,
-            Some(HWND_TOPMOST),
-            base_x,
-            base_y + dy,
-            0,
-            0,
-            SWP_NOACTIVATE | SWP_NOSIZE | SWP_SHOWWINDOW,
-        );
+        // 位移没变时只改透明度，省掉 SetWindowPos（原本每 15ms 一次位置重设）
+        if ANIM_DY.with(|c| c.replace(dy)) != dy {
+            let _ = SetWindowPos(
+                h,
+                Some(HWND_TOPMOST),
+                base_x,
+                base_y + dy,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+        }
     }
     if t >= 1.0 {
         ANIM_T0.with(|c| *c.borrow_mut() = None);
@@ -1665,6 +1787,9 @@ fn stop_show_anim(h: HWND) {
 
 fn refresh_window() {
     let Some(h) = hwnd() else { return };
+    let timing = prof_on();
+    let t0 = timing.then(std::time::Instant::now);
+    let mut t_measure = 0.0f64;
     let mut st = STATE.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
     if !st.visible {
         stop_caret_timer(h);
@@ -1683,7 +1808,9 @@ fn refresh_window() {
         || st.layout.w == 0
         || st.layout.kind != cur_kind()
     {
+        let tm = std::time::Instant::now();
         let l = measure(&st);
+        t_measure = tm.elapsed().as_secs_f64() * 1000.0;
         if let Ok(mut g) = STATE.lock() {
             if let Some(s) = g.as_mut() {
                 if s.items == st.items {
@@ -1781,6 +1908,14 @@ fn refresh_window() {
             start_show_anim(h);
         }
     }
+    if let Some(t0) = t0 {
+        crate::log(&format!(
+            "WINP refresh total={:.3} measure={:.3} w={}",
+            t0.elapsed().as_secs_f64() * 1000.0,
+            t_measure,
+            w
+        ));
+    }
 }
 
 /// 点 (x, y) 所在显示器的可用工作区（左、上、右、下）。取不到就退回主屏。
@@ -1849,7 +1984,19 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 tick_show_anim(h);
             } else if wparam.0 == TIMER_CARET {
                 CARET.with(|c| c.set(!c.get()));
-                let _ = InvalidateRect(Some(h), None, false);
+                // 只失效光标所在的小矩形（外扩 4px 覆盖反锯齿），不再每 530ms 触发整窗重绘
+                let rc = CARET_RC.with(|c| c.get());
+                if rc.right > rc.left && rc.bottom > rc.top {
+                    let r = RECT {
+                        left: rc.left - 4,
+                        top: rc.top - 4,
+                        right: rc.right + 4,
+                        bottom: rc.bottom + 4,
+                    };
+                    let _ = InvalidateRect(Some(h), Some(&r), false);
+                } else {
+                    let _ = InvalidateRect(Some(h), None, false);
+                }
             }
             LRESULT(0)
         }
@@ -2137,7 +2284,9 @@ pub fn cand_hwnd() -> Option<isize> {
 
 /// 服务器启动时调用：起窗口线程（隐藏），之后通过 `show` / `hide` 控制。
 pub fn start() {
-    std::thread::spawn(|| unsafe {
+    let _ = std::thread::Builder::new()
+        .name("zime-cand-win".into())
+        .spawn(|| unsafe {
         gfx_init();
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
         let class_name = wide_nul("ZimeCandidateWindow");

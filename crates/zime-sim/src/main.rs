@@ -624,9 +624,11 @@ fn e2e() -> i32 {
         && log_has("candidates(nihao)")
         && log_has("candidates(shi)")
         && log_has("flip 1 -> LIST")
-        && log_has(r#"engine=server "nihao" -> "你好""#)
+        && log_has(r#"engine=server "nihao" #0 -> "你好""#)
         && !picked.is_empty()
-        && log_has(&format!(r#"engine=server "shi" -> "{}""#, picked))
+        && chunk.lines().any(|l| {
+            l.contains(r#"engine=server "shi" #"#) && l.contains(&format!(r#"-> "{}""#, picked))
+        })
         && log_has("Commit \"你好\"")
         && log_has("click candidate idx=0")
         && !log_has("engine=local fallback")

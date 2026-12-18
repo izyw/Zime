@@ -14,7 +14,7 @@ use windows::Win32::Graphics::GdiPlus::{
     GdipAddPathArc, GdipAddPathLine, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath,
     GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath,
     GdipDeletePen, GdipDrawPath, GdipFillPath, GdipSetPixelOffsetMode, GdipSetSmoothingMode,
-    GpGraphics, GpPath, PixelOffsetModeHalf, SmoothingModeAntiAlias, UnitPixel, Status,
+    GpGraphics, GpPath, PixelOffsetModeHalf, SmoothingModeAntiAlias, Status, UnitPixel,
 };
 use windows::Win32::Graphics::Gdi::HDC;
 use windows::Win32::Foundation::HWND;
@@ -42,9 +42,36 @@ pub fn argb(c: (u8, u8, u8)) -> u32 {
     0xFF00_0000 | ((c.0 as u32) << 16) | ((c.1 as u32) << 8) | (c.2 as u32)
 }
 
-/// 带透明度的 ARGB 颜色（用于渐隐叠层等）。
-pub fn argb_a(a: u8, c: (u8, u8, u8)) -> u32 {
-    ((a as u32) << 24) | ((c.0 as u32) << 16) | ((c.1 as u32) << 8) | (c.2 as u32)
+thread_local! {
+    /// 每次取走后第 1 次 round_rect/polyline 的耗时（纳秒）
+    static PROF_FIRST_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// 第 2 次起所有 round_rect/polyline 的耗时合计（纳秒）
+    static PROF_REST_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static PROF_N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// 取走本线程累计的 round_rect/polyline/fade_rect 耗时（毫秒：首次 / 其余, 调用次数）并清零。
+pub fn prof_take() -> (f64, f64, u32) {
+    let f = PROF_FIRST_NS.with(|c| c.replace(0));
+    let r = PROF_REST_NS.with(|c| c.replace(0));
+    let n = PROF_N.with(|c| c.replace(0));
+    (f as f64 / 1e6, r as f64 / 1e6, n)
+}
+
+struct ProfT(std::time::Instant);
+impl Drop for ProfT {
+    fn drop(&mut self) {
+        let ns = self.0.elapsed().as_nanos() as u64;
+        PROF_N.with(|c| {
+            let i = c.get();
+            c.set(i + 1);
+            if i == 0 {
+                PROF_FIRST_NS.with(|f| f.set(f.get() + ns));
+            } else {
+                PROF_REST_NS.with(|f| f.set(f.get() + ns));
+            }
+        });
+    }
 }
 
 /// 一次绘制期间复用的 GDI+ 上下文（绑定到某个 HDC）。
@@ -81,6 +108,7 @@ impl Gfx {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
+        let _pt = ProfT(std::time::Instant::now());
         // 半径不得超过短边一半（否则 GDI+ 的弧会自交）
         let d = (radius * 2.0).min(w).min(h).max(0.0);
         let r0 = d / 2.0;
@@ -132,6 +160,7 @@ impl Gfx {
         if pts.len() < 2 {
             return;
         }
+        let _pt = ProfT(std::time::Instant::now());
         unsafe {
             let mut path: *mut GpPath = std::ptr::null_mut();
             if GdipCreatePath(FillModeAlternate, &mut path) != Status(0) || path.is_null() {

@@ -10,7 +10,7 @@
 use std::cell::RefCell;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
@@ -28,7 +28,11 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::HDC;
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC, DeleteObject,
+    FillRect, GetDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
+};
 use windows_numerics::Vector2;
 
 /// 是否需要用 DirectWrite 彩色文本路径：含非 BMP 表情、常见符号区、变体选择符 / ZWJ / 键帽。
@@ -144,14 +148,231 @@ pub fn measure(text: &str, px: i32, weight: u32) -> i32 {
     m.widthIncludingTrailingWhitespace.ceil() as i32
 }
 
-/// 在 `rc` 内绘制文本（垂直居中、左对齐）；成功返回 true。
-pub fn draw(dc: HDC, text: &str, rc: RECT, px: i32, weight: u32, color: (u8, u8, u8)) -> bool {
-    draw_impl(dc, text, rc, px, weight, color, false)
+/// 本线程唯一的 scratch 内存 DC（32 位 top-down DIB）。所有缓存条目只存堆上像素
+/// （`Vec<u32>`），贴图时拷进这块 DIB 再 `BitBlt`：进程里 GDI 对象数恒定为 2 个，
+/// 不随缓存条目增长（旧实现每条目一对 DC+位图，删到 57 条时 GDI 对象涨了 114 个）。
+struct Dib {
+    mem: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u32,
+    w: i32,
+    h: i32,
+}
+
+struct Cached {
+    text: String,
+    px: i32,
+    weight: u32,
+    color: (u8, u8, u8),
+    bg: (u8, u8, u8),
+    w: i32,
+    h: i32,
+    /// top-down 像素行（BGRX，不透明底色已铺好），宽 `w`、高 `h`
+    pix: Vec<u32>,
+}
+
+thread_local! {
+    static CACHE: RefCell<Vec<Cached>> = const { RefCell::new(Vec::new()) };
+    static SCRATCH: RefCell<Option<Dib>> = const { RefCell::new(None) };
+    static HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static MISSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// 累计命中/未命中（剖析用，不随单次日志清零）
+    static HITS_T: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static MISSES_T: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// 本线程 emoji 位图缓存的累计（命中, 未命中）次数，剖析用。
+pub fn prof_totals() -> (u32, u32) {
+    (HITS_T.with(|c| c.get()), MISSES_T.with(|c| c.get()))
+}
+
+fn ensure_scratch(w: i32, h: i32) -> bool {
+    SCRATCH.with(|c| {
+        let mut b = c.borrow_mut();
+        if let Some(s) = b.as_ref() {
+            if s.w >= w && s.h >= h {
+                return true;
+            }
+        }
+        if let Some(old) = b.take() {
+            unsafe {
+                let _ = SelectObject(old.mem, old.old);
+                let _ = DeleteObject(HGDIOBJ(old.bmp.0));
+                let _ = DeleteDC(old.mem);
+            }
+        }
+        let (nw, nh) = (w.max(384), h.max(96));
+        unsafe {
+            let screen = GetDC(None);
+            let mem = CreateCompatibleDC(Some(screen));
+            ReleaseDC(None, screen);
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: nw,
+                    biHeight: -nh, // 负高度 = top-down
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            match CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(bmp) => {
+                    let old = SelectObject(mem, HGDIOBJ(bmp.0));
+                    *b = Some(Dib {
+                        mem,
+                        bmp,
+                        old,
+                        bits: bits as *mut u32,
+                        w: nw,
+                        h: nh,
+                    });
+                    true
+                }
+                Err(_) => {
+                    let _ = DeleteDC(mem);
+                    false
+                }
+            }
+        }
+    })
+}
+
+unsafe fn copy_rows(src: *const u32, src_stride: i32, dst: *mut u32, dst_stride: i32, w: i32, h: i32) {
+    for y in 0..h {
+        std::ptr::copy_nonoverlapping(
+            src.add((y * src_stride) as usize),
+            dst.add((y * dst_stride) as usize),
+            w as usize,
+        );
+    }
+}
+
+/// 带背景色缓存绘制（垂直居中、左对齐）；成功返回 true。
+/// `bg=Some(底色)` 时把绘制结果缓存为堆上像素（首帧用 DirectWrite + Direct2D 画到
+/// scratch DIB，之后同一 (文本/字号/字重/颜色/尺寸/底色) 直接 `BitBlt` 贴图，省掉每帧
+/// 1.3~3ms 的 `DrawTextLayout + EndDraw`）；`bg=None`（悬停/按下等不同底色）直接实时绘制。
+pub fn draw_bg(
+    dc: HDC,
+    text: &str,
+    rc: RECT,
+    px: i32,
+    weight: u32,
+    color: (u8, u8, u8),
+    bg: Option<(u8, u8, u8)>,
+) -> bool {
+    let Some(bgc) = bg else {
+        return draw_impl(dc, text, rc, px, weight, color, false);
+    };
+    let w = (rc.right - rc.left).max(1);
+    let h = (rc.bottom - rc.top).max(1);
+    if !ensure_scratch(w, h) {
+        return draw_impl(dc, text, rc, px, weight, color, false);
+    }
+    let hit = CACHE.with(|c| {
+        let v = c.borrow();
+        let Some(e) = v.iter().find(|e| {
+            e.px == px
+                && e.weight == weight
+                && e.color == color
+                && e.bg == bgc
+                && e.w == w
+                && e.h == h
+                && e.text == text
+        }) else {
+            return false;
+        };
+        SCRATCH.with(|s| {
+            let sb = s.borrow();
+            let Some(d) = sb.as_ref() else { return false };
+            unsafe {
+                copy_rows(e.pix.as_ptr(), w, d.bits, d.w, w, h);
+                let _ = BitBlt(dc, rc.left, rc.top, w, h, Some(d.mem), 0, 0, SRCCOPY);
+            }
+            true
+        })
+    });
+    if hit {
+        HITS.with(|c| c.set(c.get() + 1));
+        HITS_T.with(|c| c.set(c.get() + 1));
+        return true;
+    }
+    MISSES.with(|c| c.set(c.get() + 1));
+    MISSES_T.with(|c| c.set(c.get() + 1));
+    let done = SCRATCH.with(|s| {
+        let sb = s.borrow();
+        let Some(d) = sb.as_ref() else { return false };
+        unsafe {
+            let br = CreateSolidBrush(COLORREF(
+                bgc.0 as u32 | ((bgc.1 as u32) << 8) | ((bgc.2 as u32) << 16),
+            ));
+            let bgrc = RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            };
+            FillRect(d.mem, &bgrc, br);
+            let _ = DeleteObject(br.into());
+        }
+        let ok = draw_impl(
+            d.mem,
+            text,
+            RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            },
+            px,
+            weight,
+            color,
+            false,
+        );
+        if !ok {
+            return false;
+        }
+        unsafe {
+            let _ = BitBlt(dc, rc.left, rc.top, w, h, Some(d.mem), 0, 0, SRCCOPY);
+        }
+        let mut pxv = vec![0u32; (w * h) as usize];
+        unsafe {
+            copy_rows(d.bits, d.w, pxv.as_mut_ptr(), w, w, h);
+        }
+        CACHE.with(|c| {
+            let mut v = c.borrow_mut();
+            if v.len() >= 512 {
+                let n = v.len() / 2;
+                v.drain(..n);
+            }
+            v.push(Cached {
+                text: text.to_string(),
+                px,
+                weight,
+                color,
+                bg: bgc,
+                w,
+                h,
+                pix: pxv,
+            });
+        });
+        true
+    });
+    done
 }
 
 /// 在 `rc` 内水平 + 垂直居中绘制文本（状态栏按钮字形用）；成功返回 true。
 pub fn draw_center(dc: HDC, text: &str, rc: RECT, px: i32, weight: u32, color: (u8, u8, u8)) -> bool {
     draw_impl(dc, text, rc, px, weight, color, true)
+}
+
+fn prof_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ZIME_PROFILE").is_some())
 }
 
 fn draw_impl(
@@ -163,6 +384,7 @@ fn draw_impl(
     color: (u8, u8, u8),
     center: bool,
 ) -> bool {
+    let t_all = std::time::Instant::now();
     let bw = (rc.right - rc.left).max(1) as f32;
     let bh = (rc.bottom - rc.top).max(1) as f32;
     // 居中时排版宽就取控件宽（多 8px 会把字形带偏 4px）；左对齐时多留 8px 防裁边
@@ -171,6 +393,12 @@ fn draw_impl(
         log_once("emojitext: CreateTextLayout FAIL");
         return false;
     };
+    let t_layout = t_all.elapsed().as_secs_f64() * 1000.0;
+    let t_bind0 = std::time::Instant::now();
+    let mut t_bind = 0.0f64;
+    let mut t_brush = 0.0f64;
+    let mut t_draw = 0.0f64;
+    let mut t_end = 0.0f64;
     let col = D2D1_COLOR_F {
         r: color.0 as f32 / 255.0,
         g: color.1 as f32 / 255.0,
@@ -198,7 +426,11 @@ fn draw_impl(
         if rt.BindDC(dc, &rc).is_err() {
             return None;
         }
+        t_bind = t_bind0.elapsed().as_secs_f64() * 1000.0;
+        let tb = std::time::Instant::now();
         let brush = rt.CreateSolidColorBrush(&col, None).ok()?;
+        t_brush = tb.elapsed().as_secs_f64() * 1000.0;
+        let td = std::time::Instant::now();
         rt.BeginDraw();
         // BindDC 后渲染目标原点就是 rc 左上角，文本在 layout 内从 (0,0) 起排。
         rt.DrawTextLayout(
@@ -207,13 +439,32 @@ fn draw_impl(
             &brush,
             D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
         );
-        match rt.EndDraw(None, None) {
+        t_draw = td.elapsed().as_secs_f64() * 1000.0;
+        let te = std::time::Instant::now();
+        let r = match rt.EndDraw(None, None) {
             Ok(()) => Some(()),
             Err(e) => {
                 log_once(&format!("emojitext: EndDraw FAIL 0x{:08X}", e.code().0 as u32));
                 None
             }
-        }
+        };
+        t_end = te.elapsed().as_secs_f64() * 1000.0;
+        r
     });
+    if prof_on() {
+        let hits = HITS.with(|c| c.replace(0));
+        let misses = MISSES.with(|c| c.replace(0));
+        crate::log(&format!(
+            "EMOP layout={:.3} bind={:.3} brush={:.3} draw={:.3} end={:.3} total={:.3} hit={} miss={}",
+            t_layout,
+            t_bind,
+            t_brush,
+            t_draw,
+            t_end,
+            t_all.elapsed().as_secs_f64() * 1000.0,
+            hits,
+            misses
+        ));
+    }
     ok.is_some()
 }

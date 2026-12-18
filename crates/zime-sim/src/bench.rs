@@ -823,6 +823,20 @@ pub fn run(args: &[String]) -> i32 {
     let _ = base0;
     let _ = base_init;
 
+    // 资源基线预热：冷启动只弹出了首屏（非 emoji 候选）。带 emoji 的候选窗
+    // 首次绘制会一次性懒加载 D2D/DirectWrite 彩色字形与位图缓存（约几十个句柄），
+    // 先把这几屏走一遍再取资源基线，否则这笔一次性开销会被算成「压测期间增长」。
+    for sp in ["hao", "shi", "nihao"] {
+        let tw = Instant::now();
+        for ch in sp.bytes() {
+            h.send_letter(ch);
+        }
+        let _ = h.wait_cand(sp, tw, T_DEFAULT);
+        ms_sleep(120);
+        let _ = h.esc_clean();
+        ms_sleep(60);
+    }
+
     // 资源起点（服务已重新拉起）
     let server_pid = find_pid("zime-server.exe").unwrap_or(0);
     let srv_before = proc_stat(server_pid);
@@ -1386,7 +1400,7 @@ pub fn run(args: &[String]) -> i32 {
     }
     md.push_str(&format!(
         "- 按键总数（不含准备阶段）：{}；2~7 节墙钟：{:.1} s\n\n",
-        h.keys,
+        keys_done as u64,
         wall_t0.elapsed().as_secs_f64()
     ));
 

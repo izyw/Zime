@@ -16,7 +16,7 @@ mod symbols;
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 mod bar;
@@ -27,6 +27,7 @@ mod emojitext;
 mod gfx;
 mod hotkey;
 mod rime;
+mod shapes;
 mod shot;
 mod theme;
 mod voice;
@@ -39,7 +40,11 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe,
 };
 use windows::Win32::Foundation::WAIT_TIMEOUT;
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId, OpenThread, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, GetCurrentProcessId, GetPriorityClass, OpenThread,
+    SetPriorityClass, WaitForSingleObject, BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
+    NORMAL_PRIORITY_CLASS,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowThreadProcessId, MessageBoxW, MB_ICONINFORMATION, MB_OK,
 };
@@ -191,9 +196,26 @@ fn config_path() -> std::path::PathBuf {
         .join("config.ini")
 }
 
+/// 配置缓存：每次 CAND / COMMIT / PUNCT 都要读 config.ini，但文件极少变。
+/// 按 (修改时间, 长度) 命中缓存，外部改动（编辑器保存）会重新读盘；save_config 写盘后清空。
+static CFG_CACHE: Mutex<Option<((std::time::SystemTime, u64), Config)>> = Mutex::new(None);
+
 fn load_config() -> Config {
+    let path = config_path();
+    let meta = std::fs::metadata(&path)
+        .ok()
+        .and_then(|m| m.modified().ok().map(|t| (t, m.len())));
+    if let Some(key) = meta {
+        if let Ok(g) = CFG_CACHE.lock() {
+            if let Some((k, c)) = g.as_ref() {
+                if *k == key {
+                    return c.clone();
+                }
+            }
+        }
+    }
     let mut c = Config::default();
-    if let Ok(s) = std::fs::read_to_string(config_path()) {
+    if let Ok(s) = std::fs::read_to_string(&path) {
         for line in s.lines() {
             let line = line.trim();
             if let Some(v) = line.strip_prefix("schema=") {
@@ -295,6 +317,11 @@ fn load_config() -> Config {
             } else if let Some(v) = line.strip_prefix("update_url=") {
                 c.update_url = v.trim().to_string();
             }
+        }
+    }
+    if let Some(key) = meta {
+        if let Ok(mut g) = CFG_CACHE.lock() {
+            *g = Some((key, c.clone()));
         }
     }
     c
@@ -415,7 +442,11 @@ fn save_config(c: &Config) -> std::io::Result<()> {
             c.voice_refine,
             c.update_url
         ),
-    )
+    )?;
+    if let Ok(mut g) = CFG_CACHE.lock() {
+        *g = None;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- Rime 数据目录
@@ -622,7 +653,7 @@ fn init_engine() {
                 punct: cfg.punct,
                 trad: cfg.trad,
             });
-            bar::update(status_now());
+            bar_set(status_now());
             // 每页候选数以引擎为准：default.custom.yaml 才是真源，配置文件的 page 只是显示值
             if let Some(n) = with_engine(|r| r.page_size()) {
                 if n > 0 {
@@ -886,9 +917,9 @@ fn bump_freq(word: &str) {
 // ---------------------------------------------------------------- 手动置顶 / 自定义词库（候选右键菜单）
 
 /// 手动置顶：(拼写, 词)；同一拼写下该词排最前并显示钉子。
-static PINNED: Mutex<Option<Vec<(String, String)>>> = Mutex::new(None);
+static PINNED: Mutex<Option<Arc<Vec<(String, String)>>>> = Mutex::new(None);
 /// 自定义词库：(拼写, 词)；手动加入的词常驻该拼写候选最前。
-static CUSTOM: Mutex<Option<Vec<(String, String)>>> = Mutex::new(None);
+static CUSTOM: Mutex<Option<Arc<Vec<(String, String)>>>> = Mutex::new(None);
 /// 最近一次查询的原始拼写（右键菜单改排序后按它刷新候选）。
 static LAST_RAW: Mutex<String> = Mutex::new(String::new());
 /// 最近一页注入到候选中的人工词：(拼写, 注入词列表)。COMMIT 先按它取词，避免下标错位。
@@ -938,22 +969,20 @@ fn save_pairs(path: &std::path::Path, list: &[(String, String)]) {
     }
 }
 
-fn pinned_list() -> Vec<(String, String)> {
+fn pinned_list() -> Arc<Vec<(String, String)>> {
     let mut g = PINNED.lock().unwrap_or_else(|e| e.into_inner());
     if g.is_none() {
-        let v = load_pairs(&pinned_file());
-        *g = Some(v);
+        *g = Some(Arc::new(load_pairs(&pinned_file())));
     }
-    g.as_ref().cloned().unwrap_or_default()
+    g.as_ref().cloned().unwrap_or_else(|| Arc::new(Vec::new()))
 }
 
-fn custom_list() -> Vec<(String, String)> {
+fn custom_list() -> Arc<Vec<(String, String)>> {
     let mut g = CUSTOM.lock().unwrap_or_else(|e| e.into_inner());
     if g.is_none() {
-        let v = load_pairs(&custom_file());
-        *g = Some(v);
+        *g = Some(Arc::new(load_pairs(&custom_file())));
     }
-    g.as_ref().cloned().unwrap_or_default()
+    g.as_ref().cloned().unwrap_or_else(|| Arc::new(Vec::new()))
 }
 
 fn pair_matches(sp: &str, spelling: &str) -> bool {
@@ -987,7 +1016,7 @@ pub(crate) fn menu_toggle_pin(word: &str) -> bool {
     let sp = menu_spelling();
     let now = {
         let mut g = PINNED.lock().unwrap_or_else(|e| e.into_inner());
-        let list = g.get_or_insert_with(Vec::new);
+        let list = Arc::make_mut(g.get_or_insert_with(|| Arc::new(Vec::new())));
         if let Some(pos) = list.iter().position(|(s, w)| w == word && pair_matches(s, &sp)) {
             list.remove(pos);
             false
@@ -1011,7 +1040,7 @@ pub(crate) fn menu_toggle_custom(word: &str) -> bool {
     let sp = menu_spelling();
     let now = {
         let mut g = CUSTOM.lock().unwrap_or_else(|e| e.into_inner());
-        let list = g.get_or_insert_with(Vec::new);
+        let list = Arc::make_mut(g.get_or_insert_with(|| Arc::new(Vec::new())));
         if let Some(pos) = list.iter().position(|(s, w)| w == word && pair_matches(s, &sp)) {
             list.remove(pos);
             false
@@ -1052,14 +1081,14 @@ fn inject_words(spelling: &str, items: &[String]) -> Vec<String> {
             out.push(w.to_string());
         }
     };
-    for (sp, w) in pinned_list() {
-        if pair_matches(&sp, spelling) {
-            add(&w, &mut out);
+    for (sp, w) in pinned_list().iter() {
+        if pair_matches(sp, spelling) {
+            add(w, &mut out);
         }
     }
-    for (sp, w) in custom_list() {
-        if pair_matches(&sp, spelling) {
-            add(&w, &mut out);
+    for (sp, w) in custom_list().iter() {
+        if pair_matches(sp, spelling) {
+            add(w, &mut out);
         }
     }
     out
@@ -1185,7 +1214,7 @@ static LAST_PAGE: Mutex<(String, Vec<PSlot>)> = Mutex::new((String::new(), Vec::
 static SHOWN_SYMS: Mutex<(String, Vec<String>)> = Mutex::new((String::new(), Vec::new()));
 
 /// 把一页引擎候选按首页规则排列，同时给出每个显示位置对应的引擎原始下标/符号下标。
-fn arrange_slots(spelling: &str, c: &rime::Candidates) -> (Vec<String>, Vec<PSlot>) {
+fn arrange_slots(spelling: &str, c: &rime::Candidates) -> (Vec<String>, Vec<PSlot>, bool) {
     let n = c.items.len();
     if c.page_no.max(0) != 0 {
         // 非首页：原样显示（只剔除首页已注入过的符号项，它们已经在首页出现过），
@@ -1203,7 +1232,7 @@ fn arrange_slots(spelling: &str, c: &rime::Candidates) -> (Vec<String>, Vec<PSlo
             items.push(w.clone());
             slots.push(PSlot::Engine(i));
         }
-        return (items, slots);
+        return (items, slots, false);
     }
     let (eng0, orig0) = ordered_engine(spelling, &c.items);
     let (eng, orig) = rank_items(spelling, &eng0, &orig0);
@@ -1212,6 +1241,7 @@ fn arrange_slots(spelling: &str, c: &rime::Candidates) -> (Vec<String>, Vec<PSlo
     let mut items = Vec::with_capacity(layout.len());
     let mut slots = Vec::with_capacity(layout.len());
     let mut shown: Vec<String> = Vec::new();
+    let mut has_sym = false;
     for sl in layout {
         match sl {
             Slot::Engine(ei) => {
@@ -1222,6 +1252,7 @@ fn arrange_slots(spelling: &str, c: &rime::Candidates) -> (Vec<String>, Vec<PSlo
             }
             Slot::Symbol(si) => {
                 if let Some(w) = extra.get(si) {
+                    has_sym = true;
                     shown.push((*w).to_string());
                     items.push((*w).to_string());
                     slots.push(PSlot::Sym(si));
@@ -1232,14 +1263,15 @@ fn arrange_slots(spelling: &str, c: &rime::Candidates) -> (Vec<String>, Vec<PSlo
     if let Ok(mut g) = SHOWN_SYMS.lock() {
         *g = (spelling.to_string(), shown);
     }
-    (items, slots)
+    (items, slots, has_sym)
 }
 
 /// 一页的最终显示候选：首页排序结果 + 注入的人工词（置顶/自定义词库）。
 /// 注入词插在已有置顶词之后（保持「置顶 > 自定义 > 词频 > 原顺序」），其余插在页首之前的第一非置顶位置。
 /// 同时记下每个位置的真实来源（LAST_PAGE）供 COMMIT 精确取词。
-fn page_items(spelling: &str, c: &rime::Candidates) -> Vec<String> {
-    let (mut items, mut slots) = arrange_slots(spelling, c);
+/// 返回（最终显示候选, 首页是否含注入的符号类候选）。
+fn page_items(spelling: &str, c: &rime::Candidates) -> (Vec<String>, bool) {
+    let (mut items, mut slots, has_sym) = arrange_slots(spelling, c);
     if c.page_no.max(0) == 0 {
         let inj = inject_words(spelling, &items);
         if !inj.is_empty() {
@@ -1256,7 +1288,7 @@ fn page_items(spelling: &str, c: &rime::Candidates) -> Vec<String> {
     if let Ok(mut g) = LAST_INJECTED.lock() {
         *g = (String::new(), Vec::new());
     }
-    items
+    (items, has_sym)
 }
 
 fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool) {
@@ -1290,16 +1322,8 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
     if let Some(c) = queried {
         if !c.items.is_empty() {
             let page_no = c.page_no.max(0) as usize;
-            let extra = symbol_slice(&eff, load_config().emoji);
-            let items = page_items(&eff, &c);
-            let has_sym = page_no == 0
-                && (items != c.items
-                    || {
-                        let (eng, _) = ordered_engine(&eff, &c.items);
-                        page_layout(&eng, &extra, c.page_size.max(1) as usize, ascii_word_input(&eff))
-                            .iter()
-                            .any(|sl| matches!(sl, Slot::Symbol(_)))
-                    });
+            let (items, layout_has_sym) = page_items(&eff, &c);
+            let has_sym = page_no == 0 && (items != c.items || layout_has_sym);
             return (
                 items,
                 if has_sym { "rime+symbols" } else { "rime" },
@@ -1321,7 +1345,7 @@ fn window_flip(forward: bool) -> bool {
     match with_engine(|r| r.flip(forward)) {
         Some(c) if !c.items.is_empty() => {
             let sp = LAST_SPELLING.lock().map(|g| g.clone()).unwrap_or_default();
-            let items = page_items(&sp, &c);
+            let (items, _) = page_items(&sp, &c);
             log(&format!(
                 "FLIP(win) {} page={} last={} n={} {:?}",
                 dir, c.page_no, c.is_last_page, items.len(), items
@@ -1433,6 +1457,38 @@ fn status_now() -> bar::Status {
     }
 }
 
+/// 状态栏四开关的进程内缓存（0xFF = 未知）：状态只在 apply_status 处改，
+/// CAND 每键无需再锁引擎读 4 次 get_option。
+static BAR_ST: AtomicU8 = AtomicU8::new(0xFF);
+
+fn store_bar(st: bar::Status) {
+    BAR_ST.store(
+        (st.ascii as u8) | ((st.full as u8) << 1) | ((st.punct as u8) << 2) | ((st.trad as u8) << 3),
+        Ordering::Relaxed,
+    );
+}
+
+fn cached_status() -> bar::Status {
+    let v = BAR_ST.load(Ordering::Relaxed);
+    if v != 0xFF {
+        return bar::Status {
+            ascii: v & 1 != 0,
+            full: v & 2 != 0,
+            punct: v & 4 != 0,
+            trad: v & 8 != 0,
+        };
+    }
+    let st = status_now();
+    store_bar(st);
+    st
+}
+
+/// 更新状态栏（写缓存 + 通知状态栏重绘）。
+fn bar_set(st: bar::Status) {
+    store_bar(st);
+    bar::update(st);
+}
+
 /// 把 `bar::Status` 写进引擎并落盘。
 fn apply_status(st: bar::Status) {
     with_engine(|r| {
@@ -1441,6 +1497,7 @@ fn apply_status(st: bar::Status) {
         r.set_option(OPTIONS[2], st.punct);
         r.set_option(OPTIONS[3], st.trad);
     });
+    store_bar(st);
     let mut c = load_config();
     c.ascii = st.ascii;
     c.full = st.full;
@@ -1952,7 +2009,7 @@ fn hotkey_action(idx: usize) {
                 _ => st.trad = !st.trad,
             }
             apply_status(st);
-            bar::update(st);
+            bar_set(st);
             log(&format!(
                 "HOTKEY {} ascii={} full={} punct={} trad={}",
                 id, st.ascii as u8, st.full as u8, st.punct as u8, st.trad as u8
@@ -1981,7 +2038,7 @@ fn shift_toggle_ascii() {
     let mut st = status_now();
     st.ascii = !st.ascii;
     apply_status(st);
-    bar::update(st);
+    bar_set(st);
     log(&format!(
         "SHIFT tap ascii={} full={} punct={} trad={}",
         st.ascii as u8, st.full as u8, st.punct as u8, st.trad as u8
@@ -3090,14 +3147,14 @@ fn handle_line(line: &str) -> (String, bool) {
                     ));
                     let (x, y) = sane_cand_pos(x, y);
                     let sp = menu_spelling();
-                    window::show(sp, list.clone(), x, y, page, is_last, sink);
-                    bar::update(status_now());
                     let mut resp = format!("LIST {}", list.len());
                     for c in &list {
                         resp.push(' ');
                         resp.push_str(&hex_encode(c));
                     }
                     resp.push('\n');
+                    window::show(sp, list, x, y, page, is_last, sink);
+                    bar_set(cached_status());
                     (resp, false)
                 }
                 None => ("ERR badarg\n".to_string(), false),
@@ -3110,7 +3167,7 @@ fn handle_line(line: &str) -> (String, bool) {
             match with_engine(|r| r.flip(forward)) {
                 Some(c) if !c.items.is_empty() => {
                     let sp = LAST_SPELLING.lock().map(|g| g.clone()).unwrap_or_default();
-                    let items = page_items(&sp, &c);
+                    let (items, _) = page_items(&sp, &c);
                     log(&format!(
                         "FLIP {} page={} last={} n={} {:?}",
                         dir, c.page_no, c.is_last_page, items.len(), items
@@ -3464,7 +3521,7 @@ fn handle_line(line: &str) -> (String, bool) {
                         _ => st.trad = on,
                     }
                     apply_status(st);
-                    bar::update(st);
+                    bar_set(st);
                     log(&format!("SET {}={}", key, on as u8));
                     (
                         format!(
@@ -3791,7 +3848,7 @@ fn handle_line(line: &str) -> (String, bool) {
         // STAT：读四个输入状态开关 → STAT ascii=0 full=0 punct=0 trad=0
         "STAT" => {
             let st = status_now();
-            bar::update(st);
+            bar_set(st);
             (
                 format!(
                     "STAT ascii={} full={} punct={} trad={}\n",
@@ -4088,6 +4145,15 @@ fn sync_only() -> i32 {
 }
 
 fn main() {
+    // 子进程继承父进程的优先级类：从脚本/低优先级外壳（如某些启动器、任务计划）拉起时
+    // 会变成 BelowNormal，实测 CAND P95 从 0.29ms 恶化到 1.02ms、冷启动 172→219ms。
+    // 起步时若低于 Normal 就拉回 Normal；已被设为 AboveNormal/High 的保持不动。
+    unsafe {
+        let cur = GetPriorityClass(GetCurrentProcess());
+        if cur == BELOW_NORMAL_PRIORITY_CLASS.0 || cur == IDLE_PRIORITY_CLASS.0 {
+            let _ = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
+        }
+    }
     // 崩溃先落盘到 %LOCALAPPDATA%\Zime\crashes\crash-*.txt，再交给默认输出
     zime_reg::install_panic_hook("zime-server");
     // 隐藏子命令：`zime-server --deploy <方案>` 只做一次部署就退出。
@@ -4175,7 +4241,9 @@ fn main() {
     }
     bar::start();
     capsule::start();
-    std::thread::spawn(ime_watcher);
+    let _ = std::thread::Builder::new()
+        .name("zime-ime-watch".into())
+        .spawn(ime_watcher);
     {
         let c = load_config();
         hotkey::start(hotkey_action, shift_toggle_ascii);
@@ -4186,9 +4254,11 @@ fn main() {
     voice::spawn_warmup();
     // 多实例并发：每个工作线程保留一个命名管道实例，可同时服务多个客户端。
     // 引擎访问由 ENGINE 互斥串行化（librime 非线程安全），窗口状态自带锁。
-    for _ in 0..WORKERS {
+    for i in 0..WORKERS {
         let n = name.clone();
-        std::thread::spawn(move || worker(n));
+        let _ = std::thread::Builder::new()
+            .name(format!("zime-worker-{}", i))
+            .spawn(move || worker(n));
     }
     while !SHUTDOWN.load(Ordering::SeqCst) {
         std::thread::sleep(std::time::Duration::from_millis(100));
