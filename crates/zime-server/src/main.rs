@@ -914,6 +914,168 @@ fn bump_freq(word: &str) {
     }
 }
 
+// ---------------------------------------------------------------- 用户词典收录门槛（防误学）
+//
+// librime 默认「选中即学」：任何一次上屏（含按错候选、打错拼音纠错、单字、部分提交前缀、
+// 组合句）都会立刻写进用户词库，久而久之错词越积越多、还会反过来顶到候选前面。
+// 这里在提交路径上加一道门槛：
+//   - 只考虑「完整上屏的纯汉字多字词」，且字数 == 拼写音节数（排除单字、英文/符号、
+//     部分提交前缀与音节错位）；不满足的提交走 `rime::commit_quiet`，不触发 librime 的
+//     commit 事件（librime 1.18 的学词全在 `Memory::OnCommit` 里，只有 Commit 才触发；
+//     它已没有 `private_mode` 开关），因此不会写进用户词库。
+//   - 新词（不在用户词库快照里）第一次上屏只记待定、不写入词库；同一个词第二次上屏才放行，
+//     让 librime 真正收录（之后按原有词频照常累加）。
+//   - 已在词库里的旧词直接放行；待定记录存 `%LOCALAPPDATA%\Zime\learn_pending.tsv`，
+//     30 天未再出现自动过期。
+
+/// 新词收录门槛：同一(词, 拼写)上屏满 2 次才写入用户词库。
+const LEARN_THRESHOLD: u8 = 2;
+/// 待定记录保留时长（秒）：超过后重新计数，避免很久以前的一次误选被「凑够两次」。
+const LEARN_PENDING_TTL: i64 = 30 * 86400;
+
+struct LearnGate {
+    /// 已在用户词库里的词（按词；初始化自快照，运行期加上刚放行的新词）
+    known: std::collections::HashSet<String>,
+    /// 未满门槛的新词：(词, 实际拼写) → (已上屏次数, 最近一次时间秒)
+    pending: HashMap<(String, String), (u8, i64)>,
+    /// 是否已从快照 + 待定文件装载过
+    loaded: bool,
+}
+
+static LEARN_GATE: Mutex<Option<LearnGate>> = Mutex::new(None);
+
+fn learn_pending_file() -> std::path::PathBuf {
+    data_home().join("learn_pending.tsv")
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+impl LearnGate {
+    /// 首次访问时从用户词库快照装载 known、从待定文件装载 pending（顺手丢掉过期项）。
+    fn ensure_loaded(&mut self) {
+        if self.loaded {
+            return;
+        }
+        self.loaded = true;
+        let c = dict_ctx();
+        if let Some(snap) = dict::read_snapshot(&c.snap_path) {
+            for e in dict::active_entries(&snap) {
+                self.known.insert(e.word.clone());
+            }
+        }
+        let now = now_secs();
+        if let Ok(s) = std::fs::read_to_string(learn_pending_file()) {
+            for line in s.lines() {
+                let cols: Vec<&str> = line.split('\t').collect();
+                if cols.len() < 3 {
+                    continue;
+                }
+                let (word, eff) = (cols[0], cols[1]);
+                let cnt: u8 = cols[2].parse().unwrap_or(0);
+                let ts: i64 = cols.get(3).and_then(|v| v.parse().ok()).unwrap_or(0);
+                if word.is_empty() || eff.is_empty() || cnt == 0 {
+                    continue;
+                }
+                if now.saturating_sub(ts) > LEARN_PENDING_TTL {
+                    continue;
+                }
+                if cnt >= LEARN_THRESHOLD {
+                    self.known.insert(word.to_string());
+                } else if !self.known.contains(word) {
+                    self.pending.insert((word.to_string(), eff.to_string()), (cnt, ts));
+                }
+            }
+        }
+    }
+
+    fn save_pending(&self) {
+        let mut s = String::new();
+        for ((word, eff), (cnt, ts)) in &self.pending {
+            s.push_str(&format!("{}\t{}\t{}\t{}\n", word, eff, cnt, ts));
+        }
+        let p = learn_pending_file();
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        if let Err(e) = std::fs::write(&p, s) {
+            log(&format!("LEARN pending save fail: {}", e));
+        }
+    }
+}
+
+/// 这次提交能否让 librime 学词（规划阶段，尚未提交）：返回 (是否放行, 是否需要在成功后记账)。
+/// 放行时为新词第二次上屏（或已收录旧词）；记账表示这次提交成功后要更新待定/已收录状态。
+fn learn_gate_plan(eff: &str, word: &str) -> (bool, bool) {
+    // 只学「完整拼写的纯汉字多字词」：单字、英文/符号/表情不学；字数与音节数不一致
+    // （部分提交前缀、跨段组合）也不学。
+    let n = word.chars().count();
+    if n < 2 || !is_han_word(word) {
+        return (false, false);
+    }
+    if correct::syllable_count(eff) != n {
+        return (false, false);
+    }
+    let mut g = LEARN_GATE.lock().unwrap_or_else(|e| e.into_inner());
+    let st = g.get_or_insert_with(|| LearnGate {
+        known: std::collections::HashSet::new(),
+        pending: HashMap::new(),
+        loaded: false,
+    });
+    st.ensure_loaded();
+    if st.known.contains(word) {
+        return (true, false);
+    }
+    let key = (word.to_string(), eff.to_string());
+    let now = now_secs();
+    let cnt = match st.pending.get(&key) {
+        Some((c, ts)) if now.saturating_sub(*ts) <= LEARN_PENDING_TTL => *c,
+        _ => 0,
+    };
+    if cnt.saturating_add(1) >= LEARN_THRESHOLD {
+        (true, true)
+    } else {
+        (false, true)
+    }
+}
+
+/// 完整提交成功后更新门槛状态：本次放行则把词记为已收录；未放行则把待定次数 +1 并落盘。
+fn learn_gate_commit(eff: &str, word: &str, allowed: bool) {
+    let mut g = LEARN_GATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(st) = g.as_mut() else {
+        return;
+    };
+    let key = (word.to_string(), eff.to_string());
+    let now = now_secs();
+    if allowed {
+        st.known.insert(word.to_string());
+        st.pending.remove(&key);
+        log(&format!("LEARN allow word={:?} eff={:?}", word, eff));
+    } else {
+        let cnt = match st.pending.get(&key) {
+            Some((c, ts)) if now.saturating_sub(*ts) <= LEARN_PENDING_TTL => c.saturating_add(1),
+            _ => 1,
+        };
+        st.pending.insert(key, (cnt.min(LEARN_THRESHOLD - 1), now));
+        log(&format!(
+            "LEARN pending word={:?} eff={:?} count={} (未写入词库)",
+            word, eff, cnt.min(LEARN_THRESHOLD - 1)
+        ));
+    }
+    st.save_pending();
+}
+
+/// 词库发生删除/导入/清空/同步后调用：丢弃缓存，下次提交时按最新快照重新装载。
+fn learn_gate_invalidate() {
+    if let Ok(mut g) = LEARN_GATE.lock() {
+        *g = None;
+    }
+}
+
 // ---------------------------------------------------------------- 手动置顶 / 自定义词库（候选右键菜单）
 
 /// 手动置顶：(拼写, 词)；同一拼写下该词排最前并显示钉子。
@@ -1209,6 +1371,9 @@ enum PSlot {
 
 /// 最近一次排好的页面（实际拼写, 每个显示位置的来源）。
 static LAST_PAGE: Mutex<(String, Vec<PSlot>)> = Mutex::new((String::new(), Vec::new()));
+/// 最近一次排好的页面展示文本（实际拼写, 每个显示位置的文本）：COMMIT 在真正选词前
+/// 要按它判断这次上屏的词是否允许写入用户词典（学习门槛）。
+static LAST_ITEMS: Mutex<(String, Vec<String>)> = Mutex::new((String::new(), Vec::new()));
 
 /// 首页已注入的符号候选（拼写, 文本）：后续页从引擎候选里剔除同项，避免同一条符号翻页后又出现。
 static SHOWN_SYMS: Mutex<(String, Vec<String>)> = Mutex::new((String::new(), Vec::new()));
@@ -1284,6 +1449,9 @@ fn page_items(spelling: &str, c: &rime::Candidates) -> (Vec<String>, bool) {
     }
     if let Ok(mut g) = LAST_PAGE.lock() {
         *g = (spelling.to_string(), slots);
+    }
+    if let Ok(mut g) = LAST_ITEMS.lock() {
+        *g = (spelling.to_string(), items.clone());
     }
     if let Ok(mut g) = LAST_INJECTED.lock() {
         *g = (String::new(), Vec::new());
@@ -1822,6 +1990,7 @@ fn dict_del(word: &str, code: &str) -> String {
     }
     let left = dict::user_entry_count(&c.snap_path);
     log(&format!("DICTDEL word={:?} left={}", word, left));
+    learn_gate_invalidate();
     format!("OK dictdel {}\n", left)
 }
 
@@ -1872,6 +2041,10 @@ fn dict_import(path: &str) -> String {
             "ERR dictimport {}\n",
             hex_or_dash(&format!("写入了 {} 条但同步失败：{}", added + updated, e))
         );
+    }
+    if let Ok(mut g) = LEARN_GATE.lock() {
+        // 导入后按新快照重载 known，避免把刚导入的词当成新词再拦一次
+        *g = None;
     }
     let total = dict::user_entry_count(&c.snap_path);
     log(&format!(
@@ -1934,6 +2107,7 @@ fn dict_clear() -> String {
             // 让 librime 立刻重建一份空快照（否则「上次同步」会停在旧时间）
             let _ = run_sync();
             let left = dict::user_entry_count(&c.snap_path);
+            learn_gate_invalidate();
             log(&format!("DICTCLEAR files={} left={}", n, left));
             format!("OK dictclear {} {}\n", n, left)
         }
@@ -3418,6 +3592,7 @@ fn handle_line(line: &str) -> (String, bool) {
             Ok(()) => {
                 let c = dict_ctx();
                 let n = dict::user_entry_count(&c.snap_path);
+                learn_gate_invalidate();
                 log(&format!("DICTSYNC ok user={}", n));
                 (format!("OK dictsync {}\n", n), false)
             }
@@ -3895,6 +4070,11 @@ fn handle_line(line: &str) -> (String, bool) {
                     }
                     let mut text: Option<String>;
                     let mut rest: Option<String> = None;
+                    // 学习门槛：真正选词前按本页展示文本判断这次是否允许 librime 学词
+                    let learning_on = load_config().learn;
+                    let mut gate_word = String::new();
+                    let mut gate_allow = false;
+                    let mut gate_track = false;
                     match slot {
                         Some(PSlot::Inj(w)) => {
                             src = "inject";
@@ -3906,15 +4086,58 @@ fn handle_line(line: &str) -> (String, bool) {
                             text = extra.get(si).map(|s| s.to_string());
                         }
                         Some(PSlot::Engine(oi)) => {
-                            let (t, r2) = with_engine(|r| r.commit_ex(&eff, oi)).unwrap_or((None, None));
-                            text = t;
-                            rest = r2;
+                            let word = LAST_ITEMS
+                                .lock()
+                                .ok()
+                                .and_then(|g| {
+                                    if g.0 == eff {
+                                        g.1.get(idx).cloned()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or_default();
+                            if learning_on {
+                                let (allow, track) = learn_gate_plan(&eff, &word);
+                                gate_word = word.clone();
+                                gate_allow = allow;
+                                gate_track = track;
+                            }
+                            if !learning_on || gate_allow {
+                                // 学习关闭沿用旧行为；门槛放行（旧词 / 新词第二次上屏）正常提交并学词
+                                let (t, r2) = with_engine(|r| r.commit_ex(&eff, oi))
+                                    .unwrap_or((None, None));
+                                text = t;
+                                rest = r2;
+                            } else {
+                                // 门槛不放行：安静提交，不触发 librime 的 commit 事件（不写用户词库）
+                                let (t, r2) = with_engine(|r| r.commit_quiet(&eff, oi))
+                                    .unwrap_or((None, None));
+                                match (t, r2) {
+                                    (Some(p), Some(r)) => {
+                                        text = Some(p);
+                                        rest = Some(r);
+                                    }
+                                    (Some(p), None) => {
+                                        text = Some(p);
+                                        rest = None;
+                                    }
+                                    _ => {
+                                        // 完整上屏：组合已清空，文本就用本页展示的这个候选词
+                                        text = if word.is_empty() { None } else { Some(word.clone()) };
+                                        rest = None;
+                                    }
+                                }
+                            }
                         }
                         None => {
                             text = None;
                         }
                     }
                     if let Ok(mut g) = LAST_PAGE.lock() {
+                        *g = (String::new(), Vec::new());
+                    }
+                    if let Ok(mut g) = LAST_ITEMS.lock() {
                         *g = (String::new(), Vec::new());
                     }
                     if text.is_none() {
@@ -3929,6 +4152,16 @@ fn handle_line(line: &str) -> (String, bool) {
                     // 动态词频：整词上屏成功记一次（部分提交只选了一个字、符号、演示词表都不计）
                     if rest.is_none() && src != "symbol" && src != "demo" {
                         bump_freq(&text);
+                    }
+                    // 学习门槛记账：只对完整上屏的引擎词生效（部分提交/符号/注入/演示不算）
+                    if learning_on
+                        && gate_track
+                        && rest.is_none()
+                        && src == "rime"
+                        && !gate_word.is_empty()
+                        && text == gate_word
+                    {
+                        learn_gate_commit(&eff, &gate_word, gate_allow);
                     }
                     // 全角开关：rime 的 full_shape 只作用于标点映射，字母/数字仍是半角。
                     // 这里在上屏前把 ASCII 可打印字符统一换成全角（空格 → 全角空格）。

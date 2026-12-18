@@ -431,6 +431,7 @@ impl Rime {
     /// - 部分提交（如 `telangpu` 选「特」）：Rime 把已选前缀和剩余输入留在组合里，
     ///   预编辑显示成「特lang pu」→ 上屏「特」+ 剩余拼写「langpu」（去掉音节间空格），
     ///   不调用 CommitComposition，保留剩余组合，并把 `self.last` 同步为剩余拼写。
+    ///
     pub fn commit_ex(&mut self, spelling: &str, index: usize) -> (Option<String>, Option<String>) {
         self.sync(spelling);
         // RimeSelectCandidateOnCurrentPage 选中后会直接产生 commit 或等待 CommitComposition
@@ -480,7 +481,62 @@ impl Rime {
         (t2, None)
     }
 
-    /// 兼容旧调用：只要上屏文本。
+    /// 不学词的选词：只在该学词时走 `commit_ex`；不该学时走这里。
+    ///
+    /// librime 1.18 已经没有 `private_mode` 开关，学词挂在 `Memory::OnCommit`（监听
+    /// `Context::commit_notifier`）：
+    /// - 选中整串候选时 librime 会直接提交并学词（记进待定事务），这里立刻补一个
+    ///   空组合退格键触发 `Memory::OnUnhandledKey → DiscardSession`，回滚整笔事务，
+    ///   等于没学；文本原样返回。
+    /// - 部分提交（如 zhongguoren 选「中国」）选中本身不提交，按预编辑拆出前缀与剩余
+    ///   拼写后走清空组合（`AbortComposition`，不触发 commit 事件），也不会把
+    ///   「中国人」这类补全串学进词库；返回 `(Some("中国"), Some("ren"))`。
+    pub fn commit_quiet(&mut self, spelling: &str, index: usize) -> (Option<String>, Option<String>) {
+        self.sync(spelling);
+        let ok = unsafe { (self.fns.select_candidate_on_page)(self.session, index) } != 0;
+        if !ok {
+            return (None, None);
+        }
+        // 选中完整覆盖整串输入的候选时 librime 会直接提交：这次提交的学词被记进用户词典
+        // 的待定事务（leveldb transaction）。立刻补一个「空组合下的退格」——librime 的
+        // `Memory::OnUnhandledKey` 会把它当成「撤销上一次提交」调 `DiscardSession`
+        // （`AbortTransaction`，3 秒内有效），把刚写入的用户词条/词频整笔回滚。
+        if let Some(t) = self.drain_commit() {
+            let consumed = self.key(XK_BACKSPACE);
+            let _ = self.drain_commit();
+            self.last.clear();
+            crate::log(&format!(
+                "RIME quiet direct-commit {:?} #{:?} -> {:?} undo_bksp={}",
+                spelling, index, t, consumed as u8
+            ));
+            return (Some(t), None);
+        }
+        let c = self.read_context_raw();
+        let pre = c.preedit;
+        let cut = pre
+            .char_indices()
+            .find(|(_, ch)| ch.is_ascii_alphabetic())
+            .map(|(i, _)| i);
+        let mut prefix = String::new();
+        let mut rest = String::new();
+        if let Some(i) = cut {
+            prefix = pre[..i].trim_end().to_string();
+            rest = pre[i..]
+                .chars()
+                .filter(|ch| ch.is_ascii_alphabetic())
+                .map(|ch| ch.to_ascii_lowercase())
+                .collect();
+        }
+        // 清空组合（AbortComposition，不是 Commit）→ 不触发 commit 事件 → 不学词
+        self.clear();
+        if !prefix.is_empty() && !rest.is_empty() && !prefix.is_ascii() {
+            (Some(prefix), Some(rest))
+        } else {
+            (None, None)
+        }
+    }
+
+    /// 兼容旧调用：只要上屏文本（默认按当前会话行为，允许学习）。
     #[allow(dead_code)]
     pub fn commit(&mut self, spelling: &str, index: usize) -> Option<String> {
         self.commit_ex(spelling, index).0

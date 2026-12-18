@@ -1,6 +1,23 @@
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护语义化三段（当前 `1.2.10`），对外显示为 `V1.2.10`。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护语义化三段（当前 `1.2.11`），对外显示为 `V1.2.11`。
+
+## [V1.2.11] — 2026-12-18
+
+版本号 `1.2.10 → 1.2.11`。本版修复两项输入问题：自造词录入门槛（新词需两次上屏才收录，防止打错词进词库）与长英文候选被截断；同步清理了本机词库里的历史错词（用户词条 346→309）并按新基线重录 UI 截图。验证：`verify_learn.py` 51/51、`cargo test --workspace` 全过、`tools/regress.py` 全量 279/279、`tools/daily_use_test.py` 87/87 + 引擎快检 13/13。安装包 `dist\Zime-1.2.11-setup.exe`（65050618 字节，SHA-256 `fda895cba273fc5f9d8763f7b0ad8a4de9ebedda0ab45d3787bffff57e45300b`），在线更新清单 `manifest.txt`。
+
+### 修复
+
+- **自造词录入门槛太低（打错一次就进词库）**：服务端新增用户词典收录门槛 `LearnGate`（待定记录存 `%LOCALAPPDATA%\Zime\learn_pending.tsv`，30 天未再出现自动过期）。
+  - 只收录「完整上屏的纯汉字多字词」且字数 == 拼写音节数；单字、英文、表情/符号、部分提交前缀、注入词与演示词上屏时一律不学词；`learn=0` 时门槛不介入（沿用原关闭学习行为）。
+  - 不在用户词库里的新词第一次上屏只记待定（日志 `LEARN pending word=… count=1 (未写入词库)`），同一个词第二次上屏才放行写入用户词库（`LEARN allow`）；已在词库里的旧词照常累加词频。词库删除/导入/清空/同步后门槛缓存自动失效、按最新快照重载。
+  - 实现说明：librime 1.18 已没有 `private_mode` 选项，学词全部挂在 `Context::commit_notifier` 的 `Memory::OnCommit` 上。不放行时走新增的 `rime::commit_quiet`：选中整串候选时 librime 会直接提交并把这次选词记进用户词典的待定事务，随即补一个「空组合退格」触发 `Memory::OnUnhandledKey → DiscardSession`，把整笔事务回滚（等于没学）；部分提交不调用 `CommitComposition`，按预编辑拆出「前缀 + 剩余拼写」后以 `AbortComposition` 清空组合，也不会把补全串学进词库。
+- **长英文候选显示不全（被省略号截断、选中下划线偏短）**：候选窗布局按常规字重预留宽度，选中项却用加粗字重绘制；汉字粗体等宽看不出来，拉丁字母粗体变宽后超出预留矩形被 `DT_END_ELLIPSIS` 截断（`DeepSeek` → `DeepSe…`）。`window.rs` 的 `item_width` 增加字重参数（emoji 量宽跟随字重），Double/Single/Panel/Vertical 四种形态都按 `max(普通宽, 粗体宽)` 预留，`word_w`（选中下划线宽）取粗体宽；`DeepSeek`、`internationalization` 等长英文候选现在完整显示、下划线等长。
+
+### 测试
+
+- `E:\test\scratch\verify_learn.py` 学习门槛端到端验证 **51/51 PASS**：新词首次不写入/第二次放行、旧词照常累加、`learn=0` 不学不记账、单字/英文/部分提交不学、过期待定记录重置计数。
+- `cargo test --workspace` 全过；`tools/regress.py` 全量 **279/279 PASS**（16 张 UI 截图基线全部通过）；`tools/daily_use_test.py --only basic` **12/12 + 引擎快检 13/13**。
 
 ## [V1.2.10] — 2026-12-18
 

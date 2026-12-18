@@ -216,7 +216,7 @@ struct Layout {
     /// 序号 / 正文的绘制矩形
     num_rects: Vec<RECT>,
     word_rects: Vec<RECT>,
-    /// 正文实际宽度（选中批注线的宽度）
+    /// 正文选中（加粗）后的实际宽度（选中批注线的宽度）
     word_w: Vec<i32>,
     /// 置顶钉子中心 x（0 = 无钉子）
     pin_cx: Vec<i32>,
@@ -492,9 +492,10 @@ fn tw(hdc: HDC, f: HFONT, s: &str) -> i32 {
 }
 
 /// 候选项宽度：含 emoji/复杂符号时用 DirectWrite 量宽（与彩色绘制一致），否则走 GDI。
-fn item_width(hdc: HDC, s: &str, px: i32, f: HFONT) -> i32 {
+/// `weight` 必须与绘制时使用的字重一致（选中项加粗，拉丁字母加粗后更宽，量窄了会被省略号截断）。
+fn item_width(hdc: HDC, s: &str, px: i32, f: HFONT, weight: u32) -> i32 {
     if crate::emojitext::needs(s) {
-        let w = crate::emojitext::measure(s, px, theme::font_weight());
+        let w = crate::emojitext::measure(s, px, weight);
         if w > 0 {
             return w;
         }
@@ -673,6 +674,7 @@ fn compute_layout(
     let pins: Vec<bool> = items.iter().map(|it| pinned_item(spelling, it)).collect();
     l.pinned = pins.clone();
     let fs = theme::font_px();
+    let bold_w = sel_weight();
 
     let gap = sc(T::WORD_GAP);
     let pin_w = sc(T::PIN_W);
@@ -684,15 +686,25 @@ fn compute_layout(
     let pager = page > 0 || !is_last;
     l.pager = pager;
 
-    // 候选项（双行/单行共用）：水平流式排布，超出最大宽度则截断并做右侧渐隐
-    let flow = |l: &mut Layout, x_start: i32, item_top: i32, limit_right: i32, f_idx: HFONT, f_word: HFONT| {
+    // 候选项（双行/单行共用）：水平流式排布，超出最大宽度则截断并做右侧渐隐。
+    // 每项按「常规 + 选中加粗」两种字重量宽取较大者预留下来：选中状态不重算布局
+    // （只切换高亮），预留不够会把加粗后的拉丁字母/符号裁成省略号（如 DeepSeek → DeepSe…）。
+    let flow = |l: &mut Layout,
+                x_start: i32,
+                item_top: i32,
+                limit_right: i32,
+                f_idx: HFONT,
+                f_word: HFONT,
+                f_bold: HFONT| {
         let mut x = x_start;
         let mut trunc = false;
         for (i, it) in items.iter().enumerate() {
             let pad_l_i = if i == 0 { 0 } else { pad_item };
             let extra = if pins[i] { pin_w + pin_gap } else { 0 };
             let nw = tw(hdc, f_idx, &(i + 1).to_string());
-            let ww = item_width(hdc, it, l.font_word, f_word);
+            let ww_n = item_width(hdc, it, l.font_word, f_word, theme::font_weight());
+            let ww_b = item_width(hdc, it, l.font_word, f_bold, bold_w);
+            let ww = ww_n.max(ww_b);
             let mut total = pad_l_i + nw + gap + extra + ww + pad_item;
             if i > 0 && x + total > limit_right {
                 trunc = true;
@@ -722,7 +734,7 @@ fn compute_layout(
                 right: word_right,
                 bottom: item_top + item_h,
             };
-            let uw = (ww.min(word_right - wl)).max(0);
+            let uw = (ww_b.min(word_right - wl)).max(0);
             l.rects.push(r);
             l.num_rects.push(num);
             l.word_rects.push(word);
@@ -745,6 +757,7 @@ fn compute_layout(
             l.font_page = sc(font_px_page());
             let f_idx = font_w(l.font_idx, 500);
             let f_word = font(l.font_word);
+            let f_bold = font_w(l.font_word, bold_w);
             let f_py = font(l.font_py);
             let f_page = mono(l.font_page);
 
@@ -762,7 +775,7 @@ fn compute_layout(
             let max_w = sc(T::MAX_W);
             let limit_right = max_w - pad_r - more_ml - more_w;
 
-            let (x_end, trunc) = flow(&mut l, pad_l, item_top, limit_right, f_idx, f_word);
+            let (x_end, trunc) = flow(&mut l, pad_l, item_top, limit_right, f_idx, f_word, f_bold);
             let base_right = if trunc { limit_right } else { x_end };
             let mut w = base_right + more_ml + more_w + pad_r;
             w = w.max(sc(T::MIN_W));
@@ -822,6 +835,7 @@ fn compute_layout(
             l.font_page = sc(font_px_page());
             let f_idx = font_w(l.font_idx, 500);
             let f_word = font(l.font_word);
+            let f_bold = font_w(l.font_word, bold_w);
             let f_py = font(l.font_py);
 
             let pad_t = sc(T::S_PAD_T);
@@ -864,7 +878,7 @@ fn compute_layout(
                 x = div_l + dw + sc(T::S_DIV_MR);
             }
 
-            let (x_end, trunc) = flow(&mut l, x, row_top, limit_right, f_idx, f_word);
+            let (x_end, trunc) = flow(&mut l, x, row_top, limit_right, f_idx, f_word, f_bold);
             let base_right = if trunc { limit_right } else { x_end };
             let mut w = base_right + more_ml + more_w + pad_r;
             w = w.max(sc(T::MIN_W));
@@ -894,7 +908,7 @@ fn compute_layout(
             l.font_py = sc(font_px_py());
             l.font_page = sc(font_px_page());
             let f_idx = font_w(l.font_idx, 500);
-            let f_word = font(l.font_word);
+            let f_bold = font_w(l.font_word, bold_w);
             let f_py = font(l.font_py);
             let f_page = mono(l.font_page);
 
@@ -939,8 +953,8 @@ fn compute_layout(
                     right: right - cp,
                     bottom: top + cell_h,
                 };
-                let ww = item_width(hdc, &items[i], l.font_word, f_word);
-                let uw = (ww.min(word.right - wl)).max(0);
+                let ww_b = item_width(hdc, &items[i], l.font_word, f_bold, bold_w);
+                let uw = (ww_b.min(word.right - wl)).max(0);
                 l.rects.push(rect);
                 l.num_rects.push(num);
                 l.word_rects.push(word);
@@ -1022,6 +1036,7 @@ fn compute_layout(
             l.font_page = sc(11);
             let f_idx = font_w(l.font_idx, 500);
             let f_word = font(l.font_word);
+            let f_bold = font_w(l.font_word, bold_w);
 
             let row_h = sc(T::V_ROW_H.max(word_px + 15));
             let pad_x = sc(T::V_PAD_X);
@@ -1033,7 +1048,9 @@ fn compute_layout(
             for (i, it) in items.iter().enumerate() {
                 let extra = if pins[i] { pin_w + pin_gap } else { 0 };
                 let nw = tw(hdc, f_idx, &(i + 1).to_string());
-                let ww = item_width(hdc, it, l.font_word, f_word);
+                let ww_n = item_width(hdc, it, l.font_word, f_word, theme::font_weight());
+                let ww_b = item_width(hdc, it, l.font_word, f_bold, bold_w);
+                let ww = ww_n.max(ww_b);
                 col_w = col_w.max(ipad * 2 + nw + gap + extra + ww);
             }
             let w = col_w + pad_x * 2;
@@ -1048,7 +1065,9 @@ fn compute_layout(
                 };
                 let extra = if pins[i] { pin_w + pin_gap } else { 0 };
                 let nw = tw(hdc, f_idx, &(i + 1).to_string());
-                let ww = item_width(hdc, &items[i], l.font_word, f_word);
+                let ww_n = item_width(hdc, &items[i], l.font_word, f_word, theme::font_weight());
+                let ww_b = item_width(hdc, &items[i], l.font_word, f_bold, bold_w);
+                let ww = ww_n.max(ww_b);
                 let wl = r.left + ipad + nw + gap + extra;
                 let num = RECT {
                     left: r.left + ipad,
@@ -1065,7 +1084,7 @@ fn compute_layout(
                 l.rects.push(r);
                 l.num_rects.push(num);
                 l.word_rects.push(word);
-                l.word_w.push(ww);
+                l.word_w.push(ww_b);
                 l.pin_cx.push(if pins[i] {
                     r.left + ipad + nw + gap + pin_w / 2
                 } else {
