@@ -38,6 +38,9 @@ if not os.path.isdir("E:\\test"):
 KEY_GAP = 0.045      # 普通按键间隔（接近真实打字）
 KEY_HOLD = 0.012
 SETTLE = 0.22        # 操作后等待服务处理/界面刷新
+TEXT_POLL = 0.03     # 读文本轮询间隔（等文本连续两次读数一致＝输入已落屏）
+TEXT_WAIT = 1.2      # 读文本最多等多久（慢记事本兜底）
+EQ_WAIT = 0.8        # 断言值不等时再等多久（慢记事本兜底）
 
 
 # ===========================================================================
@@ -405,7 +408,28 @@ class Notepad:
         self.hwnd = None
         self.edit = None
 
-    def start(self, timeout=10.0):
+    def _kill_proc(self):
+        try:
+            if self.proc and self.proc.poll() is None:
+                self.proc.kill()
+                self.proc.wait(timeout=2.0)
+        except Exception:
+            pass
+
+    def start(self, timeout=15.0, retries=3):
+        """起记事本并聚焦编辑区；Win11 记事本偶发起动慢/多实例抢焦点，失败整轮重来。"""
+        for attempt in range(1, retries + 1):
+            self.hwnd = None
+            self.edit = None
+            if self._start_once(timeout):
+                return True
+            self._kill_proc()
+            time.sleep(0.5)
+            if attempt < retries:
+                print("(记事本启动第 %d 次失败，重试)" % attempt, end=" ", flush=True)
+        return False
+
+    def _start_once(self, timeout):
         with open(self.doc_path, "w", encoding="utf-8") as f:
             f.write("")
         self.proc = subprocess.Popen(
@@ -429,7 +453,9 @@ class Notepad:
         if not self.hwnd:
             return False
         time.sleep(0.45)
-        self.edit = find_child(self.hwnd, lambda c: "richedit" in c.lower() or "edit" in c.lower()) or self.hwnd
+        self.refresh_edit()
+        if not self.edit:
+            self.edit = find_child(self.hwnd, lambda c: "richedit" in c.lower() or "edit" in c.lower()) or self.hwnd
         return self.focus_edit()
 
     def refresh_edit(self):
@@ -575,7 +601,17 @@ class Ctx:
         time.sleep(SETTLE)
 
     def text(self):
-        return self.np.read()
+        """读编辑区文本：先等连续两次读数一致（输入已落屏），最多等 TEXT_WAIT 秒。
+        慢机器上按键到上屏有几百毫秒的可见延迟，直接读会读到旧文本造成假 FAIL。"""
+        deadline = time.time() + TEXT_WAIT
+        last = self.np.read()
+        while time.time() < deadline:
+            time.sleep(TEXT_POLL)
+            cur = self.np.read()
+            if cur == last:
+                return cur
+            last = cur
+        return last
 
     def cand(self, sp):
         return self.srv.cand(sp)
@@ -624,6 +660,14 @@ class Ctx:
     def eq(self, expect, got=None, note=""):
         if got is None:
             got = self.text()
+        if expect != got:
+            # 兜底：刚读到的可能是落屏前的旧文本，再等一会儿看期望值是否出现
+            deadline = time.time() + EQ_WAIT
+            while time.time() < deadline:
+                time.sleep(0.05)
+                got = self.np.read()
+                if got == expect:
+                    break
         ok = expect == got
         d = "期望 %r，实际 %r" % (expect, got)
         if note:

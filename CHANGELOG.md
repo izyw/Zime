@@ -2,6 +2,22 @@
 
 格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护语义化三段（当前 `1.2.9`），对外显示为 `V1.2.9`。
 
+## [未发布] — 2026-12-18
+
+### 性能（响应速度专项，实测数据见 `memory\2026-12-18.md`）
+
+- **候选窗绘制去 GDI+ 热路径**：新增 `zime-server/src/shapes.rs`，抗锯齿小图形（圆角悬停/按下底、焦点环、更多/翻页折角、图钉、溢出渐隐）首次用 GDI+ 渲染进 32 位 DIB 位图缓存，之后每帧 `BitBlt`/`AlphaBlend` 贴图；候选窗单帧 `paint` 热态 P50 5.33→**1.04 ms**、P99 21.8→2.14 ms，热路径 GDI+ 调用为 0。
+- **Emoji 候选缓存改堆像素 + 单块 scratch DIB**：`emojitext.rs` 不再每条目各持一对 DC/位图，进程 GDI 对象恒定（19→19，修掉一次涨 114 的问题）；`draw_bg` 命中直接拷像素贴图。
+- **服务热路径减负**：配置 `CFG_CACHE`（mtime+长度校验）、状态栏 `BAR_ST` 缓存、置顶/自定义词表 `Arc` 化、`arrange_slots/page_items` 去重复计算、`bar::update` 状态不变不重绘、`CAND` 不再二次克隆候选表；线程命名便于归因；`main()` 启动自保优先级（被降到 BelowNormal/Idle 时拉回 Normal）。
+- **Emoji 首次绘制预热**：候选窗线程建窗后用自身窗口 DC 预热 DirectWrite/D2D 渲染目标与 emoji 字体回退表，把进程内首次 emoji 的 40~110 ms 冷启动挪出按键热路径（同条件 A/B：候选窗 `paint` 最大 61.4→25.4 ms、P99 26.5→22.3 ms；`emop` 最大 38.7→21.1 ms）。
+- **探针**：`zime-tsf-probe` 拉起服务时显式使用 `NORMAL_PRIORITY_CLASS`，服务未就绪时的重试间隔 20→4 ms。
+
+### 测试
+
+- **`tools/daily_use_test.py` 时序加固**：`Ctx.text()` 改为轮询到连续两次读数一致（最多 1.2 s）再判定，`Ctx.eq()` 期望值不等时再兜底等 0.8 s，`Notepad.start` 失败自动重试 3 次（超时放宽到 15 s）——消除 Win11 记事本响应慢造成的假 FAIL，全量 87 场景 87/87 + 引擎快检 13/13（156.9 s）。
+- **`zime-sim --bench`**：资源基线采样前先预热候选窗（`hao`/`shi`/`nihao`），消除首次懒加载句柄导致的资源项假 FAIL。
+- **候选精准度/回归**：上一版 V1.2.9 内容见下节。
+
 ## [V1.2.9] — 2026-12-18
 
 版本号 `1.2.8 → 1.2.9`。本版聚焦输入体检与候选精准度：`tools/daily_use_test.py` 扩展到 87 个真实键盘场景 + 13 项引擎快检，三轮累计发现并修复 12 项输入缺陷（5 + 5 + 2），新增候选精准度批量测试（`accuracy` 分类 10 项，修复前基线 7/10）；安装包实测后补齐安装器 7 项体验修复。修复后全量 **87/87 + 引擎快检 13/13**、`cargo test --workspace` 全过、`tools/regress.py` 全量通过。安装包 `dist\Zime-1.2.9-setup.exe`（65,022,092 字节，SHA-256 `e66884418b3b2e5efb5b94257920f8c81f3a00dc95f4ee11b736bb7b940bd41f`），在线更新清单 `manifest.txt`。

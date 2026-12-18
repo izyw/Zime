@@ -365,6 +365,41 @@ pub fn draw_bg(
     done
 }
 
+/// 进程内首次 emoji 绘制的冷启动预热：提前建立 DWrite 工厂/文本格式、D2D DC 渲染目标
+/// 与 emoji 字体回退表（首次 `BindDC` + 字体加载是 80~100 ms 级），在候选窗线程进入消息
+/// 循环前调一次，把这次冷启动挪出用户按键热路径；之后每进程首次出现某个表情只剩字形光栅化。
+/// 失败无副作用（后续 draw 会自行初始化）。
+pub fn warmup(win_dc: Option<HDC>) {
+    let sample = "😀👋👌👍❤️🔟🇨🇳→✓★";
+    if ensure_scratch(420, 48) {
+        SCRATCH.with(|s| {
+            let sb = s.borrow();
+            let Some(d) = sb.as_ref() else { return };
+            let rc = RECT {
+                left: 0,
+                top: 0,
+                right: 420,
+                bottom: 48,
+            };
+            // 候选正文常见组合：常规字重 + 选中加粗，默认字号与放大字号（面板/单行）
+            for (px, weight) in [(21, 400), (21, 700), (28, 400), (28, 700)] {
+                let _ = draw_impl(d.mem, sample, rc, px, weight, (30, 30, 30), false);
+            }
+        });
+    }
+    // 真实绘制走的是候选窗自己的窗口 DC（BeginPaint），与内存 DC 不是同一个：
+    // 实测首次在新 DC 上 BindDC 另有 15~30ms，这里提前绑一次把它也吃掉。
+    if let Some(dc) = win_dc {
+        let rc = RECT {
+            left: 0,
+            top: 0,
+            right: 420,
+            bottom: 48,
+        };
+        let _ = draw_impl(dc, "😀👋", rc, 21, 700, (30, 30, 30), false);
+    }
+}
+
 /// 在 `rc` 内水平 + 垂直居中绘制文本（状态栏按钮字形用）；成功返回 true。
 pub fn draw_center(dc: HDC, text: &str, rc: RECT, px: i32, weight: u32, color: (u8, u8, u8)) -> bool {
     draw_impl(dc, text, rc, px, weight, color, true)

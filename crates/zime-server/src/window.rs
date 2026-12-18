@@ -2319,6 +2319,11 @@ pub fn start() {
         };
         HWND_VAL.store(h.0 as isize, Ordering::Release);
         DWM_ROUND.with(|c| c.set(round_window(h, Some(theme::cur().border))));
+        // 把首次 emoji 绘制的 DWrite/D2D/字体回退冷启动挪到启动期（此前实测首段 emop
+        // 峰值 38ms、候选窗整帧 P99 被拉到 26ms）；窗口创建后拿它自己的 DC 一起预热。
+        let wdc = GetDC(Some(h));
+        crate::emojitext::warmup(Some(wdc));
+        let _ = ReleaseDC(Some(h), wdc);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
