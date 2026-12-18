@@ -3998,14 +3998,14 @@ dependencies = [
 
 [[package]]
 name = "zime-bench"
-version = "1.2.11"
+version = "1.2.12"
 dependencies = [
  "windows 0.62.2",
 ]
 
 [[package]]
 name = "zime-ctl"
-version = "1.2.11"
+version = "1.2.12"
 dependencies = [
  "windows 0.62.2",
  "zime-reg",
@@ -4013,21 +4013,21 @@ dependencies = [
 
 [[package]]
 name = "zime-iced-poc"
-version = "1.2.11"
+version = "1.2.12"
 dependencies = [
  "iced",
 ]
 
 [[package]]
 name = "zime-reg"
-version = "1.2.11"
+version = "1.2.12"
 dependencies = [
  "windows 0.62.2",
 ]
 
 [[package]]
 name = "zime-server"
-version = "1.2.11"
+version = "1.2.12"
 dependencies = [
  "windows 0.62.2",
  "windows-numerics",
@@ -4037,7 +4037,7 @@ dependencies = [
 
 [[package]]
 name = "zime-settings"
-version = "1.2.11"
+version = "1.2.12"
 dependencies = [
  "iced",
  "windows 0.62.2",
@@ -4047,7 +4047,7 @@ dependencies = [
 
 [[package]]
 name = "zime-setup"
-version = "1.2.11"
+version = "1.2.12"
 dependencies = [
  "windows 0.62.2",
  "zime-reg",
@@ -4056,14 +4056,14 @@ dependencies = [
 
 [[package]]
 name = "zime-sim"
-version = "1.2.11"
+version = "1.2.12"
 dependencies = [
  "windows 0.62.2",
 ]
 
 [[package]]
 name = "zime-tsf-probe"
-version = "1.2.11"
+version = "1.2.12"
 dependencies = [
  "windows 0.62.2",
  "windows-core 0.62.2",
@@ -4071,7 +4071,7 @@ dependencies = [
 
 [[package]]
 name = "zime-voice"
-version = "1.2.11"
+version = "1.2.12"
 dependencies = [
  "windows 0.62.2",
 ]

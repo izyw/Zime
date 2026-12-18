@@ -1,8 +1,10 @@
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护语义化三段（当前 `1.2.11`），对外显示为 `V1.2.11`。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护语义化三段（当前 `1.2.12`），对外显示为 `V1.2.12`。
 
-## [未发布]
+## [V1.2.12] — 2026-12-18
+
+版本号 `1.2.11 → 1.2.12`。本版重做截图功能（状态栏相机入口 + 参考微信截图的交互：窗口预选 / 拖框不闪烁 / 选区保持 / 选区下方工具栏标注、撤销、旋转、保存与剪贴板），并合并打包与发布链路的修复（载荷内 README 去自引用、zip 固定时间戳可复现、stage 清理走回收站、旧安装包移入回收站）。验证：`shot_test.py` 64/64、`cargo test --workspace` 70 项全过、`tools/regress.py` 全量 279/279、`tools/daily_use_test.py` 87/87 + 引擎快检 13/13、`zime-sim --e2e` 13/13。安装包 `dist\Zime-1.2.12-setup.exe`（65092131 字节，SHA-256 `e7a5fdcfda1e7554fb18a45aa3652e2f771549d0c382f5bb877b62fd85593407`），在线更新清单 `manifest.txt`。
 
 ### 新增
 
