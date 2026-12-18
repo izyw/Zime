@@ -1,6 +1,19 @@
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.3.1`，每段 1~9、逢 9 进位：1.3.9 → 1.4.1），对外显示为 `V1.3.1`。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.3.2`，每段 1~9、逢 9 进位：1.3.9 → 1.4.1），对外显示为 `V1.3.2`。
+
+## [V1.3.2] — 2026-12-18
+
+版本号 `1.3.1 → 1.3.2`。本版修复「检查更新」发现新版本后下载更新包极慢、几乎停滞不动的问题：更新包下载与语音包共用候选源（GitHub 直链 + 8 个加速镜像 + kkgithub）并行测速排序、从最快源下载、停滞或失败自动换源，下载加接收/总时限与 `Range` 续传，任务卡死可被重试接管。验证：`cargo test --workspace` 全过（含更新/语音包多源与接管单测）、`tools/regress.py` 全量 279/279、`tools/daily_use_test.py` 87/87 + 引擎快检 13/13、`zime-sim --e2e` 13/13、本机模拟更新下载（正常 / 下载中重复请求 / 卡住后续传 / 全程卡住有界失败并重试）实测。安装包 `dist\Zime-1.3.2-setup.exe`（65206747 字节，SHA-256 `29570afda098e5358c8da47287bee848adf193f9e5f3189b9e5634becbc1f9d6`），在线更新清单 `manifest.txt`。
+
+### 修复
+
+- **更新包下载极慢或停滞不动**（`crates/zime-server/src/main.rs`、`crates/zime-settings/src/main.rs`、`crates/zime-voice/src/cloud.rs`）：
+  - 更新包与语音包共用多源候选（`update_mirror_sources`，GitHub 直链 + gh-proxy.com / gh-proxy.org / hk.gh-proxy.com / ghfast.top / ghproxy.net / gh.llkk.cc / gitproxy.click / ghproxy.cfd + kkgithub 域名替换），下载前并行测速（每源 512KB / 2.5 秒，直连优先、失败回退系统代理），按实测速度从快到慢依次尝试。
+  - 单源下载改用 `http_get_to_file_bounded`（15 秒无新字节即中止、总时限 4 分钟、直连失败自动系统代理、按已下载字节 `Range` 续传最多 2 轮），失败/停滞自动换下一个源；全部失败时汇总各源原因（「所有下载源都失败了（共 N 个）：…」）。
+  - `UpdateState` 增加任务代号 `gen` 与最近进展时刻 `progress_ms`：只在活跃且 30 秒内有进展时拒绝重复请求，超时无进展视为卡死，新请求接管（代号递增，旧线程发现代号不匹配即停手）；临时文件按代号命名，大小与 SHA-256 校验通过后才改名为正式安装包，失败清理无残留。
+  - 检查更新拉取 `manifest.txt` 也加 15 秒接收 / 60 秒总时限。
+  - 设置界面更新页：下载中显示「正在测速选择最快的下载源…」「正在从下载源 k/n 下载…」或「已下载 X MB（约 N KB/s）」；重复请求不再直接报错，而是接上已有任务进度；连续约 32 秒无进展自动重发让服务端接管。
 
 ## [V1.3.1] — 2026-12-18
 
