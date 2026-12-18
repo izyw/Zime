@@ -69,6 +69,67 @@ fn value_of(list: &[String], key: &str) -> Option<String> {
     None
 }
 
+/// Windows 命令行参数转义：含空白或引号的参数用双引号包裹（反斜杠按 MSVC 规则转义），
+/// 供提权重启（ShellExecuteW 传参）重建命令行——否则 `/D=C:\My Dir\Zime` 这类带空格路径会被拆成多个参数。
+fn quote_arg(s: &str) -> String {
+    if !s.is_empty() && !s.contains([' ', '\t', '"']) {
+        return s.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut bs = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '\\' => bs += 1,
+            '"' => {
+                for _ in 0..(bs * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                bs = 0;
+            }
+            _ => {
+                for _ in 0..bs {
+                    out.push('\\');
+                }
+                bs = 0;
+                out.push(ch);
+            }
+        }
+    }
+    for _ in 0..(bs * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+fn join_args(a: &[String]) -> String {
+    a.iter().map(|s| quote_arg(s)).collect::<Vec<_>>().join(" ")
+}
+
+/// 两个目录是否指同一处（忽略大小写、斜杠方向与末尾分隔符；不要求路径已存在）。
+fn same_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        p.to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .replace('/', "\\")
+            .to_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
+/// 是否是覆盖安装/手动部署留下的让位文件：`xxx.old`、`xxx.old.<时间戳>`、`xxx.old_<时间戳>`。
+fn is_old_file_name(name: &str) -> bool {
+    if name.ends_with(".old") || name.contains(".old.") {
+        return true;
+    }
+    if let Some(pos) = name.rfind(".old_") {
+        let tail = &name[pos + 5..];
+        return !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit());
+    }
+    false
+}
+
 fn run() -> i32 {
     let a = args();
     let silent = has(&a, "/S") || has(&a, "--silent");
@@ -82,6 +143,10 @@ fn run() -> i32 {
     }
     if has(&a, "--uninstall") {
         return uninstall(&a, silent);
+    }
+    if has(&a, "--version") || has(&a, "-V") {
+        println!("{}", zime_reg::version_tag());
+        return 0;
     }
     install(&a, silent)
 }
@@ -232,8 +297,7 @@ fn cleanup_old_files(dir: &Path) -> usize {
                 Ok(t) if t.is_dir() => walk(&p, n),
                 Ok(_) => {
                     let name = ent.file_name().to_string_lossy().to_string();
-                    let is_old = name.ends_with(".old") || name.contains(".old.");
-                    if is_old && fs::remove_file(&p).is_ok() {
+                    if is_old_file_name(&name) && fs::remove_file(&p).is_ok() {
                         *n += 1;
                     }
                 }
@@ -382,7 +446,7 @@ fn install(a: &[String], silent: bool) -> i32 {
 
     if !is_elevated() {
         println!("需要管理员权限（注册输入法要写系统注册表），正在请求提权……");
-        let joined = a.join(" ");
+        let joined = join_args(a);
         match relaunch_elevated(&joined) {
             Ok(()) => return 0,
             Err(e) => {
@@ -405,11 +469,19 @@ fn install(a: &[String], silent: bool) -> i32 {
 
     let mut dir = default_dir();
     if let Some(d) = value_of(a, "/D").or_else(|| value_of(a, "--dir")) {
-        if !d.trim().is_empty() {
-            dir = PathBuf::from(d.trim().trim_matches('"'));
+        let t = d.trim().trim_matches('"');
+        if !t.is_empty() {
+            let p = PathBuf::from(t);
+            if !p.is_absolute() {
+                println!("错误：安装目录需要完整的绝对路径（例如 /D=D:\\Zime），收到的是：{}", t);
+                wait_exit(silent);
+                return 2;
+            }
+            dir = p;
         }
     }
     let upgrading = is_uninstall_registered() || zime_reg::is_registered();
+    let old_dir = zime_reg::installed_dir().filter(|d| d.is_absolute() && d.is_dir());
 
     if !silent {
         println!();
@@ -419,13 +491,39 @@ fn install(a: &[String], silent: bool) -> i32 {
         }
         println!("安装包大小：{:.1} MB", payload.len() as f64 / 1048576.0);
         println!();
-        print!("直接回车开始安装，输入其它路径可更换安装目录：");
-        let _ = std::io::stdout().flush();
-        let mut line = String::new();
-        if std::io::stdin().read_line(&mut line).is_ok() {
+        loop {
+            print!("直接回车开始安装；要装到其它目录，请输入带盘符的完整路径（例如 D:\\Zime）：");
+            let _ = std::io::stdout().flush();
+            let mut line = String::new();
+            match std::io::stdin().read_line(&mut line) {
+                Ok(0) | Err(_) => break, // 输入结束（管道/重定向）：按当前目录继续
+                Ok(_) => {}
+            }
             let t = line.trim().trim_matches('"');
-            if !t.is_empty() {
-                dir = PathBuf::from(t);
+            if t.is_empty() {
+                break;
+            }
+            let p = PathBuf::from(t);
+            if !p.is_absolute() {
+                println!("「{}」不是完整路径，安装目录未改动。直接回车使用默认目录 {}；", t, dir.display());
+                println!("要装到别处请输入带盘符的完整路径，例如 D:\\Zime。");
+                println!();
+                continue;
+            }
+            dir = p;
+            break;
+        }
+        println!();
+    }
+    // 已安装的旧版本不在本次安装目录：提醒旧目录不会被自动清理（静默模式也提示，避免留下两份安装）
+    if upgrading {
+        if let Some(old) = old_dir.as_ref() {
+            if !same_path(old, &dir) {
+                println!(
+                    "注意：检测到旧版本在 {}，本次装到 {}。旧目录不会被自动清理，装完后可手动删除旧目录。",
+                    old.display(),
+                    dir.display()
+                );
             }
         }
     }
@@ -530,14 +628,12 @@ fn install(a: &[String], silent: bool) -> i32 {
             Err(e) => println!("      警告：未能重新启动后台服务（{}）", e),
         }
     } else if !silent {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new(dir.join("zime-settings.exe"))
-            .creation_flags(0x0800_0000)
-            .current_dir(&dir)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
+        // 用 ShellExecuteW 打开设置界面：常驻窗口不继承调用方的控制台/管道句柄，
+        // 这样在脚本或管道里运行安装包时，输出不会一直挂到设置窗口关闭为止。
+        match zime_reg::shell_open(&dir.join("zime-settings.exe")) {
+            Ok(()) => println!("      已打开设置界面"),
+            Err(e) => println!("      警告：未能自动打开设置界面（{}），可从开始菜单或桌面快捷方式手动打开", e),
+        }
     } else {
         println!("      静默安装，不启动设置界面");
     }
@@ -644,7 +740,7 @@ fn uninstall(a: &[String], silent: bool) -> i32 {
 
     if !is_elevated() {
         println!("需要管理员权限，正在请求提权……");
-        let joined = a.join(" ");
+        let joined = join_args(a);
         match relaunch_elevated(&joined) {
             Ok(()) => return 0,
             Err(e) => {
@@ -661,8 +757,14 @@ fn uninstall(a: &[String], silent: bool) -> i32 {
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(default_dir);
     if let Some(d) = value_of(a, "/D").or_else(|| value_of(a, "--dir")) {
-        if !d.trim().is_empty() {
-            dir = PathBuf::from(d.trim().trim_matches('"'));
+        let t = d.trim().trim_matches('"');
+        if !t.is_empty() {
+            let p = PathBuf::from(t);
+            if p.is_absolute() {
+                dir = p;
+            } else {
+                println!("注意：忽略非完整路径的 /D 参数（{}），按自身所在目录处理。", t);
+            }
         }
     }
 
@@ -811,4 +913,35 @@ fn move_to_recycle_bin(dir: &Path) -> bool {
     };
     let rc = unsafe { SHFileOperationW(&mut op) };
     rc == 0 && !op.fAnyOperationsAborted.as_bool()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quote_keeps_plain_args_and_wraps_spaces() {
+        assert_eq!(quote_arg("/S"), "/S");
+        assert_eq!(quote_arg("/D=E:\\Zime"), "/D=E:\\Zime");
+        assert_eq!(quote_arg("/D=C:\\My Dir\\Zime"), "\"/D=C:\\My Dir\\Zime\"");
+        // 末尾反斜杠在引号内要成对，否则会把闭合引号转义掉
+        assert_eq!(quote_arg("C:\\My Dir\\"), "\"C:\\My Dir\\\\\"");
+        assert_eq!(join_args(&["/S".into(), "/D=C:\\My Dir\\Zime".into()]), "/S \"/D=C:\\My Dir\\Zime\"");
+    }
+
+    #[test]
+    fn same_path_ignores_case_slash_and_trailing_sep() {
+        assert!(same_path(Path::new(r"C:\Program Files\Zime"), Path::new("c:/program files/zime/")));
+        assert!(!same_path(Path::new(r"C:\Program Files\Zime"), Path::new(r"E:\test\tmp\zime_custom")));
+    }
+
+    #[test]
+    fn old_file_name_matches_all_leftover_suffixes() {
+        assert!(is_old_file_name("zime-server.exe.old"));
+        assert!(is_old_file_name("zime-server.exe.old.1797557625"));
+        assert!(is_old_file_name("zime-server.exe.old_1797557625"));
+        assert!(!is_old_file_name("zime-server.exe"));
+        assert!(!is_old_file_name("zime-server.exe.old_abc"));
+        assert!(!is_old_file_name("old_notes.txt"));
+    }
 }

@@ -10,7 +10,7 @@
 Zime 面向 Windows 10/11（64 位）的简体中文输入：输入方案基于 Rime（雾凇拼音），支持全拼与三套双拼、模糊音、符号与 Emoji 候选、可定制的候选窗与状态栏，并内置纯本地的离线语音输入。程序由「进程内 TSF 轻量外壳 + 常驻后台服务 + 独立设置界面」协作运行，配置、词库与语音数据全部留在本机。
 
 - **当前版本**：`V1.2.9`（[更新日志](CHANGELOG.md)）
-- **下载安装包**：[GitHub Releases · 最新版](https://github.com/izyw/zime/releases/latest)（`Zime-1.2.9-setup.exe`，65,002,258 字节）
+- **下载安装包**：[GitHub Releases · 最新版](https://github.com/izyw/zime/releases/latest)（`Zime-1.2.9-setup.exe`，65,022,092 字节）
 - **问题反馈**：[GitHub Issues](https://github.com/izyw/zime/issues)
 
 **目录**：[这是什么](#这是什么) · [核心特性](#核心特性) · [安装与使用](#安装与使用) · [实现方式与原理](#实现方式与原理) · [技术方案与质量](#技术方案与质量) · [开发与构建](#开发与构建) · [版权与致谢](#版权与致谢)
@@ -120,8 +120,8 @@ Zime 是一款 **Windows 中文输入法**（基于 Text Services Framework 文�
 2. 在最新正式版（当前 `v1.2.9`）的 **Assets** 中下载 `Zime-1.2.9-setup.exe`。
    直链：<https://github.com/izyw/zime/releases/latest/download/Zime-1.2.9-setup.exe>
 3. 可选：核对文件大小与 SHA-256：
-   - 大小：`65,002,258` 字节
-   - SHA-256：`82fd20b780775397df261236344a8573580a49ad55a9ed708b9821829aea80e1`
+   - 大小：`65,022,092` 字节
+   - SHA-256：`e66884418b3b2e5efb5b94257920f8c81f3a00dc95f4ee11b736bb7b940bd41f`
    - PowerShell 校验：`Get-FileHash .\Zime-1.2.9-setup.exe -Algorithm SHA256`
 
 > 请仅使用 `V1.2.7` 及之后的安装包。自 V1.2.7 起，源码与安装包已移除历史遗留的内嵌第三方网盘凭据，在线更新与语音包全部通过公开的 GitHub Releases 分发；更早的安装包不再分发。
@@ -129,7 +129,7 @@ Zime 是一款 **Windows 中文输入法**（基于 Text Services Framework 文�
 ### 安装步骤
 
 1. 双击 `Zime-1.2.9-setup.exe`，在 UAC 提示中点击「是」。
-2. 安装器为控制台交互界面：按提示输入安装目录（直接回车使用默认 `C:\Program Files\Zime`，也可输入其他路径）。
+2. 安装器为控制台交互界面：按提示输入安装目录（直接回车使用默认 `C:\Program Files\Zime`；要装到其他目录请输入带盘符的完整路径，如 `D:\Zime`）。
 3. 等待安装完成：程序注册 TSF 输入法、创建开始菜单与桌面快捷方式、开启开机自启，并预热一次词库。
 4. 打开任意 64 位可打字应用（记事本、浏览器等），按 `Win+空格` 切换到「Zime 输入法」。若输入法列表中尚未出现，注销或重启一次。
 

@@ -397,6 +397,62 @@ pub fn register_tip(dll: &Path) -> Result<(), String> {
 }
 
 /// 任务栏 / 托盘输入法指示器图标：CTF 从
+/// 读卸载项里的 `InstallLocation`（已安装的目录）。未登记或读不到时返回 None。
+pub fn installed_dir() -> Option<PathBuf> {
+    use windows::Win32::System::Registry::RRF_RT_REG_SZ;
+    let sub = format!("{}\0", UNINSTALL_KEY);
+    let sub_w: Vec<u16> = sub.encode_utf16().collect();
+    let val = wide0("InstallLocation");
+    let mut buf = [0u16; 1024];
+    let mut size = (buf.len() * 2) as u32;
+    let st = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(sub_w.as_ptr()),
+            PCWSTR(val.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+            Some(&mut size),
+        )
+    };
+    if st == ERROR_SUCCESS {
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let s = String::from_utf16_lossy(&buf[..n]);
+        if s.trim().is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(s))
+        }
+    } else {
+        None
+    }
+}
+
+/// 用 ShellExecuteW 打开一个独立进程（如设置界面）：不继承调用方的控制台/管道句柄，
+/// 调用方捕获输出时不会被这个常驻窗口挂住；对 GUI 程序也不弹黑框。
+pub fn shell_open(exe: &Path) -> Result<(), String> {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let file = wide_path(exe);
+    let verb = wide0("open");
+    let rc = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if rc.0 as usize > 32 {
+        Ok(())
+    } else {
+        Err(format!("启动失败（返回 {}）：{}", rc.0 as usize, exe.display()))
+    }
+}
+
 /// `HKLM\SOFTWARE\Microsoft\CTF\TIP\{CLSID}\LanguageProfile\0x0804\{GUID}` 下的
 /// `IconFile`（REG_SZ，带图标的 exe/dll 路径）与 `IconIndex`（REG_DWORD，图标序号）
 /// 读取。不写这两项时，Win11 只会显示语言名（「简体」）而没有图标。
