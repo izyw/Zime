@@ -11,7 +11,7 @@
 
 use windows::Win32::Graphics::GdiPlus::{
     GdiplusStartup, GdiplusStartupInput, GdiplusStartupOutput, FillModeAlternate, GpBrush,
-    GdipAddPathArc, GdipAddPathLine, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath,
+    GdipAddPathArc, GdipAddPathEllipse, GdipAddPathLine, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath,
     GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath,
     GdipDeletePen, GdipDrawPath, GdipFillPath, GdipSetPixelOffsetMode, GdipSetSmoothingMode,
     GpGraphics, GpPath, PixelOffsetModeHalf, SmoothingModeAntiAlias, Status, UnitPixel,
@@ -149,6 +149,33 @@ impl Gfx {
         }
     }
 
+    /// 椭圆（与矩形外切）：`fill` 与 `stroke` 可分别省略。截图标注的椭圆用。
+    pub fn ellipse(
+        &self,
+        l: f32,
+        t: f32,
+        r: f32,
+        b: f32,
+        fill: Option<u32>,
+        stroke: Option<(u32, f32)>,
+    ) {
+        let (w, h) = (r - l, b - t);
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let _pt = ProfT(std::time::Instant::now());
+        unsafe {
+            let mut path: *mut GpPath = std::ptr::null_mut();
+            if GdipCreatePath(FillModeAlternate, &mut path) != Status(0) || path.is_null() {
+                return;
+            }
+            let _ = GdipAddPathEllipse(path, l, t, w, h);
+            let _ = GdipClosePathFigure(path);
+            self.paint_path(path, fill, stroke);
+            let _ = GdipDeletePath(path);
+        }
+    }
+
     /// 折线/多边形：`closed` 决定是否闭合，`stroke` 带圆头圆角（画箭头、品牌标识）。
     pub fn polyline(
         &self,
@@ -189,6 +216,29 @@ impl Gfx {
                 }
             }
             let _ = GdipDeletePath(path);
+        }
+    }
+
+    /// 对已构造好的路径做填充 / 描边。
+    unsafe fn paint_path(
+        &self,
+        path: *mut GpPath,
+        fill: Option<u32>,
+        stroke: Option<(u32, f32)>,
+    ) {
+        if let Some(color) = fill {
+            let mut brush = std::ptr::null_mut();
+            if GdipCreateSolidFill(color, &mut brush) == Status(0) && !brush.is_null() {
+                let _ = GdipFillPath(self.g, brush as *mut GpBrush, path);
+                let _ = GdipDeleteBrush(brush as *mut GpBrush);
+            }
+        }
+        if let Some((color, width)) = stroke {
+            let mut pen = std::ptr::null_mut();
+            if GdipCreatePen1(color, width, UnitPixel, &mut pen) == Status(0) && !pen.is_null() {
+                let _ = GdipDrawPath(self.g, pen, path);
+                let _ = GdipDeletePen(pen);
+            }
         }
     }
 

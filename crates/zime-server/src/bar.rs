@@ -4,8 +4,8 @@
 //! 纸面底（surface）+ 1px 外描边（border），无彩色 Logo 块；
 //! 左侧四枚文字开关 30×28（圆角 8，内边距 7，字 12.5px/500）：
 //! 中/英、全/半、。，/,。、简/繁；随后 1×14 分隔线（左右各留 3）；
-//! 右侧两枚 30×28 线性图标按钮（16px 线性、线宽 1.7）：麦克风（语音输入会话中 = 朱砂）
-//! 与齿轮（打开设置，替代旧版品牌方块）。
+//! 右侧三枚 30×28 线性图标按钮（16px 线性、线宽 1.7）：相机（截图，与截图热键同入口）、
+//! 麦克风（语音输入会话中 = 朱砂）与齿轮（打开设置，替代旧版品牌方块）。
 //! 文字开关三态：悬停 = 墨 5% 底 + 墨色字；按下 = 墨 9% 底；激活 = 朱砂字（不铺色块）。
 //! 关闭态 = 中性次级墨（ink2）。汉字用 DirectWrite 居中抗锯齿绘制（失败退回 GDI），图标为 GDI+ 矢量。
 //!
@@ -97,6 +97,8 @@ pub enum Toggle {
     Trad,
     /// 麦克风按钮：点击开始 / 结束语音输入（不是 rime 开关，状态由 voice.rs 经 `set_voice` 同步）
     Voice,
+    /// 相机按钮：点击进入截图（与截图热键同一入口，不是开关）
+    Shot,
 }
 
 /// 状态栏发出的命令：左键按钮与右键菜单都归到这里，由 main 注入的 hook 统一处理。
@@ -122,6 +124,7 @@ enum Btn {
     Full,
     Punct,
     Trad,
+    Shot,
     Voice,
     Settings,
 }
@@ -408,7 +411,7 @@ fn compute_bar(hdc: HDC, _st: &Status) -> BarLayout {
     x = sep_l + 1 + gap + sc(T::SEP_M);
 
     let w_icon = (sc(T::ICON) + sc(T::BTN_PADX) * 2).max(sc(T::BTN_MIN_W));
-    for b in [Btn::Voice, Btn::Settings] {
+    for b in [Btn::Shot, Btn::Voice, Btn::Settings] {
         btns.push((
             b,
             RECT {
@@ -516,6 +519,7 @@ unsafe fn paint(h: HWND, dc: HDC) {
             Btn::Full => is_on(1, &st),
             Btn::Punct => is_on(2, &st),
             Btn::Trad => is_on(3, &st),
+            Btn::Shot => false,
             Btn::Voice => von,
             Btn::Settings => false,
         };
@@ -552,6 +556,7 @@ unsafe fn paint(h: HWND, dc: HDC) {
                     SelectObject(dc, old);
                 }
             }
+            Btn::Shot => draw_shot_icon(&g, r, col),
             Btn::Voice => draw_mic_icon(&g, r, col),
             Btn::Settings => draw_gear_icon(&g, r, col),
         }
@@ -587,6 +592,43 @@ fn draw_mic_icon(g: &Gfx, r: &RECT, col: (u8, u8, u8)) {
     g.polyline(
         &[(cx - 3.2 * u, cy + 6.3 * u), (cx + 3.2 * u, cy + 6.3 * u)],
         false,
+        None,
+        Some((c, pen)),
+    );
+}
+
+/// 相机图标（16px 线性，线宽 1.7）：圆角机身 + 顶部取景凸起 + 镜头圆环。
+fn draw_shot_icon(g: &Gfx, r: &RECT, col: (u8, u8, u8)) {
+    let (cx, cy, u) = icon_unit(r);
+    let c = argb(col);
+    let pen = (T::ICON_PEN * u).max(1.0);
+    g.round_rect(
+        cx - 6.4 * u,
+        cy - 4.0 * u,
+        cx + 6.4 * u,
+        cy + 5.6 * u,
+        1.8 * u,
+        None,
+        Some((c, pen)),
+    );
+    g.polyline(
+        &[
+            (cx - 2.6 * u, cy - 4.0 * u),
+            (cx - 1.9 * u, cy - 5.9 * u),
+            (cx + 1.9 * u, cy - 5.9 * u),
+            (cx + 2.6 * u, cy - 4.0 * u),
+        ],
+        false,
+        None,
+        Some((c, pen)),
+    );
+    let lr = 2.7 * u;
+    g.round_rect(
+        cx - lr,
+        cy + 0.8 * u - lr,
+        cx + lr,
+        cy + 0.8 * u + lr,
+        lr,
         None,
         Some((c, pen)),
     );
@@ -851,8 +893,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 Zone::Btn(1) => Some(Toggle::Full),
                 Zone::Btn(2) => Some(Toggle::Punct),
                 Zone::Btn(3) => Some(Toggle::Trad),
-                Zone::Btn(4) => Some(Toggle::Voice),
-                Zone::Btn(5) => Some(Toggle::Settings),
+                Zone::Btn(4) => Some(Toggle::Shot),
+                Zone::Btn(5) => Some(Toggle::Voice),
+                Zone::Btn(6) => Some(Toggle::Settings),
                 _ => None,
             };
             if let Some(t) = which {
@@ -979,6 +1022,7 @@ const ID_FULL: usize = 12;
 const ID_PUNCT: usize = 13;
 const ID_TRAD: usize = 14;
 const ID_VERTICAL: usize = 21;
+const ID_SHOT: usize = 22;
 /// 每页候选数子菜单：ID_PAGE + n
 const ID_PAGE: usize = 100;
 /// 外观子菜单：跟随系统 / 浅色 / 深色
@@ -1037,6 +1081,7 @@ unsafe fn popup_menu(h: HWND, lparam: LPARAM) {
     }
 
     let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+    let _ = AppendMenuW(m, MF_STRING, ID_SHOT, w!("截图"));
     let _ = AppendMenuW(m, MF_STRING, ID_ABOUT, w!("关于 Zime"));
     let _ = AppendMenuW(m, MF_STRING, ID_SETTINGS, w!("设置…"));
 
@@ -1062,6 +1107,7 @@ unsafe fn popup_menu(h: HWND, lparam: LPARAM) {
         ID_PUNCT => Some(Cmd::Toggle(Toggle::Punct)),
         ID_TRAD => Some(Cmd::Toggle(Toggle::Trad)),
         ID_VERTICAL => Some(Cmd::Vertical(!vertical)),
+        ID_SHOT => Some(Cmd::Toggle(Toggle::Shot)),
         ID_THEME_AUTO => Some(Cmd::Theme("auto")),
         ID_THEME_LIGHT => Some(Cmd::Theme("light")),
         ID_THEME_DARK => Some(Cmd::Theme("dark")),

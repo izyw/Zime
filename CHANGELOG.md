@@ -4,6 +4,19 @@
 
 ## [未发布]
 
+### 新增
+
+- **截图重做（参考微信截图，`crates/zime-server/src/shot.rs` 整体重写）**：修复旧实现的三个问题——画框频闪、画完框消失、无法保存。
+  - **状态栏入口**：状态栏右侧新增相机按钮（位于分隔线与麦克风之间，`bar.rs` `draw_shot_icon` 16px 线性图标，浅 / 深色主题适配），点击进入截图，与热键 `Ctrl+Alt+A` 共用 `shot::open()`；状态栏右键菜单新增「截图」项（`ID_SHOT=22`）。`main.rs` `bar_cmd` 新增 `Toggle::Shot` 分支并记日志 `SHOT open from=bar ok=…`。
+  - **不再闪烁**：整屏抓图后预压暗一份 dim 副本；每帧在离屏 `frame` 位图上合成完整一帧（压暗底 → 还原悬停窗口 / 选区 / work 图 → 边框、手柄、标签、标注预览、工具栏），`WM_PAINT` 只做一次 `frame → 窗口 DC` 的 `BitBlt`，`WM_ERASEBKGND` 返回 1 不再擦背景；鼠标移动只整窗重合成一帧，不再 `InvalidateRect` 脏矩形反复整屏重绘。
+  - **独立线程 + 防重入**：每次截图起独立线程 `zime-shot`，遮罩窗与消息循环都在该线程，`open()` 从热键线程或状态栏线程调用均可；`ACTIVE: AtomicBool` 拦住连按；保存对话框的模态循环也不卡状态栏 / 热键线程。
+  - **窗口预选与区域框选**：未按下时鼠标悬停自动识别顶层窗口（`EnumWindows` + `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)`，跳过自身进程、不可见 / 最小化 / 幽灵窗 / 透明窗 / 小于 24px 的窗），高亮并标注「标题 · 宽 × 高」，单击确认；按住拖动超过 4px 即框选任意区域并实时显示尺寸。选中后选区保持不消失：指针工具下可拖动选区、拖四边 / 四角改大小（最小 8×6），未编辑前可直接重新框选。
+  - **选区下方工具栏**（放不下依次改到上方 / 选区内侧靠底，水平居中）：指针、矩形、椭圆、箭头、画笔、马赛克、文字｜撤销、旋转｜保存、完成、关闭，共 12 个 16px 线性图标；带圆角纸面底、分隔线、悬停 / 按下 / 激活态，撤销为空时置灰禁用。
+  - **编辑能力**：标注直接用 GDI+ 光栅化进选区图像 `work`（朱砂色、线宽 3px：新增 `gfx::ellipse` 画椭圆；矩形 / 椭圆 / 箭头 / 画笔 / 马赛克，马赛克按 10px 块取均值）；文字工具在选区内弹出 EDIT 子控件（子类化接管 Enter / Tab 提交、Esc 取消，支持中文输入法），经 `emojitext` 落图；撤销为 20 步全量像素快照；旋转为顺时针 90°（可撤销，选区按原中心重定位并夹在屏内）。
+  - **保存 / 复制 / 取消**：保存经 `GetSaveFileNameW` 另存为对话框（默认名 `Zime截图_YYYYMMDD_HHMMSS.png`），GDI+ 写 PNG 并回验文件大小，日志 `SHOT save path=… WxH at x,y ok=…`；「完成」写剪贴板 `CF_DIB`（32bpp，回读校验）并关窗，日志 `SHOT region WxH at x,y ok=…`；`Esc` / 右键 / 关闭取消，日志 `SHOT cancelled`。快捷键 `Ctrl+C` / `Ctrl+S` / `Ctrl+Z` / `Ctrl+A`；光标随状态切换（十字 / 手形 / 缩放箭头 / 移动）。窗口关闭时统一释放 DIB、位图、字体与捕获。
+  - **配置**：`Cargo.toml` workspace `windows` features 增 `Win32_UI_Controls_Dialogs`、`Win32_System_SystemInformation`。
+  - **验证**：`E:\test\scratch\shot_test.py` 端到端真鼠标键盘 **64/64 PASS**（热键 / 状态栏按钮两条路径、拖框、选区不消失、六种标注、文字输入、撤销、旋转、另存为 PNG 且校验尺寸 400×300 与朱砂像素、剪贴板 CF_DIB 400×200 32bpp、悬停预选 420×260 窗口、连按防重入、连续 6 轮开关稳定）；`cargo test --workspace` 70 项全过；`tools/regress.py` 全量 **279/279 PASS**（状态栏加入相机按钮后 18 张 UI 基线已重录，`docs/screenshots/bar_*.png` 同步更新）。
+
 ### 打包与发布
 
 - **载荷内 README 不再内嵌安装包自身的大小 / SHA-256（自引用）**：文件不可能内嵌自己的哈希。`tools/pack.py` 新增 `sanitize_readme`：进载荷的 README 把「`Zime-<ver>-setup.exe`，N 字节」与「大小 / SHA-256」两处自引用数字换成「见发布页 `manifest.txt`」的说明（仓库 README 仍写终包真实数值）；README 格式变化导致匹配数不是 1/1/1、或替换后仍残留 64 位十六进制串时直接报错中止，避免悄悄打进过时数字。

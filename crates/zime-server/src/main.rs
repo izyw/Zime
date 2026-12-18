@@ -1690,6 +1690,12 @@ fn bar_cmd(c: bar::Cmd) -> Option<bar::Status> {
                     voice::toggle();
                     return None;
                 }
+                bar::Toggle::Shot => {
+                    // 状态栏相机按钮：点击进入截图（与热键同一入口）
+                    let ok = shot::open();
+                    log(&format!("SHOT open from=bar ok={}", ok));
+                    return None;
+                }
                 bar::Toggle::Ascii => st.ascii = !st.ascii,
                 bar::Toggle::Full => st.full = !st.full,
                 bar::Toggle::Punct => st.punct = !st.punct,
