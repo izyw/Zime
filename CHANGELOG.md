@@ -2,6 +2,18 @@
 
 格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护语义化三段（当前 `1.2.11`），对外显示为 `V1.2.11`。
 
+## [未发布]
+
+### 打包与发布
+
+- **载荷内 README 不再内嵌安装包自身的大小 / SHA-256（自引用）**：文件不可能内嵌自己的哈希。`tools/pack.py` 新增 `sanitize_readme`：进载荷的 README 把「`Zime-<ver>-setup.exe`，N 字节」与「大小 / SHA-256」两处自引用数字换成「见发布页 `manifest.txt`」的说明（仓库 README 仍写终包真实数值）；README 格式变化导致匹配数不是 1/1/1、或替换后仍残留 64 位十六进制串时直接报错中止，避免悄悄打进过时数字。
+- **载荷 zip 固定时间戳与属性（可复现打包）**：`make_zip` 所有条目统一使用固定 `date_time=(2026,1,1,0,0,0)` 与 `0644` 权限位，同输入重复 `pack.py` 产物字节完全一致。先 `pack` 得到大小/SHA 填进 README/CHANGELOG、再 `pack` 一次包不变，数值与安装包始终对得上——V1.2.10 / V1.2.11 那种「首轮与终包差 60 字节」的自引用重打不再出现。
+- **stage 清理改走回收站**：`_clean_stage` 在 Windows 上优先用 `tools/rm_recycle.py` 把上次 `dist/stage` 移入回收站（失败再 `rmtree`），构建脚本不再硬删大量文件。
+
+### 安全
+
+- 本机遗留的 1.2.6 及更早安装包与载荷（`dist/Zime-1.{0,1,2.1~2.6}-setup.exe`、`dist/payload-1.{0,1,2.1~2.6}.zip`）内嵌旧网盘 WebDAV 明文凭据，已移入回收站；GitHub 仓库历史（首个提交即 V1.2.7 开源首发）与 Releases（v1.2.7 起）经核查不含旧凭据。
+
 ## [V1.2.11] — 2026-12-18
 
 版本号 `1.2.10 → 1.2.11`。本版修复两项输入问题：自造词录入门槛（新词需两次上屏才收录，防止打错词进词库）与长英文候选被截断；同步清理了本机词库里的历史错词（用户词条 346→309）并按新基线重录 UI 截图。验证：`verify_learn.py` 51/51、`cargo test --workspace` 全过、`tools/regress.py` 全量 279/279、`tools/daily_use_test.py` 87/87 + 引擎快检 13/13。安装包 `dist\Zime-1.2.11-setup.exe`（65050618 字节，SHA-256 `fda895cba273fc5f9d8763f7b0ad8a4de9ebedda0ab45d3787bffff57e45300b`），在线更新清单 `manifest.txt`。

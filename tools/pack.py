@@ -8,6 +8,12 @@
   4. 生成单文件安装包：setup.exe + payload + [magic][len]
      （尾部格式见 crates/zime-setup/src/main.rs 的 MAGIC / TRAILER）
 
+关于「自引用」：README 随载荷分发，而 README 里写着安装包自身的大小与 SHA-256。
+文件不可能内嵌自己的哈希，所以载荷里的 README 去掉这两项自引用数字、改为指向发布页
+的 manifest.txt（sanitize_readme），仓库 README 仍写终包的真实数值；同时 zip 条目用
+固定时间戳与属性，同输入重复打包字节完全一致——先 pack 得到大小/SHA 填进文档，再
+pack 一次产物不变，数值与包永远对得上。
+
 用法：
   python tools/pack.py                 # 默认 release
   python tools/pack.py --profile debug # 用 debug 产物（调试安装流程用）
@@ -17,6 +23,7 @@
 import argparse
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -26,6 +33,36 @@ import zipfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 MAGIC = b"ZIMEPAYLOAD1"
 DIST = ROOT / "dist"
+# 载荷 zip 的固定时间戳：让同输入打包出的字节完全一致（可复现），也让补填文档后重打不改变包
+ZIP_DATE = (2026, 1, 1, 0, 0, 0)
+
+# README 里安装包自身的自引用信息（`Zime-<ver>-setup.exe，N 字节` / 大小行 / SHA-256 行）
+_SELF_SIZE_BULLET = re.compile(r"（`(Zime-[^`]+?-setup\.exe)`，\d+ 字节）")
+_SELF_SIZE_LINE = re.compile(r"^   - 大小：`\d+` 字节$", re.M)
+_SELF_SHA_LINE = re.compile(r"^   - SHA-256：`[0-9a-fA-F]{64}`$\n?", re.M)
+_README_NOTE = (
+    "   - 大小与 SHA-256：见发布页附件 `manifest.txt`"
+    "（本 README 随安装包分发，无法内嵌安装包自身的校验值）"
+)
+
+
+def sanitize_readme(text: str) -> str:
+    """去掉 README 中安装包自身的大小 / SHA-256（自引用），换成指向发布页 manifest.txt 的说明。
+
+    仓库 README 保留真实的终包数值；只有进载荷的这份做替换。格式变了会报错中止，避免
+    悄悄把过时数字打进包里。
+    """
+    out, n1 = _SELF_SIZE_BULLET.subn(r"（`\1`，大小与 SHA-256 见发布页 manifest.txt）", text)
+    out, n2 = _SELF_SIZE_LINE.subn(lambda _m: _README_NOTE, out)
+    out, n3 = _SELF_SHA_LINE.subn("", out)
+    if (n1, n2, n3) != (1, 1, 1):
+        sys.exit(
+            "README 自引用段落格式已变化，请更新 tools/pack.py 的 sanitize_readme"
+            f"（命中 {n1}/{n2}/{n3}，期望 1/1/1）"
+        )
+    if re.search(r"\b[0-9a-fA-F]{64}\b", out):
+        sys.exit("载荷 README 仍含 64 位十六进制串（疑似自引用哈希），已中止打包")
+    return out
 
 
 def workspace_version() -> str:
@@ -53,6 +90,26 @@ def build(profile: str):
         sys.exit("编译失败")
 
 
+def _clean_stage(stage: pathlib.Path):
+    """清理上次的 stage 目录：Windows 优先移入回收站（不硬删），失败再 rmtree。"""
+    if not stage.exists():
+        return
+    if os.name == "nt":
+        try:
+            sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+            import rm_recycle  # tools/rm_recycle.py
+            if rm_recycle.recycle(str(stage)):
+                return
+        except Exception as e:
+            print("[stage] 回收站清理失败，回退为递归删除:", e)
+    for _ in range(5):
+        try:
+            shutil.rmtree(stage)
+            return
+        except OSError:
+            time.sleep(0.3)
+
+
 def collect(stage: pathlib.Path, profile: str, rime_dir: pathlib.Path):
     tdir = ROOT / "target" / profile
     files = {
@@ -61,7 +118,6 @@ def collect(stage: pathlib.Path, profile: str, rime_dir: pathlib.Path):
         "zime-settings.exe": tdir / "zime-settings.exe",
         "zime-ctl.exe": tdir / "zime-ctl.exe",
         "rime.dll": ROOT / "vendor" / "msvc" / "dist" / "bin" / "rime.dll",
-        "README.md": ROOT / "README.md",
     }
     lic = ROOT / "LICENSE"
     if lic.is_file():
@@ -71,6 +127,13 @@ def collect(stage: pathlib.Path, profile: str, rime_dir: pathlib.Path):
         if not src.is_file():
             sys.exit(f"缺少文件：{src}")
         shutil.copy2(src, stage / name)
+
+    # README 进载荷前做自引用脱敏（见 sanitize_readme），统一 LF 换行保证可复现
+    readme = ROOT / "README.md"
+    if not readme.is_file():
+        sys.exit(f"缺少文件：{readme}")
+    sanitized = sanitize_readme(readme.read_text(encoding="utf-8"))
+    (stage / "README.md").write_text(sanitized, encoding="utf-8", newline="\n")
 
     # 语音运行库（zime-voice 运行时从 exe 同目录动态加载）与 silero-vad 模型。
     # 离线语音模型本身不随包分发，由用户在 设置 → 语音 导入语音包。
@@ -128,11 +191,17 @@ def make_zip(stage: pathlib.Path, zpath: pathlib.Path):
     with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for rel, is_dir, full in entries:
             if is_dir:
-                zi = zipfile.ZipInfo(rel.as_posix() + "/")
+                zi = zipfile.ZipInfo(rel.as_posix() + "/", date_time=ZIP_DATE)
+                zi.create_system = 3
                 zi.external_attr = 0x10
                 z.writestr(zi, b"")
             else:
-                z.write(full, rel.as_posix())
+                # 不写磁盘 mtime / 宿主权限位：固定时间戳与属性，同输入打包字节可复现
+                zi = zipfile.ZipInfo(rel.as_posix(), date_time=ZIP_DATE)
+                zi.create_system = 3
+                zi.external_attr = 0o100644 << 16
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                z.writestr(zi, full.read_bytes(), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
     return sum(e[2].stat().st_size for e in entries if e[2] is not None)
 
 
@@ -175,13 +244,7 @@ def main():
         build(args.profile)
 
     stage = DIST / "stage"
-    if stage.exists():
-        for _ in range(5):
-            try:
-                shutil.rmtree(stage)
-                break
-            except OSError:
-                time.sleep(0.3)
+    _clean_stage(stage)
     stage.mkdir(parents=True)
 
     print("[stage] 收集文件…")
