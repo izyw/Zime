@@ -4623,14 +4623,53 @@ fn write_all(h: HANDLE, mut data: &[u8]) -> bool {
     true
 }
 
-/// 并发长连接上限（每个工作线程持有一个管道实例；新版探针按线程保持长连接，
+/// 并发长连接上限（每个工作线程持有一个管道实例；探针按线程保持长连接，
 /// 设置界面与基准工具也会同时连接，旧版「同一时刻只服务一个连接」已不适用）。
-const WORKERS: usize = 32;
+/// 留足余量（64）：每个宿主程序的 TSF 线程各占一条连接，32 个在高负载下容易被占满
+/// 从而新连接全部 ERROR_PIPE_BUSY。
+const WORKERS: usize = 64;
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+/// 管道安全描述符：允许 SYSTEM / Administrators / 所有人读写，并把强制完整性标签设为低（Low）。
+/// 这样即使服务由管理员安装器拉起（高完整性进程），普通权限（中完整性）或沙盒（低完整性）
+/// 的探针 / 设置界面也能连接 `\\.\pipe\zime-server`，不会出现「服务活着却谁也连不上」。
+fn pipe_security() -> Option<(
+    windows::Win32::Security::SECURITY_ATTRIBUTES,
+    windows::Win32::Security::PSECURITY_DESCRIPTOR,
+)> {
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    let sddl: Vec<u16> = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;WD)S:(ML;;NW;;;LW)"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut psd = PSECURITY_DESCRIPTOR::default();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl.as_ptr()),
+            SDDL_REVISION_1,
+            &mut psd,
+            None,
+        )
+    }
+    .is_err()
+    {
+        return None;
+    }
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: psd.0,
+        bInheritHandle: windows::core::BOOL(0),
+    };
+    Some((sa, psd))
+}
 
 /// 工作线程：持有一个管道实例，循环「等待连接 → 逐行处理 → 断开 → 再等待」。
 /// 连接之间用 DisconnectNamedPipe 复用同一实例（避免旧版 CloseHandle + 重建的撞空窗）。
 fn worker(name: Arc<Vec<u16>>) {
+    let sec = pipe_security();
     let h = unsafe {
         CreateNamedPipeW(
             PCWSTR(name.as_ptr()),
@@ -4643,22 +4682,42 @@ fn worker(name: Arc<Vec<u16>>) {
             4096,
             4096,
             0,
-            None,
+            sec.as_ref().map(|(sa, _)| sa as *const _),
         )
     };
+    // 句柄创建时安全描述符已被系统复制，本地副本可立即释放
+    if let Some((_, psd)) = sec {
+        unsafe {
+            let _ = windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(
+                psd.0,
+            )));
+        }
+    }
     if h.is_invalid() {
-        log("CreateNamedPipeW failed");
+        let e = unsafe { windows::Win32::Foundation::GetLastError() };
+        log(&format!("CreateNamedPipeW failed err={}", e.0));
         return;
     }
+    let mut connerr_logged = false;
     loop {
         let connected = unsafe { ConnectNamedPipe(h, None) };
-        if connected.is_err() {
-            // 客户端在连接建立前就断开（ERROR_NO_DATA）：断开后继续监听
-            unsafe {
-                let _ = DisconnectNamedPipe(h);
+        if let Err(e) = connected {
+            let win = (e.code().0 as u32) & 0xFFFF;
+            // 535 = ERROR_PIPE_CONNECTED：客户端在 ConnectNamedPipe 调用前就已连上，
+            // 这是**成功**（直接服务这个连接），绝不能当错误断开。旧实现把它当错误
+            // DisconnectNamedPipe，反复把刚连上的客户端踢掉（连上→被断→重试→再被断），
+            // 表现为服务活着但探针/设置全部连不上、每次请求卡 1.5 秒拉起新进程。
+            if win != 535 {
+                unsafe {
+                    let _ = DisconnectNamedPipe(h);
+                }
+                if win != 232 && !connerr_logged {
+                    connerr_logged = true;
+                    log(&format!("pipe connect error win={}", win));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
             }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            continue;
         }
         let mut buf = [0u8; 4096];
         let mut acc = String::new();
@@ -4850,6 +4909,7 @@ fn main() {
             .name(format!("zime-worker-{}", i))
             .spawn(move || worker(n));
     }
+    log(&format!("pipes ready workers={}", WORKERS));
     while !SHUTDOWN.load(Ordering::SeqCst) {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }

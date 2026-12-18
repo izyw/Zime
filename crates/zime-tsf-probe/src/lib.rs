@@ -675,8 +675,14 @@ struct Conn {
     buf: Vec<u8>,
 }
 
+/// 一次握手（HELLO）等待上限（毫秒）：本地管道正常 <1ms，只防服务端卡死把调用线程拖死。
+const HELLO_TIMEOUT_MS: u64 = 400;
+/// 单条请求等待响应上限（毫秒）：正常本地请求几毫秒内必回；服务端异常时不再无限阻塞按键/切换。
+const REQUEST_TIMEOUT_MS: u64 = 1000;
+
 impl Conn {
-    /// 打开管道并完成 HELLO 握手。错误值里保留原始 OS 错误码（231 = ERROR_PIPE_BUSY，连接槽满）。
+    /// 打开管道并完成 HELLO 握手。错误值里保留原始 OS 错误码（231 = ERROR_PIPE_BUSY，连接槽满）；
+    /// -1 = 写失败，-2 = 读超时/断开，0 = 握手被拒。
     fn open() -> std::result::Result<Conn, i32> {
         use std::io::Write;
         let f = std::fs::OpenOptions::new()
@@ -691,7 +697,7 @@ impl Conn {
         {
             return Err(-1);
         }
-        let resp = c.read_line().ok_or(-1)?;
+        let resp = c.read_line(HELLO_TIMEOUT_MS).ok_or(-2)?;
         if resp.starts_with(&format!("OK {} ", PROTO_VERSION)) {
             Ok(c)
         } else {
@@ -700,12 +706,39 @@ impl Conn {
         }
     }
 
-    fn read_line(&mut self) -> Option<String> {
+    /// 带超时读取一行（毫秒）。返回 None = 超时 / 连接断开。
+    /// 用 PeekNamedPipe 轮询可读数据，避免对端卡死时同步读无限阻塞（旧实现会卡死宿主 UI 线程）。
+    fn read_line(&mut self, timeout_ms: u64) -> Option<String> {
         use std::io::Read;
+        use std::os::windows::io::AsRawHandle;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
         loop {
             if let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
                 let line: Vec<u8> = self.buf.drain(..=pos).collect();
                 return Some(String::from_utf8_lossy(&line).into_owned());
+            }
+            loop {
+                let mut avail = 0u32;
+                let ok = unsafe {
+                    windows::Win32::System::Pipes::PeekNamedPipe(
+                        windows::Win32::Foundation::HANDLE(self.f.as_raw_handle()),
+                        None,
+                        0,
+                        None,
+                        Some(&mut avail),
+                        None,
+                    )
+                };
+                if ok.is_err() {
+                    return None;
+                }
+                if avail > 0 {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
             let mut tmp = [0u8; 4096];
             match self.f.read(&mut tmp) {
@@ -722,7 +755,7 @@ impl Conn {
         if self.f.write_all(line.as_bytes()).is_err() {
             return None;
         }
-        self.read_line()
+        self.read_line(REQUEST_TIMEOUT_MS)
     }
 }
 
@@ -828,16 +861,56 @@ fn spawn_server() {
     }
 }
 
+/// 服务不可达时的冷却截止时刻（GetTickCount64 毫秒）：连续失败后短时间内不再等待/拉起，
+/// 避免服务异常时每次按键、获焦、切换输入法都阻塞 1.5 秒（严重卡顿）。
+static DOWN_UNTIL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 上次拉起服务的时间（毫秒）：限制拉起频率，避免每次失败都创建一个新进程。
+static LAST_SPAWN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 上次记录不可达错误码的时间（毫秒）：日志限频。
+static LAST_ERR_LOG_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn tick_ms() -> u64 {
+    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
+}
+
+/// 限频拉起服务（2 秒内最多一次）。
+fn spawn_throttled() -> bool {
+    let now = tick_ms();
+    let last = LAST_SPAWN_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if now.saturating_sub(last) < 2000 {
+        return false;
+    }
+    LAST_SPAWN_MS.store(now, std::sync::atomic::Ordering::Relaxed);
+    spawn_server();
+    true
+}
+
+/// 记录不可达原因（错误码）到探针日志（1.5 秒最多一条），便于现场诊断。
+fn log_unreachable(code: i32, spawned: bool) {
+    let now = tick_ms();
+    let last = LAST_ERR_LOG_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if now.saturating_sub(last) >= 1500 {
+        LAST_ERR_LOG_MS.store(now, std::sync::atomic::Ordering::Relaxed);
+        log(&format!(
+            "  server unreachable err={} spawned={}",
+            code, spawned as u8
+        ));
+    }
+}
+
 /// 发一条请求给服务：优先复用线程局部长连接；连接断了则重连；服务不在则拉起后等待。
+/// 失败后进入短暂冷却（DOWN_UNTIL_MS），冷却期内的后续请求立即失败返回，不再阻塞调用线程。
 fn server_request(line: &str) -> Option<String> {
+    use std::sync::atomic::Ordering;
     // 1) 已有连接直接发
     let existing = CONN.with(|cell| {
         let mut cg = cell.borrow_mut();
         if let Some(c) = cg.as_mut() {
             if let Some(resp) = c.request(line) {
+                DOWN_UNTIL_MS.store(0, Ordering::Relaxed);
                 return Some(resp);
             }
-            // 服务重启/连接断开：丢掉旧连接，走重建流程
+            // 服务重启/连接断开/读超时：丢掉旧连接，走重建流程
             *cg = None;
             log("  server connection reset");
         }
@@ -846,30 +919,39 @@ fn server_request(line: &str) -> Option<String> {
     if existing.is_some() {
         return existing;
     }
+    // 失败冷却期内直接放弃：服务异常时避免每次请求都阻塞（最多 1.5 秒后重新尝试）
+    if tick_ms() < DOWN_UNTIL_MS.load(Ordering::Relaxed) {
+        return None;
+    }
     // 2) 重建连接；失败则拉起服务再等它起来（最多约 1.5s）
     let mut spawned = false;
     let mut waited_ms = 0u32;
+    #[allow(unused_assignments)]
+    let mut last_err = 0i32;
     loop {
         match Conn::open() {
             Ok(mut c) => {
                 if let Some(resp) = c.request(line) {
                     CONN.with(|cell| *cell.borrow_mut() = Some(c));
+                    DOWN_UNTIL_MS.store(0, Ordering::Relaxed);
                     return Some(resp);
                 }
+                last_err = -2;
             }
             Err(231) => {
                 // ERROR_PIPE_BUSY：连接槽暂时占满，只等待，不重复拉起服务
                 waited_ms += 10;
                 if waited_ms > 1000 {
                     log("  server pipe busy");
+                    DOWN_UNTIL_MS.store(tick_ms() + 1000, Ordering::Relaxed);
                     return None;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
                 continue;
             }
-            Err(_) => {
-                if !spawned {
-                    spawn_server();
+            Err(code) => {
+                last_err = code;
+                if !spawned && spawn_throttled() {
                     spawned = true;
                 }
             }
@@ -877,6 +959,8 @@ fn server_request(line: &str) -> Option<String> {
         // 拉起后 4ms 粒度轮询管道就绪（原 20ms：服务 ≈100ms 起来，平均白等 10ms）
         waited_ms += 4;
         if waited_ms > 1500 {
+            DOWN_UNTIL_MS.store(tick_ms() + 1500, Ordering::Relaxed);
+            log_unreachable(last_err, spawned);
             return None;
         }
         std::thread::sleep(std::time::Duration::from_millis(4));

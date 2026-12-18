@@ -507,6 +507,8 @@ struct App {
     saved: Draft,
     draft: Draft,
     service_ok: bool,
+    /// 正在后台启动服务（点击「服务未运行 · 点击启动」后置 true，防重复点击）
+    starting_service: bool,
     note: String,
     /// 正在录制哪一个热键（HOT_ACTS 下标）；None = 没在录
     recording: Option<usize>,
@@ -610,6 +612,10 @@ enum Message {
     Booted(Vec<String>),
     /// 服务已就绪（必要时刚在后台拉起）：开始并行取语音数据与词库数据
     ServiceReady,
+    /// 顶栏点击「服务未运行 · 点击启动」：后台拉起服务
+    StartService,
+    /// 手动启动服务的结果（true = 服务已在运行）
+    ServiceStarted(bool),
     /// 语音模型清单先取回（PING / VPACKLIST / VPACKTIERS / VPACKDIR），不等待词库扫描
     VoiceReady(Vec<String>),
     /// 重新读取词库概况与用户词条列表
@@ -770,6 +776,7 @@ impl App {
             saved: d.clone(),
             draft: d,
             service_ok: false,
+            starting_service: false,
             note: String::new(),
             recording: None,
             show_welcome: welcome_pending(),
@@ -1037,6 +1044,28 @@ impl App {
                     Task::perform(async { fetch_voice_responses() }, Message::VoiceReady),
                     Task::perform(async { fetch_boot_responses() }, Message::Booted),
                 ]);
+            }
+            Message::StartService => {
+                if self.starting_service {
+                    return Task::none();
+                }
+                self.starting_service = true;
+                self.note = "正在启动后台服务…".to_string();
+                return Task::perform(async { start_server_from_ui() }, Message::ServiceStarted);
+            }
+            Message::ServiceStarted(ok) => {
+                self.starting_service = false;
+                self.service_ok = ok;
+                if ok {
+                    self.note = "后台服务已启动。".to_string();
+                    return Task::batch([
+                        Task::perform(async { fetch_voice_responses() }, Message::VoiceReady),
+                        Task::perform(async { fetch_boot_responses() }, Message::Booted),
+                    ]);
+                }
+                self.note =
+                    "后台服务启动失败：请确认安装目录下有 zime-server.exe，或导出诊断包查看日志。"
+                        .to_string();
             }
             Message::VoiceReady(raw) => {
                 let g = |i: usize| raw.get(i).map(|s| s.as_str()).unwrap_or("");
@@ -1744,8 +1773,29 @@ impl App {
         let u = Ui::of(self.dark());
 
         // 顶栏：标题 + 副标题 + 服务状态
+        // 服务未运行时状态本身是可点击按钮：点击即在后台拉起 zime-server.exe 并轮询到就绪。
         let dot = text("●").size(12).color(if self.service_ok { u.ok } else { u.warn });
-        let state = text(if self.service_ok { "服务运行中" } else { "服务未运行" }).size(12).color(u.muted);
+        let status: Element<'_, Message> = if self.service_ok {
+            row![dot, text("服务运行中").size(12).color(u.muted)]
+                .spacing(4)
+                .align_y(iced::Alignment::Center)
+                .into()
+        } else if self.starting_service {
+            row![dot, text("正在启动服务…").size(12).color(u.muted)]
+                .spacing(4)
+                .align_y(iced::Alignment::Center)
+                .into()
+        } else {
+            button(
+                row![dot, text("服务未运行 · 点击启动").size(12).color(u.accent)]
+                    .spacing(4)
+                    .align_y(iced::Alignment::Center),
+            )
+            .padding([5, 12])
+            .style(secondary_button)
+            .on_press(Message::StartService)
+            .into()
+        };
         let header = container(
             row![
                 column![
@@ -1756,8 +1806,7 @@ impl App {
                 ]
                 .spacing(2),
                 Space::new().width(Length::Fill),
-                dot,
-                state,
+                status,
             ]
             .align_y(iced::Alignment::Center),
         )
@@ -3021,7 +3070,7 @@ impl App {
             );
         } else if !self.service_ok {
             col = col.push(
-                text("后台服务未运行：快捷键由服务注册，服务启动（第一次输入时自动拉起）后才生效。")
+                text("后台服务未运行：点击右上角「服务未运行 · 点击启动」即可启动（第一次输入时也会自动拉起）。")
                     .size(11)
                     .color(u.warn),
             );
@@ -4583,6 +4632,16 @@ fn ensure_server_ready() -> bool {
         }
     }
     false
+}
+
+/// 设置界面手动「启动服务」：先按常规拉起并等待；仍连不上说明可能有残留的无响应进程
+/// （单实例互斥占位导致新进程直接退出），先结束它再拉起一次。
+fn start_server_from_ui() -> bool {
+    if ensure_server_ready() {
+        return true;
+    }
+    zime_reg::stop_server();
+    ensure_server_ready()
 }
 
 /// 单次轻量 PING（打开失败立即返回，不跑 open_pipe 的重试等待循环）。
