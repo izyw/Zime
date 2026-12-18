@@ -11,10 +11,16 @@
 - **简体↔繁体开关无效**：`rime/shared/opencc` 缺少 OpenCC `s2t.json` 及词典（`STPhrases.ocd2`、`STPhrases_GeneratedFromRegionalPhrases.ocd2`、`STCharacters.ocd2`、`CJK_Compatibility_Ideographs.ocd2`），`simplifier@traditionalize` 静默失效。补齐数据并纳入 `tools/rime_opencc/` 与 `tools/pack.py` 打包收集，切换繁体后 `zhongguo` 候选首位为「中國」，切回简体为「中国」。
 - **关闭 Emoji 开关后仍有表情候选**：`symbol_slice` 现在受 `config.ini` 的 `emoji` 开关控制，关闭时用 `symbols::is_emoji_text` 过滤符号表中的表情词条（`weixiao`/`kaixin`/`ku`/`zan` 等），首页与 `COMMIT` 取词下标保持一致；`SET emoji 0` 后 `weixiao` 前 7 项无表情。
 - **翻页候选重复**：首页注入过的符号候选记入 `SHOWN_SYMS`，非首页排布时从引擎候选中剔除同文本项（保留原引擎下标供 `COMMIT` 取词）；`shi` 连续翻 12 页不再出现 `🔟` 二次上屏。
+- **组合中 Shift+数字被当成数字选词**：`OnKeyDown` 的数字选词分支未判 Shift，`zhongguo` 后按 `! @ # $ % ^ & * ( )` 被当成选第 1..9 个候选并丢掉标点（`!` 得 `中国`、`@` 得 `中果`、`#` 得 `中过`、`$` 得 `种过`、`%` 得 `🇨🇳`、`^` 得 `终归`）。现在按住 Shift 走标点分支（`punct_keysym` → `PUNCT`），先上屏当前候选再跟标点；成对符号（`(` → `（`）在组合中只取左半。
+- **中文模式直打英文词首选不是英文**：`rank_items` 的 `word_tier` 把多音节拼写的汉字词排在英文候选前（`hello` → `合理里`、`chatgpt` → `差太过普通`、`aigc` → `是词`、`deepseek` → `第二批散热孔`、`biden` → `你分`）。现在纯英文拼写且引擎原始首选不是「覆盖全部音节的词典汉字词」时，整词英文候选层级最高（`ChatGPT`/`AIGC`/`DeepSeek`/`Biden`/`hello` 均为首位）；`women` 仍首选「我们」。
+- **引号光标居中状态泄漏**：librime punctuator 的引号配对状态跨会话残留（`clear composition` 不清），单独连按 `"` 交替得 `“”`/`”`/`“”`/`”`，单引号得 `‘’`/`’`，`"nihao <right>"` 得 `“你好””`。`sym_mid=1` 时服务端 `PUNCT` 把 `”`/`’` 归一为左引号 `“`/`‘`，开合由探针的成对补全（光标居中）与「光标后已有闭引号则跳过」统一处理。
+- **组合中撇号不能作拼音分隔符**：协议层 `CAND xi'an` 返回西安，但探针对组合中的 `'` 走标点分支（`xi'an` → `洗’按`、`fang'an` → `放’按`）。现在组合中未按 Shift 的 `'` 拼进拼写，`xi'an`/`fang'an`/`tian'anmen` 分别得 西安/档案/天安门。
+- **数字后冒号/逗号仍被全角化**：`12:30` → `12：30`、`1,000` → `1，000`（rime-ice `digit_separators` 依赖引擎上下文，而数字键由宿主直接输入）。`PUNCT` 响应在全角模式下追加 `FULL 1` 标记，探针 `InsertPunct` 在非全角模式按光标前字符为 ASCII 数字把 `。`/`：`/`，` 换成半角 `.`/`:`/`,`（全角模式保持全角）。
 
 ### 测试
 
 - 新增 `tools/daily_use_test.py`：用 `SendInput` 真实键盘注入模拟 70 个日常输入场景（基础输入、编辑改错、选词翻页、标点、中英切换、全局热键、双拼、候选窗与鼠标点击、Emoji/符号/模糊音、整句）并回读 Win11 记事本断言，外加 13 项引擎快检（首选词与 `shi` 跨页查重）。修复后全量 **70/70**、引擎快检 **13/13**；`cargo test --workspace` 全部通过。
+- 追加 7 个场景固化第二轮体检发现的问题（分类 `compose` 新增，`punct`/`english` 补充）：组合中 Shift+1..0 标点、组合中撇号分隔符、中文模式直打英文词首选、数字后冒号/逗号保持半角、清空后连按引号/单引号、引号闭合后开新一对。修复前 7 项全部失败（即问题复现条件），修复后全量 **77/77** + 引擎快检 **13/13**；`cargo test --workspace` 全过；`tools/regress.py` 279 项 271 PASS（8 项失败为既有词库条数/候选截图漂移，非本批改动）。
 
 ## [V1.2.8] — 2026-12-17
 

@@ -969,6 +969,55 @@ def t_punct_yen(c):
     return c.eq("¥")
 
 
+@case("punct", "数字后按冒号/逗号保持半角（12:30 → 12:30，1,000 → 1,000）")
+def t_punct_digit_colon_comma(c):
+    # rime-ice default.yaml 的 punctuator.digit_separators 是 ",.:"，但数字键由宿主直接
+    # 输入、Rime 看不到光标前字符；探针需按光标前是否为 ASCII 数字自行保持半角。
+    bad = []
+    for seq, want in (("12:30", "12:30"), ("1,000", "1,000"), ("3.14", "3.14"), ("12.5%", "12.5%")):
+        c.reset()
+        c.seq(seq)
+        got = c.text()
+        if got != want:
+            bad.append((seq, got))
+    return (not bad), "期望全半角保持，实际不符（输入, 上屏）=%r" % bad
+
+
+@case("punct", "独立按双引号不出现单个右引号：清空后连按 4 次每次都是成对 “”")
+def t_punct_quote_alone(c):
+    # librime punctuator 的引号配对状态跨会话残留，旧实现交替输出 “” / ” / “” / ”。
+    bad = []
+    for i in range(1, 5):
+        c.reset()
+        c.seq('"')
+        t = c.text()
+        if t != "“”":
+            bad.append((i, t))
+    return (not bad), "期望 4 次均为 “”，实际=%r（次序, 上屏）" % bad
+
+
+@case("punct", "独立按单引号不出现单个右单引号：清空后连按 4 次每次都是成对 ‘’")
+def t_punct_apos_alone(c):
+    bad = []
+    for i in range(1, 5):
+        c.reset()
+        c.seq("'")
+        t = c.text()
+        if t != "‘’":
+            bad.append((i, t))
+    return (not bad), "期望 4 次均为 ‘’（或组合分隔符行为另测），实际=%r（次序, 上屏）" % bad
+
+
+@case("punct", "引号闭合后光标在右引号后，再按引号开新一对：\"nihao <right>\" → “你好”“”")
+def t_punct_quote_reopen(c):
+    top = c.cand("nihao")[0]
+    c.seq('"')
+    c.seq("nihao ")
+    c.seq("<right>")
+    c.seq('"')
+    return c.eq("“%s”“”" % top)
+
+
 # ------------------------------ 中英与英文输入 ------------------------------
 @case("english", "Shift 单击切英文：hello 空格 → hello，再切回中文 nihao 空格 → 你好")
 def t_en_shift_toggle(c):
@@ -1042,6 +1091,58 @@ def t_en_caps_then_cn(c):
     c.seq("A")
     c.seq("nihao ")
     return c.eq("A" + top)
+
+
+@case("english", "中文模式直打英文词+空格首选英文词（chatgpt/aigc/deepseek/biden/hello）")
+def t_en_ascii_word_top(c):
+    # 纯英文拼写时整词英文候选应排第一（ordered_engine 已提，但 rank_items 的词层级
+    # 把多音节汉字词排在英文候选之前，导致 chatgpt → 插图共同、hello → 合理里）。
+    bad = []
+    for w in ("chatgpt", "aigc", "deepseek", "biden", "hello"):
+        c.reset()
+        cs = c.cand(w)
+        top = cs[0] if cs else ""
+        c.seq(w + " ")
+        got = c.text()
+        if not (top.lower() == w and got == top):
+            bad.append((w, top, got, cs[:4]))
+    return (not bad), "期望候选首位=原词且空格上屏该词；不符=%r（词, 首位候选, 上屏, 前4候选）" % bad
+
+
+# ------------------------------ 组合中的标点与分隔符 ------------------------------
+@case("compose", "组合中 Shift+数字逐个输入标点：zhongguo + ! @ # $ % ^ & * ( ) → 中国+标点")
+def t_compose_shift_digit(c):
+    # Shift+1..0 对应 vk 0x31..0x39，旧实现在组合中落进数字选词分支（未判 Shift），
+    # 直接选第 1..9 个候选并丢掉标点（zhongguo@ → 种过）。
+    top = c.cand("zhongguo")[0]
+    want = [
+        ("!", "！"), ("@", "@"), ("#", "#"), ("$", "¥"), ("%", "%"),
+        ("^", "……"), ("&", "&"), ("*", "*"), ("(", "（"), (")", "）"),
+    ]
+    bad = []
+    for key, sym in want:
+        c.reset()
+        c.seq("zhongguo" + key)
+        got = c.text()
+        if got != top + sym:
+            bad.append((key, got, top + sym))
+    return (not bad), "期望 %r+标点；不符=%r（按键, 上屏, 期望）" % (top, bad)
+
+
+@case("compose", "组合中撇号作拼音分隔符：xi'an → 西安，fang'an → 档案，tian'anmen → 天安门")
+def t_compose_apostrophe_sep(c):
+    # 协议层 CAND("xi'an") 已返回西安，但探针对组合中的 ' 走标点分支 → 洗’按。
+    words = [("xi'an", "西安"), ("fang'an", "档案"), ("tian'anmen", "天安门")]
+    bad = []
+    for sp, expect in words:
+        c.reset()
+        cs = c.cand(sp)
+        top = cs[0] if cs else ""
+        c.seq(sp + " ")
+        got = c.text()
+        if got != top or top != expect:
+            bad.append((sp, expect, top, got))
+    return (not bad), "期望（拼写, 期望词, 候选首位, 上屏）；不符=%r" % bad
 
 
 # ------------------------------ 全局热键切换状态 ------------------------------

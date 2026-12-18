@@ -1075,14 +1075,39 @@ fn rank_items(spelling: &str, items: &[String], orig: &[usize]) -> (Vec<String>,
     let freq = freq_map();
     let pinned = pinned_list();
     let custom = custom_list();
-    if freq.is_empty() && pinned.is_empty() && custom.is_empty() {
-        return (items.to_vec(), orig.to_vec());
-    }
     let syllables = correct::syllable_count(spelling);
     let multi_syllable = syllables >= 2;
-    // 词/字层级：多音节拼写时，完整覆盖全部音节的词最高（shurufa → 输入法），
-    // 其次是不足音节的词（anniu → 按钮/按牛），单字最低（按）。选词次数只在同层级内生效。
+    let ascii_input = ascii_word_input(spelling);
+    let ascii_key = spelling.to_ascii_lowercase();
+    // 引擎原始首位（ordered_engine 之前的第 0 项）：orig 里值为 0 的那个位置。
+    let raw_first = orig
+        .iter()
+        .position(|&o| o == 0)
+        .map(|i| items[i].as_str())
+        .unwrap_or("");
+    // 引擎首选本身是「覆盖全部音节的词典汉字词」（women → 我们）时，重新打这个词的用户
+    // 大概率要中文（英文词 women 只是与拼音重名），整词英文候选不提升。
+    let raw_first_real = is_han_word(raw_first)
+        && raw_first.chars().count() >= syllables
+        && correct::freq(raw_first) > 0;
+    // 纯英文拼写时，其余情况（chatgpt / hello / aigc / biden / deepseek）把「整词就是这段
+    // 英文」的候选排到最高：这类输入用户要的就是英文词，否则多音节拼写的汉字词 tier2
+    // 会把英文词 tier0 压回去（hello → 合理里、biden → 你分）。
+    let eng_first = ascii_input && !raw_first_real;
+    // 词/字层级：整词英文命中（仅 eng_first 时）最高；多音节拼写时，
+    // 完整覆盖全部音节的词其次（shurufa → 输入法），
+    // 再次是不足音节的词（anniu → 按钮/按牛），单字最低（按）。选词次数只在同层级内生效。
     let word_tier = |w: &str| -> u8 {
+        if eng_first && is_ascii_word(w) {
+            let norm: String = w
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if !norm.is_empty() && norm == ascii_key {
+                return 3;
+            }
+        }
         if multi_syllable && is_han_word(w) {
             let n = w.chars().count();
             if n >= syllables {
@@ -3861,7 +3886,8 @@ fn handle_line(line: &str) -> (String, bool) {
                 Some(ch) => {
                     let st = status_now();
                     let base = ch.to_string();
-                    let t = if st.full {
+                    let sym_mid = load_config().sym_mid;
+                    let mut t = if st.full {
                         to_fullwidth(&base)
                     } else if st.punct || st.ascii {
                         base
@@ -3871,9 +3897,18 @@ fn handle_line(line: &str) -> (String, bool) {
                             None => base,
                         }
                     };
+                    // librime punctuator 的引号配对状态会跨会话残留（clear composition 不清它），
+                    // 旧实现下单独连按 " / ' 交替输出 “” / ” / “” / ”。sym_mid 开启时统一按左引号
+                    // 输出，开合交给探针：左引号自动补成 “”（光标居中），光标后已有闭引号则跳过。
+                    if sym_mid && !st.full && !st.punct && !st.ascii {
+                        match t.as_str() {
+                            "”" => t = "“".to_string(),
+                            "’" => t = "‘".to_string(),
+                            _ => {}
+                        }
+                    }
                     // 光标居中设置开启时：按左括号 / 左引号自动补全另一半（如 （ → （）、“ → “”），
                     // 由探针在插入后把光标移到两符号中间；关闭时只输入单个符号（光标自然在后面）。
-                    let sym_mid = load_config().sym_mid;
                     let out = if sym_mid {
                         symbols::pair_complete(&t).unwrap_or_else(|| t.clone())
                     } else {
@@ -3884,11 +3919,13 @@ fn handle_line(line: &str) -> (String, bool) {
                         "PUNCT 0x{:X} ascii={} full={} punct={} sym_mid={} mid={} -> {:?}",
                         ks, st.ascii as u8, st.full as u8, st.punct as u8, sym_mid as u8, mid as u8, out
                     ));
+                    // FULL 1：告诉探针当前是全角模式（不做「数字后标点保持半角」的替换）
+                    let full_flag = if st.full { " FULL 1" } else { "" };
                     (
                         if mid {
-                            format!("TEXT {} MID 1\n", hex_encode(&out))
+                            format!("TEXT {} MID 1{}\n", hex_encode(&out), full_flag)
                         } else {
-                            format!("TEXT {}\n", hex_encode(&out))
+                            format!("TEXT {}{}\n", hex_encode(&out), full_flag)
                         },
                         false,
                     )

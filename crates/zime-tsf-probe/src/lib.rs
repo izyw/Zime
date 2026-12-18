@@ -125,9 +125,9 @@ enum Action {
     /// 不建组合、直接插入一段文本（标点映射等场景）。
     #[allow(dead_code)]
     InsertText(String),
-    /// 标点直接插入：`dot` 时若光标前是数字则把句号改成英文 `.`；
-    /// `mid` 时若插入的是两个字符的成对符号，插完把光标移到两个符号中间。
-    InsertPunct { text: String, dot: bool, mid: bool },
+    /// 标点直接插入：`mid` 时若插入的是两个字符的成对符号，插完把光标移到两个符号中间；
+    /// `full` 为真表示当前是全角模式（此时不做「数字后标点保持半角」的替换）。
+    InsertPunct { text: String, mid: bool, full: bool },
     /// 取消：清空并结束组合。
     Cancel,
     /// 语音通道：开始或改写预编辑串；已有组合时只重写稳定前缀之后的差异段。
@@ -1554,13 +1554,27 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
             }
             Ok(())
         }
-        Action::InsertPunct { text, dot, mid } => {
-            // 数字后紧跟句号：直接上屏英文 `.`（不参与中文标点 / 全角映射）
+        Action::InsertPunct { text, mid, full } => {
+            // 数字后紧跟标点：句号/冒号/逗号保持半角（不参与中文标点 / 全角映射）。
+            // rime-ice 的 punctuator.digit_separators 是 ",.:"，但数字键由宿主直接输入，
+            // Rime 看不到光标前字符，只能由探针按光标前是否为 ASCII 数字补上这一步；
+            // 全角模式（full）下不做替换，保留全角形状。
             let mut out = text.clone();
-            if *dot {
+            if !full {
                 if let Some(prev) = char_before_caret(&context, ec) {
                     if prev.is_ascii_digit() {
-                        out = ".".to_string();
+                        let mut cs = out.chars();
+                        if let (Some(c), None) = (cs.next(), cs.next()) {
+                            let half = match c {
+                                '.' | '。' => Some('.'),
+                                ':' | '：' => Some(':'),
+                                ',' | '，' => Some(','),
+                                _ => None,
+                            };
+                            if let Some(h) = half {
+                                out = h.to_string();
+                            }
+                        }
                     }
                 }
             }
@@ -1611,8 +1625,8 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 set_caret_end(&context, ec, &r);
             }
             log(&format!(
-                "  InsertPunct {:?} dot={} mid={} final={:?}",
-                text, dot, mid, out
+                "  InsertPunct {:?} mid={} full={} final={:?}",
+                text, mid, full, out
             ));
             Ok(())
         }
@@ -2090,6 +2104,46 @@ fn show_candidates_at(spelling: &str, x: i32, y: i32) {
     }
 }
 
+/// 向服务端要某个标点键的映射文本：`PUNCT <keysym>` 返回 `TEXT <hex> [MID 1] [FULL 1]`。
+/// 返回（文本, 是否成对居中 MID, 是否全角模式 FULL）。
+fn request_punct(ks: i32) -> Option<(String, bool, bool)> {
+    let resp = server_request(&format!("PUNCT {}\n", ks))?;
+    let rest = resp.trim().strip_prefix("TEXT ")?;
+    let mut toks = rest.split_whitespace();
+    let t = toks.next().and_then(hex_decode)?;
+    let mut mid = false;
+    let mut full = false;
+    while let (Some(k), Some(v)) = (toks.next(), toks.next()) {
+        match (k, v) {
+            ("MID", "1") => mid = true,
+            ("FULL", "1") => full = true,
+            _ => {}
+        }
+    }
+    Some((t, mid, full))
+}
+
+/// 组合中按标点：先按当前选中的候选上屏该词，再跟该标点键对应的文本。
+/// 成对符号（如 `（` 补全的 `（）`、引号 `“”`）在组合中只取左半，右半留给后续输入。
+fn compose_punct_commit(context: &ITfContext, ks: i32) -> bool {
+    let Some((p, mid, _full)) = request_punct(ks) else {
+        return false;
+    };
+    if p.is_empty() {
+        return false;
+    }
+    let mut tail: String = p;
+    if mid && tail.chars().count() == 2 {
+        if let Some(c) = tail.chars().next() {
+            tail = c.to_string();
+        }
+    }
+    let sel = with_host(|host| host.sel);
+    let (cand, _rest) = resolve_commit(context.clone(), sel);
+    request_edit(context, Action::Commit(format!("{}{}", cand, tail)));
+    true
+}
+
 /// 上屏结果由服务提供（按候选序号）：COMMIT 一次往返拿到上屏文本与剩余拼写
 /// （部分提交时服务同时回报剩余拼写，必须实时问服务，不能再走候选缓存）。
 /// 服务不可用时退回候选缓存 / 本地硬编码词表。
@@ -2545,30 +2599,14 @@ impl ITfKeyEventSink_Impl for ZimeService_Impl {
             // 标点键：走服务端 Rime punctuator（中文标点 / 英文标点 / 全半角由开关决定）
             if punct_vk(vk) {
                 if let Some(ks) = punct_keysym(vk) {
-                    if let Some(resp) = server_request(&format!("PUNCT {}\n", ks)) {
-                        let line = resp.trim();
-                        if let Some(rest) = line.strip_prefix("TEXT ") {
-                            let mut toks = rest.split_whitespace();
-                            if let Some(t) = toks.next().and_then(hex_decode) {
-                                // `TEXT <hex> [MID 1]`：MID 1 表示成对符号且设置要求光标移到中间
-                                let mid =
-                                    toks.next() == Some("MID") && toks.next() == Some("1");
-                                if !t.is_empty() {
-                                    log(&format!(
-                                        "  punct vk=0x{:02X} ks=0x{:X} mid={} -> {:?}",
-                                        vk, ks, mid as u8, t
-                                    ));
-                                    request_edit(
-                                        context,
-                                        Action::InsertPunct {
-                                            text: t,
-                                            dot: ks == 0x2E,
-                                            mid,
-                                        },
-                                    );
-                                    return Ok(BOOL(1));
-                                }
-                            }
+                    if let Some((t, mid, full)) = request_punct(ks) {
+                        if !t.is_empty() {
+                            log(&format!(
+                                "  punct vk=0x{:02X} ks=0x{:X} mid={} full={} -> {:?}",
+                                vk, ks, mid as u8, full as u8, t
+                            ));
+                            request_edit(context, Action::InsertPunct { text: t, mid, full });
+                            return Ok(BOOL(1));
                         }
                     }
                 }
@@ -2615,11 +2653,36 @@ impl ITfKeyEventSink_Impl for ZimeService_Impl {
                 }
                 Ok(BOOL(1))
             }
-            // 数字键 1-9：选对应序号的候选上屏
-            v if (0x31..=0x39).contains(&v) => {
-                let idx = (v - 0x31) as usize;
-                commit_candidate(&context, idx);
+            // 撇号 '（未按 Shift）：组合中作拼音分隔符（xi'an → 西安），拼进拼写而不是当标点提交
+            v if v == 0xDE && (unsafe { GetKeyState(0x10) } as u16 & 0x8000) == 0 => {
+                with_host(|host| {
+                    host.context = Some(context.clone());
+                    host.spelling.push('\'');
+                    host.sel = 0;
+                });
+                request_edit(context, Action::Update);
                 Ok(BOOL(1))
+            }
+            // 数字键 1-9：选对应序号的候选上屏；按住 Shift 时是标点（! @ # $ % ^ & * ( )），
+            // 与组合中其它标点一样先上屏当前候选再跟标点（旧实现未判 Shift，直接选了第 1..9 项）
+            v if (0x31..=0x39).contains(&v) => {
+                let shift = unsafe { GetKeyState(0x10) } as u16 & 0x8000 != 0;
+                if !shift {
+                    let idx = (v - 0x31) as usize;
+                    commit_candidate(&context, idx);
+                    return Ok(BOOL(1));
+                }
+                if let Some(ks) = punct_keysym(v) {
+                    if compose_punct_commit(&context, ks) {
+                        return Ok(BOOL(1));
+                    }
+                }
+                let text = with_host(|host| {
+                    host.context = Some(context.clone());
+                    host.spelling.clone()
+                });
+                request_edit(context, Action::Commit(text));
+                Ok(BOOL(0))
             }
             v if v == VK_SPACE.0 as u32 => {
                 let t_re = std::time::Instant::now();
@@ -2664,19 +2727,8 @@ impl ITfKeyEventSink_Impl for ZimeService_Impl {
                 // 组合中按标点：先按首候选上屏当前词，再跟中文/全角标点（Rime punctuator）
                 if punct_vk(vk) {
                     if let Some(ks) = punct_keysym(vk) {
-                        if let Some(p) = server_request(&format!("PUNCT {}\n", ks))
-                            .and_then(|r| {
-                                r.trim()
-                                    .strip_prefix("TEXT ")
-                                    .and_then(|h| hex_decode(h))
-                            })
-                        {
-                            if !p.is_empty() {
-                                let sel = with_host(|host| host.sel);
-                                let (cand, _rest) = resolve_commit(context.clone(), sel);
-                                request_edit(context, Action::Commit(format!("{}{}", cand, p)));
-                                return Ok(BOOL(1));
-                            }
+                        if compose_punct_commit(&context, ks) {
+                            return Ok(BOOL(1));
                         }
                     }
                 }
