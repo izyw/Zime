@@ -484,8 +484,15 @@ struct UpdState {
     dl_got: u64,
     /// 下载状态：0 未开始 / 1 下载中 / 2 已下载并通过校验 / 3 失败
     dl_code: u8,
-    /// 下载结果提示
+    /// 下载结果提示（下载中非空时是阶段提示或「已下载 X MB（约 N KB/s）」）
     dl_msg: String,
+    /// 下载停滞自愈：上次轮询看到的已下载字节 / 提示文本
+    dl_last_got: u64,
+    dl_last_msg: String,
+    /// 连续无进展的轮询次数（400ms 一次，80 次≈32 秒）
+    dl_idle_ticks: u32,
+    /// 上一次轮询的（时刻，已下载字节），用于估算下载速度
+    dl_last_tick: Option<(std::time::Instant, u64)>,
     /// 正在等待安装完成
     installing: bool,
     /// 安装阶段轮询次数（约 0.8s 一次，用于超时）
@@ -1497,6 +1504,10 @@ impl App {
                         self.upd.dl_got = 0;
                         self.upd.dl_code = 0;
                         self.upd.dl_msg.clear();
+                        self.upd.dl_last_got = u64::MAX;
+                        self.upd.dl_last_msg.clear();
+                        self.upd.dl_idle_ticks = 0;
+                        self.upd.dl_last_tick = None;
                         self.upd.installing = false;
                         self.upd.install_ticks = 0;
                         self.upd.install_done = false;
@@ -1510,24 +1521,36 @@ impl App {
                 }
             }
             Message::DownloadUpdate => {
-                if self.upd.dl_active || self.upd.installing {
+                if self.upd.installing {
                     return Task::none();
                 }
+                // 服务端已有下载任务在跑时返回「更新包正在下载中」：接上已有进度，不报错
                 let resp = server_request("UPDATEDOWNLOAD").unwrap_or_default();
-                if resp.trim().starts_with("OK") {
-                    self.upd.dl_active = true;
-                    self.upd.dl_code = 1;
-                    self.upd.dl_got = 0;
-                    self.upd.dl_msg.clear();
-                    return Task::perform(
-                        async {
-                            std::thread::sleep(std::time::Duration::from_millis(400));
-                        },
-                        |_| Message::UpdatePoll,
-                    );
+                let busy = !resp.trim().starts_with("OK")
+                    && update_err_text(&resp).contains("正在下载");
+                if !resp.trim().starts_with("OK") && !busy {
+                    self.upd.dl_code = 3;
+                    self.upd.dl_msg = format!("无法开始下载：{}", update_err_text(&resp));
+                    return Task::none();
                 }
-                self.upd.dl_code = 3;
-                self.upd.dl_msg = format!("无法开始下载：{}", update_err_text(&resp));
+                self.upd.dl_active = true;
+                self.upd.dl_code = 1;
+                self.upd.dl_got = 0;
+                self.upd.dl_msg = if busy {
+                    "已有下载任务在进行，正在接上进度…".to_string()
+                } else {
+                    "正在测速选择最快的下载源…".to_string()
+                };
+                self.upd.dl_last_got = u64::MAX;
+                self.upd.dl_last_msg.clear();
+                self.upd.dl_idle_ticks = 0;
+                self.upd.dl_last_tick = None;
+                return Task::perform(
+                    async {
+                        std::thread::sleep(std::time::Duration::from_millis(400));
+                    },
+                    |_| Message::UpdatePoll,
+                );
             }
             Message::UpdatePoll => {
                 if !self.upd.dl_active {
@@ -1541,10 +1564,52 @@ impl App {
                 let _total: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
                 let _avail = it.next().unwrap_or("0");
                 let _latest = it.next().unwrap_or("-");
-                let msg = unhex_or_empty(it.next().unwrap_or("-"));
+                let mut msg = unhex_or_empty(it.next().unwrap_or("-"));
                 match code {
                     1 => {
+                        // 下载停滞自愈：连续约 32 秒（80 次 × 400ms）既没有新字节也没有阶段变化，
+                        // 说明服务端旧任务可能卡死——重发一次下载，服务端会把无进展的旧任务顶掉。
+                        if got == self.upd.dl_last_got && msg == self.upd.dl_last_msg {
+                            self.upd.dl_idle_ticks = self.upd.dl_idle_ticks.saturating_add(1);
+                        } else {
+                            self.upd.dl_last_got = got;
+                            self.upd.dl_last_msg = msg.clone();
+                            self.upd.dl_idle_ticks = 0;
+                        }
+                        if self.upd.dl_idle_ticks >= 80 {
+                            self.upd.dl_idle_ticks = 0;
+                            let r = server_request("UPDATEDOWNLOAD").unwrap_or_default();
+                            if r.trim().starts_with("OK") {
+                                self.upd.dl_got = 0;
+                                self.upd.dl_last_got = u64::MAX;
+                                self.upd.dl_last_msg.clear();
+                                self.upd.dl_last_tick = None;
+                                msg = "下载长时间没有进展，已自动重新开始（重新选择最快下载源）…".to_string();
+                            }
+                        }
+                        let now_i = std::time::Instant::now();
+                        let rate = match self.upd.dl_last_tick {
+                            Some((t0, g0)) if got > g0 => {
+                                let dt = now_i.duration_since(t0).as_secs_f64();
+                                if dt > 0.05 { (got - g0) as f64 / dt } else { 0.0 }
+                            }
+                            _ => 0.0,
+                        };
+                        self.upd.dl_last_tick = Some((now_i, got));
                         self.upd.dl_got = got;
+                        self.upd.dl_msg = if msg.trim().is_empty() {
+                            if rate > 1024.0 {
+                                format!(
+                                    "正在下载更新包… {:.1} MB（约 {:.0} KB/s）",
+                                    got as f64 / 1048576.0,
+                                    rate / 1024.0
+                                )
+                            } else {
+                                format!("正在下载更新包… {:.1} MB", got as f64 / 1048576.0)
+                            }
+                        } else {
+                            msg
+                        };
                         return Task::perform(
                             async {
                                 std::thread::sleep(std::time::Duration::from_millis(400));
@@ -2432,11 +2497,9 @@ impl App {
             };
             nc = nc.push(row![action].spacing(8));
             if up.dl_active {
-                nc = nc.push(
-                    text(format!("正在下载更新包… {}", human_bytes(up.dl_got)))
-                        .size(12)
-                        .color(u.warn),
-                );
+                if !up.dl_msg.is_empty() {
+                    nc = nc.push(text(up.dl_msg.clone()).size(12).color(u.warn));
+                }
             } else if up.dl_code == 2 && !up.dl_msg.is_empty() {
                 nc = nc.push(text(format!("{}。", up.dl_msg)).size(12).color(u.ok));
             } else if up.dl_code == 3 {

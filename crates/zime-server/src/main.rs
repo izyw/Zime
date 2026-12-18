@@ -2792,8 +2792,8 @@ fn vpack_sources(url: &str) -> Vec<String> {
 }
 
 /// 下载前给所有候选源并行测速（每个最多读 512KB / 2.5s），按实测速度从快到慢排序；
-/// 测速失败的源保留在尾部兜底。返回排序后的候选源。
-fn rank_vpack_sources(urls: &[String]) -> Vec<String> {
+/// 测速失败的源保留在尾部兜底。`tag` 用于日志区分（VPACK / UPDATE）。返回排序后的候选源。
+fn rank_sources(tag: &str, urls: &[String]) -> Vec<String> {
     const PROBE_MAX: u64 = 512 * 1024;
     const BUDGET_MS: u32 = 2500;
     let n = urls.len();
@@ -2816,7 +2816,8 @@ fn rank_vpack_sources(urls: &[String]) -> Vec<String> {
         match r {
             Ok(p) if p.bytes > 0 => {
                 log(&format!(
-                    "VPACK probe #{} ok bytes={} ms={} first_ms={} kbps={} proxy={} url={:?}",
+                    "{} probe #{} ok bytes={} ms={} first_ms={} kbps={} proxy={} url={:?}",
+                    tag,
                     i,
                     p.bytes,
                     p.ms,
@@ -2828,11 +2829,11 @@ fn rank_vpack_sources(urls: &[String]) -> Vec<String> {
                 ok.push((i, p));
             }
             Ok(p) => {
-                log(&format!("VPACK probe #{} empty ms={} url={:?}", i, p.ms, redact_url(&urls[i])));
+                log(&format!("{} probe #{} empty ms={} url={:?}", tag, i, p.ms, redact_url(&urls[i])));
                 bad.push(i);
             }
             Err(e) => {
-                log(&format!("VPACK probe #{} fail err={:?} url={:?}", i, e, redact_url(&urls[i])));
+                log(&format!("{} probe #{} fail err={:?} url={:?}", tag, i, e, redact_url(&urls[i])));
                 bad.push(i);
             }
         }
@@ -2904,7 +2905,7 @@ fn spawn_vpack_download(url: String) -> bool {
             dst
         ));
         let candidates = vpack_sources(&url);
-        let ranked = rank_vpack_sources(&candidates);
+        let ranked = rank_sources("VPACK", &candidates);
         let total = ranked.len();
         {
             let mut g = VPACK_DL.lock().unwrap_or_else(|e| e.into_inner());
@@ -3211,7 +3212,12 @@ struct UpdateState {
     /// 下载状态：0 空闲 / 1 下载中 / 2 已下载并通过校验 / 3 失败
     code: u8,
     got: u64,
+    /// 下载中非空时是阶段提示（测速/换源）；完成/失败时是结果说明
     msg: String,
+    /// 任务代号：每次发起新下载 +1；旧线程发现代号变了就停手，不再写状态/不再换源
+    gen: u64,
+    /// 最近一次有进展（发起 / 测速完成 / 换源 / 收到字节）的毫秒时刻
+    progress_ms: u64,
 }
 
 static UPDATE: Mutex<UpdateState> = Mutex::new(UpdateState {
@@ -3225,6 +3231,8 @@ static UPDATE: Mutex<UpdateState> = Mutex::new(UpdateState {
     code: 0,
     got: 0,
     msg: String::new(),
+    gen: 0,
+    progress_ms: 0,
 });
 
 /// `UPDATECHECK`：拉取更新清单，与当前版本 `zime_reg::VERSION` 比较。
@@ -3236,7 +3244,8 @@ fn update_check_line() -> String {
     let mf = dir.join("manifest.txt");
     let _ = std::fs::remove_file(&mf);
     log(&format!("UPDATE check start url={:?}", redact_url(&url)));
-    if let Err(e) = zime_voice::cloud::http_get_to_file(&url, &mf, &|_, _| {}) {
+    // 清单很小，但慢代理下同样可能长时间阻塞；加停滞超时与总时限避免界面一直卡在「正在检查」
+    if let Err(e) = zime_voice::cloud::http_get_to_file_bounded(&url, &mf, &|_, _| {}, 15_000, 60_000) {
         let _ = std::fs::remove_file(&mf);
         let msg = format!("拉取更新清单失败：{}", e);
         log(&format!("UPDATE check fetch err {:?}", e));
@@ -3285,6 +3294,8 @@ fn update_check_line() -> String {
     if let Ok(mut g) = UPDATE.lock() {
         // 下载进行中不覆盖状态，避免把进度清零
         if g.code != 1 {
+            let gen = g.gen;
+            let progress_ms = g.progress_ms;
             *g = UpdateState {
                 checked: true,
                 available: avail,
@@ -3296,6 +3307,8 @@ fn update_check_line() -> String {
                 code: 0,
                 got: 0,
                 msg: String::new(),
+                gen,
+                progress_ms,
             };
         }
     }
@@ -3323,9 +3336,12 @@ fn update_status_line() -> String {
     )
 }
 
-/// 后台线程下载更新安装包，校验大小与 SHA-256 后置状态为 2（已校验）。
+/// 后台线程下载更新安装包：候选源（GitHub 直链 + 加速镜像）并行测速后从最快源开始，
+/// 单源停滞（15 秒无新字节）或失败自动换下一个源；校验大小与 SHA-256 通过后把临时文件
+/// 改名为正式安装包并置状态为 2。旧任务超过 `VPACK_STALE_MS` 无进展时新任务可接管
+/// （代号递增，旧线程发现代号不匹配即停手）。
 fn spawn_update_download() -> Result<(), String> {
-    let (url, file, want_sha, want_size) = {
+    let (url, file, want_sha, want_size, my_gen) = {
         let mut g = UPDATE.lock().unwrap_or_else(|e| e.into_inner());
         if !g.checked {
             return Err("还没检查更新，请先点「检查更新」".into());
@@ -3333,67 +3349,177 @@ fn spawn_update_download() -> Result<(), String> {
         if !g.available {
             return Err("当前已是最新版本".into());
         }
-        if g.code == 1 {
+        let now = now_ms();
+        if g.code == 1 && now.saturating_sub(g.progress_ms) < VPACK_STALE_MS {
             return Err("更新包正在下载中".into());
         }
+        if g.code == 1 {
+            log(&format!(
+                "UPDATE download takeover: 旧任务 {} ms 无进展，重新开始",
+                now.saturating_sub(g.progress_ms)
+            ));
+        }
+        let gen = g.gen.wrapping_add(1);
         g.code = 1;
         g.got = 0;
-        g.msg.clear();
-        (g.dl_url.clone(), g.dl_file.clone(), g.sha256.clone(), g.size)
+        g.msg = "正在测速选择最快的下载源…".to_string();
+        g.gen = gen;
+        g.progress_ms = now;
+        (g.dl_url.clone(), g.dl_file.clone(), g.sha256.clone(), g.size, gen)
     };
-    let dir = update_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let dst = dir.join(&file);
-    let _ = std::fs::remove_file(&dst);
     std::thread::spawn(move || {
+        let dir = update_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let final_path = dir.join(&file);
+        // 临时文件名带任务代号：接管重开时新旧线程各写各的，互不干扰
+        let tmp = dir.join(format!("{}-g{}.part", file, my_gen));
+        let _ = std::fs::remove_file(&tmp);
         log(&format!(
-            "UPDATE download start url={:?} dst={:?}",
+            "UPDATE download start gen={} url={:?} tmp={:?}",
+            my_gen,
             redact_url(&url),
-            dst
+            tmp
         ));
-        let r = zime_voice::cloud::http_get_to_file(&url, &dst, &|got, _| {
-            if let Ok(mut g) = UPDATE.lock() {
-                g.got = got;
+        let candidates = vpack_sources(&url);
+        let ranked = rank_sources("UPDATE", &candidates);
+        let total = ranked.len();
+        {
+            let mut g = UPDATE.lock().unwrap_or_else(|e| e.into_inner());
+            if g.gen != my_gen {
+                drop(g);
+                log(&format!("UPDATE download cancel gen={} (测速后)", my_gen));
+                return;
             }
-        });
-        let (code, msg) = match r {
-            Err(e) => {
-                log(&format!("UPDATE download err {:?}", e));
-                let _ = std::fs::remove_file(&dst);
-                (3u8, e)
+            g.msg = "测速完成，正在连接下载源…".to_string();
+            g.progress_ms = now_ms();
+        }
+        let mut last_err = String::from("没有可用的下载源");
+        let mut done: Option<(u64, String)> = None;
+        for (rank, src) in ranked.iter().enumerate() {
+            {
+                let mut g = UPDATE.lock().unwrap_or_else(|e| e.into_inner());
+                if g.gen != my_gen {
+                    drop(g);
+                    log(&format!("UPDATE download cancel gen={} rank={}", my_gen, rank));
+                    let _ = std::fs::remove_file(&tmp);
+                    return;
+                }
+                let _ = std::fs::remove_file(&tmp);
+                g.got = 0;
+                g.msg = format!(
+                    "正在从下载源 {}/{} 下载（本源停滞会自动换下一个）…",
+                    rank + 1,
+                    total
+                );
+                g.progress_ms = now_ms();
             }
-            Ok(bytes) => {
-                if bytes != want_size {
-                    let _ = std::fs::remove_file(&dst);
-                    (
-                        3u8,
-                        format!("大小不符：清单写 {} 字节，实际下载 {} 字节", want_size, bytes),
-                    )
-                } else {
-                    match zime_voice::pack::sha256_file(&dst) {
-                        Ok(h) if h.eq_ignore_ascii_case(&want_sha) => (
-                            2u8,
-                            format!("已下载并通过 SHA-256 校验（{:.1} MB）", bytes as f64 / 1048576.0),
-                        ),
+            log(&format!(
+                "UPDATE download src gen={} rank={} url={:?}",
+                my_gen,
+                rank,
+                redact_url(src)
+            ));
+            let r = zime_voice::cloud::http_get_to_file_bounded(
+                src,
+                &tmp,
+                &|got, _total| {
+                    if let Ok(mut g) = UPDATE.lock() {
+                        if g.gen == my_gen {
+                            g.got = got;
+                            g.progress_ms = now_ms();
+                            if got > 0 {
+                                // 已有字节进账：清掉阶段提示，界面转为显示「已下载 X MB」
+                                g.msg.clear();
+                            }
+                        }
+                    }
+                },
+                15_000,
+                240_000,
+            );
+            // 被新任务接管后不再继续换源，删掉自己的临时文件退出
+            let canceled = {
+                let g = UPDATE.lock().unwrap_or_else(|e| e.into_inner());
+                g.gen != my_gen
+            };
+            if canceled {
+                let _ = std::fs::remove_file(&tmp);
+                log(&format!("UPDATE download cancel gen={} rank={}", my_gen, rank));
+                return;
+            }
+            match r {
+                Err(e) => {
+                    log(&format!(
+                        "UPDATE download src fail gen={} rank={} err={:?}",
+                        my_gen, rank, e
+                    ));
+                    let _ = std::fs::remove_file(&tmp);
+                    last_err = e;
+                }
+                Ok(bytes) => {
+                    log(&format!(
+                        "UPDATE download ok gen={} rank={} bytes={} tmp={:?}",
+                        my_gen, rank, bytes, tmp
+                    ));
+                    if bytes != want_size {
+                        let _ = std::fs::remove_file(&tmp);
+                        last_err = format!(
+                            "大小不符：清单写 {} 字节，实际下载 {} 字节",
+                            want_size, bytes
+                        );
+                        continue;
+                    }
+                    match zime_voice::pack::sha256_file(&tmp) {
+                        Ok(h) if h.eq_ignore_ascii_case(&want_sha) => {
+                            let _ = std::fs::remove_file(&final_path);
+                            if let Err(e) = std::fs::rename(&tmp, &final_path) {
+                                let _ = std::fs::remove_file(&tmp);
+                                last_err = format!("保存安装包失败：{}", e);
+                                continue;
+                            }
+                            done = Some((
+                                bytes,
+                                format!(
+                                    "已下载并通过 SHA-256 校验（{:.1} MB）",
+                                    bytes as f64 / 1048576.0
+                                ),
+                            ));
+                            break;
+                        }
                         Ok(h) => {
-                            let _ = std::fs::remove_file(&dst);
-                            (
-                                3u8,
-                                format!("SHA-256 校验失败：期望 {}…，实际 {}…", &want_sha[..16.min(want_sha.len())], &h[..16.min(h.len())]),
-                            )
+                            let _ = std::fs::remove_file(&tmp);
+                            last_err = format!(
+                                "SHA-256 校验失败：期望 {}…，实际 {}…",
+                                &want_sha[..16.min(want_sha.len())],
+                                &h[..16.min(h.len())]
+                            );
                         }
                         Err(e) => {
-                            let _ = std::fs::remove_file(&dst);
-                            (3u8, format!("计算 SHA-256 失败：{}", e))
+                            let _ = std::fs::remove_file(&tmp);
+                            last_err = format!("计算 SHA-256 失败：{}", e);
                         }
                     }
                 }
             }
+        }
+        let _ = std::fs::remove_file(&tmp);
+        let (code, msg) = match done {
+            Some((_bytes, m)) => (2u8, m),
+            None => (
+                3u8,
+                format!("所有下载源都失败了（共 {} 个）：{}", total, last_err),
+            ),
         };
         log(&format!("UPDATE download code={} msg={:?}", code, msg));
         if let Ok(mut g) = UPDATE.lock() {
-            g.code = code;
-            g.msg = msg;
+            if g.gen == my_gen {
+                g.code = code;
+                g.got = 0;
+                g.msg = msg;
+                g.progress_ms = now_ms();
+            } else {
+                log(&format!("UPDATE download cancel gen={} (收尾)", my_gen));
+            }
         }
     });
     Ok(())
@@ -4881,6 +5007,27 @@ mod tests {
             "镜像候选应指向同一个 release 文件：{:?}",
             s
         );
+        // 更新安装包同样是本项目 Release 资产，也必须套同一组镜像
+        let upd = "https://github.com/izyw/zime/releases/download/v1.3.2/Zime-1.3.2-setup.exe";
+        let su = vpack_sources(upd);
+        assert_eq!(su[0], upd, "原始地址必须排第一");
+        assert_eq!(su, {
+            let mut expect = vec![upd.to_string()];
+            for base in [
+                "https://gh-proxy.com/",
+                "https://gh-proxy.org/",
+                "https://hk.gh-proxy.com/",
+                "https://ghfast.top/",
+                "https://ghproxy.net/",
+                "https://gh.llkk.cc/",
+                "https://gitproxy.click/",
+                "https://ghproxy.cfd/",
+            ] {
+                expect.push(format!("{}{}", base, upd));
+            }
+            expect.push("https://kkgithub.com/izyw/zime/releases/download/v1.3.2/Zime-1.3.2-setup.exe".to_string());
+            expect
+        });
         // 自定义/非本项目地址只用自己的，不套镜像
         let c = "https://cloud.example.com/dav/voice.zip";
         assert_eq!(vpack_sources(c), vec![c.to_string()]);
