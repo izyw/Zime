@@ -315,6 +315,22 @@ pub(crate) fn run(mode: Mode, a: &[String]) -> i32 {
             }
         };
     }
+    // 卸载界面：把自己复制到临时目录后再运行。直接从安装目录运行时，正在使用的 exe 会让
+    // 整目录移不进回收站；而且卸载必须等清理子进程退出才能显示「卸载完成」，原进程若占着
+    // 安装目录里的 exe 会阻塞清理。提权后再复制，副本直接继承管理员令牌（不再弹 UAC）。
+    if matches!(mode, Mode::Uninstall) && !crate::running_from_temp() {
+        if let Some(temp) = crate::copy_self_to_temp() {
+            let mut cmd = std::process::Command::new(&temp);
+            cmd.args(a);
+            // 副本在临时目录里，默认按自身位置解析会指到 %TEMP%；把已在原位置解析好的安装目录带过去
+            if crate::value_of(a, "/D").is_none() && crate::value_of(a, "--dir").is_none() {
+                cmd.arg("--dir").arg(default_dir_for(mode).to_string_lossy().to_string());
+            }
+            if cmd.spawn().is_ok() {
+                return 0;
+            }
+        }
+    }
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let hinst: HINSTANCE = match GetModuleHandleW(None) {

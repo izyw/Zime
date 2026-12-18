@@ -174,7 +174,8 @@ fn run() -> i32 {
             Some(d) => PathBuf::from(d),
             None => return 2,
         };
-        return uninstall_files(&dir);
+        let token = value_of(&a, "--uninstall-token");
+        return uninstall_files(&dir, token.as_deref());
     }
     if has(&a, "--version") || has(&a, "-V") {
         println!("{}", zime_reg::version_tag());
@@ -196,6 +197,100 @@ fn run() -> i32 {
     }
     // 交互式安装走视窗界面（默认）
     gui::run(gui::Mode::Install, &a)
+}
+
+// ---------------------------------------------------------------- 安装目录互斥 / 临时副本
+
+/// 安装与卸载共用的命名互斥体：同一时刻只允许一个进程在操作安装目录。
+///
+/// 卸载的文件清理由副本进程完成：旧版卸载界面在清理刚启动时就返回「卸载完成」，用户此时
+/// 立即重新安装就会与清理进程相撞——刚解压的新文件被整目录移走 / 改名并登记「重启后删除」，
+/// 安装器却报成功；重启后输入法 DLL 与后台服务都不存在，输入法完全不可用。
+/// 现在安装/卸载动安装目录前都先取得这个互斥体，卸载还要等清理子进程真正退出才报告完成。
+struct BusyGuard(windows::Win32::Foundation::HANDLE);
+
+impl BusyGuard {
+    fn acquire(timeout_ms: u32) -> Result<Self, String> {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{
+            CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, WAIT_ABANDONED, WAIT_OBJECT_0,
+        };
+        use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+        let name = zime_reg::wide0("Local\\Zime-setup-busy");
+        let h = unsafe { CreateMutexW(None, true, PCWSTR(name.as_ptr())) }
+            .map_err(|e| format!("创建安装互斥体失败：{}", e))?;
+        let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        if existed {
+            let r = unsafe { WaitForSingleObject(h, timeout_ms) };
+            if r != WAIT_OBJECT_0 && r != WAIT_ABANDONED {
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+                return Err("另一个安装或卸载进程正在操作安装目录，请稍候片刻再试".to_string());
+            }
+        }
+        Ok(Self(h))
+    }
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::System::Threading::ReleaseMutex(self.0);
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+/// 当前进程是否运行在 `%TEMP%` 的卸载副本里（文件名 `zime-uninstall-*.exe`）。
+/// 卸载界面会先把自己复制到临时目录再运行：直接从安装目录运行时，正运行中的 exe 会让
+/// `SHFileOperation` 无法把安装目录移入回收站（只能改名等重启再删）。
+pub(crate) fn running_from_temp() -> bool {
+    let Ok(cur) = env::current_exe() else {
+        return false;
+    };
+    let name = cur
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !name.starts_with("zime-uninstall-") || !name.ends_with(".exe") {
+        return false;
+    }
+    cur.parent()
+        .map(|p| same_path(p, &env::temp_dir()))
+        .unwrap_or(false)
+}
+
+/// 把自身复制到 `%TEMP%\zime-uninstall-<pid>.exe`；已在临时副本里时直接返回自身路径。
+pub(crate) fn copy_self_to_temp() -> Option<PathBuf> {
+    let cur = env::current_exe().ok()?;
+    if running_from_temp() {
+        return Some(cur);
+    }
+    let tmp = env::temp_dir().join(format!("zime-uninstall-{}.exe", std::process::id()));
+    fs::copy(&cur, &tmp).ok()?;
+    Some(tmp)
+}
+
+/// 安装目录的「待卸载」特征：核心 DLL 的大小与修改时间（纳秒）。
+/// 卸载清理进程真正删目录前复核它：若目录已被重新安装覆盖则放弃删除，避免删掉新装。
+fn dir_token(dir: &Path) -> Option<String> {
+    let m = fs::metadata(dir.join("zime_tsf_probe.dll")).ok()?;
+    let t = m
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some(format!("{}:{}", m.len(), t))
+}
+
+/// 目录里是否有 Zime 的核心文件：卸载清理前的安全阀，防止参数/路径解析异常时误删
+/// 临时目录或其它无关目录（此时返回 false，清理进程直接放弃）。
+fn looks_like_install_dir(dir: &Path) -> bool {
+    ["zime_tsf_probe.dll", "zime-server.exe", "zime-setup.exe"]
+        .iter()
+        .any(|f| dir.join(f).is_file())
 }
 
 // ---------------------------------------------------------------- 载荷
@@ -390,8 +485,53 @@ fn cleanup_parked_dirs(dir: &Path) -> usize {
     n
 }
 
-/// 从注册表 `PendingFileRenameOperations`（重启后删除队列）里摘掉本卸载器历史上留下的
-/// `%TEMP%\zime-uninstall-*.exe` 删除条目；其他软件写入的条目原样保留。
+/// 从 `PendingFileRenameOperations` 的字符串序列里摘掉本卸载器留下的过期删除条目：
+/// `zime-uninstall-*.exe` 临时卸载副本，以及路径已不存在的 `Zime.old.<时间戳>` 残留目录条目。
+/// 返回（保留序列, 摘除条数）。逐条扫描而不假设严格 (源, 目标) 奇偶配对：其他软件有时会在
+/// 队列里留下孤立空串，按固定下标配对会错位；其余软件的条目与空占位一律原样保留。
+fn prune_pending_entries(entries: &[String]) -> (Vec<String>, usize) {
+    let mut kept: Vec<String> = Vec::new();
+    let mut removed = 0usize;
+    let mut idx = 0usize;
+    while idx < entries.len() {
+        let src = entries[idx].clone();
+        if src.is_empty() {
+            kept.push(src);
+            idx += 1;
+            continue;
+        }
+        let lower = src.to_ascii_lowercase();
+        // 队列里的路径可能带 `\??\` 前缀，也可能带 `*1\` / `*2\` 这类操作标记前缀
+        let mut s: &str = &lower;
+        if let Some(rest) = s.strip_prefix('*') {
+            let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+            if digits > 0 {
+                if let Some(r) = rest[digits..].strip_prefix('\\') {
+                    s = r;
+                }
+            }
+        }
+        let path_lower = s.strip_prefix("\\??\\").unwrap_or(s);
+        let file = path_lower.rsplit(['\\', '/']).next().unwrap_or("");
+        let is_tmp_uninstall = file.starts_with("zime-uninstall-") && file.ends_with(".exe");
+        let is_parked = path_lower.contains("\\zime.old.");
+        let stale = is_tmp_uninstall
+            || (is_parked && !Path::new(path_lower.trim_end_matches('\\')).exists());
+        let empty_dst_next = entries.get(idx + 1).map(|s| s.is_empty()).unwrap_or(false);
+        if stale && (empty_dst_next || idx + 1 >= entries.len()) {
+            removed += 1;
+            idx += if empty_dst_next { 2 } else { 1 };
+            continue;
+        }
+        kept.push(src);
+        idx += 1;
+    }
+    (kept, removed)
+}
+
+/// 从注册表 `PendingFileRenameOperations`（重启后删除队列）里摘掉本卸载器留下的过期条目：
+/// `%TEMP%\zime-uninstall-*.exe` 删除条目，以及已被本次安装清掉的 `Zime.old.<时间戳>` 残留目录条目；
+/// 其他软件写入的条目原样保留。
 fn cleanup_pending_renames() -> usize {
     use windows::core::PCWSTR;
     use windows::Win32::System::Registry::{
@@ -452,22 +592,7 @@ fn cleanup_pending_renames() -> usize {
         while entries.last().map(|s| s.is_empty()).unwrap_or(false) {
             entries.pop();
         }
-        let mut kept: Vec<String> = Vec::new();
-        let mut removed = 0usize;
-        let mut idx = 0usize;
-        while idx < entries.len() {
-            let src = &entries[idx];
-            let dst = entries.get(idx + 1).cloned().unwrap_or_default();
-            let lower = src.to_ascii_lowercase();
-            let is_tmp_uninstall = lower.contains("\\temp\\zime-uninstall-") && dst.is_empty();
-            if is_tmp_uninstall {
-                removed += 1;
-            } else {
-                kept.push(src.clone());
-                kept.push(dst);
-            }
-            idx += 2;
-        }
+        let (kept, removed) = prune_pending_entries(&entries);
         if removed > 0 {
             if kept.is_empty() {
                 let _ = RegDeleteValueW(key, PCWSTR(name.as_ptr()));
@@ -515,6 +640,16 @@ fn install(a: &[String], silent: bool) -> i32 {
             }
         }
     }
+
+    // 与卸载 / 另一个安装进程互斥：若上一次卸载的文件清理还在跑，等它真正结束再动安装目录
+    let _busy = match BusyGuard::acquire(20_000) {
+        Ok(g) => g,
+        Err(e) => {
+            println!("错误：{}", e);
+            wait_exit(silent);
+            return 1;
+        }
+    };
 
     let payload = match payload() {
         Ok(p) => p,
@@ -608,7 +743,7 @@ fn install(a: &[String], silent: bool) -> i32 {
     }
     let pending_n = cleanup_pending_renames();
     if pending_n > 0 {
-        println!("      已清理重启队列中 {} 条过期的卸载副本", pending_n);
+        println!("      已清理重启队列中 {} 条过期的删除条目", pending_n);
     }
     let payload_kb = (payload.len() / 1024) as u32;
     match extract(payload, &dir) {
@@ -667,6 +802,19 @@ fn install(a: &[String], silent: bool) -> i32 {
         println!("      警告：桌面快捷方式失败（{}）", e);
     }
     notify_setting_change();
+
+    // 安装结果自检：核心文件必须都在安装目录里，避免"报了成功、文件却没了"
+    for f in ["zime_tsf_probe.dll", "zime-server.exe", "zime-settings.exe"] {
+        if !dir.join(f).is_file() {
+            println!(
+                "错误：安装校验失败，{} 不在安装目录 {} 中（可能被其他程序移走），请重新运行安装程序。",
+                f,
+                dir.display()
+            );
+            wait_exit(silent);
+            return 1;
+        }
+    }
 
     println!("[5/6] 预热词库（首次需要几十秒，之后秒开）……");
     warmup(&dir);
@@ -766,6 +914,8 @@ pub(crate) fn gui_install_flow(
 ) -> Result<String, String> {
     let update_mode = has(a, "/UPDATE") || has(a, "--update");
     ev("正在准备安装…".to_string(), 0.02);
+    // 与卸载 / 另一个安装进程互斥：上一次卸载的清理子进程可能仍在下手，等它真正结束
+    let _busy = BusyGuard::acquire(20_000)?;
     let payload = payload()?;
     let payload_kb = (payload.len() / 1024) as u32;
     if let Err(e) = fs::create_dir_all(dir) {
@@ -825,6 +975,16 @@ pub(crate) fn gui_install_flow(
     );
     ev("[6/6] 启动后台服务…".to_string(), 0.95);
     let _ = spawn_server(dir);
+    // 收尾自检：关键文件必须还在安装目录里，避免目录被别的进程移走却报「安装完成」
+    for f in ["zime_tsf_probe.dll", "zime-server.exe", "zime-settings.exe"] {
+        if !dir.join(f).is_file() {
+            return Err(format!(
+                "安装校验失败：{} 不在安装目录 {} 中（可能被其他程序移走），请重新运行安装程序",
+                f,
+                dir.display()
+            ));
+        }
+    }
     Ok(if update_mode { "更新完成".to_string() } else { "安装完成".to_string() })
 }
 
@@ -879,10 +1039,16 @@ fn gui_warmup(dir: &Path, ev: &mut dyn FnMut(String, f32)) -> bool {
 }
 
 /// 视窗卸载流程（后台线程执行）：停服务 → 撤销注册与快捷方式 → 副本进程把目录移入回收站。
+/// **必须等清理子进程真正退出才报告「卸载完成」**：旧版 spawn 后立即返回，用户马上重新安装
+/// 就会与仍在 sleep 的清理进程相撞，新装文件被整目录移走并登记「重启后删除」。
 pub(crate) fn gui_uninstall_flow(
     dir: &Path,
     ev: &mut dyn FnMut(String, f32),
 ) -> Result<String, String> {
+    ev("正在准备卸载…".to_string(), 0.05);
+    // 整个卸载期间持有互斥体：中途启动的安装程序会等待清理结束再动手
+    let _busy = BusyGuard::acquire(20_000)?;
+    let token = dir_token(dir);
     ev("正在停止后台服务…".to_string(), 0.15);
     zime_reg::stop_server();
     ev("撤销输入法注册并清理快捷方式…".to_string(), 0.45);
@@ -893,22 +1059,37 @@ pub(crate) fn gui_uninstall_flow(
     let _ = fs::remove_file(desktop_dir().join(format!("{}.lnk", APP_NAME)));
     notify_setting_change();
     ev("正在把安装目录移入回收站…".to_string(), 0.70);
-    let temp = env::temp_dir().join(format!("zime-uninstall-{}.exe", std::process::id()));
-    let self_exe = env::current_exe().unwrap_or_default();
-    if fs::copy(&self_exe, &temp).is_ok() {
+    if !looks_like_install_dir(dir) {
+        return Ok("卸载完成（已撤销输入法注册；安装目录中没有 Zime 文件，无需清理）".to_string());
+    }
+    // 清理交给临时副本进程：本进程若从安装目录运行，正在使用的 exe 会让整目录移不进回收站
+    if let Some(helper) = copy_self_to_temp() {
         use std::os::windows::process::CommandExt;
-        let ok = std::process::Command::new(&temp)
-            .arg("--uninstall-files")
-            .arg(dir.to_string_lossy().to_string())
-            .creation_flags(0x0800_0000)
-            .spawn()
-            .is_ok();
-        if ok {
-            return Ok("卸载完成".to_string());
+        let mut cmd = std::process::Command::new(&helper);
+        cmd.arg("--uninstall-files")
+            .arg(dir.to_string_lossy().to_string());
+        if let Some(t) = &token {
+            cmd.arg("--uninstall-token").arg(t);
+        }
+        match cmd.creation_flags(0x0800_0000).spawn() {
+            Ok(mut child) => match child.wait() {
+                Ok(st) if st.success() => return Ok("卸载完成".to_string()),
+                Ok(st) => {
+                    return Err(format!(
+                        "卸载未完全完成（清理进程退出码 {}）。请关闭占用安装目录的程序后重试，或手动删除：{}",
+                        st.code().unwrap_or(-1),
+                        dir.display()
+                    ))
+                }
+                Err(e) => return Err(format!("等待卸载清理进程失败：{}", e)),
+            },
+            Err(e) => return Err(format!("启动卸载清理进程失败：{}", e)),
         }
     }
     if move_to_recycle_bin(dir) {
         Ok("卸载完成".to_string())
+    } else if park_for_delete(dir) {
+        Ok("卸载完成（部分文件被占用，已改名，重启后自动清除）".to_string())
     } else {
         Err(format!("未能移动安装目录，请手动删除：{}", dir.display()))
     }
@@ -1002,6 +1183,34 @@ fn uninstall(a: &[String], silent: bool) -> i32 {
         }
     }
 
+    // 静默卸载自身若仍在安装目录里运行，正被映射的 exe 会让整目录移不进回收站（只能改名等重启再删）。
+    // 先把自己复制到 %TEMP% 并拉起副本，父进程随即退出；副本继承控制台/管道继续输出完整流程。
+    // 副本在临时目录里，必须把上面解析好的安装目录用 `--dir` 明确带过去，否则它会把临时目录当安装目录。
+    if !running_from_temp() {
+        if let Some(helper) = copy_self_to_temp() {
+            let mut cmd = std::process::Command::new(&helper);
+            cmd.args(a);
+            if value_of(a, "/D").is_none() && value_of(a, "--dir").is_none() {
+                cmd.arg("--dir").arg(dir.to_string_lossy().to_string());
+            }
+            if cmd.spawn().is_ok() {
+                // 父进程必须马上退出：它自己映射着安装目录里的 zime-setup.exe，继续活着会让
+                // 整目录移不进回收站（只能改名等重启再删）。输出由副本继承的句柄继续打印。
+                return 0;
+            }
+        }
+    }
+
+    // 与安装 / 另一个卸载进程互斥
+    let _busy = match BusyGuard::acquire(20_000) {
+        Ok(g) => g,
+        Err(e) => {
+            println!("错误：{}", e);
+            wait_exit(silent);
+            return 1;
+        }
+    };
+
     if !silent {
         println!();
         println!("将卸载 {}，安装目录：{}", APP_NAME, dir.display());
@@ -1029,28 +1238,46 @@ fn uninstall(a: &[String], silent: bool) -> i32 {
     notify_setting_change();
 
     println!("[3/3] 清理安装目录……");
-    // 自身正在运行，无法删除自己：复制到临时目录后由副本删目录
-    let temp = env::temp_dir().join(format!("zime-uninstall-{}.exe", std::process::id()));
-    let self_exe = env::current_exe().unwrap_or_default();
-    if fs::copy(&self_exe, &temp).is_ok() {
-        let spawned = std::process::Command::new(&temp)
-            .arg("--uninstall-files")
-            .arg(dir.to_string_lossy().to_string())
-            .spawn();
-        if spawned.is_ok() {
-            println!();
-            println!("卸载完成。安装目录正在移入回收站。");
-            println!("提示：已打开的记事本/浏览器等程序仍加载着输入法 DLL，残留文件会在重启后自动清除。");
-            println!("配置与日志保留在 %LOCALAPPDATA%\\Zime，不需要时可手动删除。");
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            return 0;
+    if !looks_like_install_dir(&dir) {
+        println!("安装目录 {} 中没有找到 Zime 文件，跳过目录清理。", dir.display());
+        println!("卸载完成（已撤销输入法注册与开机自启）。");
+        wait_exit(silent);
+        return 0;
+    }
+    let token = dir_token(&dir);
+    // 自身正在运行，无法删除自己：复制到临时目录后由副本删目录，并**等它真正结束**再报告结果
+    if let Some(helper) = copy_self_to_temp() {
+        let mut cmd = std::process::Command::new(&helper);
+        cmd.arg("--uninstall-files")
+            .arg(dir.to_string_lossy().to_string());
+        if let Some(t) = &token {
+            cmd.arg("--uninstall-token").arg(t);
+        }
+        match cmd.spawn() {
+            Ok(mut child) => match child.wait() {
+                Ok(st) if st.success() => {
+                    println!();
+                    println!("卸载完成。安装目录已移入回收站（若被占用则已改名，重启后自动清除）。");
+                    println!("配置与日志保留在 %LOCALAPPDATA%\\Zime，不需要时可手动删除。");
+                    return 0;
+                }
+                Ok(st) => {
+                    println!("卸载未完全完成（清理进程退出码 {}）。关闭占用安装目录的程序后可重试，或手动删除：{}", st.code().unwrap_or(-1), dir.display());
+                    wait_exit(silent);
+                    return 1;
+                }
+                Err(e) => println!("等待卸载清理进程失败：{}", e),
+            },
+            Err(e) => println!("启动卸载清理进程失败：{}", e),
         }
     }
 
-    // 兜底：直接删（不含自身，可留一个 exe）
+    // 兜底
     let removed = move_to_recycle_bin(&dir);
     if removed {
         println!("卸载完成。");
+    } else if park_for_delete(&dir) {
+        println!("卸载完成（部分文件被占用，已改名，重启后自动清除）。");
     } else {
         println!("未能移动安装目录，请手动删除：{}", dir.display());
     }
@@ -1058,9 +1285,19 @@ fn uninstall(a: &[String], silent: bool) -> i32 {
     0
 }
 
-fn uninstall_files(dir: &Path) -> i32 {
-    // 等前一进程退出，释放 exe / dll 句柄
-    std::thread::sleep(std::time::Duration::from_millis(1200));
+fn uninstall_files(dir: &Path, token: Option<&str>) -> i32 {
+    // 安全阀：只清理确实像 Zime 安装目录的文件夹（绝不误删临时目录 / 等其它目录）
+    if !looks_like_install_dir(dir) {
+        return 1;
+    }
+    // 父卸载进程 spawn 前已完成停服务 / 撤注册；稍等它不再触碰目录
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    // 过期卸载保护：卸载请求发出后目录若已被新安装覆盖（核心 DLL 变了），不能删掉新装
+    if let Some(t) = token {
+        if dir_token(dir).as_deref() != Some(t) {
+            return 0;
+        }
+    }
     zime_reg::stop_server();
     let mut ok = move_to_recycle_bin(dir);
     if !ok && dir.exists() {
@@ -1177,5 +1414,49 @@ mod tests {
         assert!(!is_old_file_name("zime-server.exe"));
         assert!(!is_old_file_name("zime-server.exe.old_abc"));
         assert!(!is_old_file_name("old_notes.txt"));
+    }
+
+    #[test]
+    fn prune_pending_removes_only_our_stale_entries_and_keeps_others() {
+        // 其他软件留下的条目（含不规整的孤立空串）原样保留；我们过期的临时副本与已不存在的
+        // Zime.old.* 目录条目被摘掉；仍存在的 Zime.old.* 路径保留（重启时还要删）。
+        let missing = r"C:\Program Files\Zime.old.1999999999\gone.dll";
+        assert!(!Path::new(missing).exists());
+        let entries: Vec<String> = vec![
+            r"\??\C:\Program Files\App\old.dll".into(),
+            String::new(),
+            r"\??\C:\Program Files\App".into(),
+            String::new(),
+            String::new(), // 第三方孤立空串
+            r"*2\??\E:\test\tmp\wps\~$x".into(),
+            String::new(),
+            r"*1\??\C:\Program Files\Zime.old.1999999999\LICENSE".into(),
+            String::new(),
+            r"*1\??\C:\Users\u\AppData\Local\Temp\zime-uninstall-4242.exe".into(),
+            String::new(),
+            r"*1\??\C:\Program Files\Zime\zime-server.exe".into(),
+            String::new(),
+        ];
+        let (kept, removed) = prune_pending_entries(&entries);
+        assert_eq!(removed, 2);
+        assert_eq!(
+            kept,
+            vec![
+                r"\??\C:\Program Files\App\old.dll".to_string(),
+                String::new(),
+                r"\??\C:\Program Files\App".to_string(),
+                String::new(),
+                String::new(),
+                r"*2\??\E:\test\tmp\wps\~$x".to_string(),
+                String::new(),
+                r"*1\??\C:\Program Files\Zime\zime-server.exe".to_string(),
+                String::new(),
+            ]
+        );
+        // 无我们条目时不动
+        let other: Vec<String> = vec![r"\??\C:\X\y.dll".into(), String::new()];
+        let (k2, r2) = prune_pending_entries(&other);
+        assert_eq!(r2, 0);
+        assert_eq!(k2, other);
     }
 }
