@@ -1065,9 +1065,12 @@ fn inject_words(spelling: &str, items: &[String]) -> Vec<String> {
     out
 }
 
-/// 按人工偏好与选词次数稳定重排：置顶 > 自定义词库 > 词/字层级 > 使用次数降序 > 引擎原顺序。
-/// 多音节拼写（如 anniu）时，多字词（按钮）固定排在单字（按）之前，选词次数只在同层级内重排，
-/// 避免单字因为几次选词记录被顶到词库词前面。`items` 与 `orig` 同步重排返回。
+/// 按人工偏好与选词次数稳定重排：置顶 > 自定义词库 > 词/字层级 > 拼音精确匹配 > 使用次数降序 > 引擎原顺序。
+/// 多音节拼写（如 anniu）时，恰好一字一音的完整词（按钮，字数 = 音节数）排在单字（按）与
+/// 超长组合短语（「有限责任公司规范意见」不该压过「有限责任公司」）之前，选词次数只在同层级内重排。
+/// 全拼方案下，引擎带进来的模糊/邻键纠错候选（拼音与当前拼写不一致，如 moshi 里的「你是」）
+/// 排在精确候选之后，避免它们在别处被选过很多次后靠使用次数顶成首位。
+/// `items` 与 `orig` 同步重排返回。
 fn rank_items(spelling: &str, items: &[String], orig: &[usize]) -> (Vec<String>, Vec<usize>) {
     if items.len() <= 1 {
         return (items.to_vec(), orig.to_vec());
@@ -1079,6 +1082,8 @@ fn rank_items(spelling: &str, items: &[String], orig: &[usize]) -> (Vec<String>,
     let multi_syllable = syllables >= 2;
     let ascii_input = ascii_word_input(spelling);
     let ascii_key = spelling.to_ascii_lowercase();
+    // 拼音精确匹配校验只在全拼方案启用（双拼的拼写是键位码，不是拼音，不参与校验）。
+    let exact_check = CORRECTION_ON.load(Ordering::Relaxed);
     // 引擎原始首位（ordered_engine 之前的第 0 项）：orig 里值为 0 的那个位置。
     let raw_first = orig
         .iter()
@@ -1095,8 +1100,9 @@ fn rank_items(spelling: &str, items: &[String], orig: &[usize]) -> (Vec<String>,
     // 会把英文词 tier0 压回去（hello → 合理里、biden → 你分）。
     let eng_first = ascii_input && !raw_first_real;
     // 词/字层级：整词英文命中（仅 eng_first 时）最高；多音节拼写时，
-    // 完整覆盖全部音节的词其次（shurufa → 输入法），
-    // 再次是不足音节的词（anniu → 按钮/按牛），单字最低（按）。选词次数只在同层级内生效。
+    // 恰好一字一音的完整词其次（shurufa → 输入法、anniu → 按钮），
+    // 再次是字数不等于音节的词（不足音节的按牛 / 超长的组合短语），单字最低（按）。
+    // 选词次数只在同层级内生效。
     let word_tier = |w: &str| -> u8 {
         if eng_first && is_ascii_word(w) {
             let norm: String = w
@@ -1110,7 +1116,7 @@ fn rank_items(spelling: &str, items: &[String], orig: &[usize]) -> (Vec<String>,
         }
         if multi_syllable && is_han_word(w) {
             let n = w.chars().count();
-            if n >= syllables {
+            if n == syllables {
                 2
             } else if n >= 2 {
                 1
@@ -1121,19 +1127,40 @@ fn rank_items(spelling: &str, items: &[String], orig: &[usize]) -> (Vec<String>,
             0
         }
     };
+    // 拼音精确匹配位：1 = 精确匹配或词典查不到读音（用户词/新词，不主动压后）；
+    // 0 = 引擎模糊/邻键纠错候选（拼音与拼写明确不一致）。
+    let exact_rank = |w: &str| -> u8 {
+        if !exact_check {
+            return 1;
+        }
+        match correct::pinyin_matches(w, spelling) {
+            Some(false) => 0,
+            _ => 1,
+        }
+    };
+    // 选词次数只给「拼音明确等于拼写」的词加权；拼音不一致或读音未知（词典查不到，
+    // 如邻键纠错带进来的「你分」之于 bufen）的词不给加权，避免在别处选过很多次后靠次数
+    // 顶到精确词前面。非全拼方案（双拼等）保持原行为。
+    let freq_weight = |w: &str| -> u32 {
+        if exact_check && !matches!(correct::pinyin_matches(w, spelling), Some(true)) {
+            return 0;
+        }
+        freq.get(w).copied().unwrap_or(0)
+    };
     let mut order: Vec<usize> = (0..items.len()).collect();
     order.sort_by(|&a, &b| {
-        let score = |i: usize| -> (u8, u8, u8, u32) {
+        let score = |i: usize| -> (u8, u8, u8, u8, u32) {
             let w = &items[i];
             let p = pinned.iter().any(|(s, x)| x == w && pair_matches(s, spelling)) as u8;
             let c = custom.iter().any(|(s, x)| x == w && pair_matches(s, spelling)) as u8;
-            (p, c, word_tier(w), freq.get(w).copied().unwrap_or(0))
+            (p, c, word_tier(w), exact_rank(w), freq_weight(w))
         };
-        let (pa, ca, ka, fa) = score(a);
-        let (pb, cb, kb, fb) = score(b);
+        let (pa, ca, ka, ea, fa) = score(a);
+        let (pb, cb, kb, eb, fb) = score(b);
         pb.cmp(&pa)
             .then(cb.cmp(&ca))
             .then(kb.cmp(&ka))
+            .then(eb.cmp(&ea))
             .then(fb.cmp(&fa))
     });
     (

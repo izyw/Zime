@@ -23,7 +23,12 @@ const RAW_SKIP_SCORE: u32 = 50_000;
 const CORRECT_MIN_SCORE: u32 = 50_000;
 
 static DICT_DIR: OnceLock<PathBuf> = OnceLock::new();
-static FREQ: OnceLock<HashMap<String, u32>> = OnceLock::new();
+/// 词典词条信息：权重 + 读音（去空格小写拼音，多音字用逗号分隔）。
+struct WordInfo {
+    freq: u32,
+    pinyin: String,
+}
+static INFO: OnceLock<HashMap<String, WordInfo>> = OnceLock::new();
 
 /// 设置词库目录并后台预热词频表（不阻塞服务启动）。
 pub fn init(dict_dir: &std::path::Path) {
@@ -31,13 +36,13 @@ pub fn init(dict_dir: &std::path::Path) {
     let _ = std::thread::Builder::new()
         .name("zime-correct-freq".into())
         .spawn(|| {
-            let _ = freq_map();
+            let _ = info_map();
         });
 }
 
-fn freq_map() -> &'static HashMap<String, u32> {
-    FREQ.get_or_init(|| {
-        let mut map: HashMap<String, u32> = HashMap::new();
+fn info_map() -> &'static HashMap<String, WordInfo> {
+    INFO.get_or_init(|| {
+        let mut map: HashMap<String, WordInfo> = HashMap::new();
         let Some(dir) = DICT_DIR.get() else {
             return map;
         };
@@ -59,12 +64,27 @@ fn freq_map() -> &'static HashMap<String, u32> {
                 let Some(w) = rest.last().and_then(|s| s.trim().parse::<u32>().ok()) else {
                     continue;
                 };
-                if w < FREQ_MIN_WEIGHT {
-                    continue;
+                // 读音列：只接受纯小写 ASCII 字母/空格/撇号的拼音（多字词音节以空格分隔）
+                let py_raw = rest[0].trim();
+                let py_ok = !py_raw.is_empty()
+                    && py_raw
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c == ' ' || c == '\'');
+                let e = map.entry(word.to_string()).or_insert_with(|| WordInfo {
+                    freq: 0,
+                    pinyin: String::new(),
+                });
+                if w >= FREQ_MIN_WEIGHT && w > e.freq {
+                    e.freq = w;
                 }
-                let e = map.entry(word.to_string()).or_insert(0);
-                if w > *e {
-                    *e = w;
+                if py_ok {
+                    let py: String = py_raw.chars().filter(|c| c.is_ascii_alphabetic()).collect();
+                    if !py.is_empty() && !e.pinyin.split(',').any(|x| x == py) {
+                        if !e.pinyin.is_empty() {
+                            e.pinyin.push(',');
+                        }
+                        e.pinyin.push_str(&py);
+                    }
                 }
             }
         }
@@ -74,7 +94,26 @@ fn freq_map() -> &'static HashMap<String, u32> {
 
 /// 查一个候选词的频率权重（未知词 / 未加载完成时返回 0）。
 pub fn freq(word: &str) -> u32 {
-    freq_map().get(word).copied().unwrap_or(0)
+    info_map().get(word).map(|i| i.freq).unwrap_or(0)
+}
+
+/// 候选词的读音是否与当前拼写一致：`Some(true)` 一致，`Some(false)` 不一致（引擎的
+/// 模糊音/邻键纠错候选），`None` 未知（词典查不到该词或该词读音不可用）。
+/// 只在全拼方案调用；拼写会先去掉撇号等非字母数字字符再与词典读音比较。
+pub fn pinyin_matches(word: &str, spelling: &str) -> Option<bool> {
+    let info = info_map().get(word)?;
+    if info.pinyin.is_empty() {
+        return None;
+    }
+    let want: String = spelling
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if want.is_empty() {
+        return None;
+    }
+    Some(info.pinyin.split(',').any(|p| p == want))
 }
 
 /// 标准汉语拼音音节表（无声调、ü 写作 v 的拼写亦接受）。
@@ -154,10 +193,33 @@ pub fn is_valid_pinyin(s: &str) -> bool {
     dp[n]
 }
 
-/// 把拼写按最长匹配切成合法音节，返回音节个数（非法串也尽量数，仅用于判断单/多音节）。
+/// 把拼写切成合法音节，返回最少音节个数（DP，按音节表可完全切分时）。
+/// 音节边界有歧义时取最少音节数的切分：如 `baoxiangongsi` 是 bao+xian+gong+si（4 音），
+/// 不能按最长匹配切成 bao+xiang+o+n+g+si（× 多出 2 个音）；`xian` 仍算 1 个音。
+/// 整串不能完全切成合法音节时退回逐字符最长匹配计数（仍用于单/多音节判断）。
 pub fn syllable_count(s: &str) -> usize {
     let b = s.as_bytes();
     let n = b.len();
+    if n > 0 && b.iter().all(|c| c.is_ascii_lowercase()) {
+        let mut dp = vec![usize::MAX; n + 1];
+        dp[n] = 0;
+        for i in (0..n).rev() {
+            let max = (i + 6).min(n);
+            for j in (i + 1..=max).rev() {
+                if let Ok(slice) = std::str::from_utf8(&b[i..j]) {
+                    if is_syllable(slice) && dp[j] != usize::MAX {
+                        let v = dp[j] + 1;
+                        if v < dp[i] {
+                            dp[i] = v;
+                        }
+                    }
+                }
+            }
+        }
+        if dp[0] != usize::MAX {
+            return dp[0];
+        }
+    }
     let mut i = 0usize;
     let mut count = 0usize;
     while i < n {
@@ -294,6 +356,19 @@ mod tests {
         assert_eq!(syllable_count("xian"), 1);
         assert_eq!(syllable_count("anniu"), 2);
         assert_eq!(syllable_count("zhuangtai"), 2);
+    }
+
+    #[test]
+    fn syllable_boundary_ambiguity() {
+        // 最长匹配会把 xian+gong 的 g 吃成 xiang，多算出 2 个音；DP 取最少音节切分
+        assert_eq!(syllable_count("baoxiangongsi"), 4);
+        assert_eq!(syllable_count("youxianzerengongsi"), 6);
+        assert_eq!(syllable_count("youxiangongsi"), 4);
+        assert_eq!(syllable_count("gufenyouxiangongsi"), 6);
+        assert_eq!(syllable_count("xianzai"), 2);
+        assert_eq!(syllable_count("fangan"), 2);
+        // 非法拼写仍能给出非零计数
+        assert!(syllable_count("nihk") >= 1);
     }
 
     #[test]

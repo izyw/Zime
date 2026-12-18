@@ -1129,10 +1129,10 @@ def t_compose_shift_digit(c):
     return (not bad), "期望 %r+标点；不符=%r（按键, 上屏, 期望）" % (top, bad)
 
 
-@case("compose", "组合中撇号作拼音分隔符：xi'an → 西安，fang'an → 档案，tian'anmen → 天安门")
+@case("compose", "组合中撇号作拼音分隔符：xi'an → 西安，fang'an → 方案，dang'an → 档案，tian'anmen → 天安门")
 def t_compose_apostrophe_sep(c):
     # 协议层 CAND("xi'an") 已返回西安，但探针对组合中的 ' 走标点分支 → 洗’按。
-    words = [("xi'an", "西安"), ("fang'an", "档案"), ("tian'anmen", "天安门")]
+    words = [("xi'an", "西安"), ("fang'an", "方案"), ("dang'an", "档案"), ("tian'anmen", "天安门")]
     bad = []
     for sp, expect in words:
         c.reset()
@@ -1423,6 +1423,236 @@ def t_daily_mixed_sentence(c):
     c.seq("shijie ")
     sj = c.cand("shijie")[0]
     return c.eq(a + "，" + b + sj)
+
+
+# ===========================================================================
+# 候选精准度（走管道只读 CAND：只查不选，不增加用户词频）
+# 真值集取自 rime-ice base.dict.yaml：每个拼写取权重最高的多字汉字词，
+# 同拼写有次高词权重 ≥ 90% 最高权重的（同音歧义、期望不唯一）跳过。
+# ===========================================================================
+RIME_BASE_DICT = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "vendor", "rime-ice", "rime-ice-main", "cn_dicts", "base.dict.yaml")
+
+_DICT_ENTRIES = None
+_ACC_CACHE = {}
+
+
+def _is_han_text(s):
+    return bool(s) and all("\u4e00" <= ch <= "\u9fff" for ch in s)
+
+
+def _base_dict_entries():
+    """返回 [(weight, spelling, word)] 按权重降序（首次调用解析词典，之后缓存）。"""
+    global _DICT_ENTRIES
+    if _DICT_ENTRIES is not None:
+        return _DICT_ENTRIES
+    by_sp = {}
+    started = False
+    with io.open(RIME_BASE_DICT, encoding="utf-8") as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if not started:
+                if line.strip() == "...":
+                    started = True
+                continue
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) < 3:
+                continue
+            word, py = parts[0], parts[1]
+            if not _is_han_text(word) or not (2 <= len(word) <= 6):
+                continue
+            sy = py.split()
+            if len(sy) != len(word) or not all(s.isascii() and s.isalpha() and s.islower() for s in sy):
+                continue
+            try:
+                w = int(parts[2])
+            except ValueError:
+                continue
+            by_sp.setdefault("".join(sy), []).append((w, word))
+    items = []
+    for sp, lst in by_sp.items():
+        lst.sort(reverse=True)
+        if len(lst) > 1 and lst[1][0] >= lst[0][0] * 0.9:
+            continue
+        items.append((lst[0][0], sp, lst[0][1]))
+    items.sort(key=lambda x: (-x[0], x[1]))
+    _DICT_ENTRIES = items
+    return items
+
+
+def _acc_cand(c, sp):
+    """同一拼写只查一次 CAND 首页（不翻页、不提交）。"""
+    if sp not in _ACC_CACHE:
+        _ACC_CACHE[sp] = c.cand(sp)
+    return _ACC_CACHE[sp]
+
+
+def _acc_sets():
+    """两字词权重前 300 条；三字及以上词权重前 200 条。"""
+    allw = _base_dict_entries()
+    two = [e for e in allw if len(e[2]) == 2][:300]
+    longw = [e for e in allw if len(e[2]) >= 3][:200]
+    return two, longw
+
+
+def _acc_top_rate(c, entries, topn, min_pct):
+    miss = []
+    not_in = []
+    for _w, sp, word in entries:
+        cs = _acc_cand(c, sp)
+        top = cs[0] if cs else ""
+        if top != word:
+            miss.append((sp, word, top))
+            if word not in cs[:topn]:
+                not_in.append((sp, word, cs[:3]))
+    hit = len(entries) - len(miss)
+    pct = hit * 100.0 / len(entries)
+    ok = pct >= min_pct
+    d = "命中 %d/%d（%.1f%%，阈值 %.1f%%）" % (hit, len(entries), pct, min_pct)
+    if miss:
+        d += "；未进前 %d: %r；未命中示例: %r" % (topn, not_in[:5], miss[:10])
+    return ok, d
+
+
+@case("accuracy", "词典高频两字词 300 条：首选命中率 ≥ 98%")
+def t_acc_two_top1(c):
+    two, _ = _acc_sets()
+    return _acc_top_rate(c, two, 1, 98.0)
+
+
+@case("accuracy", "词典高频两字词 300 条：目标词进前 3 比例 ≥ 99.5%")
+def t_acc_two_top3(c):
+    two, _ = _acc_sets()
+    miss = []
+    for _w, sp, word in two:
+        cs = _acc_cand(c, sp)
+        if word not in cs[:3]:
+            miss.append((sp, word, cs[:3]))
+    hit = len(two) - len(miss)
+    pct = hit * 100.0 / len(two)
+    ok = pct >= 99.5
+    return ok, "前 3 命中 %d/%d（%.1f%%，阈值 99.5%%）；未命中 %r" % (hit, len(two), pct, miss[:8])
+
+
+@case("accuracy", "词典高频三字及以上词 200 条：首选命中率 ≥ 99%")
+def t_acc_long_top1(c):
+    _, longw = _acc_sets()
+    return _acc_top_rate(c, longw, 1, 99.0)
+
+
+@case("accuracy", "超长短语不压过完整词：有限责任公司 / 保险公司 / 有限公司 首选")
+def t_acc_overlong(c):
+    want = [
+        ("youxianzerengongsi", "有限责任公司"),
+        ("baoxiangongsi", "保险公司"),
+        ("youxiangongsi", "有限公司"),
+    ]
+    bad = []
+    for sp, w in want:
+        cs = _acc_cand(c, sp)
+        top = cs[0] if cs else ""
+        if top != w:
+            bad.append((sp, "期望 %s" % w, "实际首位 %s" % top, cs[:4]))
+    return not bad, "全部命中" if not bad else "未命中 %r" % bad[:4]
+
+
+@case("accuracy", "非精确候选不凭历史选词压过精确词：moshi/bufen/shangpin/zhihui/touxian/buhui/haizi/bushi/yiqie/da")
+def t_acc_exact_beats_freq(c):
+    want = [
+        ("moshi", "模式"), ("bufen", "部分"), ("shangpin", "商品"), ("zhihui", "只会"),
+        ("touxian", "头衔"), ("buhui", "不会"), ("haizi", "孩子"), ("bushi", "不是"),
+        ("yiqie", "一切"), ("da", "大"),
+    ]
+    bad = []
+    for sp, w in want:
+        cs = _acc_cand(c, sp)
+        top = cs[0] if cs else ""
+        if top != w:
+            bad.append((sp, "期望 %s" % w, "实际首位 %s" % top))
+    return not bad, "全部命中" if not bad else "未命中 %r" % bad
+
+
+@case("accuracy", "常用多音节词 23 个：首选应为常用词（计算机/输入法/服务器/…/宠物）")
+def t_acc_common_words(c):
+    want = [
+        ("jisuanji", "计算机"), ("shurufa", "输入法"), ("fuwuqi", "服务器"), ("diannao", "电脑"),
+        ("lianxiren", "联系人"), ("zhongguo", "中国"), ("beijing", "北京"), ("shanghai", "上海"),
+        ("daxue", "大学"), ("xuexiao", "学校"), ("laoshi", "老师"), ("tongxue", "同学"),
+        ("pengyou", "朋友"), ("jiating", "家庭"), ("gongsi", "公司"), ("chengshi", "城市"),
+        ("guojia", "国家"), ("shijie", "世界"), ("shijian", "时间"), ("dianhua", "电话"),
+        ("shouji", "手机"), ("yinhang", "银行"), ("chongwu", "宠物"),
+    ]
+    bad = []
+    for sp, w in want:
+        cs = _acc_cand(c, sp)
+        top = cs[0] if cs else ""
+        if top != w:
+            bad.append((sp, "期望 %s" % w, "实际首位 %s" % top))
+    return not bad, "全部命中" if not bad else "未命中 %r" % bad
+
+
+@case("accuracy", "同音词按常用度排序 12 组：世界/意见/实行/当时/相应/重点/健康/整个/主要/城市/时间/电话")
+def t_acc_homophones(c):
+    want = [
+        ("shijie", "世界"), ("yijian", "意见"), ("shixing", "实行"), ("dangshi", "当时"),
+        ("xiangying", "相应"), ("zhongdian", "重点"), ("jiankang", "健康"), ("zhengge", "整个"),
+        ("zhuyao", "主要"), ("chengshi", "城市"), ("shijian", "时间"), ("dianhua", "电话"),
+    ]
+    bad = []
+    for sp, w in want:
+        cs = _acc_cand(c, sp)
+        top = cs[0] if cs else ""
+        if top != w:
+            bad.append((sp, "期望 %s" % w, "实际首位 %s" % top))
+    return not bad, "全部命中" if not bad else "未命中 %r" % bad
+
+
+@case("accuracy", "单音节高频字 15 个：的/我/你/他/是/在/有/不/了/人/到/中/上/和/这 首选")
+def t_acc_single_char(c):
+    want = [
+        ("de", "的"), ("wo", "我"), ("ni", "你"), ("ta", "他"), ("shi", "是"),
+        ("zai", "在"), ("you", "有"), ("bu", "不"), ("le", "了"), ("ren", "人"),
+        ("dao", "到"), ("zhong", "中"), ("shang", "上"), ("he", "和"), ("zhe", "这"),
+    ]
+    bad = []
+    for sp, w in want:
+        cs = _acc_cand(c, sp)
+        top = cs[0] if cs else ""
+        if top != w:
+            bad.append((sp, "期望 %s" % w, "实际首位 %s" % top))
+    return not bad, "全部命中" if not bad else "未命中 %r" % bad
+
+
+@case("accuracy", "首页前 4 位只放汉字词候选：30 个多音节拼写不含符号/表情/英文")
+def t_acc_head_no_symbol(c):
+    two, _ = _acc_sets()
+    sps = [e[1] for e in two[:30]]
+    bad = []
+    for sp in sps:
+        cs = _acc_cand(c, sp)
+        head = cs[:4]
+        if len(head) < 4:
+            continue
+        for x in head:
+            if not _is_han_text(x):
+                bad.append((sp, head))
+                break
+    return not bad, "30 组首页前 4 位均为汉字词" if not bad else "出现非汉字词: %r" % bad[:6]
+
+
+@case("accuracy", "首页候选不重复：30 个多音节拼写首页 7 项无重复词")
+def t_acc_no_dup(c):
+    two, _ = _acc_sets()
+    sps = [e[1] for e in two[:30]]
+    bad = []
+    for sp in sps:
+        cs = _acc_cand(c, sp)
+        if len(cs) != len(set(cs)):
+            bad.append((sp, cs[:7]))
+    return not bad, "30 组首页均无重复" if not bad else "有重复: %r" % bad[:6]
 
 
 # ===========================================================================
