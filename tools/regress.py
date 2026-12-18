@@ -9,14 +9,16 @@
 
 退出码：0 全过；1 有 FAIL；2 环境问题（连不上服务等）。
 
-基线环境：16 张基线录于「干净安装态」（模型根为空、未装任何语音包，设置页「语音」标签显示
-「尚未安装任何语音模型」）。开发机挂了语音模型的，跑回归前用空模型根起服务：
-  ZIME_MODELS_ROOT_OVERRIDE=<空目录> python target/start_voice_server.py
-否则 settings_{dark,light}_voice 两张会因模型列表不同而对比失败（其余不受影响）。
+基线环境：16 张基线（2026-12-18 重录）录于本机默认运行态——服务用 `python tools/start_srv.py`
+（默认语音模型根 %LOCALAPPDATA%/Zime/voice/models，本机已装 2 个模型、X-ASR 使用中）启动；
+不要设 ZIME_VOICE_MODELS_DIR 指到空目录，否则设置页「语音」标签会变成「下载模型」界面，
+settings_{dark,light}_voice 两张必然对比失败（其余不受影响）。设置页标题含当前版本号。
 
 词库标签页（settings_{dark,light}_dict）会显示当前用户词条数与词条列表、最近学习/同步时间、
-用户目录/同步目录/快照路径。基线录于本机当时的词库状态；用户学了新词、换了方案/同步目录或
-日期跨了较久的，重跑 `--update-baseline` 重录即可（只动到这两张与时间有关的卡片）。
+用户目录/同步目录/快照路径；候选窗截图（cand_{light,dark}）的候选排序也随用户词库学习漂移
+（例如「不好」学过后排名上升会换掉 4/7 号候选）。用户学了新词/同步合并/换方案或同步目录，
+或日期跨了较久，重跑 `python tools/regress.py --update-baseline` 重录全部 16 张，录完再跑一次
+全量确认 279/279。
 """
 import argparse
 import ctypes
