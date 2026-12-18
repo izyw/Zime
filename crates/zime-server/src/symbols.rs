@@ -70,6 +70,24 @@ pub fn lookup(spelling: &str) -> &'static [&'static str] {
     }
 }
 
+/// 候选文本是否含表情类（emoji）字符：关闭 Emoji 开关时这些候选不注入。
+/// 覆盖 emoji 主区（😊 👍 🔟 👉）、杂项/装饰符号区（❤ ✔ ✖ ☑）、星形补充（⭐）以及
+/// 变体选择符/键帽组合符（1️⃣ ✔️）；不含箭头（→←↑↓）、几何图形（▲▼○●）等文本符号。
+pub fn is_emoji_text(s: &str) -> bool {
+    s.chars().any(|c| {
+        let u = c as u32;
+        (0x1F000..=0x1FAFF).contains(&u)
+            || (0x2600..=0x27BF).contains(&u)
+            || u == 0x2B50
+            || u == 0x2B55
+            || u == 0x2B06
+            || u == 0x2B07
+            || u == 0xFE0F
+            || u == 0x20E3
+            || u == 0x200D
+    })
+}
+
 /// 成对符号表：左半字符 → 右半字符。
 const PAIRS: &[(char, char)] = &[
     ('(', ')'),

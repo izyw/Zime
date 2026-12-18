@@ -1167,6 +1167,12 @@ macro_rules! step {
 /// 该键是否要由本 TIP 处理（OnTestKeyDown 与 OnKeyDown 用同一判据）。
 /// 注意：OnTestKeyDown 返回 FALSE 时 TSF 不会调 OnKeyDown。
 fn wants_key(vk: u32) -> bool {
+    // 修饰键本身（Shift/Ctrl/Alt/Win 及左右变体）永不接管，一律放行给系统：
+    // 组合中按住 Shift 时它的 keydown 若进 OnKeyDown，会落进兜底分支把拼写原样上屏
+    // （Shift+大写字母、Shift+Tab 回选都会被破坏）。修饰状态由 GetKeyState 读，不依赖接管。
+    if matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5) {
+        return false;
+    }
     let ctrl_down = unsafe { GetKeyState(VK_CONTROL.0 as i32) } as u16 & 0x8000 != 0;
     let alt_down = unsafe { GetKeyState(VK_MENU.0 as i32) } as u16 & 0x8000 != 0;
     if ctrl_down || alt_down {
@@ -1199,8 +1205,9 @@ fn wants_key(vk: u32) -> bool {
 
 /// 是否为需要走 Rime 标点映射的标点键（主键盘 OEM 标点 + 小键盘运算符）。
 fn punct_vk(vk: u32) -> bool {
-    // Shift+9 / Shift+0：美式键盘上的圆括号 ( )，按下 Shift 时当标点键接管
-    if vk == 0x39 || vk == 0x30 {
+    // 主键盘数字键：只在按住 Shift 时接管（Shift+1..8 → ! @ # $ % ^ & *，Shift+9/0 → ( )），
+    // 裸数字留给宿主或组合内数字选词。之前只特判了 Shift+9 / Shift+0，导致 ! ^ $ 等被放行成半角。
+    if (0x30..=0x39).contains(&vk) {
         let shift = unsafe { GetKeyState(0x10) } as u16 & 0x8000 != 0;
         return shift;
     }
@@ -1214,13 +1221,17 @@ fn punct_vk(vk: u32) -> bool {
 /// 标点键 + Shift 状态 → ASCII 码（US 布局；Rime punctuator 的 keysym 就是字符码）。
 fn punct_keysym(vk: u32) -> Option<i32> {
     let shift = unsafe { GetKeyState(0x10) } as u16 & 0x8000 != 0;
-    if vk == 0x39 {
-        return if shift { Some('(' as i32) } else { None };
-    }
-    if vk == 0x30 {
-        return if shift { Some(')' as i32) } else { None };
-    }
     let (lo, hi) = match vk {
+        0x31 => ('1', '!'),
+        0x32 => ('2', '@'),
+        0x33 => ('3', '#'),
+        0x34 => ('4', '$'),
+        0x35 => ('5', '%'),
+        0x36 => ('6', '^'),
+        0x37 => ('7', '&'),
+        0x38 => ('8', '*'),
+        0x39 => ('9', '('),
+        0x30 => ('0', ')'),
         0xBA => (';', ':'),
         0xBB => ('=', '+'),
         0xBC => (',', '<'),

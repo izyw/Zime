@@ -655,9 +655,14 @@ enum Slot {
     Symbol(usize),
 }
 
-fn symbol_slice(spelling: &str) -> &'static [&'static str] {
-    let all = symbols::lookup(spelling);
-    &all[..all.len().min(SYMBOL_MAX)]
+/// 精确匹配的符号候选（最多 SYMBOL_MAX 个）。Emoji 开关关闭时过滤掉表情类候选项。
+fn symbol_slice(spelling: &str, emoji_on: bool) -> Vec<&'static str> {
+    symbols::lookup(spelling)
+        .iter()
+        .copied()
+        .filter(|w| emoji_on || !symbols::is_emoji_text(w))
+        .take(SYMBOL_MAX)
+        .collect()
 }
 
 /// 候选是不是「常用汉字/词」：整串都是中日韩统一表意文字才算；
@@ -1124,19 +1129,37 @@ enum PSlot {
 /// 最近一次排好的页面（实际拼写, 每个显示位置的来源）。
 static LAST_PAGE: Mutex<(String, Vec<PSlot>)> = Mutex::new((String::new(), Vec::new()));
 
+/// 首页已注入的符号候选（拼写, 文本）：后续页从引擎候选里剔除同项，避免同一条符号翻页后又出现。
+static SHOWN_SYMS: Mutex<(String, Vec<String>)> = Mutex::new((String::new(), Vec::new()));
+
 /// 把一页引擎候选按首页规则排列，同时给出每个显示位置对应的引擎原始下标/符号下标。
 fn arrange_slots(spelling: &str, c: &rime::Candidates) -> (Vec<String>, Vec<PSlot>) {
     let n = c.items.len();
     if c.page_no.max(0) != 0 {
-        // 非首页：原样显示，显示下标即候选下标
-        return (c.items.clone(), (0..n).map(PSlot::Engine).collect());
+        // 非首页：原样显示（只剔除首页已注入过的符号项，它们已经在首页出现过），
+        // 每个位置的来源仍是引擎原始下标，COMMIT 取自 c.items 不受影响。
+        let shown = SHOWN_SYMS
+            .lock()
+            .map(|g| if g.0 == spelling { g.1.clone() } else { Vec::new() })
+            .unwrap_or_default();
+        let mut items = Vec::with_capacity(n);
+        let mut slots = Vec::with_capacity(n);
+        for (i, w) in c.items.iter().enumerate() {
+            if shown.iter().any(|s| s == w) {
+                continue;
+            }
+            items.push(w.clone());
+            slots.push(PSlot::Engine(i));
+        }
+        return (items, slots);
     }
     let (eng0, orig0) = ordered_engine(spelling, &c.items);
     let (eng, orig) = rank_items(spelling, &eng0, &orig0);
-    let extra = symbol_slice(spelling);
-    let layout = page_layout(&eng, extra, c.page_size.max(1) as usize, ascii_word_input(spelling));
+    let extra = symbol_slice(spelling, load_config().emoji);
+    let layout = page_layout(&eng, &extra, c.page_size.max(1) as usize, ascii_word_input(spelling));
     let mut items = Vec::with_capacity(layout.len());
     let mut slots = Vec::with_capacity(layout.len());
+    let mut shown: Vec<String> = Vec::new();
     for sl in layout {
         match sl {
             Slot::Engine(ei) => {
@@ -1147,11 +1170,15 @@ fn arrange_slots(spelling: &str, c: &rime::Candidates) -> (Vec<String>, Vec<PSlo
             }
             Slot::Symbol(si) => {
                 if let Some(w) = extra.get(si) {
+                    shown.push((*w).to_string());
                     items.push((*w).to_string());
                     slots.push(PSlot::Sym(si));
                 }
             }
         }
+    }
+    if let Ok(mut g) = SHOWN_SYMS.lock() {
+        *g = (spelling.to_string(), shown);
     }
     (items, slots)
 }
@@ -1211,13 +1238,13 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
     if let Some(c) = queried {
         if !c.items.is_empty() {
             let page_no = c.page_no.max(0) as usize;
-            let extra = symbol_slice(&eff);
+            let extra = symbol_slice(&eff, load_config().emoji);
             let items = page_items(&eff, &c);
             let has_sym = page_no == 0
                 && (items != c.items
                     || {
                         let (eng, _) = ordered_engine(&eff, &c.items);
-                        page_layout(&eng, extra, c.page_size.max(1) as usize, ascii_word_input(&eff))
+                        page_layout(&eng, &extra, c.page_size.max(1) as usize, ascii_word_input(&eff))
                             .iter()
                             .any(|sl| matches!(sl, Slot::Symbol(_)))
                     });
@@ -3740,7 +3767,7 @@ fn handle_line(line: &str) -> (String, bool) {
                             }
                         })
                         .unwrap_or_else(|_| spelling.clone());
-                    let extra = symbol_slice(&eff);
+                    let extra = symbol_slice(&eff, load_config().emoji);
                     let mut src = "rime";
                     // 按最近一次排好的页面（LAST_PAGE）取词：注入词直接上屏并清组合，
                     // 引擎词按原始下标 commit_ex，符号查符号表。页面缓存缺失时现场按同规则重排一次。

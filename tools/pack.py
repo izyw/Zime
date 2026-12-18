@@ -99,6 +99,14 @@ def collect(stage: pathlib.Path, profile: str, rime_dir: pathlib.Path):
         dst_shared,
         ignore=shutil.ignore_patterns("AGENTS.md", "*.log", "*.tmp"),
     )
+    # 简繁转换（rime_ice traditionalize → s2t.json）：OpenCC 配置与词典随仓库 tools/rime_opencc 提供。
+    # 缺了它们 librime 的 simplifier 会静默不转换（繁体开关看似生效、候选仍全是简体）。
+    ocdir = dst_shared / "opencc"
+    ocdir.mkdir(parents=True, exist_ok=True)
+    src_oc = ROOT / "tools" / "rime_opencc"
+    for f in sorted(src_oc.iterdir()):
+        if f.is_file():
+            shutil.copy2(f, ocdir / f.name)
     # user 目录给干净的（不带开发期的用户词库）
     (stage / "rime" / "user").mkdir(parents=True, exist_ok=True)
 

@@ -2,6 +2,20 @@
 
 格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护语义化三段（当前 `1.2.8`），对外显示为 `V1.2.8`。
 
+## [未发布] — 2026-12-18
+
+### 修复
+
+- **组合中按住 Shift 先把原始拼音上屏**：`zime-tsf-probe` 的 `wants_key` 现在一律放行修饰键（Shift/Ctrl/Alt/Win 及左右变体），不再把它们送进 `OnKeyDown` 的兜底分支。此前 `nihao` + Shift+A 得 `nihaoA`、`Tab Tab` 后 Shift+Tab 得 `nihao\t`；修复后分别为 `你好A` 与回到第 2 候选。
+- **Shift+1..8 的中文标点失效**：`punct_vk` 对主键盘数字键改为仅按住 Shift 时接管，`punct_keysym` 补齐 `Shift+1..0` → `! @ # $ % ^ & * ( )` 映射，走 librime 标点表；`?!`、`^`、`$` 分别输出 `？！`、`……`、`¥`（按 rime-ice `half_shape`）。
+- **简体↔繁体开关无效**：`rime/shared/opencc` 缺少 OpenCC `s2t.json` 及词典（`STPhrases.ocd2`、`STPhrases_GeneratedFromRegionalPhrases.ocd2`、`STCharacters.ocd2`、`CJK_Compatibility_Ideographs.ocd2`），`simplifier@traditionalize` 静默失效。补齐数据并纳入 `tools/rime_opencc/` 与 `tools/pack.py` 打包收集，切换繁体后 `zhongguo` 候选首位为「中國」，切回简体为「中国」。
+- **关闭 Emoji 开关后仍有表情候选**：`symbol_slice` 现在受 `config.ini` 的 `emoji` 开关控制，关闭时用 `symbols::is_emoji_text` 过滤符号表中的表情词条（`weixiao`/`kaixin`/`ku`/`zan` 等），首页与 `COMMIT` 取词下标保持一致；`SET emoji 0` 后 `weixiao` 前 7 项无表情。
+- **翻页候选重复**：首页注入过的符号候选记入 `SHOWN_SYMS`，非首页排布时从引擎候选中剔除同文本项（保留原引擎下标供 `COMMIT` 取词）；`shi` 连续翻 12 页不再出现 `🔟` 二次上屏。
+
+### 测试
+
+- 新增 `tools/daily_use_test.py`：用 `SendInput` 真实键盘注入模拟 70 个日常输入场景（基础输入、编辑改错、选词翻页、标点、中英切换、全局热键、双拼、候选窗与鼠标点击、Emoji/符号/模糊音、整句）并回读 Win11 记事本断言，外加 13 项引擎快检（首选词与 `shi` 跨页查重）。修复后全量 **70/70**、引擎快检 **13/13**；`cargo test --workspace` 全部通过。
+
 ## [V1.2.8] — 2026-12-17
 
 版本号 `1.2.7 → 1.2.8`；安装包 `dist\Zime-1.2.8-setup.exe`（64,378,739 B，SHA-256 `43130ebacdd28fd0cf5156a05787ba3e5456aa5b78a2749faa3e65afea46aba9`）。本版含素笺皮肤 / 候选窗三形态 / 语音输入胶囊，以及用户反馈的 7 项输入体验修复。
