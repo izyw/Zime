@@ -2,15 +2,15 @@
 
 **纯 Rust 编写的 Windows 中文输入法 · 本地离线语音 · 开源（GPL-3.0-or-later）**
 
-[![Version](https://img.shields.io/badge/version-V1.2.12-2C6BEA)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-V1.3.1-2C6BEA)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-2C6BEA)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6)](https://github.com/izyw/zime/releases/latest)
 [![Rust](https://img.shields.io/badge/language-Rust-orange)](https://www.rust-lang.org/)
 
 Zime 面向 Windows 10/11（64 位）的简体中文输入：输入方案基于 Rime（雾凇拼音），支持全拼与三套双拼、模糊音、符号与 Emoji 候选、可定制的候选窗与状态栏，并内置纯本地的离线语音输入。程序由「进程内 TSF 轻量外壳 + 常驻后台服务 + 独立设置界面」协作运行，配置、词库与语音数据全部留在本机。
 
-- **当前版本**：`V1.2.12`（[更新日志](CHANGELOG.md)）
-- **下载安装包**：[GitHub Releases · 最新版](https://github.com/izyw/zime/releases/latest)（`Zime-1.2.12-setup.exe`，65092131 字节）
+- **当前版本**：`V1.3.1`（[更新日志](CHANGELOG.md)）
+- **下载安装包**：[GitHub Releases · 最新版](https://github.com/izyw/zime/releases/latest)（`Zime-1.3.1-setup.exe`，65205554 字节）
 - **问题反馈**：[GitHub Issues](https://github.com/izyw/zime/issues)
 
 **目录**：[这是什么](#这是什么) · [核心特性](#核心特性) · [安装与使用](#安装与使用) · [实现方式与原理](#实现方式与原理) · [技术方案与质量](#技术方案与质量) · [开发与构建](#开发与构建) · [版权与致谢](#版权与致谢)
@@ -90,7 +90,7 @@ Zime 是一款 **Windows 中文输入法**（基于 Text Services Framework 文�
 
 - **数据留在本机**：配置、词库、语音模型与日志均保存在 `%LOCALAPPDATA%\Zime`；无账号、无遥测、无广告、无云端同步。
 - **公开的更新通道**：在线更新与语音包默认来自本仓库的 GitHub Releases（公开仓库，无需账号）；`config.ini` 的 `update_url` / `vpack_url` 可改为自建镜像。
-- **可靠的下载**：下载先直连，失败自动回退系统代理；经代理中途断流时按已下载字节用 `Range` 续传；完成后按清单校验大小与 SHA-256。
+- **可靠的下载**：语音包先对 GitHub 直链与 8 个加速镜像并行测速、从最快的源开始下载，单源 15 秒无新数据或下载/校验失败自动换下一个源，全部失败给出汇总原因；下载先直连，失败自动回退系统代理；经代理中途断流时按已下载字节用 `Range` 续传；完成后按清单校验大小与 SHA-256。卡住的旧任务超过 30 秒无进展会被新的下载请求自动接管，重试不会卡在 `ERR busy`。
 - **安静地安装与更新**：单文件安装器含语音运行库与 VAD 模型；自动注册 TSF 输入法、创建快捷方式、开启开机自启；在线更新以管理员权限静默覆盖安装并自动拉起新版服务，无需手动卸载旧版。
 - **可诊断、易清理**：崩溃记录写入 `%LOCALAPPDATA%\Zime\crashes`；设置「关于」页一键导出诊断包；卸载时撤销输入法注册、自启项与快捷方式，保留用户配置与词库。
 
@@ -127,23 +127,23 @@ Zime 是一款 **Windows 中文输入法**（基于 Text Services Framework 文�
 正式安装包**只从本仓库的 GitHub Releases 获取**。普通用户无需下载源码，也不需要运行仓库里的任何 `.cmd` 脚本：`dev.cmd` 等仅用于开发者本地编译和部署，不是安装入口。
 
 1. 打开 [GitHub Releases · 最新版](https://github.com/izyw/zime/releases/latest)。
-2. 在最新正式版（当前 `v1.2.12`）的 **Assets** 中下载 `Zime-1.2.12-setup.exe`。
-   直链：<https://github.com/izyw/zime/releases/latest/download/Zime-1.2.12-setup.exe>
+2. 在最新正式版（当前 `v1.3.1`）的 **Assets** 中下载 `Zime-1.3.1-setup.exe`。
+   直链：<https://github.com/izyw/zime/releases/latest/download/Zime-1.3.1-setup.exe>
 3. 可选：核对文件大小与 SHA-256：
-   - 大小：`65092131` 字节
-   - SHA-256：`e7a5fdcfda1e7554fb18a45aa3652e2f771549d0c382f5bb877b62fd85593407`
-   - PowerShell 校验：`Get-FileHash .\Zime-1.2.12-setup.exe -Algorithm SHA256`
+   - 大小：`65205554` 字节
+   - SHA-256：`3d1cc1851fc02e226b4832fa58e0f784f13a83037a52cc67fea56b6d243f5c2f`
+   - PowerShell 校验：`Get-FileHash .\Zime-1.3.1-setup.exe -Algorithm SHA256`
 
 > 请仅使用 `V1.2.7` 及之后的安装包。自 V1.2.7 起，源码与安装包已移除历史遗留的内嵌第三方网盘凭据，在线更新与语音包全部通过公开的 GitHub Releases 分发；更早的安装包不再分发。
 
 ### 安装步骤
 
-1. 双击 `Zime-1.2.12-setup.exe`，在 UAC 提示中点击「是」。
-2. 安装器为控制台交互界面：按提示输入安装目录（直接回车使用默认 `C:\Program Files\Zime`；要装到其他目录请输入带盘符的完整路径，如 `D:\Zime`）。
-3. 等待安装完成：程序注册 TSF 输入法、创建开始菜单与桌面快捷方式、开启开机自启，并预热一次词库。
+1. 双击 `Zime-1.3.1-setup.exe`，在 UAC 提示中点击「是」。
+2. 出现视窗安装界面：默认安装到 `C:\Program Files\Zime`，可直接点「安装」，也可在输入框里改成其它带盘符的路径（或点「浏览…」选择文件夹）。
+3. 等待进度条完成：程序注册 TSF 输入法、创建开始菜单与桌面快捷方式、开启开机自启、预热词库并启动后台服务；完成后点「完成」打开设置界面。
 4. 打开任意 64 位可打字应用（记事本、浏览器等），按 `Win+空格` 切换到「Zime 输入法」。若输入法列表中尚未出现，注销或重启一次。
 
-静默参数：`Zime-1.2.12-setup.exe /S` 为静默安装；`/S /UPDATE` 供在线更新静默覆盖安装使用（完成后自动启动新版后台服务）。
+静默参数：`Zime-1.3.1-setup.exe /S` 为静默安装（控制台 / 脚本用，不显示窗口）；`/S /UPDATE` 供在线更新静默覆盖安装使用（完成后自动启动新版后台服务）。
 
 ### 基本使用
 
@@ -170,7 +170,7 @@ Zime 是一款 **Windows 中文输入法**（基于 Text Services Framework 文�
 
 ### 语音输入
 
-1. **安装语音包**：打开「设置 → 语音」，点「下载语音包…」自动下载并校验安装（X-ASR 480ms 流式模型，`Zime-voicepack-streaming-2026-06-05.zip`）；也可从 [Release `voicepack-2026-06-05`](https://github.com/izyw/zime/releases/tag/voicepack-2026-06-05) 手动下载 zip，再用「从本地文件安装…」。
+1. **安装语音包**：打开「设置 → 语音」，点「下载（…）」自动测速选择最快的下载源（GitHub 直链与 8 个加速镜像并行测速，单源停滞或失败自动换源），界面显示已下载大小与速度；并校验安装（X-ASR 480ms 流式模型，`Zime-voicepack-streaming-2026-06-05.zip`）；也可从 [Release `voicepack-2026-06-05`](https://github.com/izyw/zime/releases/tag/voicepack-2026-06-05) 手动下载 zip，再用「从本地文件安装…」。
 2. **开启语音热键**：打开「设置 → 快捷键」，开启「语音输入」并确认键位（默认 `Ctrl+Alt+V`，默认关闭），按习惯选择按住说话或切换模式。
 3. **说话上屏**：将光标置于输入框，按住热键说话（或点状态栏右侧麦克风按钮开始 / 结束）。草稿随说随改，松手自动整理并上屏；`Esc` 取消本次语音。
 4. **自定义词典**：在「设置 → 语音」点「打开用户词典」，编辑 `%LOCALAPPDATA%\Zime\voice\lexicon.tsv`（每行 `识别结果<Tab>期望结果`），保存后对下一次识别生效。
@@ -335,7 +335,7 @@ flowchart TD
 | 语言后处理 | 规则表 + 用户词典 `lexicon.tsv` | 中英空格、专有名词大小写、同音替换 |
 | 云端识别（可选） | OpenAI 兼容 `/audio/transcriptions` + WinHTTP + DPAPI | 默认关闭；需勾选同意才发送；API Key 经 Windows DPAPI 加密保存 |
 | 网络下载 | WinHTTP（直连优先，失败回退系统代理）+ Range 续传 | 处理 206 / 200 / 416，按 `Content-Length` 与 `Range` 判断完整性；清单大小与 SHA-256 双重校验 |
-| 安装部署 | 单文件安装器 `zime-setup`（自解压载荷）+ 注册库 `zime-reg` | 提权安装、TSF 注册、自启项、快捷方式、静默安装 `/S` 与静默更新 `/S /UPDATE`、卸载移入回收站或登记重启后删除 |
+| 安装部署 | 单文件安装器 `zime-setup`（自解压载荷）+ 注册库 `zime-reg` | 视窗安装 / 卸载界面（Win32 GDI 自绘，不弹命令提示符窗口）：提权安装、目录选择与浏览、进度条与重试；TSF 注册、自启项、快捷方式、词库预热、静默安装 `/S` 与静默更新 `/S /UPDATE`、卸载移入回收站或登记重启后删除 |
 | 安全与隐私 | 最小联网面 + DPAPI + SHA-256 | 无账号、无遥测；只有检查更新、下载资源或用户明确同意的云端识别才会联网 |
 | 测试与质量 | Rust 单元测试 70 项 + 279 项集成回归 + 18 张 UI 截图基线 | `cargo test` 覆盖服务、语音与设置；`tools/regress.py` 覆盖协议、配置、热键、词库、语音包与界面回归；`zime-bench` / `zime-sim` / `zime-ctl` 提供性能与端到端验收工具 |
 
@@ -350,7 +350,7 @@ flowchart TD
 - **源码结构**：`crates/` 按职责拆分——`zime-tsf-probe`（TSF 外壳）、`zime-server`（后台服务与候选窗 / 状态栏）、`zime-voice`（语音与语音包）、`zime-settings`（设置界面）、`zime-reg`（输入法注册公共库）、`zime-setup`（安装器 / 卸载器），以及 `zime-ctl`、`zime-sim`、`zime-bench` 等开发、自动化与性能工具。
 - **环境要求**：Windows 10/11 x64、Rust（MSVC 工具链）；`.cargo/config.toml` 默认开启静态 CRT。仓库不包含第三方二进制构建输入（`.gitignore` 已排除 `vendor/` 与 `dist/`），自行构建前需按 `tools/pack.py`、`tools/optimize_rime.py` 与 `tools/make_voice_pack.py` 的说明准备 librime 运行库、rime-ice 数据及 sherpa-onnx 运行库。
 - **常用命令**：`cargo test` 运行单元测试；`python tools/regress.py` 运行集成回归套件（需要后台服务在运行）；`python tools/pack.py` 生成 `dist/Zime-<版本>-setup.exe`。
-- **版本号管理**：产品版本号唯一来源是根 `Cargo.toml` 的 `[workspace.package] version`（当前 `1.2.12`），各 crate 通过 `version.workspace = true` 继承；每次发版同步更新 `CHANGELOG.md`，并在 GitHub 创建对应 tag 的 Release，上传安装包与 `manifest.txt`。
+- **版本号管理**：产品版本号唯一来源是根 `Cargo.toml` 的 `[workspace.package] version`（当前 `1.3.1`），各 crate 通过 `version.workspace = true` 继承。版本号三段每段只能取 1~9，逢 9 进位到前一段、末段回到 1：`1.3.9` 的下一版是 `1.4.1`，不出现 `1.3.10` 也不出现 `1.4.0`；每次发版同步更新 `CHANGELOG.md`，并在 GitHub 创建对应 tag 的 Release，上传安装包与 `manifest.txt`。
 - **问题反馈**：欢迎通过 [GitHub Issues](https://github.com/izyw/zime/issues) 反馈问题或提交改进建议；反馈时请附上版本号、复现步骤，以及设置「关于」页导出的诊断包（如适用）。
 
 ---

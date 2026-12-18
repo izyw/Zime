@@ -342,6 +342,9 @@ fn main() -> iced::Result {
     let icon = iced::window::icon::from_rgba(ICON_RGBA.to_vec(), ICON_SIZE, ICON_SIZE).ok();
     iced::application(boot, App::update, App::view)
         .title("Zime 设置")
+        // 显式指定界面字体族：不指定时 iced 用泛型 sans-serif 回退，某些全新安装的
+        // Windows 上 Medium/加粗字重的数字会被回退到符号字体（预览候选序号显示成符号）。
+        .default_font(ui_font(iced::font::Weight::Normal))
         .window(iced::window::Settings {
             size: (700.0, 760.0).into(),
             icon,
@@ -508,10 +511,20 @@ struct App {
     /// 可下载语音包（单档 X-ASR 流式）
     tiers: Vec<TierRow>,
     models_dir: String,
+    /// 语音模型/语音包清单是否已取回（false = 仍在后台读取，界面显示占位提示）
+    voice_loaded: bool,
     /// 正在导入语音包时的提示（None = 空闲）
     pack_busy: Option<String>,
     /// 语音包下载轮询是否进行中
     pack_dl_active: bool,
+    /// 当前/上次下载的语音包地址（轮询发现任务长期无进展时用它重新发起，服务端会接管卡死的旧任务）
+    pack_url: String,
+    /// 轮询停滞检测：上次看到的已下载字节 / 阶段提示 / 连续无变化的次数
+    pack_last_got: u64,
+    pack_last_msg: String,
+    pack_idle_ticks: u32,
+    /// 下载速度采样：(上次轮询时刻, 当时的字节数)
+    pack_last_tick: Option<(std::time::Instant, u64)>,
     /// 最近一次导入结果提示
     pack_note: String,
     /// 云端「测试连接」的结果文本（空 = 还没测过）
@@ -588,6 +601,10 @@ enum Message {
     Learn(bool),
     /// 启动时后台拉取的服务数据已到（服务状态 / 语音包 / 词库概况 / 更新源）
     Booted(Vec<String>),
+    /// 服务已就绪（必要时刚在后台拉起）：开始并行取语音数据与词库数据
+    ServiceReady,
+    /// 语音模型清单先取回（PING / VPACKLIST / VPACKTIERS / VPACKDIR），不等待词库扫描
+    VoiceReady(Vec<String>),
     /// 重新读取词库概况与用户词条列表
     ReloadDict,
     /// 展开 / 收起用户词条列表
@@ -753,8 +770,14 @@ impl App {
             models: Vec::new(),
             tiers: Vec::new(),
             models_dir: String::new(),
+            voice_loaded: false,
             pack_busy: None,
             pack_dl_active: false,
+            pack_url: String::new(),
+            pack_last_got: u64::MAX,
+            pack_last_msg: String::new(),
+            pack_idle_ticks: 0,
+            pack_last_tick: None,
             pack_note: String::new(),
             cloud_test: String::new(),
             cloud_test_busy: false,
@@ -768,13 +791,13 @@ impl App {
             upd: UpdState::default(),
             upd_url: String::new(),
         };
-        // 窗口先出来，服务状态 / 语音包 / 词库 / 更新源在后台线程取回后再填（见 Message::Booted），
-        // 不再在首帧前同步做 8 次命名管道往返。
+        // 窗口先出来；后台先确保服务在跑（必要时拉起同目录的 zime-server.exe），
+        // 就绪后并行取语音数据与词库数据，语音页不必等词库扫描完才显示下载选项。
         (
             app,
             Task::perform(
-                async { fetch_boot_responses() },
-                Message::Booted,
+                async { ensure_server_ready() },
+                |_| Message::ServiceReady,
             ),
         )
     }
@@ -820,6 +843,7 @@ impl App {
                 self.models_dir = unhex_or_empty(hex);
             }
         }
+        self.voice_loaded = true;
     }
 
     /// 从服务端取更新清单地址（界面展示前隐去 URL 里的账号密码）。
@@ -1001,6 +1025,28 @@ impl App {
 
     fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
+            Message::ServiceReady => {
+                return Task::batch([
+                    Task::perform(async { fetch_voice_responses() }, Message::VoiceReady),
+                    Task::perform(async { fetch_boot_responses() }, Message::Booted),
+                ]);
+            }
+            Message::VoiceReady(raw) => {
+                let g = |i: usize| raw.get(i).map(|s| s.as_str()).unwrap_or("");
+                if g(0).trim() == "PONG" {
+                    self.service_ok = true;
+                }
+                if g(1).trim().starts_with("OK vpack") {
+                    self.models = parse_vpacklist(g(1));
+                }
+                if g(2).trim().starts_with("OK vpacktiers") {
+                    self.tiers = parse_vpacktiers(g(2));
+                }
+                if let Some(hex) = g(3).trim().strip_prefix("OK vpackdir ") {
+                    self.models_dir = unhex_or_empty(hex);
+                }
+                self.voice_loaded = true;
+            }
             Message::Booted(raw) => {
                 let g = |i: usize| raw.get(i).map(|s| s.as_str()).unwrap_or("");
                 self.service_ok = g(0).trim() == "PONG";
@@ -1171,11 +1217,25 @@ impl App {
                 let resp = server_request(&format!("VPACKDOWNLOAD {}", hex_or_dash(&url)))
                     .unwrap_or_default();
                 if !resp.trim().starts_with("OK") {
-                    self.pack_note = format!("「{}」下载未能开始：{}", name, resp.trim());
-                    return Task::none();
+                    if resp.trim() == "ERR busy" {
+                        // 服务端已有下载任务在跑（例如设置窗口重开过）：接上它的进度显示，
+                        // 不把 busy 当报错甩给用户；轮询发现长期无进展会自动重发接管。
+                        self.pack_note.clear();
+                        self.pack_busy =
+                            Some(format!("已有下载任务在进行，正在接上进度（{}）…", name));
+                    } else {
+                        self.pack_note = format!("「{}」下载未能开始：{}", name, resp.trim());
+                        return Task::none();
+                    }
+                } else {
+                    self.pack_note.clear();
+                    self.pack_busy = Some(format!("正在测速并连接下载源（{}）…", name));
                 }
-                self.pack_note.clear();
-                self.pack_busy = Some(format!("正在连接下载地址（{}）…", name));
+                self.pack_url = url;
+                self.pack_last_got = u64::MAX;
+                self.pack_last_msg.clear();
+                self.pack_idle_ticks = 0;
+                self.pack_last_tick = None;
                 self.pack_dl_active = true;
                 return Task::perform(
                     async {
@@ -1210,7 +1270,47 @@ impl App {
                 let msg = it.next().map(unhex_or_empty).unwrap_or_default();
                 match code {
                     1 => {
-                        self.pack_busy = Some(format!("正在下载语音包… {:.1} MB", got as f64 / 1048576.0));
+                        // 下载停滞自愈：连续约 32 秒（80 次 × 400ms）既没有新字节也没有阶段变化，
+                        // 说明服务端旧任务可能卡死——重发一次下载，服务端会把无进展的旧任务顶掉。
+                        if got == self.pack_last_got && msg == self.pack_last_msg {
+                            self.pack_idle_ticks = self.pack_idle_ticks.saturating_add(1);
+                        } else {
+                            self.pack_last_got = got;
+                            self.pack_last_msg = msg.clone();
+                            self.pack_idle_ticks = 0;
+                        }
+                        if self.pack_idle_ticks >= 80 && !self.pack_url.is_empty() {
+                            self.pack_idle_ticks = 0;
+                            let _ = server_request(&format!(
+                                "VPACKDOWNLOAD {}",
+                                hex_or_dash(&self.pack_url)
+                            ));
+                        }
+                        // 下载速度：用相邻两次轮询的字节差估算（KB/s），让用户看出确实在动
+                        let now_i = std::time::Instant::now();
+                        let rate = match self.pack_last_tick {
+                            Some((t0, g0)) if got > g0 => {
+                                let dt = now_i.duration_since(t0).as_secs_f64();
+                                if dt > 0.05 { (got - g0) as f64 / dt } else { 0.0 }
+                            }
+                            _ => 0.0,
+                        };
+                        self.pack_last_tick = Some((now_i, got));
+                        // 下载中的 msg 非空 = 阶段提示（例如「正在测速选择最快的下载源…」）；
+                        // 为空时是已收到字节的下载阶段，显示已下载大小与实时速度
+                        self.pack_busy = Some(if msg.trim().is_empty() {
+                            if rate > 1024.0 {
+                                format!(
+                                    "正在下载语音包… {:.1} MB（约 {:.0} KB/s）",
+                                    got as f64 / 1048576.0,
+                                    rate / 1024.0
+                                )
+                            } else {
+                                format!("正在下载语音包… {:.1} MB", got as f64 / 1048576.0)
+                            }
+                        } else {
+                            msg
+                        });
                         return Task::perform(
                             async {
                                 std::thread::sleep(std::time::Duration::from_millis(400));
@@ -1780,6 +1880,16 @@ impl App {
                 .color(u.muted),
         );
         let busy = self.pack_busy.is_some();
+        // 首次打开/服务刚拉起时先显示占位提示，不再是一片空白让人以为没有下载选项
+        if !self.voice_loaded {
+            col = col.push(text("正在读取模型列表…").size(12).color(u.muted));
+        } else if self.tiers.is_empty() {
+            col = col.push(
+                text("暂时没有可下载的语音包（后台服务未就绪或清单为空）；可点「刷新列表」重试。")
+                    .size(12)
+                    .color(u.muted),
+            );
+        }
         // 可下载档位卡片：下载 / 选用 / 使用中
         for t in &self.tiers {
             let installed = self.models.iter().find(|m| m.id == t.id && m.ok);
@@ -3091,6 +3201,12 @@ struct Pv {
     sel_w: iced::font::Weight,
 }
 
+/// 界面统一字体族：Windows 自带的「微软雅黑 UI」。
+/// 不指定字体族时 iced 走泛型 sans-serif 回退，在部分系统上缺省/Medium 字重会命中符号字体。
+fn ui_font(weight: iced::font::Weight) -> iced::Font {
+    iced::Font { family: iced::font::Family::Name("Microsoft YaHei UI"), weight, ..Default::default() }
+}
+
 /// 预览里的拼音文本（双行在行首、单行在分隔线左侧、面板在底栏左侧）。
 fn pv_pinyin<'a>(s: &str, px: f32, col: Color) -> Element<'a, Message> {
     text(s.to_string()).size(px).color(col).into()
@@ -3166,12 +3282,12 @@ fn pv_chip(
     let idx_col = if selected { pv.accent } else { pv.ink3 };
     let num: Element<'static, Message> = text(format!("{}", i + 1))
         .size(idx_px)
-        .font(iced::Font { weight: iced_weight(500), ..Default::default() })
+        .font(ui_font(if selected { iced::font::Weight::Bold } else { iced::font::Weight::Normal }))
         .color(idx_col)
         .into();
     let wtxt: Element<'static, Message> = text(word.to_string())
         .size(word_px)
-        .font(iced::Font { weight: if selected { pv.sel_w } else { pv.w }, ..Default::default() })
+        .font(ui_font(if selected { pv.sel_w } else { pv.w }))
         .color(pv.ink)
         .into();
     let word_el: Element<'static, Message> = if selected {
@@ -4376,6 +4492,70 @@ impl PipeConn {
         }
         Some(resp)
     }
+}
+
+/// 后台：确认后台服务在跑；没在跑就拉起同目录的 `zime-server.exe` 并等它就绪（最多 8 秒）。
+/// 全新安装后安装器预热完会停掉服务，首次打开设置界面靠这里自动拉起。
+fn ensure_server_ready() -> bool {
+    if quick_ping() {
+        return true;
+    }
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let srv = exe.with_file_name("zime-server.exe");
+    if !srv.is_file() {
+        return false;
+    }
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new(&srv)
+        .current_dir(exe.parent().unwrap_or_else(|| std::path::Path::new(".")))
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW：后台服务不弹黑窗
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    for _ in 0..80 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if quick_ping() {
+            return true;
+        }
+    }
+    false
+}
+
+/// 单次轻量 PING（打开失败立即返回，不跑 open_pipe 的重试等待循环）。
+fn quick_ping() -> bool {
+    use std::io::{BufRead, BufReader, Write};
+    let Ok(mut f) = std::fs::OpenOptions::new().read(true).write(true).open(PIPE_NAME) else {
+        return false;
+    };
+    if f.write_all(format!("HELLO {}\nPING\n", PROTO_VERSION).as_bytes()).is_err() {
+        return false;
+    }
+    let Ok(clone) = f.try_clone() else { return false };
+    let mut r = BufReader::new(clone);
+    let mut hello = String::new();
+    if r.read_line(&mut hello).is_err() || !hello.starts_with(&format!("OK {}", PROTO_VERSION)) {
+        return false;
+    }
+    let mut pong = String::new();
+    r.read_line(&mut pong).map(|_| pong.trim() == "PONG").unwrap_or(false)
+}
+
+/// 语音页专用的小批量查询：只取 PING / 模型列表 / 可下载清单 / 模型目录，
+/// 不跟着词库同步与词条列表一起排队，打开语音页几乎立刻有内容。
+fn fetch_voice_responses() -> Vec<String> {
+    let mut out: Vec<String> = vec![String::new(); 4];
+    let Some(mut c) = PipeConn::open() else {
+        return out;
+    };
+    out[0] = c.req("PING").unwrap_or_default();
+    if out[0].trim() != "PONG" {
+        return out;
+    }
+    out[1] = c.req("VPACKLIST").unwrap_or_default();
+    out[2] = c.req("VPACKTIERS").unwrap_or_default();
+    out[3] = c.req("VPACKDIR").unwrap_or_default();
+    out
 }
 
 /// 后台线程里一次连管道取齐启动数据，按固定槽位返回（失败的位置为空串）：

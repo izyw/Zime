@@ -1,6 +1,29 @@
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护语义化三段（当前 `1.2.12`），对外显示为 `V1.2.12`。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.3.1`，每段 1~9、逢 9 进位：1.3.9 → 1.4.1），对外显示为 `V1.3.1`。
+
+## [V1.3.1] — 2026-12-18
+
+版本号 `1.2.12 → 1.3.1`（版本号规则改为三段每段 1~9、逢 9 进位：1.3.9 的下一版是 1.4.1，不出现 1.3.10 / 1.4.0；原 1.2.12 第三段已超位，按进位规则进入 1.3.1）。本版修复全新安装反馈的问题：安装器改为视窗界面、设置预览候选序号显式字体族、语音页启动即显示下载选项、语音包下载多源并行测速与失败自动换源，以及下载卡死后重试报 `ERR busy`。验证：`cargo test --workspace` 全过、`tools/regress.py` 全量 279/279、`tools/daily_use_test.py` 87/87 + 引擎快检 13/13、`zime-sim --e2e` 13/13、安装器视窗流程与设置界面截图实测。安装包 `dist\Zime-1.3.1-setup.exe`（65205554 字节，SHA-256 `3d1cc1851fc02e226b4832fa58e0f784f13a83037a52cc67fea56b6d243f5c2f`），在线更新清单 `manifest.txt`。
+
+### 修复
+
+- **安装器改为视窗界面（不再弹命令提示符窗口）**（`crates/zime-setup`）：
+  - 新增 `src/gui.rs`：Windows GUI 子系统 + 原生 Win32 GDI 自绘窗口（暖白纸底 / 朱砂主按钮，与设置界面同一风格，Per-Monitor V2 DPI）：版本标题、安装目录输入框、`浏览…` 系统文件夹选择框、进度条、状态文案、「安装 / 取消」按钮；完成后主按钮为「完成」（打开设置界面），失败显示红色原因与「重试」。
+  - 安装 / 卸载与静默模式共用 `main.rs` 核心流程（停旧服务与清理残留 / 带进度解压 / 注册 TSF / 卸载项与快捷方式 / 词库预热 / 启动后台服务）；`--uninstall` 非静默改为视窗确认。保留 `/S`、`/S /UPDATE`、`/D=`、`--version`、`--help` 等命令行行为（GUI 子系统下静默输出继承管道或附加父控制台）。
+  - 新增 `crates/zime-setup/build.rs` 与 `assets/zime.ico`：安装器 exe 与窗口沿用 Zime 图标。
+- **设置界面预览候选序号显示成符号**（`crates/zime-settings/src/main.rs`）：iced 未指定字体族时走泛型 sans-serif 回退，部分全新系统上 Medium 字重的数字会落到符号字体。改为显式字体族 `Microsoft YaHei UI`（应用 `.default_font` + 预览项字重显式带字体族），序号选中用 Bold、未选中用 Normal。
+- **语音页等待很久才出现下载选项**：设置界面启动先确认后台服务在跑（`ensure_server_ready`：PING 不通时自动无窗口拉起同目录 `zime-server.exe`，最多等 8 秒），再并行拉取语音清单（`VoiceReady`：PING / VPACKLIST / VPACKTIERS / VPACKDIR）与词库数据，语音页不再被词库同步与词条列表阻塞；清单未到时显示「正在读取模型列表…」占位。
+- **语音包下载极慢**：新增 `zime_voice::cloud::http_probe` 小流量测速（最多 512KB / 2.5 秒，直连优先、失败回退系统代理）；服务端 `VPACKDOWNLOAD` 对 GitHub 直链与 8 个加速镜像（gh-proxy.com / gh-proxy.org / hk.gh-proxy.com / ghfast.top / ghproxy.net / gh.llkk.cc / gitproxy.click / ghproxy.cfd，以及 kkgithub.com 域名替换式）并行测速排序，从最快源开始下载，失败自动换下一源；自定义 `vpack_url` 只测它自己。测速阶段界面提示「正在测速选择最快的下载源…」。
+- **语音包下载中途卡死、重试报 `ERR busy`**（`crates/zime-voice/src/cloud.rs`、`crates/zime-server/src/main.rs`、`crates/zime-settings/src/main.rs`）：
+  - 新增 `http_get_to_file_bounded`：单源下载有接收超时（15 秒无新数据即中止）与总时限（4 分钟），单源停滞/失败立刻返回并换下一个源；直连失败自动试系统代理，有字节进账可 `Range` 续传（最多 2 轮）；全部源失败时汇总原因（「所有下载源都失败了（共 N 个）：…」）。
+  - 服务端 `VPACK_DL` 增加任务代号与最近进展时刻：只在「正在下载且 30 秒内有进展」时回 `ERR busy`；旧任务超过 30 秒无任何进展（测速/换源/收到字节）视为卡死，新请求直接接管重开（代号递增，旧线程发现代号不匹配自行停手、不再写状态与换源），临时文件按任务代号分开互不干扰。
+  - 设置界面：点下载遇 `ERR busy` 不再报错，改为接上已有任务的进度显示；轮询发现约 32 秒既无新字节也无阶段变化会自动重发接管；下载阶段显示已下载大小与实时速度（「正在下载语音包… 12.3 MB（约 65 KB/s）」），测速与换源阶段显示对应提示。
+
+### 版本号规则
+
+- 三段版本号每段只能取 1~9，逢 9 进位到前一段、末段回到 1：`1.3.9` 的下一版是 `1.4.1`（不是 `1.3.10` 也不是 `1.4.0`）。README「版本号管理」与本条同步固化。
+
 
 ## [V1.2.12] — 2026-12-18
 

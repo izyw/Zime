@@ -1,14 +1,21 @@
 //! Zime 输入法安装程序 / 卸载程序。
 //!
 //! 单文件分发：本 exe 末尾追加了一段 ZIP 载荷（见 `tools/pack.py`），
-//! 运行时从自身尾部读出并解压，因此用户只需要拿到一个 `Zime-1.0-setup.exe`。
+//! 运行时从自身尾部读出并解压，因此用户只需要拿到一个 `Zime-1.3.1-setup.exe`。
 //!
 //! 用法：
-//!   Zime-1.0-setup.exe                     交互式安装（默认目录 %ProgramFiles%\Zime）
-//!   Zime-1.0-setup.exe /D=D:\Zime          指定安装目录
-//!   Zime-1.0-setup.exe /S                  静默安装
-//!   Zime-1.0-setup.exe --uninstall         卸载（会移到回收站，可从「添加或删除程序」调用）
-//!   Zime-1.0-setup.exe --uninstall-files <目录>   卸载的第二阶段（内部使用）
+//!   Zime-1.3.1-setup.exe                     视窗安装界面（默认目录 %ProgramFiles%\Zime）
+//!   Zime-1.3.1-setup.exe /D=D:\Zime          指定安装目录
+//!   Zime-1.3.1-setup.exe /S                  静默安装（控制台/脚本，无窗口）
+//!   Zime-1.3.1-setup.exe /S /UPDATE          在线更新静默覆盖并重启服务
+//!   Zime-1.3.1-setup.exe --uninstall         卸载（视窗确认；/S 下为静默卸载）
+//!   Zime-1.3.1-setup.exe --uninstall-files <目录>   卸载的第二阶段（内部使用）
+
+// GUI 子系统：双击或从"应用"启动时不再弹黑色命令提示符窗口；/S 静默模式输出到
+// 继承的管道或附加到父控制台（见 main 的 attach_parent_console）。
+#![windows_subsystem = "windows"]
+
+mod gui;
 
 use std::env;
 use std::fs;
@@ -29,6 +36,7 @@ const TRAILER: usize = 20; // magic(12) + len u64le(8)
 // 版本号只在根 Cargo.toml 写一次；这里用 zime_reg::version_tag()/display_version() 派生。
 
 fn main() {
+    attach_parent_console();
     // 中文输出：控制台切到 UTF-8
     use windows::Win32::System::Console::{GetConsoleOutputCP, SetConsoleOutputCP};
     let old_cp = unsafe { GetConsoleOutputCP() };
@@ -46,8 +54,35 @@ fn main() {
     std::process::exit(code);
 }
 
+/// GUI 子系统程序在命令行里被调用（`/S` 静默安装、`--version` 等）时，标准输出/错误
+/// 可能没有可用句柄：尝试附到父控制台，让 `println!` 的结果仍能在终端里看到。
+fn attach_parent_console() {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Console::{
+        AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    let bad = |h: HANDLE| h.0.is_null() || h.0 as isize == -1;
+    unsafe {
+        let out = GetStdHandle(STD_OUTPUT_HANDLE).unwrap_or_default();
+        let err = GetStdHandle(STD_ERROR_HANDLE).unwrap_or_default();
+        if bad(out) && bad(err) {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 fn args() -> Vec<String> {
     env::args().skip(1).collect()
+}
+
+fn print_usage() {
+    println!("Zime 输入法 安装程序 {}", zime_reg::version_tag());
+    println!("  Zime-setup.exe                   视窗安装界面（默认装到 %ProgramFiles%\\Zime）");
+    println!("  Zime-setup.exe /D=D:\\Zime        指定安装目录");
+    println!("  Zime-setup.exe /S                静默安装（脚本/在线更新用，不显示窗口）");
+    println!("  Zime-setup.exe /S /UPDATE        静默覆盖安装并重启后台服务");
+    println!("  Zime-setup.exe --uninstall       卸载（/S 时静默卸载）");
+    println!("  Zime-setup.exe --version         显示版本号");
 }
 
 fn has(list: &[String], flag: &str) -> bool {
@@ -141,14 +176,26 @@ fn run() -> i32 {
         };
         return uninstall_files(&dir);
     }
-    if has(&a, "--uninstall") {
-        return uninstall(&a, silent);
-    }
     if has(&a, "--version") || has(&a, "-V") {
         println!("{}", zime_reg::version_tag());
         return 0;
     }
-    install(&a, silent)
+    if has(&a, "--help") || has(&a, "-h") || has(&a, "/?") {
+        print_usage();
+        return 0;
+    }
+    if has(&a, "--uninstall") {
+        if silent {
+            return uninstall(&a, silent);
+        }
+        // 非静默卸载走视窗确认界面，不再用命令行问答
+        return gui::run(gui::Mode::Uninstall, &a);
+    }
+    if silent {
+        return install(&a, silent);
+    }
+    // 交互式安装走视窗界面（默认）
+    gui::run(gui::Mode::Install, &a)
 }
 
 // ---------------------------------------------------------------- 载荷
@@ -235,11 +282,21 @@ fn safe_join(root: &Path, name: &str) -> Option<PathBuf> {
 }
 
 fn extract(zip_bytes: Vec<u8>, dest: &Path) -> Result<(usize, u64), String> {
+    extract_cb(zip_bytes, dest, &mut |_, _| {})
+}
+
+/// 解压载荷；每处理完一个条目回调 `cb(已完成条目数, 总条目数)`，供视窗界面推进度条。
+fn extract_cb(
+    zip_bytes: Vec<u8>,
+    dest: &Path,
+    cb: &mut dyn FnMut(usize, usize),
+) -> Result<(usize, u64), String> {
     let mut arch = zip::ZipArchive::new(Cursor::new(zip_bytes))
         .map_err(|e| format!("解析安装包失败: {}", e))?;
     let mut count = 0usize;
     let mut bytes = 0u64;
-    for i in 0..arch.len() {
+    let total = arch.len();
+    for i in 0..total {
         let mut entry = arch
             .by_index(i)
             .map_err(|e| format!("读取包内条目 {} 失败: {}", i, e))?;
@@ -250,6 +307,7 @@ fn extract(zip_bytes: Vec<u8>, dest: &Path) -> Result<(usize, u64), String> {
         };
         if entry.is_dir() {
             fs::create_dir_all(&out).map_err(|e| format!("建目录失败 {}: {}", out.display(), e))?;
+            cb(i + 1, total);
             continue;
         }
         if let Some(parent) = out.parent() {
@@ -280,6 +338,7 @@ fn extract(zip_bytes: Vec<u8>, dest: &Path) -> Result<(usize, u64), String> {
         fs::write(&out, &buf).map_err(|e| format!("写入 {} 失败: {}", out.display(), e))?;
         count += 1;
         bytes += buf.len() as u64;
+        cb(i + 1, total);
     }
     Ok((count, bytes))
 }
@@ -678,6 +737,181 @@ fn wait_exit(silent: bool) {
     let _ = std::io::stdout().flush();
     let mut line = String::new();
     let _ = std::io::stdin().read_line(&mut line);
+}
+
+// ---------------------------------------------------------------- 视窗界面流程（gui.rs 调用）
+
+/// 以无窗口方式启动安装目录里的后台服务。
+fn spawn_server(dir: &Path) -> bool {
+    use std::os::windows::process::CommandExt;
+    let server = dir.join("zime-server.exe");
+    if !server.is_file() {
+        return false;
+    }
+    std::process::Command::new(&server)
+        .current_dir(dir)
+        .creation_flags(0x0800_0000)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
+/// 视窗安装流程（后台线程执行）：通过 `ev(状态文案, 总进度 0..1)` 报告进度。
+pub(crate) fn gui_install_flow(
+    dir: &Path,
+    a: &[String],
+    ev: &mut dyn FnMut(String, f32),
+) -> Result<String, String> {
+    let update_mode = has(a, "/UPDATE") || has(a, "--update");
+    ev("正在准备安装…".to_string(), 0.02);
+    let payload = payload()?;
+    let payload_kb = (payload.len() / 1024) as u32;
+    if let Err(e) = fs::create_dir_all(dir) {
+        return Err(format!("建目录失败 {}: {}", dir.display(), e));
+    }
+    ev("[1/6] 停止旧版服务并清理残留…".to_string(), 0.06);
+    zime_reg::stop_server();
+    let _ = cleanup_old_files(dir);
+    let _ = cleanup_parked_dirs(dir);
+    let _ = cleanup_pending_renames();
+    ev("[2/6] 正在解压文件…".to_string(), 0.10);
+    let (n, b) = extract_cb(payload, dir, &mut |i, total| {
+        let f = 0.10 + 0.50 * (i as f32 / total.max(1) as f32);
+        ev(format!("[2/6] 正在解压文件… {}/{}", i, total), f);
+    })?;
+    ev(
+        format!("[2/6] 解压完成：{} 个文件，{:.1} MB", n, b as f64 / 1048576.0),
+        0.62,
+    );
+    let dll = dir.join("zime_tsf_probe.dll");
+    if !dll.is_file() {
+        return Err("安装包内缺少 zime_tsf_probe.dll".to_string());
+    }
+    ev("[3/6] 注册输入法…".to_string(), 0.66);
+    register_tip(&dll).map_err(|e| format!("注册输入法失败：{}", e))?;
+    ev("[4/6] 写入卸载信息与快捷方式…".to_string(), 0.72);
+    let uninstaller = dir.join("zime-setup.exe");
+    let self_exe = env::current_exe().unwrap_or_default();
+    if self_exe != uninstaller {
+        let _ = fs::copy(&self_exe, &uninstaller);
+    }
+    write_uninstall_entry(dir, &zime_reg::display_version(), payload_kb, &uninstaller);
+    let _ = create_shortcut(
+        &start_menu_dir().join(format!("{}.lnk", APP_NAME)),
+        &dir.join("zime-settings.exe"),
+        "",
+        dir,
+        "Zime 输入法设置",
+    );
+    let _ = create_shortcut(
+        &desktop_dir().join(format!("{}.lnk", APP_NAME)),
+        &dir.join("zime-settings.exe"),
+        "",
+        dir,
+        "Zime 输入法设置",
+    );
+    notify_setting_change();
+    ev("[5/6] 预热词库（首次需要几十秒）…".to_string(), 0.76);
+    let ready = gui_warmup(dir, ev);
+    ev(
+        if ready {
+            "[5/6] 词库已就绪".to_string()
+        } else {
+            "[5/6] 预热未完成（不影响使用，首次输入时会自动完成）".to_string()
+        },
+        0.93,
+    );
+    ev("[6/6] 启动后台服务…".to_string(), 0.95);
+    let _ = spawn_server(dir);
+    Ok(if update_mode { "更新完成".to_string() } else { "安装完成".to_string() })
+}
+
+/// 预热词库（视窗版）：起服务把 rime 词库编译好，期间每 300ms 报告一次进度，随后停服务。
+fn gui_warmup(dir: &Path, ev: &mut dyn FnMut(String, f32)) -> bool {
+    let server = dir.join("zime-server.exe");
+    if !server.is_file() {
+        return false;
+    }
+    let log = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Zime")
+        .join("logs")
+        .join("server.log");
+    let before = fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
+    use std::os::windows::process::CommandExt;
+    let spawned = std::process::Command::new(&server)
+        .current_dir(dir)
+        .creation_flags(0x0800_0000)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    if spawned.is_err() {
+        return false;
+    }
+    let start = std::time::Instant::now();
+    let mut ready = false;
+    while start.elapsed() < std::time::Duration::from_secs(60) {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let secs = start.elapsed().as_secs();
+        ev(
+            format!("[5/6] 正在预热词库（首次需要几十秒）… 已等待 {} 秒", secs),
+            0.77 + 0.14 * (secs as f32 / 60.0).min(1.0),
+        );
+        if let Ok(t) = fs::read(&log) {
+            if t.len() as u64 > before {
+                let tail = String::from_utf8_lossy(&t[before as usize..]);
+                if tail.contains("engine ready") {
+                    ready = true;
+                    break;
+                }
+                if tail.contains("rime: 加载失败") {
+                    break;
+                }
+            }
+        }
+    }
+    zime_reg::stop_server();
+    ready
+}
+
+/// 视窗卸载流程（后台线程执行）：停服务 → 撤销注册与快捷方式 → 副本进程把目录移入回收站。
+pub(crate) fn gui_uninstall_flow(
+    dir: &Path,
+    ev: &mut dyn FnMut(String, f32),
+) -> Result<String, String> {
+    ev("正在停止后台服务…".to_string(), 0.15);
+    zime_reg::stop_server();
+    ev("撤销输入法注册并清理快捷方式…".to_string(), 0.45);
+    unregister_tip();
+    let _ = zime_reg::clear_autostart();
+    remove_uninstall_entry();
+    let _ = fs::remove_file(start_menu_dir().join(format!("{}.lnk", APP_NAME)));
+    let _ = fs::remove_file(desktop_dir().join(format!("{}.lnk", APP_NAME)));
+    notify_setting_change();
+    ev("正在把安装目录移入回收站…".to_string(), 0.70);
+    let temp = env::temp_dir().join(format!("zime-uninstall-{}.exe", std::process::id()));
+    let self_exe = env::current_exe().unwrap_or_default();
+    if fs::copy(&self_exe, &temp).is_ok() {
+        use std::os::windows::process::CommandExt;
+        let ok = std::process::Command::new(&temp)
+            .arg("--uninstall-files")
+            .arg(dir.to_string_lossy().to_string())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .is_ok();
+        if ok {
+            return Ok("卸载完成".to_string());
+        }
+    }
+    if move_to_recycle_bin(dir) {
+        Ok("卸载完成".to_string())
+    } else {
+        Err(format!("未能移动安装目录，请手动删除：{}", dir.display()))
+    }
 }
 
 /// 起一次服务让它把 rime 词库部署好（生成 build 缓存），随后停掉。

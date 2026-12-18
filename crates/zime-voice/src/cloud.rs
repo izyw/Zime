@@ -441,6 +441,170 @@ fn pct_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// 下载源小流量测速结果。
+#[derive(Clone, Debug)]
+pub struct ProbeResult {
+    pub used_proxy: bool,
+    pub bytes: u64,
+    pub ms: u128,
+    pub first_byte_ms: u128,
+    /// 平均吞吐（字节/秒，按从发起请求到读完的时间计，含建连与首字节等待）
+    pub bps: u64,
+}
+
+/// 对一个下载地址做小流量测速：最多读 `max_bytes` 字节或持续 `budget_ms` 后提前关闭连接。
+/// 直连优先（NO_PROXY）；直连失败或没读到数据时再用系统自动代理试一次。
+/// 成功条件：HTTP 200/206 且读到过字节；`bps` 用于在多个下载源里挑最快的。
+pub fn http_probe(url: &str, max_bytes: u64, budget_ms: u32) -> Result<ProbeResult, String> {
+    let (clean_url, _creds) = split_userinfo(url);
+    let (secure, host, port, path) = parse_url(&clean_url)?;
+    let direct = probe_via(&host, port, &path, secure, max_bytes, budget_ms, false);
+    match &direct {
+        Ok(r) if r.bytes > 0 => return Ok(r.clone()),
+        _ => {}
+    }
+    let proxied = probe_via(&host, port, &path, secure, max_bytes, budget_ms, true);
+    match proxied {
+        Ok(r) if r.bytes > 0 => Ok(r),
+        Ok(_) => Err("连接成功但没有读到数据".into()),
+        Err(pe) => match direct {
+            Ok(r) => Ok(r),
+            Err(de) => Err(format!("直连失败：{}；系统代理失败：{}", de, pe)),
+        },
+    }
+}
+
+/// 单次测速请求：直连或系统自动代理。
+fn probe_via(
+    host: &str,
+    port: u16,
+    path: &str,
+    secure: bool,
+    max_bytes: u64,
+    budget_ms: u32,
+    use_proxy: bool,
+) -> Result<ProbeResult, String> {
+    let agent = wide(&format!("Zime/{}", env!("CARGO_PKG_VERSION")));
+    let hostw = wide(host);
+    let pathw = wide(path);
+    let verb = wide("GET");
+    unsafe {
+        let access = if use_proxy {
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+        } else {
+            WINHTTP_ACCESS_TYPE_NO_PROXY
+        };
+        let session = WinHttpOpen(PCWSTR(agent.as_ptr()), access, PCWSTR::null(), PCWSTR::null(), 0);
+        if session.is_null() {
+            return Err("WinHttpOpen 失败".into());
+        }
+        let budget = budget_ms.max(500).min(15_000) as i32;
+        let _ = WinHttpSetTimeouts(session, 2500, 2500, budget, budget);
+        let connect = WinHttpConnect(session, PCWSTR(hostw.as_ptr()), port, 0);
+        if connect.is_null() {
+            let _ = WinHttpCloseHandle(session);
+            return Err(format!("无法连接 {}", host));
+        }
+        let flags = if secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
+        let req = WinHttpOpenRequest(
+            connect,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(pathw.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            flags,
+        );
+        let close_all = || {
+            if !req.is_null() {
+                let _ = WinHttpCloseHandle(req);
+            }
+            let _ = WinHttpCloseHandle(connect);
+            let _ = WinHttpCloseHandle(session);
+        };
+        if req.is_null() {
+            close_all();
+            return Err("WinHttpOpenRequest 失败".into());
+        }
+        let r = (|| -> Result<ProbeResult, String> {
+            let pol: u32 = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+            let _ = WinHttpSetOption(
+                Some(req as *const core::ffi::c_void),
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                Some(std::slice::from_raw_parts(&pol as *const u32 as *const u8, 4)),
+            );
+            // 只要前一小段：支持 Range 的源只发这些小包；不支持 Range 的源返回 200，
+            // 读够 max_bytes 后我们主动关连接（不会再下整个文件）。
+            let hdr = wide(&format!("Range: bytes=0-{}\r\n", max_bytes.max(1) - 1));
+            let _ = WinHttpAddRequestHeaders(
+                req as *mut core::ffi::c_void,
+                &hdr[..hdr.len() - 1],
+                WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
+            );
+            let t0 = std::time::Instant::now();
+            WinHttpSendRequest(req, None, None, 0, 0, 0).map_err(|e| format!("发送请求失败: {}", e))?;
+            WinHttpReceiveResponse(req, std::ptr::null_mut())
+                .map_err(|e| format!("等待响应失败: {}", e))?;
+            let mut status: u32 = 0;
+            let mut len = std::mem::size_of::<u32>() as u32;
+            let _ = WinHttpQueryHeaders(
+                req,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some(&mut status as *mut u32 as *mut core::ffi::c_void),
+                &mut len,
+                std::ptr::null_mut(),
+            );
+            if status != 200 && status != 206 {
+                return Err(format!("服务器返回 HTTP {}", status));
+            }
+            let mut chunk = [0u8; 32 * 1024];
+            let mut bytes: u64 = 0;
+            let mut first_ms: Option<u128> = None;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(budget as u64);
+            loop {
+                if bytes >= max_bytes || std::time::Instant::now() >= deadline {
+                    break;
+                }
+                let mut n: u32 = 0;
+                match WinHttpReadData(
+                    req,
+                    chunk.as_mut_ptr() as *mut core::ffi::c_void,
+                    chunk.len() as u32,
+                    &mut n,
+                ) {
+                    Ok(()) if n == 0 => break,
+                    Ok(()) => {
+                        if first_ms.is_none() {
+                            first_ms = Some(t0.elapsed().as_millis());
+                        }
+                        bytes += n as u64;
+                    }
+                    Err(e) => {
+                        if bytes == 0 {
+                            return Err(format!("读取响应失败: {}", e));
+                        }
+                        break;
+                    }
+                }
+            }
+            let ms = t0.elapsed().as_millis().max(1);
+            if bytes == 0 {
+                return Err("没有读到数据".into());
+            }
+            Ok(ProbeResult {
+                used_proxy: use_proxy,
+                bytes,
+                ms,
+                first_byte_ms: first_ms.unwrap_or(ms),
+                bps: (bytes * 1000 / ms as u64).max(1),
+            })
+        })();
+        close_all();
+        r
+    }
+}
+
 /// GET 下载到本地文件（流式写盘，自动跟随重定向）；返回落盘字节数。
 /// `progress(已落盘字节, 总字节)`：总字节为 0 表示服务端未给 Content-Length。
 /// 先直连（不走系统代理，速度最快、自建源不被拖慢）；直连失败（连接被阻断等）再改用系统
@@ -459,7 +623,9 @@ pub fn http_get_to_file(
     let mut direct_err = String::from("直连失败");
     for _ in 0..3 {
         let have = std::fs::metadata(dst).map(|m| m.len()).unwrap_or(0);
-        match http_get_via(&host, port, &path, secure, &creds, dst, have, progress, false, 8000) {
+        match http_get_via(
+            &host, port, &path, secure, &creds, dst, have, progress, false, 8000, 60000, None,
+        ) {
             Ok((got, true)) => return Ok(got),
             Ok((got, false)) => {
                 direct_err = format!("连接提前结束（已下载 {} 字节）", got);
@@ -485,7 +651,9 @@ pub fn http_get_to_file(
     let mut stall = 0u32;
     for _ in 0..6 {
         let have = std::fs::metadata(dst).map(|m| m.len()).unwrap_or(0);
-        match http_get_via(&host, port, &path, secure, &creds, dst, have, progress, true, 20000) {
+        match http_get_via(
+            &host, port, &path, secure, &creds, dst, have, progress, true, 20000, 60000, None,
+        ) {
             Ok((got, true)) => return Ok(got),
             Ok((got, false)) => {
                 last_err = format!("直连失败：{}；系统代理连接提前结束（已下载 {} 字节）", direct_err, got);
@@ -521,8 +689,78 @@ pub fn http_get_to_file(
     Err(last_err)
 }
 
+/// 带时限的整文件下载（多源语音包下载用）：单次无数据阻塞（`recv_ms`）与全程总时限（`budget_ms`）
+/// 都有上限，绝不会无限挂起。先直连一次；直连失败/断流则走系统代理（有字节进账可续传，最多 2 轮）。
+/// 没有新字节立刻返回 Err，让调用方换下一个源。成功返回落盘总字节。
+pub fn http_get_to_file_bounded(
+    url: &str,
+    dst: &std::path::Path,
+    progress: &dyn Fn(u64, u64),
+    recv_ms: i32,
+    budget_ms: u64,
+) -> Result<u64, String> {
+    let (clean_url, creds) = split_userinfo(url);
+    let (secure, host, port, path) = parse_url(&clean_url)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(budget_ms);
+    let mut last_err = String::from("连接失败");
+    let mut direct_done = false;
+    let mut proxy_tries = 0u32;
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("{}（超过 {} 秒上限）", last_err, budget_ms / 1000));
+        }
+        let have = std::fs::metadata(dst).map(|m| m.len()).unwrap_or(0);
+        let use_proxy = direct_done;
+        if use_proxy {
+            if proxy_tries >= 2 {
+                return Err(last_err);
+            }
+            proxy_tries += 1;
+        } else {
+            direct_done = true;
+        }
+        let connect_ms = if use_proxy { 15000 } else { 8000 };
+        match http_get_via(
+            &host,
+            port,
+            &path,
+            secure,
+            &creds,
+            dst,
+            have,
+            progress,
+            use_proxy,
+            connect_ms,
+            recv_ms,
+            Some(deadline),
+        ) {
+            Ok((got, true)) => return Ok(got),
+            Ok((got, false)) => {
+                last_err = format!("连接提前结束（已下载 {} 字节）", got);
+                if got <= have {
+                    return Err(last_err);
+                }
+            }
+            Err(e) => {
+                // 明确的非 200/206 响应（404/403 等）：换代理也一样，直接报错换源
+                if e.starts_with("服务器返回 HTTP ") {
+                    return Err(e);
+                }
+                last_err = e;
+                if use_proxy {
+                    let now_got = std::fs::metadata(dst).map(|m| m.len()).unwrap_or(0);
+                    if now_got <= have {
+                        return Err(last_err);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// 发一次 GET 请求把响应写到 `dst`（`offset > 0` 时带 `Range: bytes=<offset>-` 续传）。
 /// 返回 `(落盘后文件总字节, 是否已读满 Content-Length)`；服务端非 200/206 报 `服务器返回 HTTP <code>`。
+/// `recv_ms` 是单次读取无数据的阻塞上限；`deadline` 非空时超时立即中止（可续传）。
 #[allow(clippy::too_many_arguments)]
 fn http_get_via(
     host: &str,
@@ -535,6 +773,8 @@ fn http_get_via(
     progress: &dyn Fn(u64, u64),
     use_proxy: bool,
     connect_ms: i32,
+    recv_ms: i32,
+    deadline: Option<std::time::Instant>,
 ) -> Result<(u64, bool), String> {
     use std::io::Write;
     let agent = wide(&format!("Zime/{}", env!("CARGO_PKG_VERSION")));
@@ -552,7 +792,7 @@ fn http_get_via(
         if session.is_null() {
             return Err("WinHttpOpen 失败".into());
         }
-        let _ = WinHttpSetTimeouts(session, connect_ms, 30000, 30000, 60000);
+        let _ = WinHttpSetTimeouts(session, connect_ms, 30000, 30000, recv_ms);
         let connect = WinHttpConnect(session, PCWSTR(hostw.as_ptr()), port, 0);
         if connect.is_null() {
             let _ = WinHttpCloseHandle(session);
@@ -659,6 +899,15 @@ fn http_get_via(
             let mut received: u64 = 0;
             let mut chunk = [0u8; 64 * 1024];
             loop {
+                if let Some(dl) = deadline {
+                    if std::time::Instant::now() >= dl {
+                        let _ = f.flush();
+                        return Err(format!(
+                            "下载超时（已落盘 {} 字节，可续传）",
+                            start + received
+                        ));
+                    }
+                }
                 let mut n: u32 = 0;
                 match WinHttpReadData(
                     req,
@@ -951,6 +1200,53 @@ mod tests {
             "续传请求应带 Range: bytes={}-，实际请求：{:?}",
             cut,
             &*all
+        );
+        let _ = std::fs::remove_file(&dst);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 本地 HTTP 服务发 200 + 部分字节后一直不关连接（模拟下载中途卡死/停滞到 0 字节每秒）：
+    /// http_get_to_file_bounded 必须在接收超时内报错返回并自动换源，绝不能无限挂住。
+    #[test]
+    fn http_get_to_file_bounded_stalls_then_errs() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..12 {
+                let Ok((mut s, _)) = listener.accept() else { break };
+                // 每个连接单独处理：否则首个卡住的连接会挡住后续连接
+                std::thread::spawn(move || {
+                    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf);
+                    let hdr =
+                        "HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n";
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(&vec![7u8; 8192]);
+                    let _ = s.flush();
+                    // 故意不关连接、不再发数据：模拟源头卡死
+                    std::thread::sleep(std::time::Duration::from_secs(6));
+                });
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("zime_cloud_bounded_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let dst = dir.join("stall.bin");
+        let _ = std::fs::remove_file(&dst);
+        let url = format!("http://127.0.0.1:{}/stall.bin", port);
+        let t0 = std::time::Instant::now();
+        let r = http_get_to_file_bounded(&url, &dst, &|_g, _t| {}, 1500, 6000);
+        let el = t0.elapsed();
+        assert!(r.is_err(), "停滞的下载应报错返回，实际 {:?}", r);
+        // 注：WinHTTP 接收超时的实际触发点可能晚于设定值（本机实测约 8s 内返回），
+        // 关键是它一定会报错返回而不是无限挂住，调用方随后自动换下一个源。
+        assert!(
+            el.as_secs_f64() < 10.0,
+            "停滞检测应在数秒内返回，实际耗时 {:.2}s，err={:?}",
+            el.as_secs_f64(),
+            r
         );
         let _ = std::fs::remove_file(&dst);
         let _ = std::fs::remove_dir_all(&dir);

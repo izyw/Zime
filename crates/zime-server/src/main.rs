@@ -2729,18 +2729,155 @@ fn vpack_download_url() -> String {
     DEFAULT_VPACK_URL.to_string()
 }
 
-/// 语音包下载状态：(0 空闲 / 1 下载中 / 2 已完成并安装 / 3 失败, 已下载字节, 提示文本)
-static VPACK_DL: Mutex<(u8, u64, String)> = Mutex::new((0, 0, String::new()));
+/// 语音包下载状态（`VPACK_DL` 锁内读写）。
+struct VpackDl {
+    /// 0 空闲 / 1 下载中 / 2 已完成并安装 / 3 失败
+    stage: u8,
+    /// 已下载字节
+    got: u64,
+    /// 提示文本：下载中非空时是阶段提示（测速/换源），收到新字节后清空让界面显示大小；
+    /// 完成/失败时是结果说明
+    msg: String,
+    /// 任务代号：每次发起新下载 +1；旧线程发现代号变了就停手，不再写状态/不再换源
+    gen: u64,
+    /// 最近一次有进展（发起 / 测速完成 / 换源 / 收到字节）的毫秒时刻
+    progress_ms: u64,
+}
+static VPACK_DL: Mutex<VpackDl> = Mutex::new(VpackDl {
+    stage: 0,
+    got: 0,
+    msg: String::new(),
+    gen: 0,
+    progress_ms: 0,
+});
+/// 旧下载任务超过该时长没有任何进展（测速/换源/收到字节）即视为卡死，
+/// 再次点下载时由新任务接管重来，而不是永远回 `ERR busy`。
+const VPACK_STALE_MS: u64 = 30_000;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 当前是否允许发起新一轮语音包下载：没有任务在跑，或旧任务已超过 `VPACK_STALE_MS` 无进展。
+fn vpack_can_start(stage: u8, progress_ms: u64, now: u64) -> bool {
+    stage != 1 || now.saturating_sub(progress_ms) >= VPACK_STALE_MS
+}
+
+/// 语音包候选下载源：GitHub 直链 + 常用加速镜像；用户自定义地址（config 的 vpack_url
+/// 指向非本项目 GitHub Release）只测它自己，不套镜像前缀。
+fn vpack_sources(url: &str) -> Vec<String> {
+    let mut v = vec![url.to_string()];
+    if let Some(rest) = url.strip_prefix("https://github.com/") {
+        if rest.starts_with("izyw/zime/releases/") {
+            for base in [
+                "https://gh-proxy.com/",
+                "https://gh-proxy.org/",
+                "https://hk.gh-proxy.com/",
+                "https://ghfast.top/",
+                "https://ghproxy.net/",
+                "https://gh.llkk.cc/",
+                "https://gitproxy.click/",
+                "https://ghproxy.cfd/",
+            ] {
+                v.push(format!("{}{}", base, url));
+            }
+            // kkgithub 是域名替换型镜像（不是前缀拼接）
+            v.push(format!("https://kkgithub.com/{}", rest));
+        }
+    }
+    v
+}
+
+/// 下载前给所有候选源并行测速（每个最多读 512KB / 2.5s），按实测速度从快到慢排序；
+/// 测速失败的源保留在尾部兜底。返回排序后的候选源。
+fn rank_vpack_sources(urls: &[String]) -> Vec<String> {
+    const PROBE_MAX: u64 = 512 * 1024;
+    const BUDGET_MS: u32 = 2500;
+    let n = urls.len();
+    if n <= 1 {
+        return urls.to_vec();
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<zime_voice::cloud::ProbeResult, String>)>();
+    for (i, u) in urls.iter().enumerate() {
+        let u = u.clone();
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let r = zime_voice::cloud::http_probe(&u, PROBE_MAX, BUDGET_MS);
+            let _ = tx.send((i, r));
+        });
+    }
+    drop(tx);
+    let mut ok: Vec<(usize, zime_voice::cloud::ProbeResult)> = Vec::new();
+    let mut bad: Vec<usize> = Vec::new();
+    for (i, r) in rx.iter().take(n) {
+        match r {
+            Ok(p) if p.bytes > 0 => {
+                log(&format!(
+                    "VPACK probe #{} ok bytes={} ms={} first_ms={} kbps={} proxy={} url={:?}",
+                    i,
+                    p.bytes,
+                    p.ms,
+                    p.first_byte_ms,
+                    p.bps / 1024,
+                    p.used_proxy as u8,
+                    redact_url(&urls[i])
+                ));
+                ok.push((i, p));
+            }
+            Ok(p) => {
+                log(&format!("VPACK probe #{} empty ms={} url={:?}", i, p.ms, redact_url(&urls[i])));
+                bad.push(i);
+            }
+            Err(e) => {
+                log(&format!("VPACK probe #{} fail err={:?} url={:?}", i, e, redact_url(&urls[i])));
+                bad.push(i);
+            }
+        }
+    }
+    ok.sort_by(|a, b| b.1.bps.cmp(&a.1.bps));
+    bad.sort_unstable();
+    let mut order: Vec<usize> = ok.into_iter().map(|(i, _)| i).chain(bad).collect();
+    order.dedup();
+    for i in 0..n {
+        if !order.contains(&i) {
+            order.push(i);
+        }
+    }
+    order.into_iter().map(|i| urls[i].clone()).collect()
+}
 
 /// 后台线程：HTTP(S) 下载 zip → 校验并安装（`import_pack`）→ 更新 VPACK_DL。
-/// 返回 false 表示已有下载在跑。
+/// 下载前对候选源并行测速，从最快的源开始；单源有停滞超时（15 秒无新字节）与总时限（4 分钟），
+/// 失败/超时自动换下一个源。旧任务超过 `VPACK_STALE_MS` 无进展时新任务可接管（代号递增，
+/// 旧线程发现代号不匹配即自行退出，不再写状态）。
+/// 返回 false 表示已有活跃下载在跑。
 fn spawn_vpack_download(url: String) -> bool {
+    let my_gen;
     {
         let mut g = VPACK_DL.lock().unwrap_or_else(|e| e.into_inner());
-        if g.0 == 1 {
+        let now = now_ms();
+        if !vpack_can_start(g.stage, g.progress_ms, now) {
             return false;
         }
-        *g = (1, 0, String::new());
+        if g.stage == 1 {
+            log(&format!(
+                "VPACK download takeover: 旧任务 {} ms 无进展，重新开始",
+                now.saturating_sub(g.progress_ms)
+            ));
+        }
+        let gen = g.gen.wrapping_add(1);
+        my_gen = gen;
+        // 1=下载中；msg 非空表示阶段提示（尚未开始下字节，界面显示该文案）
+        *g = VpackDl {
+            stage: 1,
+            got: 0,
+            msg: "正在测速选择最快的下载源…".to_string(),
+            gen,
+            progress_ms: now,
+        };
     }
     std::thread::spawn(move || {
         let tail = url.split('?').next().unwrap_or("").rsplit('/').next().unwrap_or("");
@@ -2751,46 +2888,134 @@ fn spawn_vpack_download(url: String) -> bool {
         if fname.is_empty() || !fname.to_ascii_lowercase().ends_with(".zip") {
             fname = format!("voicepack-{}.zip", std::process::id());
         }
-        // 下载临时目录放在 models 根之外（同级 downloads/），以免被 list_models 当成一个模型
+        let stem = &fname[..fname.len() - 4];
+        // 下载临时目录放在 models 根之外（同级 downloads/），以免被 list_models 当成一个模型；
+        // 文件名带任务代号：接管重开时新旧线程各写各的临时文件，互不干扰。
         let dir = match zime_voice::pack::models_root().parent() {
             Some(p) => p.join("downloads"),
             None => zime_voice::pack::models_root().join("downloads"),
         };
         let _ = std::fs::create_dir_all(&dir);
-        let dst = dir.join(&fname);
-        log(&format!("VPACK download start url={:?} dst={:?}", redact_url(&url), dst));
-        let r = zime_voice::cloud::http_get_to_file(&url, &dst, &|got, _total| {
-            if let Ok(mut g) = VPACK_DL.lock() {
-                g.1 = got;
+        let dst = dir.join(format!("{}-g{}.zip", stem, my_gen));
+        log(&format!(
+            "VPACK download start gen={} url={:?} dst={:?}",
+            my_gen,
+            redact_url(&url),
+            dst
+        ));
+        let candidates = vpack_sources(&url);
+        let ranked = rank_vpack_sources(&candidates);
+        let total = ranked.len();
+        {
+            let mut g = VPACK_DL.lock().unwrap_or_else(|e| e.into_inner());
+            if g.gen != my_gen {
+                drop(g);
+                log(&format!("VPACK download cancel gen={} (测速后)", my_gen));
+                return;
             }
-        });
-        let (code, msg) = match r {
-            Err(e) => {
-                log(&format!("VPACK download err {:?}", e));
+            g.msg = "测速完成，正在连接下载源…".to_string();
+            g.progress_ms = now_ms();
+        }
+        let mut last_err = String::from("没有可用的下载源");
+        let mut installed: Option<String> = None;
+        for (rank, src) in ranked.iter().enumerate() {
+            {
+                let mut g = VPACK_DL.lock().unwrap_or_else(|e| e.into_inner());
+                if g.gen != my_gen {
+                    drop(g);
+                    log(&format!("VPACK download cancel gen={} rank={}", my_gen, rank));
+                    let _ = std::fs::remove_file(&dst);
+                    return;
+                }
                 let _ = std::fs::remove_file(&dst);
-                (3u8, e)
+                g.got = 0;
+                g.msg = format!(
+                    "正在从下载源 {}/{} 下载（本源停滞会自动换下一个）…",
+                    rank + 1,
+                    total
+                );
+                g.progress_ms = now_ms();
             }
-            Ok(bytes) => {
-                log(&format!("VPACK download ok bytes={} dst={:?}", bytes, dst));
-                match zime_voice::pack::import_pack(&dst) {
-                    Ok(m) => {
-                        let name = if m.name.is_empty() { m.id.clone() } else { m.name.clone() };
-                        log(&format!(
-                            "VPACK download import ok id={} kind={} bytes={}",
-                            m.id, m.kind, m.bytes
-                        ));
-                        let _ = std::fs::remove_file(&dst);
-                        (2u8, format!("{}（{}，{} 字节）", name, m.kind, m.bytes))
+            log(&format!(
+                "VPACK download src gen={} rank={} url={:?}",
+                my_gen,
+                rank,
+                redact_url(src)
+            ));
+            let r = zime_voice::cloud::http_get_to_file_bounded(
+                src,
+                &dst,
+                &|got, _total| {
+                    if let Ok(mut g) = VPACK_DL.lock() {
+                        if g.gen == my_gen {
+                            g.got = got;
+                            g.progress_ms = now_ms();
+                            if got > 0 {
+                                // 已有字节进账：清掉阶段提示，界面转为显示「已下载 X MB」
+                                g.msg.clear();
+                            }
+                        }
                     }
-                    Err(e) => {
-                        log(&format!("VPACK download import err {:?}", e));
-                        (3u8, format!("压缩包校验/安装失败：{}", e))
+                },
+                15_000,
+                240_000,
+            );
+            match r {
+                Err(e) => {
+                    log(&format!(
+                        "VPACK download src fail gen={} rank={} err={:?}",
+                        my_gen, rank, e
+                    ));
+                    let _ = std::fs::remove_file(&dst);
+                    last_err = e;
+                }
+                Ok(bytes) => {
+                    log(&format!(
+                        "VPACK download ok gen={} rank={} bytes={} dst={:?}",
+                        my_gen, rank, bytes, dst
+                    ));
+                    match zime_voice::pack::import_pack(&dst) {
+                        Ok(m) => {
+                            let name = if m.name.is_empty() { m.id.clone() } else { m.name.clone() };
+                            log(&format!(
+                                "VPACK download import ok id={} kind={} bytes={}",
+                                m.id, m.kind, m.bytes
+                            ));
+                            let _ = std::fs::remove_file(&dst);
+                            installed =
+                                Some(format!("{}（{}，{} 字节）", name, m.kind, m.bytes));
+                            break;
+                        }
+                        Err(e) => {
+                            log(&format!(
+                                "VPACK download import err gen={} rank={} {:?}",
+                                my_gen, rank, e
+                            ));
+                            let _ = std::fs::remove_file(&dst);
+                            last_err = format!("压缩包校验/安装失败：{}", e);
+                        }
                     }
                 }
             }
+        }
+        let _ = std::fs::remove_file(&dst);
+        let (code, msg) = match installed {
+            Some(m) => (2u8, m),
+            None => (
+                3u8,
+                format!("所有下载源都失败了（共 {} 个）：{}", total, last_err),
+            ),
         };
         if let Ok(mut g) = VPACK_DL.lock() {
-            *g = (code, 0, msg);
+            if g.gen == my_gen {
+                *g = VpackDl {
+                    stage: code,
+                    got: 0,
+                    msg,
+                    gen: my_gen,
+                    progress_ms: now_ms(),
+                };
+            }
         }
     });
     true
@@ -3537,7 +3762,7 @@ fn handle_line(line: &str) -> (String, bool) {
         // VPACKSTATUS：→ OK vpackstatus <0空闲|1下载中|2完成|3失败> <已下载字节> <hex 提示>
         "VPACKSTATUS" => {
             let g = VPACK_DL.lock().unwrap_or_else(|e| e.into_inner());
-            let (c, got, msg) = (g.0, g.1, g.2.clone());
+            let (c, got, msg) = (g.stage, g.got, g.msg.clone());
             drop(g);
             (format!("OK vpackstatus {} {} {}\n", c, got, hex_or_dash(&msg)), false)
         }
@@ -4642,5 +4867,40 @@ mod tests {
             assert!(!u.contains('@'), "默认源不得内嵌账号密码: {}", u);
             assert!(!u.starts_with("http://"), "默认源必须是 https");
         }
+    }
+
+    #[test]
+    fn vpack_sources_adds_mirrors_only_for_project_releases() {
+        let u = "https://github.com/izyw/zime/releases/download/voicepack-2026-06-05/Zime-voicepack-streaming-2026-06-05.zip";
+        let s = vpack_sources(u);
+        assert_eq!(s[0], u, "原始地址必须排第一");
+        assert!(s.len() >= 10, "应含多个镜像候选，实际 {}", s.len());
+        let rest = u.strip_prefix("https://github.com/").unwrap();
+        assert!(
+            s.iter().skip(1).all(|x| x.ends_with(rest) && x != u),
+            "镜像候选应指向同一个 release 文件：{:?}",
+            s
+        );
+        // 自定义/非本项目地址只用自己的，不套镜像
+        let c = "https://cloud.example.com/dav/voice.zip";
+        assert_eq!(vpack_sources(c), vec![c.to_string()]);
+        let other = "https://github.com/someone/other/releases/download/v1/x.zip";
+        assert_eq!(vpack_sources(other), vec![other.to_string()]);
+    }
+
+    #[test]
+    fn vpack_can_start_only_blocks_active_running_job() {
+        let now = 1_000_000u64;
+        assert!(vpack_can_start(0, 0, now));
+        assert!(vpack_can_start(2, now, now));
+        assert!(vpack_can_start(3, now, now));
+        // 正在下载且 30 秒内有进展：拒绝重复发起
+        assert!(!vpack_can_start(1, now - 1_000, now));
+        assert!(!vpack_can_start(1, now - (VPACK_STALE_MS - 1), now));
+        // 超过 30 秒无进展：旧任务视为卡死，允许新任务接管
+        assert!(vpack_can_start(1, now - VPACK_STALE_MS, now));
+        assert!(vpack_can_start(1, now - VPACK_STALE_MS * 3, now));
+        // progress_ms 晚于 now（时钟异常）也不能误判为停滞
+        assert!(!vpack_can_start(1, now + 5_000, now));
     }
 }
