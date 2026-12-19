@@ -721,6 +721,26 @@ pub fn toggle() {
         });
 }
 
+/// 语音胶囊按钮点击「结束对话」：运行中＝提交当前草稿并结束本次会话；
+/// 启动中＝取消本次启动（与再点一次麦克风一致）；空闲时忽略（不在空闲时起会话）。
+pub fn end_from_capsule() {
+    if is_running() {
+        crate::log("VOICE capsule -> stop");
+        let _ = std::thread::Builder::new()
+            .name("zime-voice-capend".into())
+            .spawn(|| {
+                let _ = stop(false);
+            });
+        return;
+    }
+    if STARTING.load(Ordering::SeqCst) {
+        START_CANCEL.store(true, Ordering::SeqCst);
+        crate::log("VOICE capsule -> cancel pending start");
+        return;
+    }
+    crate::log("VOICE capsule click ignored: idle");
+}
+
 /// 调试/自动化查询：`running=0|1 updates=N text=<hex> final=<hex>`。
 pub fn state_line() -> String {
     let running = is_running() as u8;

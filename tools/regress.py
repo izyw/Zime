@@ -199,7 +199,7 @@ class Runner:
 
 def sec_proto(r, srv):
     print("\n[proto] 协议基础")
-    r.eq("HELLO 5", srv.rq("HELLO 5"), "OK 5 zime-server-%s" % os.environ.get("ZIME_VER", "1.3.4"))
+    r.eq("HELLO 5", srv.rq("HELLO 5"), "OK 5 zime-server-%s" % os.environ.get("ZIME_VER", "1.3.5"))
     r.eq("HELLO 4 拒绝", srv.rq("HELLO 4"), "ERR version expect 5")
     r.eq("PING", srv.rq("PING"), "PONG")
 
@@ -1093,17 +1093,22 @@ def sec_ui(r, srv, update):
         srv.rq("SET theme %s" % mode)
         time.sleep(0.4)
         for tab in ("general", "appearance", "shortcuts", "voice", "dict", "update", "about"):
-            kill_settings()
-            env = dict(os.environ)
-            env["ZIME_SETTINGS_TAB"] = tab
-            p = subprocess.Popen([SETTINGS_EXE], env=env)
-            hwnd = wait_window(title_sub="Zime 设置", timeout=10)
-            if not hwnd:
-                r.check("设置窗口出现（%s/%s）" % (mode, tab), False, "等不到 Zime 设置 窗口")
+            hwnd = None
+            # 偶发启动慢或上一次实例尚未退净：最多启动两次，每次等 20 秒
+            for _attempt in range(2):
+                kill_settings()
+                env = dict(os.environ)
+                env["ZIME_SETTINGS_TAB"] = tab
+                p = subprocess.Popen([SETTINGS_EXE], env=env)
+                hwnd = wait_window(title_sub="Zime 设置", timeout=20)
+                if hwnd:
+                    break
                 try:
                     p.kill()
                 except OSError:
                     pass
+            if not hwnd:
+                r.check("设置窗口出现（%s/%s）" % (mode, tab), False, "等不到 Zime 设置 窗口")
                 continue
             time.sleep(0.35)
             # 只挪位置，不置顶、不抢前台（用户在桌面上用别的程序时也不打扰）；

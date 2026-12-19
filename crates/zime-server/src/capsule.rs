@@ -1,16 +1,22 @@
-//! 语音胶囊（HUD）：语音会话进行中，在屏幕水平居中、底部上方的位置浮出一枚黑色胶囊，
+//! 语音胶囊（HUD / 按钮）：语音会话进行中，在屏幕水平居中、底部上方的位置浮出一枚黑色胶囊，
 //! 内部一族点状竖线随采集到的实时音量起伏（类似豆包输入法的语音输入提示）。
+//! 悬停胶囊时在其上方浮出「结束对话」提示，点击胶囊即结束本次语音输入（提交当前草稿）。
 //!
 //! 设计：
-//! - 独立顶层窗口线程（与状态栏同构），`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
-//!   | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`：点击穿透、不抢焦点、不进任务栏 / Alt-Tab。
+//! - 独立顶层窗口线程（与状态栏同构），`WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+//!   | WS_EX_TOPMOST`：不抢焦点、不进任务栏 / Alt-Tab；分层窗口按 alpha 命中，胶囊周围透明区
+//!   鼠标自动穿透到下层窗口，只有胶囊（以及悬停时的提示气泡）接收鼠标。
 //! - 用 `UpdateLayeredWindow` 呈现自绘的预乘 32bpp BGRA 位图：胶囊圆角与点状竖线都走
-//!   有向距离场（SDF）解析抗锯齿，任意 DPI 下边缘平滑；不依赖 GDI/GDI+ 字体。
+//!   有向距离场（SDF）解析抗锯齿，任意 DPI 下边缘平滑；提示文字用 GDI 灰阶抗锯齿渲染到
+//!   蒙版后按 alpha 合成进同一张预乘位图（不走 ClearType，避免彩边）。
 //! - 会话生命周期由 `voice.rs` 驱动：`start()` 成功后 `show()`，`stop()` 收尾后 `hide()`；
-//!   采集线程每帧把 RMS 音量交给 `set_level()`，窗口线程 16ms 定时器平滑电平并重绘波动。
+//!   采集线程每帧把 RMS 音量交给 `set_level()`，窗口线程 16ms 定时器平滑电平并重绘波动，
+//!   同时按光标位置更新悬停态（透明区收不到 WM_MOUSEMOVE 也不会漏掉离开）。
+//! - 点击胶囊调用 `voice::end_from_capsule()`：运行中提交结束，启动中取消本次启动。
 //!
 //! 视觉（96 DPI 设计像素）：胶囊 128×34、全圆角；19 根竖线（静音时是 3×4.2 的圆点），
 //! 说话时按电平与多频正弦相位拉高（最高 22），左青右蓝紫线性渐变，胶囊底色近黑 94% 不透明。
+//! 窗口总高 64 = 提示气泡 24 + 间隔 6 + 胶囊 34；气泡 76×24 居中显示在胶囊上方。
 
 #![allow(non_snake_case)]
 
@@ -21,26 +27,40 @@ use std::time::Instant;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW,
-    MonitorFromPoint, MonitorFromWindow, ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER,
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GetDC,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ReleaseDC, SelectObject, SetBkMode,
+    SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO,
+    BITMAPINFOHEADER, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DIB_RGB_COLORS, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBITMAP, HDC, HGDIOBJ,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW,
-    GetSystemMetrics, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer,
-    SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, HWND_TOPMOST, SM_CXSCREEN,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetForegroundWindow,
+    GetMessageW, GetSystemMetrics, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
+    RegisterClassW, SetCursor, SetTimer, SetWindowPos, ShowWindow,
+    TranslateMessage, UpdateLayeredWindow, HWND_TOPMOST, IDC_HAND, MA_NOACTIVATE, SM_CXSCREEN,
     SM_CYSCREEN, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_DESTROY,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 // ---------------------------------------------------------------- 视觉常量（96 DPI 设计像素）
 
 const DESIGN_W: f32 = 128.0;
+/// 胶囊本体高度（设计像素）
 const DESIGN_H: f32 = 34.0;
+/// 悬停提示文字与气泡（设计像素）：气泡 76×24、圆角 8，居中浮在胶囊上方，间隔 6
+const TIP_TEXT: &str = "结束对话";
+const TIP_W: f32 = 76.0;
+const TIP_H: f32 = 24.0;
+const TIP_GAP: f32 = 6.0;
+const TIP_RADIUS: f32 = 8.0;
+const TIP_FONT: f32 = 12.5;
+/// 窗口总设计高度：提示气泡 + 间隔 + 胶囊（胶囊贴窗口底边，底边位置与旧版一致）
+const TOTAL_H: f32 = DESIGN_H + TIP_GAP + TIP_H;
 /// 胶囊底边到工作区底边的间距（扣掉任务栏后的可用区域底部）
 const GAP_BOTTOM: f32 = 14.0;
 const DOTS: usize = 19;
@@ -51,10 +71,17 @@ const DOT_BASE_H: f32 = 4.2;
 /// 满电平时的最大竖线高度
 const DOT_MAX_H: f32 = 22.0;
 const PILL_RGB: (f32, f32, f32) = (10.0, 10.0, 12.0);
+/// 悬停（可点击）时胶囊底色略提亮，给按钮反馈
+const PILL_RGB_HOVER: (f32, f32, f32) = (26.0, 27.0, 34.0);
 const PILL_ALPHA: f32 = 0.94;
 /// 渐变：左青 #36D8CE → 右蓝紫 #606CFF
 const GRAD_L: (f32, f32, f32) = (54.0, 216.0, 206.0);
 const GRAD_R: (f32, f32, f32) = (96.0, 108.0, 255.0);
+/// 悬停提示气泡：深灰底、1px 淡描边、近白字
+const TIP_BG: (f32, f32, f32) = (27.0, 28.0, 34.0);
+const TIP_BG_A: f32 = 0.96;
+const TIP_BORDER_A: f32 = 0.20;
+const TIP_TEXT_RGB: (f32, f32, f32) = (245.0, 247.0, 252.0);
 
 /// 动画帧间隔（毫秒），约 60fps
 const TICK_MS: u32 = 16;
@@ -85,13 +112,152 @@ fn wide_nul(s: &str) -> Vec<u16> {
 
 // ---------------------------------------------------------------- 渲染（纯函数，可单测）
 
-/// 按 DPI 比例换算的物理窗口尺寸（像素）。
+/// 按 DPI 比例换算的物理窗口尺寸（像素）：宽 128、高 64（含上方提示气泡区）。
 pub fn frame_size(scale: f32) -> (i32, i32) {
     let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     (
         (DESIGN_W * s).round().max(1.0) as i32,
-        (DESIGN_H * s).round().max(1.0) as i32,
+        (TOTAL_H * s).round().max(1.0) as i32,
     )
+}
+
+/// 提示文字蒙版（灰阶 alpha，0..255）：GDI 按物理像素渲染一次，之后每帧只做合成。
+struct TipMask {
+    w: usize,
+    h: usize,
+    a: Vec<u8>,
+}
+
+/// 用 GDI 把 `TIP_TEXT` 居中画到 mw×mh 的黑底 32bpp DIB，取亮度作为 alpha 蒙版。
+/// 关闭 ClearType（ANTIALIASED_QUALITY），避免在深色底上出现彩色镶边。
+unsafe fn build_tip_mask(scale: f32) -> Option<TipMask> {
+    let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let mw = (TIP_W * s).round().max(1.0) as i32;
+    let mh = (TIP_H * s).round().max(1.0) as i32;
+    let screen = GetDC(None);
+    let mem = CreateCompatibleDC(Some(screen));
+    ReleaseDC(None, screen);
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: mw,
+            biHeight: -mh, // 负高度 = top-down
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    let Ok(bmp) = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+        let _ = DeleteDC(mem);
+        return None;
+    };
+    if bits.is_null() {
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
+        let _ = DeleteDC(mem);
+        return None;
+    }
+    let old = SelectObject(mem, HGDIOBJ(bmp.0));
+    std::ptr::write_bytes(bits as *mut u8, 0, (mw as usize) * (mh as usize) * 4);
+    let face = wide_nul("Microsoft YaHei UI");
+    let fpx = ((TIP_FONT * s).round() as i32).max(9);
+    let font = CreateFontW(
+        -fpx,
+        0,
+        0,
+        0,
+        500,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        ANTIALIASED_QUALITY,
+        DEFAULT_PITCH.0 as u32,
+        PCWSTR(face.as_ptr()),
+    );
+    let old_f = SelectObject(mem, HGDIOBJ(font.0));
+    SetBkMode(mem, TRANSPARENT);
+    SetTextColor(mem, COLORREF(0x00FF_FFFF));
+    let mut wv: Vec<u16> = TIP_TEXT.encode_utf16().collect();
+    let mut rc = RECT { left: 0, top: 0, right: mw, bottom: mh };
+    DrawTextW(
+        mem,
+        &mut wv[..],
+        &mut rc,
+        DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+    );
+    let mut a = vec![0u8; (mw as usize) * (mh as usize)];
+    let src = std::slice::from_raw_parts(bits as *const u8, a.len() * 4);
+    for (i, px) in src.chunks_exact(4).enumerate() {
+        // 白字黑底，alpha 取 BGR 最大值（灰阶覆盖度）
+        a[i] = px[0].max(px[1]).max(px[2]);
+    }
+    SelectObject(mem, old_f);
+    let _ = DeleteObject(HGDIOBJ(font.0));
+    SelectObject(mem, old);
+    let _ = DeleteObject(HGDIOBJ(bmp.0));
+    let _ = DeleteDC(mem);
+    Some(TipMask { w: mw as usize, h: mh as usize, a })
+}
+
+/// 把悬停提示（气泡 + 文字）合成到预乘 BGRA 缓冲的顶部区域。
+fn composite_tip(buf: &mut [u8], w: usize, h: usize, scale: f32, mask: &TipMask) {
+    if buf.len() < w * h * 4 || mask.w == 0 || mask.h == 0 {
+        return;
+    }
+    let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let mw = mask.w.min(w);
+    let mh = mask.h.min(h);
+    let bx = (w - mw) / 2;
+    let by = 0usize;
+    let bw = mw as f32;
+    let bh = mh as f32;
+    let cx = bw * 0.5;
+    let cy = bh * 0.5;
+    let r = (TIP_RADIUS * s).min(bh * 0.5).max(0.0);
+    let ring_w = s.max(1.0);
+    for my in 0..mh {
+        let py = my as f32 + 0.5;
+        for mx in 0..mw {
+            let px = mx as f32 + 0.5;
+            let d = sd_round_rect(px, py, cx, cy, bw * 0.5, bh * 0.5, r);
+            let fill_cov = (0.5 - d).clamp(0.0, 1.0) * TIP_BG_A;
+            let ring = (1.0 - (d.abs() / ring_w)).clamp(0.0, 1.0) * TIP_BORDER_A;
+            let ta = mask.a[my * mask.w + mx] as f32 / 255.0;
+            if fill_cov <= 0.0 && ring <= 0.0 && ta <= 0.0 {
+                continue;
+            }
+            let off = ((by + my) * w + (bx + mx)) * 4;
+            // 以预乘 alpha 的 over 合成逐层叠加：气泡底 → 描边 → 文字
+            let mut pr = buf[off + 2] as f32 / 255.0;
+            let mut pg = buf[off + 1] as f32 / 255.0;
+            let mut pb = buf[off] as f32 / 255.0;
+            let mut pa = buf[off + 3] as f32 / 255.0;
+            let layers: [(f32, f32, f32, f32); 3] = [
+                (TIP_BG.0 / 255.0, TIP_BG.1 / 255.0, TIP_BG.2 / 255.0, fill_cov),
+                (1.0, 1.0, 1.0, ring),
+                (TIP_TEXT_RGB.0 / 255.0, TIP_TEXT_RGB.1 / 255.0, TIP_TEXT_RGB.2 / 255.0, ta),
+            ];
+            for (lr, lg, lb, la) in layers {
+                if la <= 0.0 {
+                    continue;
+                }
+                let inv = 1.0 - la;
+                pr = lr * la + pr * inv;
+                pg = lg * la + pg * inv;
+                pb = lb * la + pb * inv;
+                pa = la + pa * inv;
+            }
+            buf[off] = (pb * 255.0).round().clamp(0.0, 255.0) as u8;
+            buf[off + 1] = (pg * 255.0).round().clamp(0.0, 255.0) as u8;
+            buf[off + 2] = (pr * 255.0).round().clamp(0.0, 255.0) as u8;
+            buf[off + 3] = (pa * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
 }
 
 /// 采集 RMS → 显示电平 0..1：语音 RMS 约 0.016（中位）~ 0.27（响），
@@ -134,8 +300,10 @@ fn sd_round_rect(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -
     (ax * ax + ay * ay).sqrt() + qx.max(qy).min(0.0) - r
 }
 
-/// 画一帧到预乘 BGRA 缓冲（长度需 ≥ w*h*4）。`level` 为 0..1 显示电平，`t` 为秒。
-pub fn render_frame(buf: &mut [u8], w: usize, h: usize, scale: f32, level: f32, t: f32) {
+/// 画一帧到预乘 BGRA 缓冲（长度需 ≥ w*h*4）。`level` 为 0..1 显示电平，`t` 为秒，
+/// `hover` 为真时胶囊底提亮（悬停可点击态）；胶囊画在窗口底部 34 设计像素内，
+/// 上方留给提示气泡（由 `composite_tip` 叠加）。
+pub fn render_frame(buf: &mut [u8], w: usize, h: usize, scale: f32, level: f32, t: f32, hover: bool) {
     let need = w * h * 4;
     if buf.len() < need {
         return;
@@ -147,10 +315,13 @@ pub fn render_frame(buf: &mut [u8], w: usize, h: usize, scale: f32, level: f32, 
     let wf = w as f32;
     let hf = h as f32;
     let cx = wf * 0.5;
-    let cy = hf * 0.5;
-    let pill_hw = wf * 0.5;
-    let pill_hh = hf * 0.5;
+    let pill_h = DESIGN_H * s;
+    let pill_top = hf - pill_h;
+    let cy = pill_top + pill_h * 0.5;
+    let pill_hw = (DESIGN_W * s) * 0.5;
+    let pill_hh = pill_h * 0.5;
     let pill_r = pill_hh;
+    let pill_rgb = if hover { PILL_RGB_HOVER } else { PILL_RGB };
 
     // 预先算每根竖线的几何与颜色（19 根，极小）
     let dot_hw = DOT_W * 0.5 * s;
@@ -167,16 +338,18 @@ pub fn render_frame(buf: &mut [u8], w: usize, h: usize, scale: f32, level: f32, 
         );
     }
 
-    for y in 0..h {
+    // 胶囊上方区域保持全透明（分层窗口按 alpha 命中，透明处鼠标穿透）
+    let y0 = (pill_top.floor() as isize - 1).max(0) as usize;
+    for y in y0..h {
         let py = y as f32 + 0.5;
         for x in 0..w {
             let px = x as f32 + 0.5;
             // 先画胶囊底
             let pd = sd_round_rect(px, py, cx, cy, pill_hw, pill_hh, pill_r);
             let pcover = (0.5 - pd).clamp(0.0, 1.0) * PILL_ALPHA;
-            let mut r = PILL_RGB.0 * pcover;
-            let mut g = PILL_RGB.1 * pcover;
-            let mut b = PILL_RGB.2 * pcover;
+            let mut r = pill_rgb.0 * pcover;
+            let mut g = pill_rgb.1 * pcover;
+            let mut b = pill_rgb.2 * pcover;
             let mut a = pcover;
             if pcover > 0.0 || pd < 1.0 {
                 // 再叠点状竖线（从左到右渐变，带抗锯齿）
@@ -221,6 +394,12 @@ struct Win {
     lvl: f32,
     t0: Instant,
     last_tick: Instant,
+    /// 光标是否在胶囊上（悬停显示「结束对话」）
+    hovered: bool,
+    /// 左键在胶囊上按下、尚未松开
+    pressed: bool,
+    /// 提示文字蒙版（按 DPI 懒生成）
+    tip: Option<TipMask>,
 }
 
 impl Win {
@@ -237,6 +416,9 @@ impl Win {
             lvl: 0.0,
             t0: Instant::now(),
             last_tick: Instant::now(),
+            hovered: false,
+            pressed: false,
+            tip: None,
         }
     }
 
@@ -377,13 +559,76 @@ unsafe fn present(h: HWND, c: &Win) {
     }
 }
 
-/// 定时器每拍：按采集电平平滑后重绘并更新。
+/// 光标是否落在胶囊圆角矩形内（物理像素，相对窗口左上角）。
+fn point_in_pill(px: f32, py: f32, w: f32, h: f32, scale: f32) -> bool {
+    let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let pill_h = DESIGN_H * s;
+    if pill_h <= 0.0 || w <= 0.0 || h <= 0.0 {
+        return false;
+    }
+    let cy = h - pill_h * 0.5;
+    sd_round_rect(px, py, w * 0.5, cy, (DESIGN_W * s) * 0.5, pill_h * 0.5, pill_h * 0.5) <= 0.5
+}
+
+/// 光标是否落在悬停提示气泡内（物理像素，相对窗口左上角）。
+fn point_in_tip(px: f32, py: f32, w: f32, h: f32, scale: f32) -> bool {
+    let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let bw = TIP_W * s;
+    let bh = (TIP_H * s).min(h);
+    if bw <= 0.0 || bh <= 0.0 || w <= 0.0 {
+        return false;
+    }
+    sd_round_rect(px, py, w * 0.5, bh * 0.5, bw * 0.5, bh * 0.5, (TIP_RADIUS * s).min(bh * 0.5)) <= 0.5
+}
+
+/// 当前光标相对胶囊窗口左上角的物理坐标以及窗口几何 (lx, ly, w, h, scale)。
+unsafe fn cursor_geom() -> Option<(f32, f32, i32, i32, f32)> {
+    let mut pt = POINT::default();
+    if GetCursorPos(&mut pt).is_err() {
+        return None;
+    }
+    WIN.with(|cell| {
+        let c = cell.borrow();
+        if c.w <= 0 || c.h <= 0 {
+            return None;
+        }
+        Some(((pt.x - c.x) as f32, (pt.y - c.y) as f32, c.w, c.h, c.scale))
+    })
+}
+
+unsafe fn cursor_in_pill() -> bool {
+    match cursor_geom() {
+        Some((lx, ly, w, h, sc)) => point_in_pill(lx, ly, w as f32, h as f32, sc),
+        None => false,
+    }
+}
+
+/// 定时器每拍：按采集电平平滑后重绘并更新；同时按光标位置刷新悬停态
+/// （胶囊上方是 alpha=0 的透明区，指针移到那里后本窗口收不到 WM_MOUSEMOVE，
+/// 所以悬停不能只靠鼠标消息维护）。
 unsafe fn tick(h: HWND) {
+    let mut cp = POINT::default();
+    let has_cp = GetCursorPos(&mut cp).is_ok();
     WIN.with(|cell| {
         let mut b = cell.borrow_mut();
         let c = &mut *b;
         if c.w <= 0 || c.h <= 0 || c.bits.is_null() {
             return;
+        }
+        if has_cp {
+            let lx = (cp.x - c.x) as f32;
+            let ly = (cp.y - c.y) as f32;
+            let wf = c.w as f32;
+            let hf = c.h as f32;
+            let sc = c.scale;
+            let s_eff = if sc.is_finite() && sc > 0.0 { sc } else { 1.0 };
+            let pill_top = hf - DESIGN_H * s_eff;
+            let in_pill = point_in_pill(lx, ly, wf, hf, sc);
+            // 已在悬停时，光标沿窗口内移到上方提示气泡（含 6px 间隔）也保持悬停，避免气泡闪退
+            let in_window = lx >= 0.0 && ly >= 0.0 && lx < wf && ly < hf;
+            let keep = c.hovered
+                && ((in_window && ly < pill_top) || point_in_tip(lx, ly, wf, hf, sc));
+            c.hovered = in_pill || keep;
         }
         let now = Instant::now();
         let dt = now.duration_since(c.last_tick).as_secs_f32().clamp(0.0, 0.1);
@@ -397,7 +642,15 @@ unsafe fn tick(h: HWND) {
         let t = now.duration_since(c.t0).as_secs_f32();
         let n = (c.w as usize) * (c.h as usize) * 4;
         let buf = std::slice::from_raw_parts_mut(c.bits, n);
-        render_frame(buf, c.w as usize, c.h as usize, c.scale, c.lvl, t);
+        render_frame(buf, c.w as usize, c.h as usize, c.scale, c.lvl, t, c.hovered);
+        if c.hovered {
+            if c.tip.is_none() {
+                c.tip = build_tip_mask(c.scale);
+            }
+            if let Some(ref m) = c.tip {
+                composite_tip(buf, c.w as usize, c.h as usize, c.scale, m);
+            }
+        }
         present(h, c);
     });
 }
@@ -428,11 +681,14 @@ unsafe fn show_now(h: HWND) {
         c.x = x;
         c.y = y;
         c.lvl = 0.0;
+        c.hovered = false;
+        c.pressed = false;
+        c.tip = None;
         c.bits = std::ptr::null_mut(); // 尺寸可能变了
         if ensure_buffer(c) {
             let n = (w as usize) * (hgt as usize) * 4;
             let buf = std::slice::from_raw_parts_mut(c.bits, n);
-            render_frame(buf, w as usize, hgt as usize, scale, 0.0, 0.0);
+            render_frame(buf, w as usize, hgt as usize, scale, 0.0, 0.0, false);
             c.t0 = Instant::now();
             c.last_tick = c.t0;
             present(h, c);
@@ -448,6 +704,8 @@ unsafe fn hide_now(h: HWND) {
     WIN.with(|cell| {
         let mut b = cell.borrow_mut();
         b.lvl = 0.0;
+        b.hovered = false;
+        b.pressed = false;
     });
 }
 
@@ -467,6 +725,54 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             if SHOWN.load(Ordering::SeqCst) {
                 tick(h);
             }
+            LRESULT(0)
+        }
+        // 点击不抢焦点（顶层无激活弹窗）：事件仍正常送到本窗口
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_SETCURSOR => {
+            if cursor_in_pill() {
+                if let Ok(hc) = LoadCursorW(None, IDC_HAND) {
+                    SetCursor(Some(hc));
+                }
+                LRESULT(1)
+            } else {
+                DefWindowProcW(h, msg, wparam, lparam)
+            }
+        }
+        WM_LBUTTONDOWN => {
+            if cursor_in_pill() {
+                WIN.with(|cell| cell.borrow_mut().pressed = true);
+                let _ = SetCapture(h);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let (was, inside) = match cursor_geom() {
+                Some((lx, ly, w, hgt, sc)) => {
+                    let inside = point_in_pill(lx, ly, w as f32, hgt as f32, sc);
+                    let was = WIN.with(|cell| {
+                        let mut c = cell.borrow_mut();
+                        let p = c.pressed;
+                        c.pressed = false;
+                        p
+                    });
+                    (was, inside)
+                }
+                None => (false, false),
+            };
+            if was {
+                let _ = ReleaseCapture();
+                // 只在胶囊上按下并松开才算点击；按下后拖出胶囊取消
+                if inside && SHOWN.load(Ordering::SeqCst) {
+                    crate::log("CAPSULE click -> end voice");
+                    crate::voice::end_from_capsule();
+                }
+            }
+            LRESULT(0)
+        }
+        // 捕获被系统收走（切换窗口等）：清掉按下态，不误触发结束
+        0x0215 => {
+            WIN.with(|cell| cell.borrow_mut().pressed = false);
             LRESULT(0)
         }
         // 忽略系统对跨屏 DPICHANGED 的建议矩形：位置/尺寸由 show_now 自己算
@@ -502,8 +808,10 @@ pub fn start() {
             };
             RegisterClassW(&wc);
             let title = wide_nul("Zime 语音胶囊");
+            // 不再加 WS_EX_TRANSPARENT：胶囊要能接鼠标；分层窗口按 alpha 命中，
+            // 胶囊周围（含上方提示区）alpha=0 的像素仍自动穿透到下层窗口。
             let h = match CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 PCWSTR(class_name.as_ptr()),
                 PCWSTR(title.as_ptr()),
                 WS_POPUP,
@@ -570,12 +878,16 @@ pub fn set_level(rms: f32) {
 mod tests {
     use super::*;
 
-    fn frame(scale: f32, level: f32, t: f32) -> (usize, usize, Vec<u8>) {
+    fn frame_hover(scale: f32, level: f32, t: f32, hover: bool) -> (usize, usize, Vec<u8>) {
         let (w, h) = frame_size(scale);
         let (w, h) = (w as usize, h as usize);
         let mut buf = vec![0u8; w * h * 4];
-        render_frame(&mut buf, w, h, scale, level, t);
+        render_frame(&mut buf, w, h, scale, level, t, hover);
         (w, h, buf)
+    }
+
+    fn frame(scale: f32, level: f32, t: f32) -> (usize, usize, Vec<u8>) {
+        frame_hover(scale, level, t, false)
     }
 
     fn px(buf: &[u8], w: usize, x: usize, y: usize) -> (u8, u8, u8, u8) {
@@ -585,10 +897,10 @@ mod tests {
 
     #[test]
     fn frame_size_scales_with_dpi() {
-        assert_eq!(frame_size(1.0), (128, 34));
-        assert_eq!(frame_size(1.5), (192, 51));
-        assert_eq!(frame_size(2.0), (256, 68));
-        assert_eq!(frame_size(0.0), (128, 34));
+        assert_eq!(frame_size(1.0), (128, 64));
+        assert_eq!(frame_size(1.5), (192, 96));
+        assert_eq!(frame_size(2.0), (256, 128));
+        assert_eq!(frame_size(0.0), (128, 64));
     }
 
     #[test]
@@ -609,12 +921,18 @@ mod tests {
         for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
             assert_eq!(px(&buf, w, x, y).3, 0, "corner {x},{y}");
         }
-        // 胶囊上缘内部：深色不透明底
-        let (b, g, r, a) = px(&buf, w, w / 2, 3);
+        // 窗口上方提示区（未悬停）全透明：不挡下层窗口的鼠标点击（分层窗口按 alpha 命中）
+        let (_, _, _, a_top) = px(&buf, w, w / 2, 3);
+        assert_eq!(a_top, 0, "tip area must be transparent");
+        let (_, _, _, a_gap) = px(&buf, w, w / 2, 20);
+        assert_eq!(a_gap, 0, "gap above pill must be transparent");
+        // 胶囊上缘内部（胶囊贴窗口底边）：深色不透明底
+        let pill_top = h - DESIGN_H as usize;
+        let (b, g, r, a) = px(&buf, w, w / 2, pill_top + 3);
         assert!(a > 200, "pill alpha={a}");
         assert!(r < 40 && g < 40 && b < 40, "pill rgb=({r},{g},{b})");
-        // 中线一行：19 根竖线 => 19 段亮色
-        let y = h / 2;
+        // 胶囊中线一行：19 根竖线 => 19 段亮色
+        let y = pill_top + DESIGN_H as usize / 2;
         let mut runs = 0;
         let mut in_run = false;
         let mut first_col: Option<(u8, u8, u8)> = None;
@@ -682,11 +1000,84 @@ mod tests {
     #[test]
     fn hi_dpi_frame_stays_inside_bounds() {
         let (w, h, buf) = frame(2.0, 1.0, 0.3);
-        assert_eq!((w, h), (256, 68));
+        assert_eq!((w, h), (256, 128));
         assert_eq!(px(&buf, w, 0, 0).3, 0);
         assert_eq!(px(&buf, w, w - 1, h - 1).3, 0);
-        let (_, _, _, a) = px(&buf, w, w / 2, h / 2);
+        // 2x 下胶囊高 68、贴底：中线在 h-34
+        let (_, _, _, a) = px(&buf, w, w / 2, h - 34);
         assert!(a > 200);
+    }
+
+    #[test]
+    fn hover_brightens_pill_base() {
+        let (w, h, idle) = frame_hover(1.0, 0.0, 0.0, false);
+        let (_, _, hov) = frame_hover(1.0, 0.0, 0.0, true);
+        let y = h - DESIGN_H as usize + 3;
+        let (b0, g0, r0, a0) = px(&idle, w, w / 2, y);
+        let (b1, g1, r1, a1) = px(&hov, w, w / 2, y);
+        assert!(a0 > 200 && a1 > 200, "a0={a0} a1={a1}");
+        assert!(r1 > r0 + 8 && g1 > g0 + 8 && b1 > b0 + 8, "idle=({r0},{g0},{b0}) hover=({r1},{g1},{b1})");
+        // 悬停帧的绘制本身仍不画提示：上方区域保持透明，气泡由 composite_tip 叠加
+        assert_eq!(px(&hov, w, w / 2, 3).3, 0);
+    }
+
+    #[test]
+    fn pill_and_tip_hit_testing() {
+        let (w, h) = (128.0f32, 64.0f32);
+        // 胶囊中线中心命中
+        assert!(point_in_pill(64.0, 47.0, w, h, 1.0));
+        // 上方提示区、四角、胶囊下方窗口外都不命中
+        assert!(!point_in_pill(64.0, 10.0, w, h, 1.0));
+        assert!(!point_in_pill(1.0, 63.0, w, h, 1.0));
+        assert!(!point_in_pill(64.0, 65.0, w, h, 1.0));
+        // 提示气泡：顶部居中 76×24
+        assert!(point_in_tip(64.0, 12.0, w, h, 1.0));
+        assert!(point_in_tip(30.0, 12.0, w, h, 1.0));
+        assert!(!point_in_tip(10.0, 12.0, w, h, 1.0));
+        assert!(!point_in_tip(64.0, 45.0, w, h, 1.0));
+        // 2x 物理坐标
+        assert!(point_in_pill(128.0, 94.0, 256.0, 128.0, 2.0));
+        assert!(!point_in_pill(128.0, 40.0, 256.0, 128.0, 2.0));
+    }
+
+    #[test]
+    fn composite_tip_draws_bubble_with_text() {
+        let (w, h, mut buf) = frame(1.0, 0.0, 0.0);
+        let (w, h) = (w as usize, h as usize);
+        // 合成前上方全透明
+        assert_eq!(px(&buf, w, w / 2, 12).3, 0);
+        // 合成人工蒙版：仅中心一个亮像素，避免依赖系统字体
+        let (mw, mh) = ((TIP_W as usize), (TIP_H as usize));
+        let mut a = vec![0u8; mw * mh];
+        a[(mh / 2) * mw + mw / 2] = 255;
+        let mask = TipMask { w: mw, h: mh, a };
+        composite_tip(&mut buf, w, h, 1.0, &mask);
+        let bx = (w - mw) / 2;
+        // 中心：蒙版亮像素 → 文字近白、不透明
+        let (b, g, r, al) = px(&buf, w, w / 2, mh / 2);
+        assert!(al > 240, "text alpha={al}");
+        assert!(r > 220 && g > 220 && b > 220, "text rgb=({r},{g},{b})");
+        // 气泡内偏离文字的左侧：深灰底、96% 不透明
+        let (b2, g2, r2, al2) = px(&buf, w, bx + 4, mh / 2);
+        assert!(al2 > 225, "bubble fill alpha={al2}");
+        assert!(r2 < 60 && g2 < 60 && b2 < 70, "bubble rgb=({r2},{g2},{b2})");
+        // 圆角外（气泡左上角像素）透明
+        assert_eq!(px(&buf, w, bx, 0).3, 0);
+        // 胶囊区域不受影响
+        let y = h - DESIGN_H as usize + 3;
+        assert!(px(&buf, w, w / 2, y).3 > 200);
+    }
+
+    #[test]
+    fn build_tip_mask_has_text_coverage() {
+        unsafe {
+            let m = build_tip_mask(1.0).expect("GDI 蒙版应生成");
+            assert_eq!((m.w, m.h), (TIP_W as usize, TIP_H as usize));
+            let lit = m.a.iter().filter(|&&v| v > 40).count();
+            assert!(lit > 20, "提示文字应有可见笔画，lit={lit}");
+            let m2 = build_tip_mask(2.5).expect("GDI 蒙版应生成");
+            assert_eq!((m2.w, m2.h), ((TIP_W * 2.5) as usize, (TIP_H * 2.5) as usize));
+        }
     }
 
     #[test]
@@ -696,11 +1087,11 @@ mod tests {
         unsafe {
             let mut c = Win::new();
             c.w = 128;
-            c.h = 34;
+            c.h = 64;
             c.scale = 1.0;
             assert!(ensure_buffer(&mut c), "CreateDIBSection 应成功");
             assert!(!c.bits.is_null());
-            assert_eq!((c.w, c.h), (128, 34));
+            assert_eq!((c.w, c.h), (128, 64));
             // 已建好时复用同一缓冲
             let p = c.bits;
             assert!(ensure_buffer(&mut c));

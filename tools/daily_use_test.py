@@ -854,8 +854,15 @@ def t_sel_right2(c):
 def t_sel_left_wrap(c):
     cs = c.cand("nihao")
     page = int(c.conf().get("page", "7"))
+    last = cs[page - 1]
     c.seq("nihao<left> ")
-    return c.eq(cs[page - 1], note="CAND=%r" % cs[:page])
+    got = c.text()
+    # 末项可能是只消耗前半段拼音的字（如每页 9 项时第 9 项「尼」，余下 hao 继续组词挂成预编辑）。
+    # 此时按 Esc 取消剩余预编辑，文档里应只留下已上屏的末项。
+    if len(got) > len(last) and got.startswith(last):
+        c.seq("<esc>")
+        got = c.text()
+    return c.eq(last, got, note="CAND=%r" % cs[:page])
 
 
 @case("select", "Tab 选下一个候选后空格（nihao）")

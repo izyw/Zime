@@ -209,6 +209,10 @@ enum Hit {
 #[derive(Clone, Default)]
 struct Layout {
     kind: Kind,
+    /// 生成本布局时的候选总数。双行/单行模式一行放不下会截断（rects 只含实际显示的项，
+    /// 其余收进「更多」），所以 rects.len() 可能小于 items.len()，不能拿两者是否相等
+    /// 判断布局是否过期——过期与否只看 items_len 和 kind。
+    items_len: usize,
     /// 候选热区（悬停/按下底、焦点环都以它为准）
     rects: Vec<RECT>,
     /// 每项是否置顶（绘制钉子并加宽该项）
@@ -523,6 +527,7 @@ fn compute_layout(
     is_last: bool,
 ) -> Layout {
     let mut l = Layout::default();
+    l.items_len = items.len();
     // 无候选态：仍弹出候选窗，候选区画「无候选，回车可上屏拼音」（13px ink-3），
     // 不弹错误、不报错；拼音串与光标照常显示（形态跟随当前 cand_style）。
     if items.is_empty() {
@@ -1133,7 +1138,8 @@ fn rect_contains(r: &RECT, x: i32, y: i32) -> bool {
 
 fn hit_test(st: &State, x: i32, y: i32) -> Hit {
     let l = &st.layout;
-    if st.items.is_empty() || l.rects.len() != st.items.len() {
+    // rects 只含实际显示的项（一行放不下时截断收进「更多」），不能要求它与 items 等长
+    if st.items.is_empty() || l.rects.is_empty() || l.items_len != st.items.len() {
         return Hit::None;
     }
     match l.kind {
@@ -1446,7 +1452,7 @@ fn paint(h: HWND, dc: HDC) {
     }
     // 借用 st 中的布局（原先每帧 clone 整份 Layout＝10 个 Vec 的复制）
     let computed;
-    let l: &Layout = if st.layout.rects.len() == st.items.len()
+    let l: &Layout = if st.layout.items_len == st.items.len()
         && st.layout.w > 0
         && st.layout.kind == cur_kind()
     {
@@ -1823,7 +1829,7 @@ fn refresh_window() {
         return;
     }
     sync_dpi(h);
-    if st.layout.rects.len() != st.items.len()
+    if st.layout.items_len != st.items.len()
         || st.layout.w == 0
         || st.layout.kind != cur_kind()
     {
@@ -2051,7 +2057,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 };
                 if s.visible && !s.items.is_empty() {
                     // 布局还没算过（刚 show，刷新消息尚未处理）：这里补算一次，命中才准
-                    if s.layout.rects.len() != s.items.len()
+                    if s.layout.items_len != s.items.len()
                         || s.layout.w == 0
                         || s.layout.kind != cur_kind()
                     {
@@ -2116,7 +2122,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 return LRESULT(0);
             }
             let mut probe = st.clone();
-            if probe.layout.rects.len() != probe.items.len()
+            if probe.layout.items_len != probe.items.len()
                 || probe.layout.w == 0
                 || probe.layout.kind != cur_kind()
             {
@@ -2167,7 +2173,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 return LRESULT(0);
             }
             let mut probe = st.clone();
-            if probe.layout.rects.len() != probe.items.len()
+            if probe.layout.items_len != probe.items.len()
                 || probe.layout.w == 0
                 || probe.layout.kind != cur_kind()
             {
@@ -2230,7 +2236,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             let st = STATE.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
             if st.visible && !st.items.is_empty() {
                 let mut probe = st.clone();
-                if probe.layout.rects.len() != probe.items.len() {
+                if probe.layout.items_len != probe.items.len() {
                     probe.layout = measure(&probe);
                 }
                 if let Hit::Item(i) = hit_test(&probe, x, y) {
@@ -2475,5 +2481,34 @@ pub fn hide() {
         unsafe {
             let _ = PostMessageW(Some(h), WM_APP_REFRESH, WPARAM(0), LPARAM(0));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r(l: i32, t: i32, rr: i32, b: i32) -> RECT {
+        RECT { left: l, top: t, right: rr, bottom: b }
+    }
+
+    /// 一行放不下时布局会截断：rects 只含实际显示的项（少于 items），
+    /// 命中测试必须仍能命中可见项——旧判据要求 rects.len() == items.len()，
+    /// 截断后 hover/点击全部失效。
+    #[test]
+    fn hit_test_truncated_row_still_hits_visible_item() {
+        let mut st = State::default();
+        st.visible = true;
+        st.items = (1..=9).map(|i| i.to_string()).collect();
+        st.layout.kind = Kind::Double;
+        st.layout.items_len = 9;
+        st.layout.rects = (0..7).map(|i| r(i * 50, 0, i * 50 + 48, 30)).collect();
+        assert_eq!(hit_test(&st, 10, 10), Hit::Item(0));
+        assert_eq!(hit_test(&st, 305, 15), Hit::Item(6));
+        // 被截断的第 8、9 项没有热区，不命中
+        assert_eq!(hit_test(&st, 400, 10), Hit::None);
+        // 布局与当前 items 数量不再对应（过期）时不命中
+        st.items.push("x".into());
+        assert_eq!(hit_test(&st, 10, 10), Hit::None);
     }
 }

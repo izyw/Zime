@@ -1,6 +1,28 @@
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.3.4`，每段 1~9、逢 9 进位：1.3.9 → 1.4.1），对外显示为 `V1.3.4`。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.3.5`，每段 1~9、逢 9 进位：1.3.9 → 1.4.1），对外显示为 `V1.3.5`。
+
+## [V1.3.5] — 2026-12-19
+
+版本号 `1.3.4 → 1.3.5`。本版三项改动：语音输入胶囊升级为可点击按钮（鼠标指向胶囊显示「结束对话」气泡并提亮，点击即结束本次语音输入，启动中点击则取消本次启动）；扩展词库补入「出包」一词（原来打 `chubao` 默认两字词里没有它，需按 `+` 往后翻到极稀有单字页）；修复候选数量超过一行显示上限（出现「更多」截断）时候选窗鼠标悬停与点击选词全部失效的问题。验证：`cargo test --workspace` 79 项全过（含语音胶囊 11 项、候选窗截断命中 1 项）、真机实测胶囊悬停气泡/手型光标/透明区点击穿透/不抢焦点/点击结束与冷启动取消、`CAND chubao` 首选「出包」且翻页各页正常、`tools/regress.py` 全量 279/279、`tools/daily_use_test.py` 87/87 + 引擎快检 13/13、`zime-sim --e2e` 13/13、本机 1.3.5 服务 `HELLO → OK 5 zime-server-1.3.5`。安装包 `dist\Zime-1.3.5-setup.exe`（65234328 字节，SHA-256 `b6527f1ea9fb37d16e732dd6cb81d2dd82c36e99ada18920de2ccb6272aa5d3f`），在线更新清单 `manifest.txt`。
+
+### 新增
+
+- **语音输入胶囊可作为按钮结束本次语音输入**（`crates/zime-server/src/capsule.rs`、`crates/zime-server/src/voice.rs`）：
+  - 悬浮胶囊分层窗口去掉 `WS_EX_TRANSPARENT`，改为按透明度命中：胶囊本体（窗口底部 34 设计像素）接收鼠标，上方提示区与间隔透明区继续穿透到下层窗口；`WM_MOUSEACTIVATE` 返回 `MA_NOACTIVATE`，点击不抢焦点。窗口尺寸由 `128×34` 变为 `128×64`（提示 24 + 间隔 6 + 胶囊 34），胶囊底边位置不变（`GAP_BOTTOM=14`）。
+  - 悬停：16ms 定时器轮询 `GetCursorPos` 维护悬停态（指针进入透明区收不到 `WM_MOUSEMOVE`，透明区上移时保持悬停不闪退）；悬停时胶囊底从 `PILL_RGB` 提亮为 `PILL_RGB_HOVER=(26,27,34)`，顶部居中原位合成「结束对话」气泡（76×24、圆角 8、96% 深灰底 + 20% 淡描边、近白 12.5px `Microsoft YaHei UI` 500 字重，关闭 ClearType 改用灰阶抗锯齿），文字由 GDI DIB 生成灰阶 alpha 蒙版（`build_tip_mask`）再预乘 over 合成（`composite_tip`）；胶囊内 `WM_SETCURSOR` 切为手型光标 `IDC_HAND`，窗口其它区域保持箭头。
+  - 点击：`WM_LBUTTONDOWN` 胶囊内 `SetCapture`，`WM_LBUTTONUP` 仅在「胶囊内按下、胶囊内松开、胶囊可见」时 `ReleaseCapture` 并调 `voice::end_from_capsule()`（`WM_CAPTURECHANGED` 清除按下态）；运行中记日志 `VOICE capsule -> stop` 并在后台线程 `stop(false)` 提交当前草稿结束，启动中置 `START_CANCEL=true` 取消本次启动（日志 `VOICE capsule -> cancel pending start`，与 toggle 启动中取消走同一收尾），空闲时只记 `VOICE capsule click ignored: idle`。
+
+### 修复
+
+- **候选词 `chubao`（出包）缺失：默认两字词无「出包」，按 `+` 翻页后全是极稀有单字**（`tools/rime_extra/gen_extra.py`、`tools/rime_extra/zime_extra.dict.yaml`）：
+  - 经全链路核对，按 `+` 后第 2~7 页的候选（如 `触 厨 础 储 畜 褚 搐`、`橱 躇 雏 锄 矗 杵 楮`、`怵 黜 绌 蜍 刍 滁 樗`）在候选窗中均有正常字形渲染，并非空白或不出字；问题是它们属于词库中权重最低的极稀有单字，而默认两字词与扩展热词表里都没有「出包」。翻页逻辑正常（每页 7 项，末页 `last=true` 后继续翻仍停留末页，回翻正常）。
+  - 修复：在 `tools/rime_extra/gen_extra.py` 的 400000 档热词组首位加入「出包」，重新生成 `zime_extra.dict.yaml`（212 词）/ `zime_extra_pin.dict.yaml`（6 词）并安装到 `C:\Program Files\Zime\rime\shared\cn_dicts`，用 `zime-server.exe --deploy rime_ice` 重新部署（10 个方案部署成功，产物同步到共享 `rime/shared/build`）。修复后 `CAND chubao` 返回 `出包 出报 除暴 吃饱 迟报 出奶 吃奶`，首位即「出包」。
+
+- **每页候选超过一行可容纳数量（右侧出现「更多」截断）时，候选窗的鼠标悬停高亮与点击选词全部失效**（`crates/zime-server/src/window.rs`、`tools/daily_use_test.py`）：
+  - 根因：双行/单行布局把候选项水平排成一行，放不下的收进「更多」按钮，`Layout::rects` 只保存实际显示的项（如 9 个候选中只有前 7 个有矩形）。但布局命中测试和“布局是否与当前候选匹配”的判断都要求 `rects.len() == items.len()`，当每页候选数超过一行可容纳数量（本机 `page=9` 时 9 > 7）时该等式永假：`hit_test` 恒返回 `None`（悬停不变色、按下无反应、点击不上屏），每次鼠标移动还会重复重算整份布局。默认每页 7 项时一行恰好放得下，所以之前未暴露。
+  - 修复：`Layout` 新增 `items_len` 记录生成该布局时的候选总数，布局是否过期只看 `items_len` 与 `kind`（及 `w > 0`）；`hit_test` 只要求候选与热区非空且布局未过期，不再要求矩形数与候选数相等（被截断未显示的候选没有热区，不命中）；新增单测 `hit_test_truncated_row_still_hits_visible_item` 覆盖截断命中与过期不命中。
+  - 同步修正 `tools/daily_use_test.py` 的「← 左方向键循环到本页最后一项」用例：每页 9 项时末项是只消耗前半段拼音的单字「尼」，提交后余下 `hao` 按 Rime 语义继续组词成为预编辑，用例改为检测到剩余预编辑时按 Esc 收起后再断言已上屏的末项。
 
 ## [V1.3.4] — 2026-12-19
 
