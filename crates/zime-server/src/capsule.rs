@@ -260,11 +260,11 @@ fn composite_tip(buf: &mut [u8], w: usize, h: usize, scale: f32, mask: &TipMask)
     }
 }
 
-/// 采集 RMS → 显示电平 0..1：语音 RMS 约 0.016（中位）~ 0.27（响），
-/// 放大 4.5 倍后开 0.65 次方，让轻声也能带出可见波动，满幅封顶 1。
+/// 采集 RMS → 显示电平 0..1：语音 RMS 约 0.016（中位）~ 0.27（响）。
+/// 只要能听清（RMS ≥ 0.012 左右）电平就接近满幅，让轻声也呈现大幅波动；满幅封顶 1。
 pub fn level_from_rms(rms: f32) -> f32 {
-    let x = (rms * 4.5).clamp(0.0, 1.0);
-    x.powf(0.65)
+    let x = (rms * 32.0).clamp(0.0, 1.0);
+    x.sqrt()
 }
 
 /// 第 i 根竖线的水平中心（物理像素）。
@@ -278,15 +278,19 @@ fn dot_cx(i: usize, w: f32, scale: f32) -> f32 {
 fn dot_height(i: usize, level: f32, t: f32) -> f32 {
     let n = DOTS as f32;
     let c = (i as f32 - (n - 1.0) * 0.5) / ((n - 1.0) * 0.5); // -1（左）.. 1（右）
-    let env = 1.0 - 0.42 * c * c; // 中间高、两端稍矮
+    // 中间高、两端略矮；衰减调小，避免两端竖线几乎看不出波动
+    let env = 1.0 - 0.18 * c * c;
     let fi = i as f32;
     let osc = 0.5
         + 0.5
-            * (0.50 * (t * 8.6 + fi * 0.62).sin()
-                + 0.32 * (t * 13.7 - fi * 0.95 + 0.7).sin()
-                + 0.18 * (t * 4.3 + fi * 1.31 + 1.9).sin());
-    let wave = (0.20 + 0.80 * osc).clamp(0.0, 1.0);
-    DOT_BASE_H + (DOT_MAX_H - DOT_BASE_H) * level.clamp(0.0, 1.0) * env * wave
+            * (0.55 * (t * 9.4 + fi * 0.75).sin()
+                + 0.30 * (t * 15.1 - fi * 1.05 + 0.7).sin()
+                + 0.15 * (t * 4.7 + fi * 1.45 + 1.9).sin());
+    // 波谷抬高到 0.42：任何时刻都有明显高低起伏
+    let wave = (0.42 + 0.58 * osc).clamp(0.0, 1.0);
+    // 开方压缩：中低电平（轻声）也尽量贴近满幅波动
+    let amp = level.clamp(0.0, 1.0).sqrt();
+    DOT_BASE_H + (DOT_MAX_H - DOT_BASE_H) * amp * env * wave
 }
 
 /// 圆角矩形有向距离场（负 = 内部）。
@@ -909,8 +913,9 @@ mod tests {
         assert_eq!(level_from_rms(-1.0), 0.0);
         let quiet = level_from_rms(0.016);
         let loud = level_from_rms(0.156);
-        assert!(quiet > 0.10 && quiet < 0.35, "quiet={quiet}");
-        assert!(loud > 0.60 && loud < 0.95, "loud={loud}");
+        // 轻声（中位 RMS 0.016）也要接近满幅
+        assert!(quiet > 0.65 && quiet < 0.85, "quiet={quiet}");
+        assert!(loud > 0.90 && loud <= 1.0, "loud={loud}");
         assert_eq!(level_from_rms(0.5), 1.0);
     }
 
@@ -983,6 +988,11 @@ mod tests {
         assert!(cl > ci * 2, "idle={ci} loud={cl}");
         // 静音时竖线只在中间行附近（总亮像素 ≤ 19 * 3 * 5）
         assert!(ci <= DOTS * 3 * 5, "idle pixels={ci}");
+        // 轻声（中位 RMS 0.016）也应大幅波动：亮像素明显高于静音、接近满电平
+        let (_, _, mid) = frame(1.0, level_from_rms(0.016), 0.37);
+        let cm = bright_count(&mid);
+        assert!(cm > ci * 2, "idle={ci} quiet={cm}");
+        assert!(cm > cl / 2, "quiet={cm} loud={cl}");
     }
 
     #[test]

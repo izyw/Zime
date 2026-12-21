@@ -97,6 +97,52 @@ pub fn freq(word: &str) -> u32 {
     info_map().get(word).map(|i| i.freq).unwrap_or(0)
 }
 
+/// 该词是否已被主词典（base / 8105）收录。
+pub fn in_dict(word: &str) -> bool {
+    info_map().contains_key(word)
+}
+
+/// 按读音（无声调拼音音节）查常用单字：按词典词频降序，最多返回 `limit` 个。
+/// 长句输入时用来给候选栏补充「每个音节对应的常用字」，解决长串拼音里翻不到某个字的问题。
+pub fn syllable_chars(syl: &str, limit: usize) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    char_index()
+        .get(syl)
+        .map(|v| v.iter().take(limit).cloned().collect())
+        .unwrap_or_default()
+}
+
+/// 音节 → 常用单字表（按词频降序）。首次使用时从主词典一次性建好。
+static CHAR_INDEX: OnceLock<HashMap<String, Vec<String>>> = OnceLock::new();
+
+fn char_index() -> &'static HashMap<String, Vec<String>> {
+    CHAR_INDEX.get_or_init(|| {
+        let mut tmp: HashMap<String, Vec<(u32, String)>> = HashMap::new();
+        for (w, info) in info_map() {
+            let mut cs = w.chars();
+            let Some(c) = cs.next() else { continue };
+            if cs.next().is_some() || !('\u{4E00}'..='\u{9FFF}').contains(&c) || info.pinyin.is_empty() {
+                continue;
+            }
+            for p in info.pinyin.split(',') {
+                if !is_syllable(p) {
+                    continue;
+                }
+                tmp.entry(p.to_string()).or_default().push((info.freq, w.clone()));
+            }
+        }
+        tmp.into_iter()
+            .map(|(k, mut v)| {
+                v.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                v.dedup_by(|a, b| a.1 == b.1);
+                (k, v.into_iter().map(|x| x.1).collect())
+            })
+            .collect()
+    })
+}
+
 /// 候选词的读音是否与当前拼写一致：`Some(true)` 一致，`Some(false)` 不一致（引擎的
 /// 模糊音/邻键纠错候选），`None` 未知（词典查不到该词或该词读音不可用）。
 /// 只在全拼方案调用；拼写会先去掉撇号等非字母数字字符再与词典读音比较。
@@ -114,6 +160,141 @@ pub fn pinyin_matches(word: &str, spelling: &str) -> Option<bool> {
         return None;
     }
     Some(info.pinyin.split(',').any(|p| p == want))
+}
+
+/// 模糊音折叠器：把词典读音与输入拼写按当前模糊规则归一到同一「规范形」再比较，
+/// 使模糊音开启时各变体（如 mingming / minmin）互相视为精确匹配，排序不再被精确匹配差异打散。
+/// 规则必须与 `rime::fuzzy_derive` 的代码一一对应（`zh=z`/`zcs`/`nl`/`fh`/`ng` 等）。
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct FuzzyFold {
+    zh_z: bool,
+    ch_c: bool,
+    sh_s: bool,
+    n_l: bool,
+    f_h: bool,
+    an_ang: bool,
+    en_eng: bool,
+    in_ing: bool,
+}
+
+impl FuzzyFold {
+    /// 从配置里的逗号分隔模糊音代码构造折叠器（空串 / 未知代码 → 恒等折叠）。
+    pub fn from_csv(csv: &str) -> Self {
+        let codes: Vec<&str> = csv.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+        let has = |xs: &[&str]| codes.iter().any(|c| xs.contains(c));
+        FuzzyFold {
+            zh_z: has(&["zh=z", "zh-z", "z-zh", "zcs"]),
+            ch_c: has(&["ch=c", "ch-c", "c-ch", "zcs"]),
+            sh_s: has(&["sh=s", "sh-s", "s-sh", "zcs"]),
+            n_l: has(&["n=l", "n-l", "l-n", "nl"]),
+            f_h: has(&["f=h", "f-h", "h-f", "fh"]),
+            an_ang: has(&["an=ang", "an-ang", "ang-an", "ng"]),
+            en_eng: has(&["en=eng", "en-eng", "eng-en", "ng"]),
+            in_ing: has(&["in=ing", "in-ing", "ing-in", "ng"]),
+        }
+    }
+
+    /// 没有任何模糊规则生效（等于原精确比较）。
+    pub fn is_inert(&self) -> bool {
+        !(self.zh_z || self.ch_c || self.sh_s || self.n_l || self.f_h || self.an_ang || self.en_eng || self.in_ing)
+    }
+
+    /// 归一单个音节：声母（zh→z、ch→c、sh→s、n→l、f→h）与韵尾（ang→an、eng→en、ing→in）。
+    fn fold_syl(&self, syl: &str) -> String {
+        let mut s = syl.to_string();
+        if self.in_ing && s.ends_with("ing") {
+            s.truncate(s.len() - 1);
+        } else if self.en_eng && s.ends_with("eng") {
+            s.truncate(s.len() - 1);
+        } else if self.an_ang && s.ends_with("ang") {
+            s.truncate(s.len() - 1);
+        }
+        if self.zh_z && s.starts_with("zh") {
+            s.remove(1);
+        } else if self.ch_c && s.starts_with("ch") {
+            s.remove(1);
+        } else if self.sh_s && s.starts_with("sh") {
+            s.remove(1);
+        } else if self.n_l && s.starts_with('n') && !s.starts_with("ng") {
+            s.replace_range(0..1, "l");
+        } else if self.f_h && s.starts_with('f') {
+            s.replace_range(0..1, "h");
+        }
+        s
+    }
+
+    /// 把（无空格）拼音串归一到规范形：小数音节切分，切不动就原样返回（英文等非拼音不参与折叠）。
+    pub fn fold_spelling(&self, spelling: &str) -> String {
+        let cleaned: String = spelling
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if self.is_inert() {
+            return cleaned;
+        }
+        match split_syllables(&cleaned) {
+            Some(syls) => syls.iter().map(|s| self.fold_syl(s)).collect(),
+            None => cleaned,
+        }
+    }
+
+    /// 归一词典读音串（无空格，可能是多音字逗号分隔的多个读音之一）。
+    fn fold_pinyin(&self, py: &str) -> String {
+        if self.is_inert() {
+            return py.to_string();
+        }
+        match split_syllables(py) {
+            Some(syls) => syls.iter().map(|s| self.fold_syl(s)).collect(),
+            None => py.to_string(),
+        }
+    }
+
+    /// 候选词读音是否与（已折叠的）拼写匹配：`Some(true)` 一致，`Some(false)` 不一致，`None` 未知。
+    pub fn matches_folded(&self, word: &str, folded_want: &str) -> Option<bool> {
+        let info = info_map().get(word)?;
+        if info.pinyin.is_empty() || folded_want.is_empty() {
+            return None;
+        }
+        Some(info.pinyin.split(',').any(|p| self.fold_pinyin(p) == folded_want))
+    }
+}
+
+/// 把无空格拼写切成最少个数的合法音节（DP 回溯）；切不动返回 None。
+pub fn split_syllables(s: &str) -> Option<Vec<&str>> {
+    let b = s.as_bytes();
+    if b.is_empty() || !b.iter().all(|c| c.is_ascii_lowercase()) {
+        return None;
+    }
+    let n = b.len();
+    let mut dp = vec![usize::MAX; n + 1];
+    let mut prev = vec![0usize; n + 1];
+    dp[0] = 0;
+    for j in 1..=n {
+        let lo = j.saturating_sub(6);
+        for i in lo..j {
+            if dp[i] == usize::MAX {
+                continue;
+            }
+            let slice = &s[i..j];
+            if is_syllable(slice) && dp[i] + 1 < dp[j] {
+                dp[j] = dp[i] + 1;
+                prev[j] = i;
+            }
+        }
+    }
+    if dp[n] == usize::MAX {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut j = n;
+    while j > 0 {
+        let i = prev[j];
+        out.push(&s[i..j]);
+        j = i;
+    }
+    out.reverse();
+    Some(out)
 }
 
 /// 标准汉语拼音音节表（无声调、ü 写作 v 的拼写亦接受）。
@@ -413,5 +594,45 @@ mod tests {
                 .as_deref(),
             Some("zhuangtai")
         );
+    }
+
+    #[test]
+    fn fuzzy_fold_equivalence() {
+        // 空规则：恒等
+        let off = FuzzyFold::from_csv("");
+        assert!(off.is_inert());
+        assert_eq!(off.fold_spelling("mingming"), "mingming");
+
+        // 仅开 in=ing：mingming 与 minmin 折成同一个规范形
+        let ng = FuzzyFold::from_csv("in=ing");
+        assert!(!ng.is_inert());
+        assert_eq!(ng.fold_spelling("mingming"), "minmin");
+        assert_eq!(ng.fold_spelling("minmin"), "minmin");
+        assert_eq!(ng.fold_spelling("jin"), "jin");
+        assert_eq!(ng.fold_spelling("jing"), "jin");
+
+        // 全开（设置界面「对称档」）：各变体折成同一形式
+        let all = FuzzyFold::from_csv("zh=z,ch=c,sh=s,n=l,f=h,an=ang,en=eng,in=ing");
+        assert_eq!(all.fold_spelling("zhuangtai"), all.fold_spelling("zuangtai"));
+        assert_eq!(all.fold_spelling("nengliang"), all.fold_spelling("lengliang"));
+        assert_eq!(all.fold_spelling("zhongguo"), "zongguo");
+        assert_eq!(all.fold_spelling("shurufa"), "suruha");
+        assert_eq!(all.fold_spelling("chumen"), "cumen");
+        assert_eq!(all.fold_spelling("fenghuang"), "henhuan");
+
+        // 旧版整档代码也要生效
+        let old = FuzzyFold::from_csv("zcs,nl,fh,ng");
+        assert!(!old.is_inert());
+        assert_eq!(old.fold_spelling("zhongguo"), "zongguo");
+        assert_eq!(old.fold_spelling("mingming"), "minmin");
+        assert_eq!(old.fold_spelling("nengliang"), "lenlian");
+    }
+
+    #[test]
+    fn split_syllables_dp() {
+        assert_eq!(split_syllables("mingming"), Some(vec!["ming", "ming"]));
+        assert_eq!(split_syllables("zhuangtai"), Some(vec!["zhuang", "tai"]));
+        assert_eq!(split_syllables("baoxiangongsi"), Some(vec!["bao", "xian", "gong", "si"]));
+        assert_eq!(split_syllables("zzz"), None);
     }
 }

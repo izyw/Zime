@@ -9,11 +9,13 @@
 //!   后调用 `refresh_auto()` 即时换肤。
 //!
 //! 候选窗形态：`double`（双行，默认）/ `single`（单行紧凑）/ `panel`（展开面板）；
-//! 单行形态可单独开关「行首显示拼音」(`single_py`)。
+//! 单行紧凑形态不显示拼音串（`single_py` 旧开关保留存储但不再生效）。
+//! 外观支持分别指定中文字体与拼音字体（`font_cn` / `font_py`，默认 Microsoft YaHei UI）。
 //!
 //! `gen()` 是"已解析深浅 / 覆盖色变化"的代次：每次变化 +1，窗口画刷缓存把它并进 key。
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// 一套完整配色（GDI 用 (r,g,b) 元组，与 gfx::argb / rgb 直接对接）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,7 +77,7 @@ static GEN: AtomicU64 = AtomicU64::new(0);
 // ---------------------------------------------------------------- 候选窗形态
 //
 // double（双行，默认）：上行组字串 + 光标 + 页码，下行候选 + 更多按钮；
-// single（单行紧凑）：候选排一行，行首可选折入组字串小字；
+// single（单行紧凑）：候选排一行，不显示拼音串（紧凑整洁）；
 // panel （展开面板）：5 列 × 2 行大面板，底栏组字串 + 翻页器。
 
 pub const CAND_STYLES: [&str; 3] = ["double", "single", "panel"];
@@ -129,7 +131,8 @@ pub fn set_single_py(on: bool) -> bool {
     }
 }
 
-/// 单行形态是否显示行首拼音（默认显示）。
+/// 单行形态是否显示行首拼音（旧开关，保留存储与 API 供配置兼容；单行现在一律不显示拼音串）。
+#[allow(dead_code)]
 pub fn single_py() -> bool {
     SINGLE_PY.load(Ordering::SeqCst)
 }
@@ -157,6 +160,63 @@ static CAND_TEXT: AtomicU32 = AtomicU32::new(AUTO_COLOR);
 static CAND_HL: AtomicU32 = AtomicU32::new(AUTO_COLOR);
 static FONT_PX: AtomicU32 = AtomicU32::new(0);
 static FONT_WEIGHT: AtomicU32 = AtomicU32::new(0);
+
+/// 默认字族（Windows 自带，中英文通用）。
+pub const FONT_FACE_DEFAULT: &str = "Microsoft YaHei UI";
+/// 字族名长度上限（字符）。
+pub const FONT_FACE_MAX: usize = 64;
+
+/// 中文字体（候选词/序号/提示）与拼音字体（组字串）；None = 默认字族。
+static FONT_CN: Mutex<Option<String>> = Mutex::new(None);
+static FONT_PY: Mutex<Option<String>> = Mutex::new(None);
+
+fn clean_face(s: &str) -> Option<String> {
+    let t = s.trim().trim_matches('\u{feff}');
+    if t.is_empty() || t.chars().count() > FONT_FACE_MAX {
+        return None;
+    }
+    if t.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(t.to_string())
+}
+
+fn face_name(g: &Option<String>) -> String {
+    g.clone().unwrap_or_else(|| FONT_FACE_DEFAULT.to_string())
+}
+
+/// 写字体设置；非法返回 None 且不改状态。返回规范化后的字体名。
+fn set_face(slot: &Mutex<Option<String>>, s: &str) -> Option<String> {
+    let t = s.trim();
+    let reset = t.is_empty() || t == "-" || t.eq_ignore_ascii_case("default");
+    let nv = if reset { None } else { Some(clean_face(t)?) };
+    let mut g = slot.lock().ok()?;
+    if *g != nv {
+        *g = nv;
+        bump();
+    }
+    Some(face_name(&g))
+}
+
+/// 设置中文字体（空 / `-` / `default` 恢复默认）。返回规范化后的字体名；非法返回 None。
+pub fn set_font_cn(s: &str) -> Option<String> {
+    set_face(&FONT_CN, s)
+}
+
+/// 当前中文字体名。
+pub fn font_cn() -> String {
+    FONT_CN.lock().map(|g| face_name(&g)).unwrap_or_else(|_| FONT_FACE_DEFAULT.to_string())
+}
+
+/// 设置拼音字体（空 / `-` / `default` 恢复默认）。返回规范化后的字体名；非法返回 None。
+pub fn set_font_py(s: &str) -> Option<String> {
+    set_face(&FONT_PY, s)
+}
+
+/// 当前拼音字体名。
+pub fn font_py() -> String {
+    FONT_PY.lock().map(|g| face_name(&g)).unwrap_or_else(|_| FONT_FACE_DEFAULT.to_string())
+}
 
 fn pack(c: Rgb) -> u32 {
     ((c.0 as u32) << 16) | ((c.1 as u32) << 8) | (c.2 as u32)

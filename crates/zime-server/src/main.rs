@@ -54,6 +54,8 @@ pub const PIPE_NAME: &str = r"\\.\pipe\zime-server";
 const PROTO_VERSION: u32 = 5;
 /// 语音组合通道：服务端通知探针隐藏窗口「有语音命令待取」的消息号。
 const WM_ZIME_VOICE: u32 = 0x8023;
+/// 组合中单击 Shift：服务端通知探针「把当前拼音原串作为英文上屏并结束组合」。
+const WM_ZIME_SHIFT_SURF: u32 = 0x8024;
 
 /// 语音组合通道：探针隐藏窗口句柄（激活/获焦时由探针上报；0 = 尚无宿主）。
 static VOICE_SINK: AtomicIsize = AtomicIsize::new(0);
@@ -82,7 +84,8 @@ static VOICE_CV: Condvar = Condvar::new();
 struct Config {
     schema: String,
     emoji: bool,
-    /// 以下四项对应 rime option：ascii_mode / full_shape / ascii_punct / traditionalization
+    /// 以下四项对应 rime option：ascii_mode / full_shape / ascii_punct / traditionalization。
+    /// ascii 仅会话态（Shift 切换中英文不落盘）：配置文件里的 ascii= 一律忽略，启动固定中文态。
     ascii: bool,
     full: bool,
     punct: bool,
@@ -106,6 +109,10 @@ struct Config {
     /// 候选窗背景色与文字色（"auto" 跟随主题，或 "#RRGGBB"）
     font_px: i32,
     font_weight: u32,
+    /// 中文字体（候选词 / 序号 / 提示）与拼音字体（组字串）的字体族名；
+    /// 空 = 默认 Microsoft YaHei UI
+    font_cn: String,
+    font_py: String,
     cand_bg: String,
     cand_text: String,
     /// 强调色（选中候选的序号与批注线、输入光标、状态栏激活键）："auto" 跟随主题（朱砂），或 "#RRGGBB"
@@ -164,6 +171,8 @@ impl Default for Config {
             theme: "auto".to_string(),
             font_px: theme::FONT_PX_DEFAULT,
             font_weight: theme::FONT_WEIGHT_DEFAULT,
+            font_cn: String::new(),
+            font_py: String::new(),
             cand_bg: "auto".to_string(),
             cand_text: "auto".to_string(),
             cand_hl: "auto".to_string(),
@@ -224,8 +233,9 @@ fn load_config() -> Config {
                 }
             } else if let Some(v) = line.strip_prefix("emoji=") {
                 c.emoji = truthy(v);
-            } else if let Some(v) = line.strip_prefix("ascii=") {
-                c.ascii = truthy(v);
+            } else if let Some(_v) = line.strip_prefix("ascii=") {
+                // 「英/中」是会话态，不持久化：切回/重启固定回到中文输入，忽略旧配置里的 ascii=1
+                c.ascii = false;
             } else if let Some(v) = line.strip_prefix("full=") {
                 c.full = truthy(v);
             } else if let Some(v) = line.strip_prefix("punct=") {
@@ -272,6 +282,16 @@ fn load_config() -> Config {
                     if theme::FONT_WEIGHTS.contains(&n) {
                         c.font_weight = n;
                     }
+                }
+            } else if let Some(v) = line.strip_prefix("font_cn=") {
+                let t = v.trim();
+                if t != "-" && !t.eq_ignore_ascii_case("default") {
+                    c.font_cn = t.to_string();
+                }
+            } else if let Some(v) = line.strip_prefix("font_py=") {
+                let t = v.trim();
+                if t != "-" && !t.eq_ignore_ascii_case("default") {
+                    c.font_py = t.to_string();
                 }
             } else if let Some(v) = line.strip_prefix("cand_bg=") {
                 c.cand_bg = canon_color(v);
@@ -382,6 +402,8 @@ fn sane_cand_pos(x: i32, y: i32) -> (i32, i32) {
 fn apply_style(c: &Config) {
     theme::set_font_px(c.font_px);
     theme::set_font_weight(c.font_weight);
+    theme::set_font_cn(&c.font_cn);
+    theme::set_font_py(&c.font_py);
     theme::set_cand_bg(if c.cand_bg == "auto" { None } else { theme::parse_color(&c.cand_bg) });
     theme::set_cand_text(if c.cand_text == "auto" { None } else { theme::parse_color(&c.cand_text) });
     theme::set_cand_hl(if c.cand_hl == "auto" { None } else { theme::parse_color(&c.cand_hl) });
@@ -405,10 +427,10 @@ fn save_config(c: &Config) -> std::io::Result<()> {
     std::fs::write(
         &p,
         format!(
-            "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nfuzzy={}\n{}theme={}\nfontsize={}\nfontweight={}\ncand_bg={}\ncand_text={}\ncand_hl={}\ncand_style={}\nsingle_py={}\nsym_mid={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\n",
+            "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nfuzzy={}\n{}theme={}\nfontsize={}\nfontweight={}\nfont_cn={}\nfont_py={}\ncand_bg={}\ncand_text={}\ncand_hl={}\ncand_style={}\nsingle_py={}\nsym_mid={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\n",
             c.schema,
             c.emoji as u8,
-            c.ascii as u8,
+            0u8, // ascii 是会话态，不落盘（始终写 0）
             c.full as u8,
             c.punct as u8,
             c.trad as u8,
@@ -421,6 +443,8 @@ fn save_config(c: &Config) -> std::io::Result<()> {
             c.theme,
             c.font_px,
             c.font_weight,
+            if c.font_cn.trim().is_empty() { "-" } else { c.font_cn.trim() },
+            if c.font_py.trim().is_empty() { "-" } else { c.font_py.trim() },
             c.cand_bg,
             c.cand_text,
             c.cand_hl,
@@ -646,9 +670,9 @@ fn init_engine() {
                 "rime: engine ready schema={} emoji_opt={} cfg={} ms={}",
                 cur, emoji_on as u8, cfg.emoji as u8, load_ms
             ));
-            // 恢复上次退出时的输入状态（中/英、半/全角、标点、简/繁）
+            // 恢复上次退出时的输入状态（半/全角、标点、简/繁）；中/英一律从中文态开始
             apply_status(bar::Status {
-                ascii: cfg.ascii,
+                ascii: false,
                 full: cfg.full,
                 punct: cfg.punct,
                 trad: cfg.trad,
@@ -818,7 +842,10 @@ fn page_layout(engine: &[String], extra: &[&'static str], page_len: usize, ascii
 }
 
 /// 最近一次 CAND 的拼写：翻页回到首页时也要按同一规则重排候选。
+/// 也用作「当前是否有组合拼写」的判据：CAND 写入，HIDE（提交/取消/失活）清空。
 static LAST_SPELLING: Mutex<String> = Mutex::new(String::new());
+/// 最近一次候选窗请求的宿主 sink 窗口句柄（探针隐藏窗口；Shift 组合中上屏原文的投递目标）。
+static LAST_SINK: AtomicIsize = AtomicIsize::new(0);
 /// 最近一次 CAND 的（原始拼写, 纠错后实际送进 Rime 的拼写）：COMMIT 的拼写来自探针原文，
 /// 靠这里复用同一次纠错结果，避免提交时再算一遍（也避免会话状态被反复试探）。
 static LAST_EFF: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
@@ -919,17 +946,15 @@ fn bump_freq(word: &str) {
 // librime 默认「选中即学」：任何一次上屏（含按错候选、打错拼音纠错、单字、部分提交前缀、
 // 组合句）都会立刻写进用户词库，久而久之错词越积越多、还会反过来顶到候选前面。
 // 这里在提交路径上加一道门槛：
-//   - 只考虑「完整上屏的纯汉字多字词」，且字数 == 拼写音节数（排除单字、英文/符号、
-//     部分提交前缀与音节错位）；不满足的提交走 `rime::commit_quiet`，不触发 librime 的
-//     commit 事件（librime 1.18 的学词全在 `Memory::OnCommit` 里，只有 Commit 才触发；
-//     它已没有 `private_mode` 开关），因此不会写进用户词库。
-//   - 新词（不在用户词库快照里）第一次上屏只记待定、不写入词库；同一个词第二次上屏才放行，
-//     让 librime 真正收录（之后按原有词频照常累加）。
-//   - 已在词库里的旧词直接放行；待定记录存 `%LOCALAPPDATA%\Zime\learn_pending.tsv`，
-//     30 天未再出现自动过期。
+//   - 只考虑「完整上屏的纯汉字多字词」（2~8 字）；单字、英文/符号、表情与部分提交前缀
+//     （rest 非空）不学，走 `rime::commit_quiet`。
+//   - 首次上屏即放行（旧版要同一个词上屏满 2 次才放行，自造词几乎永远学不进去），
+//     让 librime 真正收录；同时把「词典里没有的自造词」记进 Zime 自己的自造词库
+//     `learned_words.tsv`，下次同一拼写直接注入首页靠前位置（不依赖 librime 认不认识它）。
+//   - 待定记录（旧版兼容）仍存 `%LOCALAPPDATA%\Zime\learn_pending.tsv`，30 天过期。
 
-/// 新词收录门槛：同一(词, 拼写)上屏满 2 次才写入用户词库。
-const LEARN_THRESHOLD: u8 = 2;
+/// 新词收录门槛：同一(词, 拼写)上屏满 1 次即写入词库（旧版 2 次，自造词基本学不进去）。
+const LEARN_THRESHOLD: u8 = 1;
 /// 待定记录保留时长（秒）：超过后重新计数，避免很久以前的一次误选被「凑够两次」。
 const LEARN_PENDING_TTL: i64 = 30 * 86400;
 
@@ -1011,13 +1036,10 @@ impl LearnGate {
 /// 这次提交能否让 librime 学词（规划阶段，尚未提交）：返回 (是否放行, 是否需要在成功后记账)。
 /// 放行时为新词第二次上屏（或已收录旧词）；记账表示这次提交成功后要更新待定/已收录状态。
 fn learn_gate_plan(eff: &str, word: &str) -> (bool, bool) {
-    // 只学「完整拼写的纯汉字多字词」：单字、英文/符号/表情不学；字数与音节数不一致
-    // （部分提交前缀、跨段组合）也不学。
+    // 只学「纯汉字多字词」（2~8 字）：单字、英文/符号/表情不学。
+    // 不再要求「字数 == 音节数」：自造词常带省写/重复/超长组合，旧限制会把它们挡在门外。
     let n = word.chars().count();
-    if n < 2 || !is_han_word(word) {
-        return (false, false);
-    }
-    if correct::syllable_count(eff) != n {
+    if !(2..=8).contains(&n) || !is_han_word(word) {
         return (false, false);
     }
     let mut g = LEARN_GATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1054,6 +1076,7 @@ fn learn_gate_commit(eff: &str, word: &str, allowed: bool) {
     if allowed {
         st.known.insert(word.to_string());
         st.pending.remove(&key);
+        learned_add(eff, word);
         log(&format!("LEARN allow word={:?} eff={:?}", word, eff));
     } else {
         let cnt = match st.pending.get(&key) {
@@ -1074,6 +1097,58 @@ fn learn_gate_invalidate() {
     if let Ok(mut g) = LEARN_GATE.lock() {
         *g = None;
     }
+}
+
+// ---------------------------------------------------------------- 自造词库（自动学习）
+//
+// 用户完整上屏的「词典未收录的纯汉字多字词」（自造词/长句），学习门槛放行时写进
+// `%LOCALAPPDATA%\Zime\learned_words.tsv`（拼写<Tab>词）。候选阶段：命中的自造词直接
+// 注入首页，并在排序里排在置顶 / 自定义词之后、词频与引擎顺序之前 —— 即使 librime
+// 词库没有这个词，下次输入同一拼写也能立刻在候选里看到并排前。
+static LEARNED: Mutex<Option<Arc<Vec<(String, String)>>>> = Mutex::new(None);
+/// 自造词库上限：超出后淘汰最早记入的（先入先出），避免长句误选无限累积。
+const LEARNED_MAX: usize = 500;
+
+fn learned_file() -> std::path::PathBuf {
+    data_home().join("learned_words.tsv")
+}
+
+fn learned_list() -> Arc<Vec<(String, String)>> {
+    let mut g = LEARNED.lock().unwrap_or_else(|e| e.into_inner());
+    if g.is_none() {
+        *g = Some(Arc::new(load_pairs(&learned_file())));
+    }
+    g.as_ref().cloned().unwrap_or_else(|| Arc::new(Vec::new()))
+}
+
+/// 把 `spelling → word` 记进自造词库（已存在则不动）；词典已收录的词不收。
+/// 返回是否新增了一条。
+fn learned_add(spelling: &str, word: &str) -> bool {
+    if spelling.is_empty() || word.is_empty() || correct::in_dict(word) {
+        return false;
+    }
+    let mut added = false;
+    {
+        let mut g = LEARNED.lock().unwrap_or_else(|e| e.into_inner());
+        let list = Arc::make_mut(g.get_or_insert_with(|| Arc::new(Vec::new())));
+        if !list.iter().any(|(s, w)| s == spelling && w == word) {
+            if list.len() >= LEARNED_MAX {
+                let drop = list.len() + 1 - LEARNED_MAX;
+                list.drain(0..drop);
+            }
+            list.push((spelling.to_string(), word.to_string()));
+            added = true;
+        }
+    }
+    if added {
+        if let Ok(g) = LEARNED.lock() {
+            if let Some(list) = g.as_ref() {
+                save_pairs(&learned_file(), list);
+            }
+        }
+        log(&format!("LEARNED add {:?} -> {:?}", spelling, word));
+    }
+    added
 }
 
 // ---------------------------------------------------------------- 手动置顶 / 自定义词库（候选右键菜单）
@@ -1231,7 +1306,8 @@ pub(crate) fn menu_refresh() {
     window::update_items(sp, items, page, is_last);
 }
 
-/// 该拼写下应注入首页最前的人工词：置顶词在前、自定义词在后；已在候选里的不重复插入。
+/// 该拼写下应注入首页最前的人工词：置顶词在前、自定义词其次、自造词库最后；
+/// 已在候选里的不重复插入（排序时由 rank_items 的优先级位提到前面）。
 fn inject_words(spelling: &str, items: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let add = |w: &str, out: &mut Vec<String>| {
@@ -1253,10 +1329,16 @@ fn inject_words(spelling: &str, items: &[String]) -> Vec<String> {
             add(w, &mut out);
         }
     }
+    for (sp, w) in learned_list().iter() {
+        if pair_matches(sp, spelling) {
+            add(w, &mut out);
+        }
+    }
     out
 }
 
-/// 按人工偏好与选词次数稳定重排：置顶 > 自定义词库 > 词/字层级 > 拼音精确匹配 > 使用次数降序 > 引擎原顺序。
+/// 按人工偏好与选词次数稳定重排：置顶 > 自定义词库 > 自造词库 > 词/字层级 > 拼音精确匹配 >
+/// 使用次数降序 > 引擎原顺序。
 /// 多音节拼写（如 anniu）时，恰好一字一音的完整词（按钮，字数 = 音节数）排在单字（按）与
 /// 超长组合短语（「有限责任公司规范意见」不该压过「有限责任公司」）之前，选词次数只在同层级内重排。
 /// 全拼方案下，引擎带进来的模糊/邻键纠错候选（拼音与当前拼写不一致，如 moshi 里的「你是」）
@@ -1269,12 +1351,24 @@ fn rank_items(spelling: &str, items: &[String], orig: &[usize]) -> (Vec<String>,
     let freq = freq_map();
     let pinned = pinned_list();
     let custom = custom_list();
+    let learned = learned_list();
     let syllables = correct::syllable_count(spelling);
     let multi_syllable = syllables >= 2;
     let ascii_input = ascii_word_input(spelling);
     let ascii_key = spelling.to_ascii_lowercase();
-    // 拼音精确匹配校验只在全拼方案启用（双拼的拼写是键位码，不是拼音，不参与校验）。
+    // 拼音匹配校验只在全拼方案启用（双拼的拼写是键位码，不是拼音，不参与校验）。
     let exact_check = CORRECTION_ON.load(Ordering::Relaxed);
+    // 模糊音感知：模糊开启时把词典读音与拼写都按当前规则折叠后再比，
+    // 否则 mingming / minmin 这类变体会被「精确匹配位」区别对待，候选顺序完全不同。
+    let fuzzy = correct::FuzzyFold::from_csv(&load_config().fuzzy);
+    let folded_want = fuzzy.fold_spelling(spelling);
+    let pinyin_match = |w: &str| -> Option<bool> {
+        if fuzzy.is_inert() {
+            correct::pinyin_matches(w, spelling)
+        } else {
+            fuzzy.matches_folded(w, &folded_want)
+        }
+    };
     // 引擎原始首位（ordered_engine 之前的第 0 项）：orig 里值为 0 的那个位置。
     let raw_first = orig
         .iter()
@@ -1318,38 +1412,42 @@ fn rank_items(spelling: &str, items: &[String], orig: &[usize]) -> (Vec<String>,
             0
         }
     };
-    // 拼音精确匹配位：1 = 精确匹配或词典查不到读音（用户词/新词，不主动压后）；
-    // 0 = 引擎模糊/邻键纠错候选（拼音与拼写明确不一致）。
+    // 拼音精确匹配位：1 = 精确匹配（或模糊音下与拼写等价）或词典查不到读音（用户词/自造词，
+    // 不主动压后）；0 = 引擎模糊/邻键纠错候选（拼音与拼写明确不一致）。
     let exact_rank = |w: &str| -> u8 {
         if !exact_check {
             return 1;
         }
-        match correct::pinyin_matches(w, spelling) {
+        match pinyin_match(w) {
             Some(false) => 0,
             _ => 1,
         }
     };
-    // 选词次数只给「拼音明确等于拼写」的词加权；拼音不一致或读音未知（词典查不到，
-    // 如邻键纠错带进来的「你分」之于 bufen）的词不给加权，避免在别处选过很多次后靠次数
-    // 顶到精确词前面。非全拼方案（双拼等）保持原行为。
+    // 选词次数只给「拼音匹配拼写」或「词典查不到读音（自造词/用户词）」的词加权；
+    // 拼音明确不一致（邻键纠错带进来的词）不给加权，避免在别处被选过很多次后靠次数顶到精确词前面。
+    // 非全拼方案（双拼等）保持原行为。
     let freq_weight = |w: &str| -> u32 {
-        if exact_check && !matches!(correct::pinyin_matches(w, spelling), Some(true)) {
+        if exact_check && matches!(pinyin_match(w), Some(false)) {
             return 0;
         }
         freq.get(w).copied().unwrap_or(0)
     };
     let mut order: Vec<usize> = (0..items.len()).collect();
-    order.sort_by(|&a, &b| {
-        let score = |i: usize| -> (u8, u8, u8, u8, u32) {
+    let scores: Vec<(u8, u8, u8, u8, u8, u32)> = (0..items.len())
+        .map(|i| {
             let w = &items[i];
             let p = pinned.iter().any(|(s, x)| x == w && pair_matches(s, spelling)) as u8;
             let c = custom.iter().any(|(s, x)| x == w && pair_matches(s, spelling)) as u8;
-            (p, c, word_tier(w), exact_rank(w), freq_weight(w))
-        };
-        let (pa, ca, ka, ea, fa) = score(a);
-        let (pb, cb, kb, eb, fb) = score(b);
+            let l = learned.iter().any(|(s, x)| x == w && pair_matches(s, spelling)) as u8;
+            (p, c, l, word_tier(w), exact_rank(w), freq_weight(w))
+        })
+        .collect();
+    order.sort_by(|&a, &b| {
+        let (pa, ca, la, ka, ea, fa) = scores[a];
+        let (pb, cb, lb, kb, eb, fb) = scores[b];
         pb.cmp(&pa)
             .then(cb.cmp(&ca))
+            .then(lb.cmp(&la))
             .then(kb.cmp(&ka))
             .then(eb.cmp(&ea))
             .then(fb.cmp(&fa))
@@ -1367,6 +1465,8 @@ enum PSlot {
     Inj(String),
     Engine(usize),
     Sym(usize),
+    /// 长句补充候选：按音节给出的常用字（下标指向 LongState::pieces）
+    Long(usize),
 }
 
 /// 最近一次排好的页面（实际拼写, 每个显示位置的来源）。
@@ -1377,6 +1477,162 @@ static LAST_ITEMS: Mutex<(String, Vec<String>)> = Mutex::new((String::new(), Vec
 
 /// 首页已注入的符号候选（拼写, 文本）：后续页从引擎候选里剔除同项，避免同一条符号翻页后又出现。
 static SHOWN_SYMS: Mutex<(String, Vec<String>)> = Mutex::new((String::new(), Vec::new()));
+
+/// 长句补充候选的长度阈值：拼写能切成不少于这么多音节时启用（短词走原引擎候选）。
+const LONG_MIN_SYLLABLES: usize = 4;
+/// 每个音节补充多少个常用单字（按词频取前几名）。
+const LONG_CHARS_PER_SYL: usize = 3;
+
+#[derive(Clone)]
+struct LongPiece {
+    /// 该字对应的音节下标（从 0 起）
+    syl: usize,
+    word: String,
+}
+
+/// 长句模式的一次会话状态：翻到引擎尾页后再往后翻，就接着显示按音节补充的常用字候选。
+struct LongState {
+    spelling: String,
+    syls: Vec<String>,
+    pieces: Vec<LongPiece>,
+    page_size: usize,
+    /// 当前停留在补充候选第几页（None = 还在引擎候选页里）
+    extra_page: Option<usize>,
+    /// 引擎当前页号与「当前是否已停在引擎尾页」（用来判断尾页再往后翻）
+    cur_engine_page: usize,
+    engine_tail: bool,
+    /// 引擎尾页的候选/来源/页号（从补充首页往回翻时直接恢复，不再问引擎）
+    last_items: Vec<String>,
+    last_slots: Vec<PSlot>,
+    last_page_no: usize,
+}
+
+static LONG_STATE: Mutex<Option<LongState>> = Mutex::new(None);
+
+/// 长句判定与补充候选生成：纯字母、能切成不少于 LONG_MIN_SYLLABLES 个音节时，
+/// 按音节顺序生成每个音节的常用字候选（每音节 LONG_CHARS_PER_SYL 个）。
+fn long_pieces(spelling: &str) -> Option<(Vec<String>, Vec<LongPiece>)> {
+    if spelling.is_empty() || !spelling.bytes().all(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    let syls = correct::split_syllables(spelling)?;
+    if syls.len() < LONG_MIN_SYLLABLES {
+        return None;
+    }
+    let mut pieces = Vec::new();
+    for (i, s) in syls.iter().enumerate() {
+        for w in correct::syllable_chars(s, LONG_CHARS_PER_SYL) {
+            pieces.push(LongPiece { syl: i, word: w });
+        }
+    }
+    if pieces.is_empty() {
+        return None;
+    }
+    Some((syls.iter().map(|s| s.to_string()).collect(), pieces))
+}
+
+/// 补充候选的第 page 页（从 0 起）：每页 page_size 个常用字，来源记 PSlot::Long。
+/// 返回（本页文本，本页来源，显示页号，是否补充候选尾页）。
+fn long_extra_page(st: &LongState, page: usize) -> (Vec<String>, Vec<PSlot>, usize, bool) {
+    let ps = st.page_size.max(1);
+    let total = st.pieces.len().div_ceil(ps).max(1);
+    let start = page * ps;
+    let end = (start + ps).min(st.pieces.len());
+    let mut items = Vec::with_capacity(end.saturating_sub(start));
+    let mut slots = Vec::with_capacity(end.saturating_sub(start));
+    for pi in start..end {
+        items.push(st.pieces[pi].word.clone());
+        slots.push(PSlot::Long(pi));
+    }
+    (items, slots, st.last_page_no + 1 + page, page + 1 >= total)
+}
+
+/// 长句模式翻页：引擎尾页之后接补充候选页，往回翻可回到引擎尾页。
+/// 返回（本页文本，本页来源，显示页号，是否尾页）；None 表示不在长句模式或应由引擎翻页。
+fn long_flip(spelling: &str, forward: bool) -> Option<(Vec<String>, Vec<PSlot>, usize, bool)> {
+    enum Step {
+        Engine,
+        Extra(usize),
+        BackToLast,
+    }
+    let step = {
+        let mut g = LONG_STATE.lock().ok()?;
+        let st = g.as_mut()?;
+        if st.spelling != spelling {
+            return None;
+        }
+        match st.extra_page {
+            Some(cur) => {
+                if forward {
+                    let ps = st.page_size.max(1);
+                    let total = st.pieces.len().div_ceil(ps).max(1);
+                    Step::Extra((cur + 1).min(total - 1))
+                } else if cur == 0 {
+                    if st.last_items.is_empty() {
+                        return None;
+                    }
+                    st.extra_page = None;
+                    Step::BackToLast
+                } else {
+                    Step::Extra(cur - 1)
+                }
+            }
+            None => Step::Engine,
+        }
+    };
+    match step {
+        Step::BackToLast => {
+            let g = LONG_STATE.lock().ok()?;
+            let st = g.as_ref()?;
+            Some((st.last_items.clone(), st.last_slots.clone(), st.last_page_no, true))
+        }
+        Step::Extra(p) => {
+            let mut g = LONG_STATE.lock().ok()?;
+            let st = g.as_mut()?;
+            st.extra_page = Some(p);
+            Some(long_extra_page(st, p))
+        }
+        Step::Engine => {
+            let c = with_engine(|r| r.flip(forward))?;
+            if c.items.is_empty() {
+                return None;
+            }
+            let page_no = c.page_no.max(0) as usize;
+            let is_last = c.is_last_page;
+            // 引擎尾页再往后翻时 librime 会重复返回同一页 → 转入补充候选第 0 页
+            let at_tail = {
+                let g = LONG_STATE.lock().ok()?;
+                g.as_ref()
+                    .map(|st| forward && is_last && st.engine_tail && st.cur_engine_page == page_no)
+                    .unwrap_or(false)
+            };
+            if at_tail {
+                let mut g = LONG_STATE.lock().ok()?;
+                let st = g.as_mut()?;
+                st.extra_page = Some(0);
+                return Some(long_extra_page(st, 0));
+            }
+            let (items, _) = page_items(spelling, &c);
+            let slots = LAST_PAGE
+                .lock()
+                .ok()
+                .and_then(|g| if g.0 == spelling { Some(g.1.clone()) } else { None })
+                .unwrap_or_default();
+            if let Ok(mut g) = LONG_STATE.lock() {
+                if let Some(st) = g.as_mut() {
+                    st.cur_engine_page = page_no;
+                    st.engine_tail = is_last;
+                    if is_last {
+                        st.last_items = items.clone();
+                        st.last_slots = slots.clone();
+                        st.last_page_no = page_no;
+                    }
+                }
+            }
+            Some((items, slots, page_no, is_last))
+        }
+    }
+}
 
 /// 把一页引擎候选按首页规则排列，同时给出每个显示位置对应的引擎原始下标/符号下标。
 fn arrange_slots(spelling: &str, c: &rime::Candidates) -> (Vec<String>, Vec<PSlot>, bool) {
@@ -1463,6 +1719,10 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
     if let Ok(mut g) = LAST_RAW.lock() {
         *g = spelling.to_string();
     }
+    // 每次重新查询（新的拼写）都重置长句补充状态，稍后在首页按需重建
+    if let Ok(mut g) = LONG_STATE.lock() {
+        *g = None;
+    }
     let mut eff = spelling.to_string();
     let mut queried = with_engine(|r| r.candidates(spelling));
     // 自动纠错：先看原拼写首候选是否已是常用词；否则尝试重复字母/相邻对调等手误纠正。
@@ -1491,6 +1751,38 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
         if !c.items.is_empty() {
             let page_no = c.page_no.max(0) as usize;
             let (items, layout_has_sym) = page_items(&eff, &c);
+            // 长句拼写（音节数 ≥ 4）：准备按音节补充的常用字候选。
+            // 首页仍按原规则排列，翻到引擎尾页后再往后翻就接补充候选页（见 long_flip）。
+            if page_no == 0 {
+                let slots = LAST_PAGE
+                    .lock()
+                    .ok()
+                    .and_then(|g| if g.0 == eff { Some(g.1.clone()) } else { None })
+                    .unwrap_or_default();
+                let is_last = c.is_last_page;
+                let st = long_pieces(&eff).map(|(syls, pieces)| {
+                    let (last_items, last_slots, last_page_no) = if is_last && slots.len() == items.len() {
+                        (items.clone(), slots.clone(), 0usize)
+                    } else {
+                        (Vec::new(), Vec::new(), 0usize)
+                    };
+                    LongState {
+                        spelling: eff.clone(),
+                        syls,
+                        pieces,
+                        page_size: c.page_size.max(1) as usize,
+                        extra_page: None,
+                        cur_engine_page: 0,
+                        engine_tail: is_last,
+                        last_items,
+                        last_slots,
+                        last_page_no,
+                    }
+                });
+                if let Ok(mut g) = LONG_STATE.lock() {
+                    *g = st;
+                }
+            }
             let has_sym = page_no == 0 && (items != c.items || layout_has_sym);
             return (
                 items,
@@ -1510,6 +1802,21 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
 /// 候选窗里点了「‹ ›」：服务自己翻页并刷新窗口。返回是否翻页成功。
 fn window_flip(forward: bool) -> bool {
     let dir = if forward { "1" } else { "-1" };
+    let sp0 = LAST_SPELLING.lock().map(|g| g.clone()).unwrap_or_default();
+    if let Some((items, slots, page, is_last)) = long_flip(&sp0, forward) {
+        if let Ok(mut g) = LAST_PAGE.lock() {
+            *g = (sp0.clone(), slots);
+        }
+        if let Ok(mut g) = LAST_ITEMS.lock() {
+            *g = (sp0.clone(), items.clone());
+        }
+        log(&format!(
+            "FLIP(win) {} long page={} last={} n={} {:?}",
+            dir, page, is_last, items.len(), items
+        ));
+        window::update_items(sp0, items, page, is_last);
+        return true;
+    }
     match with_engine(|r| r.flip(forward)) {
         Some(c) if !c.items.is_empty() => {
             let sp = LAST_SPELLING.lock().map(|g| g.clone()).unwrap_or_default();
@@ -1657,7 +1964,8 @@ fn bar_set(st: bar::Status) {
     bar::update(st);
 }
 
-/// 把 `bar::Status` 写进引擎并落盘。
+/// 把 `bar::Status` 写进引擎并落盘（半/全角、标点、简/繁）；「中/英」是会话态不落盘，
+/// 下次启动/切回应用仍是中文输入，不会卡在英文。
 fn apply_status(st: bar::Status) {
     with_engine(|r| {
         r.set_option(OPTIONS[0], st.ascii);
@@ -1667,7 +1975,7 @@ fn apply_status(st: bar::Status) {
     });
     store_bar(st);
     let mut c = load_config();
-    c.ascii = st.ascii;
+    c.ascii = false;
     c.full = st.full;
     c.punct = st.punct;
     c.trad = st.trad;
@@ -2214,13 +2522,50 @@ fn hotkey_action(idx: usize) {
 }
 
 /// 单击（不按其它键）Shift 切换中/英文：由热键线程的低级键盘钩子识别后丢到独立线程执行。
+/// 若当前有组合拼写（正在打拼音）：把拼音原文作为英文直接上屏，并切到英文模式（后续字母直通）；
+/// 没有组合拼写时就是普通的中/英切换。
 fn shift_toggle_ascii() {
+    let raw = LAST_RAW.lock().map(|g| g.clone()).unwrap_or_default();
     let mut st = status_now();
-    st.ascii = !st.ascii;
+    if !raw.is_empty() {
+        let sink = {
+            let s = LAST_SINK.load(Ordering::SeqCst);
+            if s != 0 { s } else { VOICE_SINK.load(Ordering::SeqCst) }
+        };
+        let posted = sink != 0
+            && unsafe {
+                windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(windows::Win32::Foundation::HWND(sink as *mut core::ffi::c_void)),
+                    WM_ZIME_SHIFT_SURF,
+                    windows::Win32::Foundation::WPARAM(0),
+                    windows::Win32::Foundation::LPARAM(0),
+                )
+                .is_ok()
+            };
+        if posted {
+            if let Ok(mut g) = LAST_RAW.lock() {
+                g.clear();
+            }
+            if let Ok(mut g) = LAST_SPELLING.lock() {
+                g.clear();
+            }
+            if let Ok(mut g) = LAST_EFF.lock() {
+                *g = (String::new(), String::new());
+            }
+        }
+        st.ascii = true;
+        log(&format!(
+            "SHIFT tap composing raw={:?} sink={} posted={} -> ascii=1",
+            raw, sink, posted as u8
+        ));
+    } else {
+        st.ascii = !st.ascii;
+        log(&format!("SHIFT tap ascii={}", st.ascii as u8));
+    }
     apply_status(st);
     bar_set(st);
     log(&format!(
-        "SHIFT tap ascii={} full={} punct={} trad={}",
+        "SHIFT status ascii={} full={} punct={} trad={}",
         st.ascii as u8, st.full as u8, st.punct as u8, st.trad as u8
     ));
 }
@@ -3664,6 +4009,9 @@ fn handle_line(line: &str) -> (String, bool) {
             let x: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
             let y: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
             let sink: isize = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            if sink != 0 {
+                LAST_SINK.store(sink, Ordering::SeqCst);
+            }
             match hex_decode(hex) {
                 Some(spelling) => {
                     let (list, src, page, is_last) = engine_candidates(&spelling);
@@ -3695,6 +4043,28 @@ fn handle_line(line: &str) -> (String, bool) {
         "FLIP" => {
             let dir = it.next().unwrap_or("1");
             let forward = !dir.starts_with('-');
+            // 长句补充候选：翻到引擎尾页后再往后翻，接按音节补充的常用字候选页
+            let sp_now = LAST_SPELLING.lock().map(|g| g.clone()).unwrap_or_default();
+            if let Some((items, slots, page, is_last)) = long_flip(&sp_now, forward) {
+                if let Ok(mut g) = LAST_PAGE.lock() {
+                    *g = (sp_now.clone(), slots);
+                }
+                if let Ok(mut g) = LAST_ITEMS.lock() {
+                    *g = (sp_now.clone(), items.clone());
+                }
+                log(&format!(
+                    "FLIP {} long page={} last={} n={} {:?}",
+                    dir, page, is_last, items.len(), items
+                ));
+                window::update_items(sp_now, items.clone(), page, is_last);
+                let mut resp = format!("LIST {}", items.len());
+                for x in &items {
+                    resp.push(' ');
+                    resp.push_str(&hex_encode(x));
+                }
+                resp.push('\n');
+                return (resp, false);
+            }
             match with_engine(|r| r.flip(forward)) {
                 Some(c) if !c.items.is_empty() => {
                     let sp = LAST_SPELLING.lock().map(|g| g.clone()).unwrap_or_default();
@@ -3719,6 +4089,19 @@ fn handle_line(line: &str) -> (String, bool) {
         "HIDE" => {
             with_engine(|r| r.clear());
             window::hide();
+            if let Ok(mut g) = LONG_STATE.lock() {
+                *g = None;
+            }
+            // 组合结束（提交/取消/失活）：清掉「当前正在组合」的痕迹，避免 Shift 误判
+            if let Ok(mut g) = LAST_RAW.lock() {
+                g.clear();
+            }
+            if let Ok(mut g) = LAST_SPELLING.lock() {
+                g.clear();
+            }
+            if let Ok(mut g) = LAST_EFF.lock() {
+                *g = (String::new(), String::new());
+            }
             ("OK\n".to_string(), false)
         }
         // SEL <idx>：探针用 ←/→/Tab 切换当前页的选中项（只改高亮、不重排候选窗）→ OK
@@ -3971,7 +4354,7 @@ fn handle_line(line: &str) -> (String, bool) {
             }
             (
                 format!(
-                    "CONF schema={} emoji={} layout={} page={} fuzzy={} theme={} fontsize={} fontweight={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sym_mid={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={}{} update_url={}\n",
+                    "CONF schema={} emoji={} layout={} page={} fuzzy={} theme={} fontsize={} fontweight={} font_cn={} font_py={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sym_mid={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={}{} update_url={}\n",
                     c.schema,
                     c.emoji as u8,
                     if c.vertical { "vertical" } else { "horizontal" },
@@ -3980,6 +4363,8 @@ fn handle_line(line: &str) -> (String, bool) {
                     c.theme,
                     c.font_px,
                     c.font_weight,
+                    hex_or_dash(&c.font_cn),
+                    hex_or_dash(&c.font_py),
                     c.cand_bg,
                     c.cand_text,
                     c.cand_hl,
@@ -4305,6 +4690,42 @@ fn handle_line(line: &str) -> (String, bool) {
                         None => ("ERR fontweight range\n".to_string(), false),
                     }
                 }
+                // SET font_cn / font_py <hex 字体名 | ->：中文字体 / 拼音字体 → 立即重绘 + 落盘
+                "font_cn" | "font_py" => {
+                    let raw = hex_decode(val).unwrap_or_else(|| val.to_string());
+                    let t = raw.trim();
+                    let reset = t.is_empty() || t == "-" || t.eq_ignore_ascii_case("default");
+                    let canon = if reset {
+                        match theme::set_font_cn("-") {
+                            Some(_) => "-".to_string(),
+                            None => return ("ERR font_family\n".to_string(), false),
+                        }
+                    } else if key == "font_cn" {
+                        match theme::set_font_cn(t) {
+                            Some(n) => n,
+                            None => return ("ERR font_family\n".to_string(), false),
+                        }
+                    } else {
+                        match theme::set_font_py(t) {
+                            Some(n) => n,
+                            None => return ("ERR font_family\n".to_string(), false),
+                        }
+                    };
+                    let mut c = load_config();
+                    if reset {
+                        if key == "font_cn" { c.font_cn.clear(); } else { c.font_py.clear(); }
+                    } else if key == "font_cn" {
+                        c.font_cn = canon.clone();
+                    } else {
+                        c.font_py = canon.clone();
+                    }
+                    let _ = save_config(&c);
+                    window::clear_font_cache();
+                    window::refresh();
+                    window::apply_theme();
+                    log(&format!("SET {}={}", key, if reset { "-" } else { &canon }));
+                    (format!("OK {} {}\n", key, hex_or_dash(if reset { "" } else { &canon })), false)
+                }
                 // SET cand_bg / cand_text / cand_hl <auto|#RRGGBB>：候选窗背景色 / 文字色 / 首选字背景色
                 // → 立即重绘 + 落盘
                 "cand_bg" | "cand_text" | "cand_hl" => {
@@ -4442,6 +4863,41 @@ fn handle_line(line: &str) -> (String, bool) {
                             src = "symbol";
                             text = extra.get(si).map(|s| s.to_string());
                         }
+                        Some(PSlot::Long(pi)) => {
+                            // 长句补充字：上屏「前缀整句 + 该字」，剩余音节留给探针继续组合
+                            src = "long";
+                            let info = LONG_STATE.lock().ok().and_then(|g| {
+                                g.as_ref().map(|s| (s.syls.clone(), s.pieces.get(pi).cloned()))
+                            });
+                            match info {
+                                Some((syls, Some(p))) => {
+                                    let prefix_sp: String = syls[..p.syl].concat();
+                                    let rest_s: String = syls[p.syl + 1..].concat();
+                                    let prefix_text = if prefix_sp.is_empty() {
+                                        String::new()
+                                    } else {
+                                        let t = with_engine(|r| r.candidates(&prefix_sp))
+                                            .and_then(|c| c.items.into_iter().next())
+                                            .unwrap_or_default();
+                                        if is_han_word(&t) {
+                                            t
+                                        } else {
+                                            // 拿不到整句候选时退回「前面各音节取首字」拼接
+                                            syls[..p.syl]
+                                                .iter()
+                                                .filter_map(|s| correct::syllable_chars(s, 1).into_iter().next())
+                                                .collect()
+                                        }
+                                    };
+                                    text = Some(format!("{}{}", prefix_text, p.word));
+                                    rest = if rest_s.is_empty() { None } else { Some(rest_s) };
+                                }
+                                _ => {
+                                    text = None;
+                                }
+                            }
+                            with_engine(|r| r.clear());
+                        }
                         Some(PSlot::Engine(oi)) => {
                             let word = LAST_ITEMS
                                 .lock()
@@ -4497,6 +4953,25 @@ fn handle_line(line: &str) -> (String, bool) {
                     if let Ok(mut g) = LAST_ITEMS.lock() {
                         *g = (String::new(), Vec::new());
                     }
+                    if let Ok(mut g) = LONG_STATE.lock() {
+                        *g = None;
+                    }
+                    // 组合结束（完整上屏 / 符号上屏 / 空槽）：清掉「正在组合」的痕迹，
+                    // 避免探针未发 HIDE 时下一次单击 Shift 被误判为组合中。
+                    if rest.is_none() {
+                        if let Ok(mut g) = LAST_RAW.lock() {
+                            g.clear();
+                        }
+                        if let Ok(mut g) = LAST_SPELLING.lock() {
+                            g.clear();
+                        }
+                        if let Ok(mut g) = LAST_EFF.lock() {
+                            *g = (String::new(), String::new());
+                        }
+                    } else if let Ok(mut g) = LAST_RAW.lock() {
+                        // 部分提交：组合继续，当前拼写变为剩余部分
+                        *g = rest.clone().unwrap_or_default();
+                    }
                     if text.is_none() {
                         // 回退：清掉 Rime 组合，用演示词表取候选（没有则原拼写上屏）
                         with_engine(|r| r.clear());
@@ -4506,8 +4981,8 @@ fn handle_line(line: &str) -> (String, bool) {
                         rest = None;
                     }
                     let mut text = text.unwrap_or_else(|| eff.clone());
-                    // 动态词频：整词上屏成功记一次（部分提交只选了一个字、符号、演示词表都不计）
-                    if rest.is_none() && src != "symbol" && src != "demo" {
+                    // 动态词频：整词上屏成功记一次（部分提交只选了一个字、符号、演示词表、长句补充字都不计）
+                    if rest.is_none() && src != "symbol" && src != "demo" && src != "long" {
                         bump_freq(&text);
                     }
                     // 学习门槛记账：只对完整上屏的引擎词生效（部分提交/符号/注入/演示不算）
@@ -4574,7 +5049,9 @@ fn handle_line(line: &str) -> (String, bool) {
                     // librime punctuator 的引号配对状态会跨会话残留（clear composition 不清它），
                     // 旧实现下单独连按 " / ' 交替输出 “” / ” / “” / ”。sym_mid 开启时统一按左引号
                     // 输出，开合交给探针：左引号自动补成 “”（光标居中），光标后已有闭引号则跳过。
-                    if sym_mid && !st.full && !st.punct && !st.ascii {
+                    // 成对补全与居中由 sym_mid 开关统一控制，不受全角/中文标点/英文模式影响
+                    // （否则开了「全角」或「标点」后按括号就不补全了）。
+                    if sym_mid {
                         match t.as_str() {
                             "”" => t = "“".to_string(),
                             "’" => t = "‘".to_string(),

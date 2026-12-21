@@ -11,7 +11,7 @@
 //!
 //! 三种候选窗形态（设置界面可选，`theme::cand_style()`）：
 //! - 双行 `double`（默认）：上行组字串 + 页码，下行候选 + 更多按钮，高 70；
-//! - 单行 `single`：一行候选（高 44），行首可折叠组字串小字 + 1×14 分隔线（`single_py` 开关）；
+//! - 单行 `single`：一行候选（高 44），不显示拼音串（紧凑整洁）；
 //! - 展开面板 `panel`：宽 392、5 列网格、底栏组字串 + 翻页器 `‹ 1 / 3 ›`。
 //! 竖向列表（`layout=vertical`）继续保留：一项一行，底部尖角翻页。
 
@@ -295,8 +295,9 @@ thread_local! {
     static TIMER_ON: Cell<bool> = const { Cell::new(false) };
     /// 出现动效起点（None = 未在动画中）
     static ANIM_T0: RefCell<Option<std::time::Instant>> = RefCell::new(None);
-    /// (像素高, 字重, 等宽?, 句柄)：字号与字重只有几档，按组合缓存。
-    static FONTS: RefCell<Vec<(i32, u32, u8, HFONT)>> = const { RefCell::new(Vec::new()) };
+    /// (像素高, 字重, 种类, 字体名, 句柄)：字号、字重、字体名按组合缓存。
+    /// 种类：0 = 中文字体（候选词/序号/提示），1 = 等宽（页码），2 = 拼音字体（组字串）。
+    static FONTS: RefCell<Vec<(i32, u32, u8, String, HFONT)>> = const { RefCell::new(Vec::new()) };
     /// ((DPI 比例 ×100, 主题代次), 卡片底色画刷)
     static BG: RefCell<Option<((isize, u64), HBRUSH)>> = RefCell::new(None);
 }
@@ -359,78 +360,68 @@ fn sel_weight() -> u32 {
 
 // ---------------------------------------------------------------- 字体 / 画刷
 
-fn font_w(px: i32, weight: u32) -> HFONT {
+fn make_font(px: i32, weight: u32, kind: u8, face_name: &str) -> HFONT {
+    let face = wide_nul(face_name);
+    let (w, pitch) = if kind == 1 { (500, FIXED_PITCH.0 as u32) } else { (weight as i32, DEFAULT_PITCH.0 as u32) };
+    unsafe {
+        CreateFontW(
+            -px,
+            0,
+            0,
+            0,
+            w,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            // ClearType 子像素渲染：灰度抗锯齿在小字号汉字上会发虚
+            CLEARTYPE_QUALITY,
+            pitch,
+            PCWSTR(face.as_ptr()),
+        )
+    }
+}
+
+fn font_cached(px: i32, weight: u32, kind: u8, face_name: &str) -> HFONT {
     let px = px.max(8);
     FONTS.with(|cell| {
-        if let Some((_, _, _, f)) = cell
+        if let Some((_, _, _, _, f)) = cell
             .borrow()
             .iter()
-            .find(|(h, w, m, _)| *h == px && *w == weight && *m == 0)
+            .find(|(h, w, k, n, _)| *h == px && *w == weight && *k == kind && n == face_name)
         {
             return *f;
         }
-        let face = wide_nul("Microsoft YaHei UI");
-        let f = unsafe {
-            CreateFontW(
-                -px,
-                0,
-                0,
-                0,
-                weight as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                // ClearType 子像素渲染：灰度抗锯齿在小字号汉字上会发虚
-                CLEARTYPE_QUALITY,
-                DEFAULT_PITCH.0 as u32,
-                PCWSTR(face.as_ptr()),
-            )
-        };
-        cell.borrow_mut().push((px, weight, 0, f));
+        let f = make_font(px, weight, kind, face_name);
+        cell.borrow_mut().push((px, weight, kind, face_name.to_string(), f));
         f
     })
+}
+
+/// 中文字体（候选词 / 序号 / 提示）：按「外观 → 中文字体」设置。
+fn font_w(px: i32, weight: u32) -> HFONT {
+    font_cached(px, weight, 0, &theme::font_cn())
 }
 
 fn font(px: i32) -> HFONT {
     font_w(px, theme::font_weight())
 }
 
+/// 拼音字体（组字串）：按「外观 → 拼音字体」设置。
+fn py_font(px: i32) -> HFONT {
+    font_cached(px, theme::font_weight(), 2, &theme::font_py())
+}
+
 /// 等宽字体（页码 / 翻页器数字，设计用等宽字体 + 表格数字）。
 fn mono(px: i32) -> HFONT {
-    let px = px.max(8);
-    FONTS.with(|cell| {
-        if let Some((_, _, _, f)) = cell
-            .borrow()
-            .iter()
-            .find(|(h, w, m, _)| *h == px && *w == 600 && *m == 1)
-        {
-            return *f;
-        }
-        let face = wide_nul("Consolas");
-        let f = unsafe {
-            CreateFontW(
-                -px,
-                0,
-                0,
-                0,
-                500,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                FIXED_PITCH.0 as u32,
-                PCWSTR(face.as_ptr()),
-            )
-        };
-        cell.borrow_mut().push((px, 600, 1, f));
-        f
-    })
+    font_cached(px, 600, 1, "Consolas")
+}
+
+/// 字体设置变化后调用：丢弃已缓存的字体句柄，下次绘制按新字体重建。
+pub fn clear_font_cache() {
+    FONTS.with(|c| c.borrow_mut().clear());
 }
 
 fn bg_brush() -> HBRUSH {
@@ -538,12 +529,13 @@ fn compute_layout(
         l.font_hint = px_hint;
         l.font_py = sc(font_px_py());
         let f_hint = font(px_hint);
-        let f_py = font(l.font_py);
+        let f_py = py_font(l.font_py);
         let hw = tw(hdc, f_hint, EMPTY_HINT);
         let cw = caret_w();
         let ch = sc(12);
         let item_h = sc(T::ITEM_H);
-        l.py_draw = !spelling.is_empty();
+        // 单行紧凑形态不显示拼音串；双行/面板照常显示。
+        l.py_draw = !spelling.is_empty() && kind != Kind::Single;
         let py_w = if l.py_draw { tw(hdc, f_py, spelling) } else { 0 };
 
         match kind {
@@ -763,7 +755,7 @@ fn compute_layout(
             let f_idx = font_w(l.font_idx, 500);
             let f_word = font(l.font_word);
             let f_bold = font_w(l.font_word, bold_w);
-            let f_py = font(l.font_py);
+            let f_py = py_font(l.font_py);
             let f_page = mono(l.font_page);
 
             let pad_t = sc(T::D_PAD_T);
@@ -841,7 +833,6 @@ fn compute_layout(
             let f_idx = font_w(l.font_idx, 500);
             let f_word = font(l.font_word);
             let f_bold = font_w(l.font_word, bold_w);
-            let f_py = font(l.font_py);
 
             let pad_t = sc(T::S_PAD_T);
             let pad_l = sc(T::S_PAD_L);
@@ -854,34 +845,9 @@ fn compute_layout(
             let limit_right = max_w - pad_r - more_ml - more_w;
             let row_top = pad_t;
 
-            let mut x = pad_l;
-            // 行首折叠拼音（可开关）+ 1×14 分隔线
-            l.py_draw = theme::single_py() && !spelling.is_empty();
-            if l.py_draw {
-                let py_w = tw(hdc, f_py, spelling);
-                l.py_rect = RECT {
-                    left: pad_l,
-                    top: row_top,
-                    right: pad_l + py_w + sc(2),
-                    bottom: row_top + row_h,
-                };
-                l.py_caret = RECT {
-                    left: pad_l + py_w + sc(2),
-                    top: row_top + (row_h - ch) / 2,
-                    right: pad_l + py_w + sc(2) + cw,
-                    bottom: row_top + (row_h - ch) / 2 + ch,
-                };
-                let div_l = pad_l + py_w + sc(T::S_DIV_ML);
-                let dh = sc(T::S_DIV_H);
-                let dw = sc(T::S_DIV_W).max(1);
-                l.div = RECT {
-                    left: div_l,
-                    top: row_top + (row_h - dh) / 2,
-                    right: div_l + dw,
-                    bottom: row_top + (row_h - dh) / 2 + dh,
-                };
-                x = div_l + dw + sc(T::S_DIV_MR);
-            }
+            // 单行紧凑形态不显示拼音串：候选直接从左侧排起。
+            l.py_draw = false;
+            let x = pad_l;
 
             let (x_end, trunc) = flow(&mut l, x, row_top, limit_right, f_idx, f_word, f_bold);
             let base_right = if trunc { limit_right } else { x_end };
@@ -914,7 +880,7 @@ fn compute_layout(
             l.font_page = sc(font_px_page());
             let f_idx = font_w(l.font_idx, 500);
             let f_bold = font_w(l.font_word, bold_w);
-            let f_py = font(l.font_py);
+            let f_py = py_font(l.font_py);
             let f_page = mono(l.font_page);
 
             let pad_t = sc(T::P_PAD_T);
@@ -1485,7 +1451,7 @@ fn paint(h: HWND, dc: HDC) {
     // 组字串 + 光标（双行上沿 / 单行行首 / 面板底栏）
     if l.py_draw {
         CARET_RC.with(|c| c.set(l.py_caret));
-        draw_gdi(dc, &st.spelling, l.py_rect, font(l.font_py), t.ink2, DT_LEFT);
+        draw_gdi(dc, &st.spelling, l.py_rect, py_font(l.font_py), t.ink2, DT_LEFT);
         if CARET.with(|c| c.get()) {
             fill_rect_color(dc, &l.py_caret, t.accent);
         }

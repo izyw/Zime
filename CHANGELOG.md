@@ -1,6 +1,52 @@
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.3.5`，每段 1~9、逢 9 进位：1.3.9 → 1.4.1），对外显示为 `V1.3.5`。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.3.6`，每段 1~9、逢 9 进位：1.3.9 → 1.4.1），对外显示为 `V1.3.6`。
+
+## [V1.3.6] — 2026-12-22
+
+版本号 `1.3.5 → 1.3.6`。本版按用户反馈集中修复 10 项输入体验：切换输入法后总默认英文、对称符号补全失效/光标不居中、语音胶囊波动太小、自造词与动态词频失效、单行紧凑仍显示拼音、模糊音候选对不上、Shift 不能切中英文也不能把组合串原样上屏、设置无法更换中英文字体、长句拼音找不到想要的单字。验证：`cargo test --workspace` 81 项全过、`tools/regress.py` 全量 279/279（含 18 张界面基线重录）、`tools/daily_use_test.py` 86/87（引擎快检 13/13；2 项失败为既有历史词频数据导致，V1.3.5 同数据同样复现：nihao 第 3 项「你哈」、da 首位「搭」）、`zime-sim --e2e` 13/13、本机 1.3.6 服务 `HELLO → OK 5 zime-server-1.3.6`。安装包 `dist\Zime-1.3.6-setup.exe`（65269807 字节，SHA-256 `71aa959565d8473195a7e761e1572565d3a8f964016ff7b9ab445f206b486684`），在线更新清单 `manifest.txt`。
+
+### 修复
+
+- **切换到 Zime 后总是默认英文输入（状态栏最左显示「英」）**（`crates/zime-server/src/main.rs`、`crates/zime-server/src/rime.rs`）：
+  - 根因：语言切换/会话初始化时把上一次的 `ascii` 状态读回来并写回配置，或引擎初始化时带上了 `ascii_mode` 选项，切回 Zime 就停在英文模式。
+  - 修复：启动/切回时不再采用旧的 `ascii` 状态（`init_engine` 固定 `ascii:false`，`Rime::load` 显式 `set_option("ascii_mode", false)`），配置保存时 `ascii` 恒写 0；用户手动按 Shift 切换的状态只保留在本次会话内存中。`STATUS` 开局即为 `ascii=0`。
+
+- **对称符号自动补全（`（`→`（）`）失效；有时补全了但光标没有停在两个符号中间**（`crates/zime-server/src/main.rs`、`crates/zime-tsf-probe/src/lib.rs`）：
+  - 根因：服务端引号归一/配对补全被全角/中文标点开关间接影响，开关组合一变就只回单个符号；探针补全后沿用旧的光标位置或只按 `ShiftEnd` 一次，遇到宿主不响应/末尾位置不对时居中失败。
+  - 修复：服务端 `PUNCT` 的引号归一与 `pair_complete` 统一只由「光标居中 `sym_mid`」开关控制（不受全角/中文标点/英文模式影响）；探针补全后走 `Action::CommitMid`，`set_caret_mid` 先负向 `ShiftEnd` 折叠到末尾、失败再折叠起点后正向 `ShiftEnd len-1` 兜底，仍失败才退回末尾；`InsertPunct` 同样走 `set_caret_mid`。方括号/引号等成对符号均生效。
+
+- **语音输入胶囊在有语音时内部波动太小**（`crates/zime-server/src/capsule.rs`）：
+  - 采集到的语音 RMS 中位数约 0.016、响亮时约 0.27，旧映射把轻声压得只有满幅的 20%~30%，波形几乎不动。
+  - 修复：`level_from_rms` 增益由约 8 提到 32 再做开方压缩（0.016 → 0.72，0.156 即封顶 1.0）；`dot_height` 波谷抬高到 0.42、包络衰减 0.42→0.18、振幅同样开方压缩，安静帧保持原有低幅；同步新增/更新单测覆盖「轻声也要明显高于静音」与「响读高于轻声」。
+
+- **自造词几乎失效（疑似门槛太高）**（`crates/zime-server/src/main.rs`、`crates/zime-server/src/correct.rs`）：
+  - 根因：旧门槛要求同一条词连续出现满 2 次才学，且强制「字数 == 音节数」，带省写/重复/超长组合的自造词永远进不了用户库；librime 侧学词在沙盒观测不稳定，候选顺序常不变。
+  - 修复：学习门槛 `LEARN_THRESHOLD` 降为 1（首次完整上屏即放行），门槛判定放宽为「2~8 个纯汉字」；放行时除 librime 提交外还写入 Zime 自造词库 `%LOCALAPPDATA%\Zime\learned_words.tsv`（已收录于主词典的不收，上限 500 条先入先出）；候选阶段把命中的自造词注入首页并在排序中置于「置顶 > 自定义词库 > 自造词库 > 词级 > 精确匹配 > 使用次数」的优先级位。
+
+- **自动调整词频似乎失效（选了很多次也不重排）**（`crates/zime-server/src/main.rs`）：
+  - 根因：`rank_items` 只给「拼音精确匹配」的词计入选词次数，词典查不到读音的自造词/用户词被当成不匹配而权重恒为 0，选了也不上移。
+  - 修复：`freq_weight` 仅在明确不匹配（`Some(false)`）时归零，`None`（自造词/用户词）按使用次数加权；排序 key 预计算为六元组再 `sort_by`，同层级内按使用次数稳定降序。
+
+- **单行紧凑形态下候选窗仍显示拼音串**（`crates/zime-settings/src/main.rs`、`crates/zime-server/src/window.rs`、`crates/zime-server/src/theme.rs`）：
+  - 候选窗单行完整态与空候选态都不再绘制拼音与分隔线，候选直接从左排起；设置界面外观页的预览同步去掉拼音/光标/分隔线，并移除单行形态下的「显示拼音」勾选项（配置项 `single_py` 保留兼容）；组字串仍显示在宿主光标处。
+
+- **模糊音很难用（`mingming` 与 `minmin` 候选完全不同）**（`crates/zime-server/src/correct.rs`、`crates/zime-server/src/main.rs`）：
+  - 根因：librime 侧虽按模糊规则召回同一批候选，但服务端排序用精确读音比对，把非精确拼写的候选全部打到「不精确」层级，两个拼写各自又被精确匹配位拉开，结果顺序完全不一致。
+  - 修复：新增 `correct::FuzzyFold`（与 `rime::fuzzy_derive` 的代码一一对应，支持旧档 `zcs/nl/fh/ng` 与细项 `zh-z/zh=z` 等）把词典读音与输入拼写折叠后比较，`rank_items` 模糊感知：开启模糊时等价拼写同样视为精确匹配，`mingming` 与 `minmin` 得到完全一致的候选顺序；补充 `fuzzy_fold_equivalence` / `split_syllables_dp` 单测。
+
+- **Shift 无法切换中英文；组合中按 Shift 应把当前拼音串原样作为英文上屏**（`crates/zime-server/src/main.rs`、`crates/zime-tsf-probe/src/lib.rs`）：
+  - 修复：单击 Shift 统一走 `shift_toggle_ascii`——若当前正在组合（存在原始拼写且已记录候选窗汇点 `LAST_SINK`），服务端向探针隐藏窗口投递 `WM_ZIME_SHIFT_SURF`（`0x8024`），探针用 `Action::Commit` 把原文拼写（如 `nihao`）直接上屏并切换英文模式；无组合时只切换中/英状态并刷新状态栏。`CAND` 记录 `LAST_SINK`，`COMMIT`（完整上屏或部分提交后）与 `HIDE` 清理组合痕迹，避免误判。配置 `ascii` 仍不落盘，重启回到中文。
+
+- **长句拼音输入支持差（长串候选里找不到想要的字）**（`crates/zime-server/src/main.rs`、`crates/zime-server/src/correct.rs`）：
+  - 根因：librime 对长拼写只给 1 个整句候选 + 首音节/局部切分，翻到尾页后只有「wo」相关单字，且继续翻页重复同一尾页；其余音节的常用字根本没有出口。
+  - 修复：音节数 ≥ 4 的纯拼音拼写启用长句补充候选：从主词典（base + 8105）按词频建立「音节 → 常用单字」索引（`correct::syllable_chars`），翻到引擎尾页后再往后翻依次给出每个音节的常用单字（每音节 3 个，按音节顺序分页）；选中某个字时上屏「前面音节的整句候选 + 该字」（前段整句由引擎按前缀取首候选，取不到退回逐音节首字），剩余拼写通过 `REM` 交回探针继续组合（如选「超」→ 上屏「我今天想去超」+ 剩余 `shichifan`）；补充页可回翻到引擎尾页，尾页重复问题一并修正。`COMMIT`/`HIDE`/新 `CAND` 清理长句状态。
+
+### 新增
+
+- **设置 → 外观支持更换中文字体与拼音字体（带下拉筛选）**（`crates/zime-settings/src/main.rs`、`crates/zime-server/src/main.rs`、`crates/zime-server/src/theme.rs`、`crates/zime-server/src/window.rs`）：
+  - 通过 GDI `EnumFontFamiliesExW` 枚举本机字体族，外观页新增「字体筛选」关键字输入框与「中文字体」「拼音字体」两个下拉（首项「默认（Microsoft YaHei UI）」，筛选时保留当前选值）；中文字体用于候选词/序号/提示，拼音字体用于候选窗组字串。
+  - 新增协议 `SET font_cn <hex|->` / `SET font_py <hex|->`（空串→`-` 恢复默认，字体名不得为空、不超过 64 字符且不含控制字符，否则 `ERR font_family`），`CONF` 增加 `font_cn=`/`font_py=` 字段（hex 或 `-`）；服务端持久化到 `config.ini` 并立即重建候选窗字体缓存，应用后候选窗即时换字。
 
 ## [V1.3.5] — 2026-12-19
 

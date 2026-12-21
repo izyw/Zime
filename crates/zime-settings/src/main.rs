@@ -379,8 +379,11 @@ struct Draft {
     cand_hl: String,
     /// 候选窗形态：double（双行，默认）/ single（单行紧凑）/ panel（展开面板）
     cand_style: String,
-    /// 单行形态下是否在候选前显示拼音（默认开）
+    /// 单行形态下是否在候选前显示拼音（旧开关，保留配置兼容；单行现在固定不显示拼音串）
     single_py: bool,
+    /// 中文字体 / 拼音字体（字体族名；空串 = 默认 Microsoft YaHei UI）
+    font_cn: String,
+    font_py: String,
     /// 输入成对符号（括号、引号等）后是否把光标移到两个符号中间（默认开）
     sym_mid: bool,
     /// [voice] 云端自备识别：provider（none/openai）、接口地址、模型名
@@ -553,6 +556,10 @@ struct App {
     upd_url: String,
     /// 用户词条列表是否展开显示全部（默认只显示最近 12 条，避免越攒越长）
     dict_expand: bool,
+    /// 本机已安装的字体族名（去重排序；外观页「中文字体 / 拼音字体」下拉用）
+    sys_fonts: Vec<String>,
+    /// 字体下拉的筛选关键字（按子串过滤系统字体列表）
+    font_filter: String,
 }
 
 #[derive(Debug, Clone)]
@@ -571,9 +578,12 @@ enum Message {
     CandBg(String),
     CandText(String),
     CandHl(String),
-    /// 候选窗形态（double / single / panel）与单行是否显示拼音
+    /// 候选窗形态（double / single / panel）与中/拼音字体
     CandStyle(String),
-    SinglePy(bool),
+    FontCn(String),
+    FontPy(String),
+    /// 字体下拉的筛选关键字
+    FontFilter(String),
     SymMid(bool),
     /// 导出诊断包（zip）并打开所在目录
     ExportDiag,
@@ -703,6 +713,8 @@ impl Draft {
             cand_hl: c.cand_hl(),
             cand_style: c.cand_style(),
             single_py: c.single_py(),
+            font_cn: c.font_cn(),
+            font_py: c.font_py(),
             sym_mid: c.flag("sym_mid", true),
             voice_provider: match c.get("voice_provider", "none").as_str() {
                 "openai" => "openai",
@@ -743,6 +755,8 @@ impl Draft {
             cand_hl: "auto".to_string(),
             cand_style: "double".to_string(),
             single_py: true,
+            font_cn: String::new(),
+            font_py: String::new(),
             sym_mid: true,
             voice_provider: "none".to_string(),
             voice_base_url: String::new(),
@@ -802,6 +816,8 @@ impl App {
             dict_busy: None,
             confirm_clear: false,
             dict_expand: false,
+            sys_fonts: list_system_fonts(),
+            font_filter: String::new(),
             upd: UpdState::default(),
             upd_url: String::new(),
         };
@@ -959,6 +975,13 @@ impl App {
         if d.single_py != s.single_py {
             changes.push(("single_py".into(), (d.single_py as u8).to_string()));
         }
+        // 中文字体 / 拼音字体（协议用 hex 编码的 UTF-8；空串 = 默认，协议用 `-`）
+        if d.font_cn != s.font_cn {
+            changes.push(("font_cn".into(), hex_or_dash(d.font_cn.trim())));
+        }
+        if d.font_py != s.font_py {
+            changes.push(("font_py".into(), hex_or_dash(d.font_py.trim())));
+        }
         if d.sym_mid != s.sym_mid {
             changes.push(("sym_mid".into(), (d.sym_mid as u8).to_string()));
         }
@@ -1002,6 +1025,10 @@ impl App {
                         cfg.set(key, d.voice_model.trim());
                     } else if key == "syncdir" {
                         cfg.set(key, d.syncdir.trim());
+                    } else if key == "font_cn" {
+                        cfg.set(key, if d.font_cn.trim().is_empty() { "-" } else { d.font_cn.trim() });
+                    } else if key == "font_py" {
+                        cfg.set(key, if d.font_py.trim().is_empty() { "-" } else { d.font_py.trim() });
                     } else {
                         cfg.set(key, val);
                     }
@@ -1152,7 +1179,9 @@ impl App {
             Message::CandText(v) => self.draft.cand_text = v,
             Message::CandHl(v) => self.draft.cand_hl = v,
             Message::CandStyle(v) => self.draft.cand_style = v,
-            Message::SinglePy(on) => self.draft.single_py = on,
+            Message::FontCn(v) => self.draft.font_cn = v,
+            Message::FontPy(v) => self.draft.font_py = v,
+            Message::FontFilter(v) => self.font_filter = v,
             Message::SymMid(on) => self.draft.sym_mid = on,
             Message::ExportDiag => match export_diag() {
                 Ok(p) => {
@@ -2781,16 +2810,8 @@ impl App {
             }
             (container(col).padding([4, 6]).into(), None)
         } else if style == "single" {
-            // 单行 · 紧凑：拼音（可隐藏）+ 分隔线 + 一行候选
+            // 单行 · 紧凑：不显示拼音串，一行候选直接从左排起
             let mut r = row![].spacing(0).align_y(iced::Alignment::Center);
-            if self.draft.single_py {
-                r = r.push(pv_pinyin("ni hao", py_px, pv.ink3));
-                r = r.push(Space::new().width(4));
-                r = r.push(pv_caret(&pv, py_px));
-                r = r.push(Space::new().width(9));
-                r = r.push(pv_divider(&pv));
-                r = r.push(Space::new().width(10));
-            }
             let n = page.min(4);
             for i in 0..n {
                 r = r.push(pv_chip(&pv, i, DEMO[i], i == 0, idx_px, word_px, 6.0, i == 0));
@@ -2884,6 +2905,23 @@ impl App {
         .into()
     }
 
+    /// 字体下拉选项：首项「默认（Microsoft YaHei UI）」，其后是本机已安装字体；
+    /// 按「字体筛选」关键字（不区分大小写的子串）过滤，当前已选字体始终保留，
+    /// 避免筛选后下拉框选中的值不在列表里而显示空白。
+    fn font_options(&self, cur: &str) -> Vec<Opt<String>> {
+        let key = self.font_filter.trim().to_lowercase();
+        let mut out = vec![Opt::new(String::new(), "默认（Microsoft YaHei UI）".to_string())];
+        for f in &self.sys_fonts {
+            if f == cur || key.is_empty() || f.to_lowercase().contains(&key) {
+                out.push(Opt::new(f.clone(), f.clone()));
+            }
+        }
+        if !cur.is_empty() && !out.iter().any(|o| o.value == cur) {
+            out.push(Opt::new(cur.to_string(), cur.to_string()));
+        }
+        out
+    }
+
     /// 候选窗口：所有多选项统一做成下拉选择框，两列栅格对齐，顶部预览实时反映。
     fn view_candidates(&self, u: Ui) -> Element<'_, Message> {
         let layout_opts = vec![
@@ -2931,19 +2969,10 @@ impl App {
                 .spacing(18),
             );
             if self.draft.cand_style == "single" {
-                let desc = if self.draft.single_py {
-                    "单行形态把拼音缩到行首当提示，不显示时整行只留候选，更紧凑。"
-                } else {
-                    "已隐藏拼音：单行只显示候选，输入内容仍以组字串形式显示在光标处。"
-                };
                 col = col.push(
-                    column![
-                        checkbox(self.draft.single_py)
-                            .label("单行时在行首显示拼音")
-                            .on_toggle(Message::SinglePy),
-                        text(desc).size(11).color(u.muted),
-                    ]
-                    .spacing(4),
+                    text("单行紧凑形态不显示拼音串：候选直接从左侧排起，输入内容仍以组字串形式显示在光标处。")
+                        .size(11)
+                        .color(u.muted),
                 );
             }
         }
@@ -2961,6 +2990,42 @@ impl App {
                 container(Space::new()).width(Length::FillPortion(1)),
             ]
             .spacing(18),
+        );
+        // 字体：中文字体（候选词/序号/提示）与拼音字体（组字串）分别可选；
+        // 下拉选项来自本机已安装字体，可先用「字体筛选」输入关键字缩小范围。
+        col = col.push(input_field(
+            "字体筛选",
+            text_input("输入字体名关键字筛选（如：楷、宋、雅黑、Mono）", &self.font_filter)
+                .on_input(Message::FontFilter)
+                .padding([7, 10])
+                .size(13)
+                .style(text_input_style)
+                .into(),
+            u,
+        ));
+        col = col.push(
+            row![
+                pick_field(
+                    "中文字体",
+                    self.font_options(&self.draft.font_cn),
+                    &self.draft.font_cn,
+                    Message::FontCn,
+                    u,
+                ),
+                pick_field(
+                    "拼音字体",
+                    self.font_options(&self.draft.font_py),
+                    &self.draft.font_py,
+                    Message::FontPy,
+                    u,
+                ),
+            ]
+            .spacing(18),
+        );
+        col = col.push(
+            text("「中文字体」用于候选词、序号与提示；「拼音字体」用于候选窗里的组字串。默认均为 Microsoft YaHei UI。点「应用」后候选窗立即换字体；上方预览不体现字体变化。")
+                .size(11)
+                .color(u.muted),
         );
         col = col.push(
             row![
@@ -3228,6 +3293,8 @@ fn label_of(key: &str) -> &'static str {
         "cand_hl" => "强调色",
         "cand_style" => "候选窗形态",
         "single_py" => "单行显示拼音",
+        "font_cn" => "中文字体",
+        "font_py" => "拼音字体",
         "sym_mid" => "对称符号后光标居中",
         "ascii" => "英文输入",
         "full" => "全角字符",
@@ -3261,6 +3328,8 @@ fn describe_err(key: &str, resp: &str) -> String {
         format!("{}：取值无效（可选 double / single / panel）", label_of(key))
     } else if resp.starts_with("ERR single_py") {
         format!("{}：取值无效（可选 0 / 1）", label_of(key))
+    } else if resp.starts_with("ERR font_family") {
+        format!("{}：字体名无效（不能为空、不超过 64 字符且不含控制字符）", label_of(key))
     } else if resp.starts_with("ERR sym_mid") {
         format!("{}：取值无效（可选 0 / 1）", label_of(key))
     } else if resp.starts_with("ERR cand_") {
@@ -3339,7 +3408,8 @@ fn pv_caret(pv: &Pv, px: f32) -> Element<'static, Message> {
         .into()
 }
 
-/// 预览里的单行分隔线：1×14。
+/// 预览里的单行分隔线：1×14。（单行形态已不画拼音与分隔线，保留供以后形态扩展）
+#[allow(dead_code)]
 fn pv_divider(pv: &Pv) -> Element<'static, Message> {
     let line = pv.line;
     container(Space::new())
@@ -4055,6 +4125,58 @@ fn pick_tsv_save() -> Option<String> {
     }
 }
 
+/// 枚举本机已安装的字体族名（GDI EnumFontFamiliesExW；去重、按名称排序）。
+/// 以 `@` 开头的竖排别名与空名跳过；失败返回空表。
+fn list_system_fonts() -> Vec<String> {
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, DeleteDC, EnumFontFamiliesExW, GetDC, ReleaseDC, DEFAULT_CHARSET,
+        LOGFONTW, TEXTMETRICW,
+    };
+    unsafe extern "system" fn cb(
+        lpelfe: *const LOGFONTW,
+        _lpntme: *const TEXTMETRICW,
+        _fonttype: u32,
+        lparam: LPARAM,
+    ) -> i32 {
+        if lpelfe.is_null() || lparam.0 == 0 {
+            return 1;
+        }
+        let lf = &*lpelfe;
+        let len = lf.lfFaceName.iter().position(|&c| c == 0).unwrap_or(lf.lfFaceName.len());
+        let name = String::from_utf16_lossy(&lf.lfFaceName[..len]);
+        if !name.is_empty() && !name.starts_with('@') {
+            let v = &mut *(lparam.0 as *mut Vec<String>);
+            v.push(name);
+        }
+        1
+    }
+    let mut out: Vec<String> = Vec::new();
+    unsafe {
+        let screen = GetDC(None);
+        if screen.is_invalid() {
+            return out;
+        }
+        let mem = CreateCompatibleDC(Some(screen));
+        let lf = LOGFONTW {
+            lfCharSet: DEFAULT_CHARSET,
+            ..Default::default()
+        };
+        let _ = EnumFontFamiliesExW(
+            mem,
+            &lf,
+            Some(cb),
+            LPARAM(&mut out as *mut Vec<String> as isize),
+            0,
+        );
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
+    }
+    out.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+    out.dedup();
+    out
+}
+
 /// 系统目录选择框（IFileOpenDialog + FOS_PICKFOLDERS）→ 选中的目录；取消返回 None。
 fn pick_folder(title: &str) -> Option<String> {
     use windows::core::PCWSTR;
@@ -4374,6 +4496,15 @@ impl Config {
     }
     fn single_py(&self) -> bool {
         self.flag("single_py", true)
+    }
+    /// 中文字体 / 拼音字体族名（空串 = 默认）
+    fn font_cn(&self) -> String {
+        let v = self.get("font_cn", "").trim().to_string();
+        if v == "-" || v.eq_ignore_ascii_case("default") { String::new() } else { v }
+    }
+    fn font_py(&self) -> String {
+        let v = self.get("font_py", "").trim().to_string();
+        if v == "-" || v.eq_ignore_ascii_case("default") { String::new() } else { v }
     }
 }
 

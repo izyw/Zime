@@ -120,6 +120,9 @@ enum Action {
     Update,
     /// 提交：把 composition 文本替换为给定字符串并结束组合。
     Commit(String),
+    /// 提交并把光标放到末尾成对符号之间（文本末尾 2 个码元为成对符号，如「你好（）」）：
+    /// 组合中按成对符号（括号/引号）时一次编辑会话完成「上屏候选词 + 补全右半 + 光标居中」。
+    CommitMid(String),
     /// 部分提交：先上屏 `text`（如「特」），再用剩余拼写 `rest`（如 "langpu"）开新组合继续输入。
     CommitKeep(String, String),
     /// 不建组合、直接插入一段文本（标点映射等场景）。
@@ -293,6 +296,8 @@ const PROTO_VERSION: u32 = 5;
 const WM_ZIME_CLICK: u32 = 0x8022;
 /// 服务端通知本进程隐藏窗口「有语音组合命令待取」（探针收到后向服务 VOICEGET 取命令）。
 const WM_ZIME_VOICE: u32 = 0x8023;
+/// 组合中单击 Shift：服务端通知本进程隐藏窗口「把当前拼音原串作为英文上屏并结束组合」。
+const WM_ZIME_SHIFT_SURF: u32 = 0x8024;
 thread_local! {
     /// 本线程的隐藏消息窗口句柄（0 = 尚未创建）。
     /// 必须按线程各一个：TSF 在宿主的不同线程上各建一份 TIP 实例（各自 thread_local HOST），
@@ -377,6 +382,26 @@ unsafe extern "system" fn sink_wndproc(
     }
     if msg == WM_ZIME_VOICE {
         handle_voice_cmd();
+        return windows::Win32::Foundation::LRESULT(0);
+    }
+    if msg == WM_ZIME_SHIFT_SURF {
+        // 组合中单击 Shift：把当前拼音原串作为英文上屏并结束组合（后续由服务端切英文模式）。
+        let ctx = with_host(|h| h.context.clone());
+        let sp = with_host(|h| h.spelling.clone());
+        let has_comp = with_host(|h| h.composition.is_some());
+        log(&format!(
+            "  shift-surface: raw={:?} ctx={} comp={}",
+            sp,
+            ctx.is_some(),
+            has_comp
+        ));
+        if let Some(context) = ctx {
+            if !sp.is_empty() {
+                request_edit(&context, Action::Commit(sp));
+            } else if has_comp {
+                request_edit(&context, Action::Cancel);
+            }
+        }
         return windows::Win32::Foundation::LRESULT(0);
     }
     windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(h, msg, wparam, lparam)
@@ -1380,6 +1405,59 @@ fn set_caret_end(context: &ITfContext, ec: u32, range: &windows::Win32::UI::Text
     set_selection_at(context, ec, caret);
 }
 
+/// 把光标放到 range（已写入文本）的倒数第 1 个码元之前 —— 即成对符号 `（）`/`“”` 的中间。
+/// 先用「结束收缩 1 码元再折叠到末尾」；宿主不接受负向 ShiftEnd 时，改用
+/// 「折叠到起点后正向移动 len-1 码元」重试。都失败才退回文本末尾。
+fn set_caret_mid(
+    context: &ITfContext,
+    ec: u32,
+    range: &windows::Win32::UI::TextServices::ITfRange,
+    text_units: usize,
+) {
+    let moved = (|| -> bool {
+        let caret = match unsafe { range.Clone() } {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        let mut shifted = 0i32;
+        if unsafe { caret.ShiftEnd(ec, -1, &mut shifted, ptr::null()) }.is_err() {
+            return false;
+        }
+        if unsafe { caret.Collapse(ec, TF_ANCHOR_END) }.is_err() {
+            return false;
+        }
+        set_selection_at(context, ec, caret);
+        true
+    })();
+    if moved {
+        return;
+    }
+    let moved2 = (|| -> bool {
+        if text_units < 2 {
+            return false;
+        }
+        let caret = match unsafe { range.Clone() } {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        if unsafe { caret.Collapse(ec, TF_ANCHOR_START) }.is_err() {
+            return false;
+        }
+        let mut shifted = 0i32;
+        if unsafe { caret.ShiftEnd(ec, text_units as i32 - 1, &mut shifted, ptr::null()) }.is_err() {
+            return false;
+        }
+        set_selection_at(context, ec, caret);
+        true
+    })();
+    if !moved2 {
+        log("  set_caret_mid: both strategies failed, fall back to end");
+        set_caret_end(context, ec, range);
+    } else {
+        log("  set_caret_mid: fallback forward-shift used");
+    }
+}
+
 thread_local! {
     /// 显示属性 GUID 的 TSF 分类 atom 缓存（连同分类管理器接口一起缓存）。
     /// 旧实现每次 Update 都 CoCreateInstance(CLSID_TF_CategoryMgr) + RegisterGUID，每键一次 COM 激活。
@@ -1546,6 +1624,8 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
         log("  do_edit: no context");
         return Ok(());
     };
+    // CommitMid：提交后光标要落在末尾成对符号中间（文本末尾 2 个码元为成对符号）。
+    let mid_mode = matches!(action, Action::CommitMid(_));
     log(&format!(
         "  do_edit ec={} action={:?} has_comp={}",
         ec,
@@ -1688,24 +1768,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
             let pair_len = out.chars().count() == 2 && w.len() == 2;
             if *mid && pair_len {
                 // 成对符号：把插入结果 range 的结束收缩 1 个码元再折叠到末尾 → 光标落在两符号之间
-                let moved = (|| -> bool {
-                    let caret = match unsafe { r.Clone() } {
-                        Ok(c) => c,
-                        Err(_) => return false,
-                    };
-                    let mut shifted = 0i32;
-                    if unsafe { caret.ShiftEnd(ec, -1, &mut shifted, ptr::null()) }.is_err() {
-                        return false;
-                    }
-                    if unsafe { caret.Collapse(ec, TF_ANCHOR_END) }.is_err() {
-                        return false;
-                    }
-                    set_selection_at(&context, ec, caret);
-                    true
-                })();
-                if !moved {
-                    set_caret_end(&context, ec, &r);
-                }
+                set_caret_mid(&context, ec, &r, w.len());
             } else {
                 set_caret_end(&context, ec, &r);
             }
@@ -1754,7 +1817,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
             });
             return do_edit(&Action::Update, ec);
         }
-        Action::Commit(text) | Action::VoiceCommit(text) => {
+        Action::Commit(text) | Action::VoiceCommit(text) | Action::CommitMid(text) => {
             let w = wide(text);
             log(&format!("  Commit {:?}", text));
             let prof = prof_on();
@@ -1774,7 +1837,12 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 step!(unsafe { comp.EndComposition(ec) }, "EndComposition");
                 t_endc = std::time::Instant::now();
                 // 提交完成后把光标放到刚上屏文本的末尾，下一轮预编辑才从正确位置开始。
-                set_caret_end(&context, ec, &range);
+                // CommitMid（组合中按成对符号）：光标落在末尾成对符号中间。
+                if mid_mode {
+                    set_caret_mid(&context, ec, &range, w.len());
+                } else {
+                    set_caret_end(&context, ec, &range);
+                }
             } else {
                 log("  Commit: no composition! 退而用 InsertTextAtSelection 插入");
                 if !text.is_empty() {
@@ -1786,7 +1854,11 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                         },
                         "InsertTextAtSelection(commit)"
                     );
-                    set_caret_end(&context, ec, &r);
+                    if mid_mode {
+                        set_caret_mid(&context, ec, &r, w.len());
+                    } else {
+                        set_caret_end(&context, ec, &r);
+                    }
                 }
             }
             with_host(|host| {
@@ -2209,7 +2281,8 @@ fn request_punct(ks: i32) -> Option<(String, bool, bool)> {
 }
 
 /// 组合中按标点：先按当前选中的候选上屏该词，再跟该标点键对应的文本。
-/// 成对符号（如 `（` 补全的 `（）`、引号 `“”`）在组合中只取左半，右半留给后续输入。
+/// 成对符号（如 `（` 补全的 `（）`、引号 `“”`）完整补全，并用一次 CommitMid
+/// 把光标放到成对符号中间（与空拼写时的 InsertPunct 行为一致）。
 fn compose_punct_commit(context: &ITfContext, ks: i32) -> bool {
     let Some((p, mid, _full)) = request_punct(ks) else {
         return false;
@@ -2217,16 +2290,20 @@ fn compose_punct_commit(context: &ITfContext, ks: i32) -> bool {
     if p.is_empty() {
         return false;
     }
-    let mut tail: String = p;
-    if mid && tail.chars().count() == 2 {
-        if let Some(c) = tail.chars().next() {
-            tail = c.to_string();
-        }
-    }
     let sel = with_host(|host| host.sel);
     let (cand, _rest) = resolve_commit(context.clone(), sel);
-    request_edit(context, Action::Commit(format!("{}{}", cand, tail)));
-    true
+    let text = format!("{}{}", cand, p);
+    let pair = mid && p.chars().count() == 2 && p.encode_utf16().count() == 2;
+    if pair {
+        log(&format!("  compose_punct CommitMid {}{:?}", cand, p));
+        if request_edit(context, Action::CommitMid(text)) {
+            return true;
+        }
+        // 极少数宿主拒绝这次会话：退化为只上屏左半字（旧行为），保证文字不丢
+        let left: String = p.chars().next().map(|c| c.to_string()).unwrap_or_default();
+        return request_edit(context, Action::Commit(format!("{}{}", cand, left)));
+    }
+    request_edit(context, Action::Commit(text))
 }
 
 /// 上屏结果由服务提供（按候选序号）：COMMIT 一次往返拿到上屏文本与剩余拼写
