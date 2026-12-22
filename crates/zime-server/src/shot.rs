@@ -7,7 +7,7 @@
 //!   选区下方（放不下则上方/内侧）弹出工具栏：指针、矩形、椭圆、箭头、画笔、马赛克、文字、
 //!   撤销、旋转、保存、完成（复制并关闭）、关闭；
 //! - 标注直接光栅化到选区图像（work），可撤销（20 步快照），可顺时针旋转 90°；
-//! - 保存：系统另存为对话框 → GDI+ 写 PNG；完成：写剪贴板 CF_DIB 并关窗；Esc / 右键取消。
+//! - 保存：系统另存为对话框 → GDI+ 写 PNG；完成：写剪贴板（CF_DIB + CF_DIBV5 + PNG）并关窗；Esc / 右键取消。
 //!
 //! 不闪烁的做法：整屏截图 → 预压暗副本 dim；每帧先在离屏 frame 位图上合成完整画面
 //! （压暗底 → 还原高亮区 → 选区图 / work 图 → 边框/标签/工具栏/标注预览），
@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use windows::core::{BOOL, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    GlobalFree, COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    GlobalFree, COLORREF, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -34,18 +34,24 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
     DrawTextW, EndPaint, GetDC, InvalidateRect, ReleaseDC, SelectObject, SetBkMode, SetTextColor, ANTIALIASED_QUALITY,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
+    BITMAPINFO, BITMAPINFOHEADER, BITMAPV5HEADER, BI_BITFIELDS, BI_RGB, CLIP_DEFAULT_PRECIS,
+    DEFAULT_CHARSET, DEFAULT_PITCH,
     DIB_RGB_COLORS, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HDC, HFONT,
     HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TRANSPARENT, CAPTUREBLT,
 };
 use windows::Win32::Graphics::GdiPlus::{
-    GdipCreateBitmapFromScan0, GdipDisposeImage, GdipSaveImageToFile, GpBitmap, GpImage,
+    GdipCreateBitmapFromScan0, GdipDisposeImage, GdipSaveImageToFile, GdipSaveImageToStream,
+    GpBitmap, GpImage,
+};
+use windows::Win32::System::Com::StructuredStorage::{
+    CreateStreamOnHGlobal, GetHGlobalFromStream,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
+    SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Controls::Dialogs::{
@@ -76,6 +82,8 @@ use crate::gfx::{argb, Gfx};
 use crate::theme;
 
 const CF_DIB: u32 = 8;
+/// CF_DIBV5（带 alpha 掩码的 32 位位图）
+const CF_DIBV5: u32 = 17;
 /// 素笺朱砂：选区边框、标注、工具栏激活态
 const ACCENT: (u8, u8, u8) = (236, 106, 76);
 /// 遮罩变暗度（0..255）
@@ -1720,7 +1728,13 @@ unsafe fn cancel_text(st: &mut Shot) {
 
 // ---------------------------------------------------------------- 剪贴板 / 保存
 
-/// 从整屏像素里裁出 `(x0,y0)-(x0+rw,y0+rh)` 写剪贴板（CF_DIB，32 位 top-down）。
+/// 从整屏像素里裁出 `(x0,y0)-(x0+rw,y0+rh)` 写剪贴板（32 位 top-down BGRA）。
+///
+/// 同时提供三种格式：
+/// - `CF_DIB`：老应用 / 画图 / Office 等通用；
+/// - `CF_DIBV5`：带 alpha 掩码的 32 位位图（BI_BITFIELDS）；
+/// - 注册格式 `PNG`：Chromium 系（Electron/WorkBuddy/Chrome 等）优先读它，
+///   只写 CF_DIB 时部分宿主会报「文件 image.png 处理失败」。
 unsafe fn copy_from_bits(bits: *const u8, full_w: i32, x0: i32, y0: i32, rw: i32, rh: i32) -> bool {
     if rw <= 0 || rh <= 0 || full_w <= 0 || bits.is_null() {
         return false;
@@ -1746,22 +1760,110 @@ unsafe fn copy_from_bits(bits: *const u8, full_w: i32, x0: i32, y0: i32, rw: i32
         biCompression: BI_RGB.0,
         ..Default::default()
     };
-    put_clipboard_dib(&hdr, buf.as_ptr(), buf.len())
+    put_clipboard_formats(&hdr, &buf, rw, rh)
 }
 
-unsafe fn put_clipboard_dib(hdr: &BITMAPINFOHEADER, bits: *const u8, pixels: usize) -> bool {
-    let hsz = std::mem::size_of::<BITMAPINFOHEADER>();
-    let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, hsz + pixels) else {
+/// 用 GDI+ 把 BGRA（不透明）像素编码为 PNG 字节（写入内存流再拷出）。
+unsafe fn encode_png(px: &[u8], w: i32, h: i32) -> Option<Vec<u8>> {
+    if w <= 0 || h <= 0 || px.len() < (w as usize) * (h as usize) * 4 {
+        return None;
+    }
+    let mut bmp: *mut GpBitmap = std::ptr::null_mut();
+    let st = GdipCreateBitmapFromScan0(
+        w,
+        h,
+        w * 4,
+        PIXEL_FORMAT_32BPP_ARGB,
+        Some(px.as_ptr()),
+        &mut bmp,
+    );
+    if st.0 != 0 || bmp.is_null() {
+        return None;
+    }
+    let mut out = None;
+    if let Ok(stream) = CreateStreamOnHGlobal(HGLOBAL::default(), true) {
+        let s = GdipSaveImageToStream(bmp as *mut GpImage, &stream, &PNG_CLSID, std::ptr::null());
+        if s.0 == 0 {
+            if let Ok(hg) = GetHGlobalFromStream(&stream) {
+                let sz = GlobalSize(hg);
+                let p = GlobalLock(hg) as *const u8;
+                if !p.is_null() && sz > 0 {
+                    out = Some(std::slice::from_raw_parts(p, sz).to_vec());
+                    let _ = GlobalUnlock(hg);
+                }
+            }
+        }
+    }
+    let _ = GdipDisposeImage(bmp as *mut GpImage);
+    out
+}
+
+/// 拷一份字节到新分配的 GMEM_MOVEABLE 句柄（已写入内容）。
+unsafe fn alloc_clip_bytes(bytes: &[u8]) -> Option<HGLOBAL> {
+    let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len()).ok()?;
+    let p = GlobalLock(h) as *mut u8;
+    if p.is_null() {
+        let _ = GlobalFree(Some(h));
+        return None;
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+    let _ = GlobalUnlock(h);
+    Some(h)
+}
+
+/// 往剪贴板写一种格式（成功后句柄归系统，失败自行释放）。
+unsafe fn set_clip_format(fmt: u32, bytes: &[u8], name: &str) -> bool {
+    let Some(h) = alloc_clip_bytes(bytes) else {
+        crate::log(&format!("SHOT clipboard {name} alloc fail"));
         return false;
     };
-    let p = GlobalLock(hmem) as *mut u8;
-    if p.is_null() {
-        let _ = GlobalFree(Some(hmem));
-        return false;
+    if SetClipboardData(fmt, Some(HANDLE(h.0))).is_ok() {
+        true
+    } else {
+        let _ = GlobalFree(Some(h));
+        crate::log(&format!("SHOT clipboard {name} SetClipboardData failed"));
+        false
     }
-    std::ptr::copy_nonoverlapping(hdr as *const BITMAPINFOHEADER as *const u8, p, hsz);
-    std::ptr::copy_nonoverlapping(bits, p.add(hsz), pixels);
-    let _ = GlobalUnlock(hmem);
+}
+
+unsafe fn put_clipboard_formats(hdr: &BITMAPINFOHEADER, bits: &[u8], w: i32, h: i32) -> bool {
+    // 先准备好三份数据，剪贴板占用期间不做编码等耗操作
+    let hdr_bytes =
+        std::slice::from_raw_parts(hdr as *const BITMAPINFOHEADER as *const u8, std::mem::size_of::<BITMAPINFOHEADER>());
+    let mut dib = Vec::with_capacity(hdr_bytes.len() + bits.len());
+    dib.extend_from_slice(hdr_bytes);
+    dib.extend_from_slice(bits);
+
+    let v5 = BITMAPV5HEADER {
+        bV5Size: std::mem::size_of::<BITMAPV5HEADER>() as u32,
+        bV5Width: w,
+        bV5Height: -h,
+        bV5Planes: 1,
+        bV5BitCount: 32,
+        bV5Compression: BI_BITFIELDS,
+        bV5SizeImage: bits.len() as u32,
+        bV5RedMask: 0x00FF_0000,
+        bV5GreenMask: 0x0000_FF00,
+        bV5BlueMask: 0x0000_00FF,
+        bV5AlphaMask: 0xFF00_0000,
+        bV5CSType: 0x7352_4742, // LCS_sRGB ('sRGB')
+        bV5Intent: 4,           // LCS_GM_IMAGES
+        ..Default::default()
+    };
+    let v5_bytes = std::slice::from_raw_parts(
+        &v5 as *const BITMAPV5HEADER as *const u8,
+        std::mem::size_of::<BITMAPV5HEADER>(),
+    );
+    let mut dibv5 = Vec::with_capacity(v5_bytes.len() + bits.len());
+    dibv5.extend_from_slice(v5_bytes);
+    dibv5.extend_from_slice(bits);
+
+    let png = encode_png(bits, w, h);
+    let cf_png = {
+        let name = wide_nul("PNG");
+        RegisterClipboardFormatW(PCWSTR(name.as_ptr()))
+    };
+
     let mut opened = false;
     for _ in 0..60 {
         if OpenClipboard(None).is_ok() {
@@ -1772,13 +1874,24 @@ unsafe fn put_clipboard_dib(hdr: &BITMAPINFOHEADER, bits: *const u8, pixels: usi
     }
     if !opened {
         crate::log("SHOT clipboard fail: OpenClipboard timeout");
-        let _ = GlobalFree(Some(hmem));
         return false;
     }
     let mut ok = false;
     if EmptyClipboard().is_ok() {
-        ok = SetClipboardData(CF_DIB, Some(HANDLE(hmem.0))).is_ok();
+        ok = set_clip_format(CF_DIB, &dib, "CF_DIB");
         if ok {
+            // 附加格式尽力而为：失败只记日志，不让主格式（CF_DIB）回滚
+            if cf_png != 0 {
+                match png.as_deref() {
+                    Some(bytes) => {
+                        if !set_clip_format(cf_png, bytes, "PNG") {
+                            crate::log("SHOT clipboard PNG unavailable");
+                        }
+                    }
+                    None => crate::log("SHOT clipboard fail: PNG encode failed"),
+                }
+            }
+            let _ = set_clip_format(CF_DIBV5, &dibv5, "CF_DIBV5");
             let seen = GetClipboardData(CF_DIB)
                 .map(|h| !h.0.is_null())
                 .unwrap_or(false);
@@ -1793,9 +1906,6 @@ unsafe fn put_clipboard_dib(hdr: &BITMAPINFOHEADER, bits: *const u8, pixels: usi
         crate::log("SHOT clipboard fail: EmptyClipboard failed");
     }
     let _ = CloseClipboard();
-    if !ok {
-        let _ = GlobalFree(Some(hmem));
-    }
     ok
 }
 

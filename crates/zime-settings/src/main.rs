@@ -13,9 +13,13 @@ use std::path::{Path, PathBuf};
 
 use iced::keyboard::{key::Named, Key, Modifiers};
 use iced::widget::{
-    button, checkbox, column, container, pick_list, row, scrollable, stack, text, text_input, Space,
+    button, canvas, checkbox, column, container, pick_list, row, scrollable, text, text_input,
+    Space,
 };
-use iced::{Background, Border, Color, Element, Length, Subscription, Task, Theme};
+use iced::{
+    mouse, Background, Border, Color, Element, Length, Point, Rectangle, Size, Subscription, Task,
+    Theme,
+};
 
 const PIPE_NAME: &str = r"\\.\pipe\zime-server";
 const PROTO_VERSION: u32 = 5;
@@ -107,7 +111,12 @@ const THEMES: [(&str, &str, &str); 3] = [
     ("light", "浅色", "白纸素笺 + 朱砂点睛，默认皮肤「素笺」"),
     ("dark", "深色", "暖墨纸面 + 朱砂，夜间不刺眼"),
 ];
-const DEMO: [&str; 9] = ["你好", "拟好", "你", "尼", "泥", "拟", "妮", "腻", "倪"];
+/// 实时预览的示例候选：11 项（比「每页候选数」最大档 10 多 1 项），
+/// 前几项以双字词为主、穿插单字（贴近日常第一页候选的形态：双字词多时会在
+/// 最大宽度处截断并出现右侧渐隐），页码 `-1-` 与翻页器「下一页」可用态始终可见。
+const DEMO: [&str; 11] = [
+    "你好", "拟好", "你哈", "不好", "你", "尼", "泥", "拟", "妮", "腻", "倪",
+];
 
 /// 候选窗字号档位（96 DPI 设计像素，与服务端 theme::FONT_PX_* 对应）
 const FONT_SIZES: [(&str, i32); 4] = [("小", 17), ("标准", 21), ("大", 25), ("特大", 29)];
@@ -2775,136 +2784,63 @@ impl App {
             parse_hex_color(&self.draft.cand_hl).unwrap_or(u.accent)
         };
         let fw = self.draft.font_weight;
+        let sel_fw = fw.saturating_add(250).min(700);
         Pv {
             bg,
             ink,
             ink2: mixc(bg, ink, 0.68),
             ink3: mixc(bg, ink, 0.60),
-            hover: mixc(bg, ink, 0.05),
             line: mixc(bg, ink, 0.10),
             border: if bg_custom { mixc(bg, ink, 0.08) } else { u.preview_border },
             accent,
             w: iced_weight(fw),
-            sel_w: iced_weight(fw.saturating_add(250).min(700)),
+            sel_w: iced_weight(sel_fw),
+            fw,
+            sel_fw,
             f_cn: static_font_name(&self.draft.font_cn),
             f_py: static_font_name(&self.draft.font_py),
         }
     }
 
-    /// 素笺实时预览：随草稿里的形态（双行 / 单行 / 展开）、排列、单行拼音开关、
-    /// 字号、字重与配色实时变化；亮 / 暗主题与自定义颜色按服务端同一套规则推导。
+    /// 素笺实时预览：与真实候选窗所见即所得——在画布上按 `window.rs` 的同一套设计像素
+    /// （圆角、内边距、行高、项间距、更多按钮、页码、面板底栏、翻页器、字号取整与字重）
+    /// 绘制当前草稿的候选窗，随形态（双行 / 单行 / 展开 / 竖向）、每页数、字号、字重、字体与配色实时变化。
     fn cand_preview(&self, u: Ui) -> Element<'_, Message> {
+        let sc = self.pv_scene(u);
+        let w = sc.w;
+        let h = sc.h;
+        let cv: Element<'_, Message> = canvas::Canvas::new(sc)
+            .width(Length::Fixed(w))
+            .height(Length::Fixed(h))
+            .into();
+        row![text("实时预览").size(12).color(u.muted), Space::new().width(8), cv]
+            .align_y(iced::Alignment::Center)
+            .into()
+    }
+
+    /// 把草稿换算成一张预览场景：字号按 `window.rs` 的同一公式（取整 + 下限），
+    /// 候选取 `DEMO` 前「每页候选数」项，形态按「竖向 > 单行/面板/双行」判定。
+    fn pv_scene(&self, u: Ui) -> PvScene {
         let pv = self.preview_palette(u);
         let base = self.draft.font_px as f32;
-        let word_px = (base * 15.0 / 21.0).max(11.0);
-        let idx_px = (base * 11.0 / 21.0).max(9.0);
-        let py_px = (base * 13.0 / 21.0).max(10.0);
-        let page_px = (base * 10.5 / 21.0).max(8.5);
-        let style = self.draft.cand_style.as_str();
-        let page = (self.draft.page as usize).clamp(1, DEMO.len());
-
-        let (inner, w_fixed): (Element<'_, Message>, Option<f32>) = if self.draft.vertical {
-            // 竖向排列：单列列表（不区分形态）
-            let n = page.min(5);
-            let mut col = column![].spacing(0);
-            for i in 0..n {
-                col = col.push(pv_chip(&pv, i, DEMO[i], i == 0, idx_px, word_px, 6.0, true));
-            }
-            (container(col).padding([4, 6]).into(), None)
-        } else if style == "single" {
-            // 单行 · 紧凑：不显示拼音串，一行候选直接从左排起
-            let mut r = row![].spacing(0).align_y(iced::Alignment::Center);
-            let n = page.min(4);
-            for i in 0..n {
-                r = r.push(pv_chip(&pv, i, DEMO[i], i == 0, idx_px, word_px, 6.0, i == 0));
-            }
-            let b = container(r).padding(iced::Padding { top: 6.0, right: 10.0, bottom: 6.0, left: 12.0 });
-            (b.into(), None)
-        } else if style == "panel" {
-            // 展开面板：固定 392 宽，5 列网格 + 底部拼音 / 翻页栏
-            let n = page.min(10);
-            let mut grid = column![].spacing(2);
-            let mut i = 0usize;
-            while i < n {
-                let mut r = row![].spacing(2).width(Length::Fill);
-                let mut placed = 0;
-                while placed < 5 && i < n {
-                    let cell = pv_chip(&pv, i, DEMO[i], i == 0, idx_px, word_px, 6.0, true);
-                    r = r.push(container(cell).width(Length::FillPortion(1)));
-                    i += 1;
-                    placed += 1;
-                }
-                while placed < 5 {
-                    r = r.push(container(Space::new()).width(Length::FillPortion(1)));
-                    placed += 1;
-                }
-                grid = grid.push(r);
-            }
-            let foot = row![
-                pv_pinyin("ni hao", py_px, pv.ink2, pv.f_py),
-                Space::new().width(4),
-                pv_caret(&pv, py_px),
-                Space::new().width(Length::Fill),
-                pv_pager(&pv, page_px),
-            ]
-            .align_y(iced::Alignment::Center);
-            let body = column![
-                container(grid).padding(iced::Padding { top: 8.0, right: 8.0, bottom: 4.0, left: 8.0 }),
-                pv_hline(&pv),
-                container(foot)
-                    .height(Length::Fixed(34.0))
-                    .padding(iced::Padding { top: 0.0, right: 6.0, bottom: 0.0, left: 10.0 })
-                    .align_y(iced::Alignment::Center),
-            ];
-            (body.into(), Some(392.0))
+        // 字号：与 window.rs 的 font_px_word / idx / py / page 同公式（取整 + 下限）
+        let word_px = (base * 15.0 / 21.0).round().max(11.0);
+        let idx_px = (base * 11.0 / 21.0).round().max(9.0);
+        let py_px = (base * 13.0 / 21.0).round().max(10.0);
+        let page_px = (base * 10.5 / 21.0).round().max(9.0);
+        let n = (self.draft.page.max(1) as usize).min(DEMO.len());
+        let items = &DEMO[..n];
+        let mut sc = PvScene { pv, w: 0.0, h: 0.0, labels: Vec::new(), rects: Vec::new(), chevrons: Vec::new() };
+        if self.draft.vertical {
+            pv_vertical(&mut sc, items, base);
         } else {
-            // 双行（默认）：上行拼音 + 光标 + 页码，下行候选
-            let mut top = row![
-                pv_pinyin("ni hao", py_px, pv.ink2, pv.f_py),
-                Space::new().width(4),
-                pv_caret(&pv, py_px),
-                Space::new().width(Length::Fill),
-            ]
-            .align_y(iced::Alignment::Center);
-            // 多页时才显示页码（与真实窗口一致：单页不占位）
-            if page < DEMO.len() {
-                top = top.push(text("1").size(page_px).color(pv.ink3));
+            match self.draft.cand_style.as_str() {
+                "single" => pv_single(&mut sc, items, idx_px, word_px),
+                "panel" => pv_panel(&mut sc, items, idx_px, word_px, py_px, page_px),
+                _ => pv_double(&mut sc, items, idx_px, word_px, py_px, page_px),
             }
-            let n = page.min(4);
-            let mut r = row![].spacing(0).align_y(iced::Alignment::Center);
-            for i in 0..n {
-                r = r.push(pv_chip(&pv, i, DEMO[i], i == 0, idx_px, word_px, 6.0, i == 0));
-            }
-            let body = column![
-                top,
-                Space::new().height(2),
-                r,
-            ];
-            let b = container(body).padding(iced::Padding { top: 8.0, right: 10.0, bottom: 6.0, left: 12.0 });
-            // 双行窗口实际宽度是 288–452 的内容自适应宽，预览取典型宽度示意
-            (b.into(), Some(300.0))
-        };
-
-        let mut box_ = container(inner).style(move |_: &Theme| container::Style {
-            background: Some(Background::Color(pv.bg)),
-            border: Border { color: pv.border, width: 1.0, radius: 12.0.into() },
-            shadow: iced::Shadow {
-                color: Color::from_rgba(0.0, 0.0, 0.0, if u.card == Color::WHITE { 0.07 } else { 0.35 }),
-                offset: iced::Vector::new(0.0, 3.0),
-                blur_radius: 10.0,
-            },
-            ..Default::default()
-        });
-        if let Some(w) = w_fixed {
-            box_ = box_.width(Length::Fixed(w));
         }
-        row![
-            text("实时预览").size(12).color(u.muted),
-            Space::new().width(8),
-            box_,
-        ]
-        .align_y(iced::Alignment::Center)
-        .into()
+        sc
     }
 
     /// 字体下拉选项：首项「默认（Microsoft YaHei UI）」，其后是本机已安装字体；
@@ -3368,23 +3304,412 @@ fn parse_hex_color(s: &str) -> Option<Color> {
     Some(Color::from_rgb8(r, g, b))
 }
 
+// ---------------------------------------------------------------- 预览度量与画布
+// 以下常量与 `crates/zime-server/src/window.rs` 的 `T`（96 DPI 设计像素）逐一对应；
+// 96 DPI 下真实窗的 `sc(v) == v`，预览用同一套数值排布即可与真实候选窗逐像素对齐。
+
+/// 候选窗圆角（设计 12）
+const PV_WIN_RADIUS: f32 = 12.0;
+/// 双行/单行最小宽度、最大宽度、截断渐隐宽度
+const PV_MIN_W: f32 = 288.0;
+const PV_MAX_W: f32 = 452.0;
+const PV_FADE_W: f32 = 24.0;
+/// 候选项高度、项间距（非首项左内边距 / 末尾右内边距）、序号与词条间距
+const PV_ITEM_H: f32 = 32.0;
+const PV_ITEM_PAD_X: f32 = 8.0;
+const PV_WORD_GAP: f32 = 4.0;
+/// 「更多」按钮：命中区 28×28，与内容最小间距 4
+const PV_MORE: f32 = 28.0;
+const PV_MORE_ML: f32 = 4.0;
+// 双行：上 8 / 左 12 / 右 10 / 下 6，组字串行高 20，行距 2，候选行高 34
+const PV_D_PAD_T: f32 = 8.0;
+const PV_D_PAD_L: f32 = 12.0;
+const PV_D_PAD_R: f32 = 10.0;
+const PV_D_PAD_B: f32 = 6.0;
+const PV_D_TOP_H: f32 = 20.0;
+const PV_D_GAP: f32 = 2.0;
+const PV_D_ROW_H: f32 = 34.0;
+// 单行：上 6 / 左 12 / 右 10 / 下 6，行高 32
+const PV_S_PAD_T: f32 = 6.0;
+const PV_S_PAD_L: f32 = 12.0;
+const PV_S_PAD_R: f32 = 10.0;
+const PV_S_PAD_B: f32 = 6.0;
+const PV_S_ROW_H: f32 = 32.0;
+// 展开面板：固定宽 392，5 列、格间隙 2、左右内边距 8、格内边距 6，底栏高 36（与网格间距 4）
+const PV_P_W: f32 = 392.0;
+const PV_P_PAD_T: f32 = 8.0;
+const PV_P_PAD_X: f32 = 8.0;
+const PV_P_GRID_GAP: f32 = 2.0;
+const PV_P_COLS: usize = 5;
+const PV_P_CELL_PAD: f32 = 6.0;
+const PV_P_FOOT_H: f32 = 36.0;
+const PV_P_FOOT_MT: f32 = 4.0;
+const PV_P_PGBTN: f32 = 24.0;
+// 竖向：行高 34、内边距 4/6、列宽至少 104、翻页区高 26
+const PV_V_ROW_H: f32 = 34.0;
+const PV_V_PAD_X: f32 = 6.0;
+const PV_V_PAD_Y: f32 = 4.0;
+const PV_V_MIN_W: f32 = 104.0;
+const PV_V_PAGER_H: f32 = 26.0;
+/// 组字串光标：设计宽 1.2px（100% DPI 取 1 物理像素），高 12
+const PV_CARET_W: f32 = 1.0;
+const PV_CARET_H: f32 = 12.0;
+/// 组字串示例（与「你好」对应）
+const PV_SPELLING: &str = "nihao";
+
+/// GDI 量宽：与真实候选窗 `window.rs` 的 `tw(hdc, hfont, s)` 同源——
+/// 用与「外观 → 中文字体 / 拼音字体」相同的字体族、像素高（负高度）与字重创建 HFONT，
+/// `GetTextExtentPoint32W` 取整数像素宽（宽字族如楷体_GB2312 全角 16px/字、加粗 17px/字，
+/// 雅黑 15px/字且加粗不增量，只有实测才能与真实窗排布一致）。
+/// 缓存 DC、字体句柄与字符串量宽结果，视图每帧重算的开销可忽略。
+mod gdi_tw {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::SIZE;
+    use windows::Win32::Graphics::Gdi::{
+        CreateFontW, GetDC, GetTextExtentPoint32W, SelectObject, CLEARTYPE_QUALITY,
+        CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FIXED_PITCH, HDC, HFONT,
+        OUT_DEFAULT_PRECIS,
+    };
+
+    struct Ctx {
+        dc: HDC,
+        fonts: HashMap<(i32, u32, u8, String), HFONT>,
+        widths: HashMap<(i32, u32, u8, String, String), i32>,
+    }
+
+    thread_local! {
+        static CTX: RefCell<Option<Ctx>> = const { RefCell::new(None) };
+    }
+
+    fn wide_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn make_font(px: i32, weight: u32, kind: u8, face: &str) -> HFONT {
+        let wface = wide_nul(face);
+        let (w, pitch) = if kind == 1 {
+            (500, FIXED_PITCH.0 as u32)
+        } else {
+            (weight as i32, DEFAULT_PITCH.0 as u32)
+        };
+        unsafe {
+            CreateFontW(
+                -px,
+                0,
+                0,
+                0,
+                w,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                pitch,
+                PCWSTR(wface.as_ptr()),
+            )
+        }
+    }
+
+    /// 量宽：`kind` 0 = 中文字体族（字重按 `weight`），1 = 等宽 Consolas（固定 500，FIXED_PITCH），
+    /// 2 = 拼音字体族（字重按 `weight`）。空串返回 0；GDI 取不到时按 1em/字 兜底。
+    pub fn width(s: &str, px: i32, weight: u32, kind: u8, face: &str) -> f32 {
+        if s.is_empty() {
+            return 0.0;
+        }
+        let px = px.max(8);
+        let key = (px, weight, kind, face.to_string(), s.to_string());
+        CTX.with(|cell| {
+            let mut b = cell.borrow_mut();
+            if b.is_none() {
+                let dc = unsafe { GetDC(None) };
+                *b = Some(Ctx { dc, fonts: HashMap::new(), widths: HashMap::new() });
+            }
+            let c = b.as_mut().unwrap();
+            if let Some(&w) = c.widths.get(&key) {
+                return w as f32;
+            }
+            let fkey = (px, weight, kind, face.to_string());
+            let f = match c.fonts.get(&fkey) {
+                Some(&f) => f,
+                None => {
+                    let f = make_font(px, weight, kind, face);
+                    c.fonts.insert(fkey, f);
+                    f
+                }
+            };
+            let mut size = SIZE::default();
+            let wv: Vec<u16> = s.encode_utf16().collect();
+            unsafe {
+                let old = SelectObject(c.dc, f.into());
+                let _ = GetTextExtentPoint32W(c.dc, &wv, &mut size);
+                SelectObject(c.dc, old);
+            }
+            let cx = if size.cx > 0 { size.cx } else { (s.chars().count() as i32 * px).max(1) };
+            c.widths.insert(key, cx);
+            cx as f32
+        })
+    }
+}
+
 /// 素笺预览用的调色板（与服务端 theme::cur() 同源）。
 #[derive(Clone, Copy)]
-#[allow(dead_code)]
 struct Pv {
     bg: Color,
     ink: Color,
     ink2: Color,
     ink3: Color,
-    hover: Color,
     line: Color,
     border: Color,
     accent: Color,
     w: iced::font::Weight,
     sel_w: iced::font::Weight,
+    /// 数值字重：常规 = 草稿所选字重，选中加粗 = min(字重 + 250, 700)（与真实窗一致）。
+    fw: u32,
+    sel_fw: u32,
     /// 草稿里选中的中文字体族（候选词 / 序号）与拼音字体族（组字串），默认均为 Microsoft YaHei UI。
     f_cn: &'static str,
     f_py: &'static str,
+}
+
+impl Pv {
+    /// 中文字体（候选词 / 序号）：与真实窗 `font_w(px, weight)` 同族。
+    fn f_cn(&self, weight: iced::font::Weight) -> iced::Font {
+        ui_font_with(self.f_cn, weight)
+    }
+    /// 拼音字体（组字串）：与真实窗 `py_font(px)` 同族，字重跟随正文设置。
+    fn f_py(&self) -> iced::Font {
+        ui_font_with(self.f_py, self.w)
+    }
+    /// 等宽字体（页码）：与真实窗 `mono(px)` 一致（Consolas 600）。
+    fn f_mono(&self) -> iced::Font {
+        iced::Font {
+            family: iced::font::Family::Name("Consolas"),
+            weight: iced::font::Weight::Semibold,
+            ..Default::default()
+        }
+    }
+    /// 中文字体量宽：`weight` 0 = 常规、500 = 序号、sel_fw = 选中加粗（GDI 实测，与真实窗同源）。
+    fn w_cn(&self, s: &str, px: f32, weight: u32) -> f32 {
+        gdi_tw::width(s, px.round() as i32, weight, 0, self.f_cn)
+    }
+    /// 拼音字体量宽（真实窗 `tw(hdc, f_py, spelling)`，字重 = 正文所选字重）。
+    fn w_py(&self, s: &str, px: f32) -> f32 {
+        gdi_tw::width(s, px.round() as i32, self.fw, 2, self.f_py)
+    }
+    /// 等宽页码量宽（真实窗 `mono(px)` = Consolas 600 FIXED_PITCH）。
+    fn w_mono(&self, s: &str, px: f32) -> f32 {
+        gdi_tw::width(s, px.round() as i32, 600, 1, "Consolas")
+    }
+    /// 候选项号宽（真实窗 `f_idx = font_w(font_idx, 500)`）。
+    fn w_idx(&self, num: &str, idx_px: f32) -> f32 {
+        self.w_cn(num, idx_px, 500)
+    }
+    /// 候选词条排布宽：常规与选中加粗两种字重量宽取大（真实窗 `ww = ww_n.max(ww_b)`）。
+    fn w_word(&self, word: &str, word_px: f32) -> f32 {
+        self.w_cn(word, word_px, self.fw).max(self.w_cn(word, word_px, self.sel_fw))
+    }
+    /// 选中批注线宽：加粗量宽（真实窗 `uw = ww_b.min(word_right - wl)`，上限由调用处给）。
+    fn w_word_bold(&self, word: &str, word_px: f32) -> f32 {
+        self.w_cn(word, word_px, self.sel_fw)
+    }
+}
+
+/// 预览画布上的图元（坐标均为设计像素，原点在候选窗左上角）。
+struct PvScene {
+    pv: Pv,
+    w: f32,
+    h: f32,
+    labels: Vec<PvLabel>,
+    rects: Vec<PvRect>,
+    chevrons: Vec<PvChev>,
+}
+
+/// 一段文字：左缘或右缘对齐到 `x`，垂直居中于 `y`。
+/// `emb` > 0 时按该横向偏移叠画一遍（伪粗体：楷体_GB2312 这类无粗体字面在 GDI 下由系统合成粗体，
+/// iced 不会合成，叠画半像素偏移才能与真实窗的选中加粗观感一致）。
+struct PvLabel {
+    s: String,
+    x: f32,
+    y: f32,
+    px: f32,
+    color: Color,
+    font: iced::Font,
+    align_x: iced::advanced::text::Alignment,
+    emb: f32,
+}
+
+/// 填充矩形：`radius > 0` 画圆角，否则直角。
+struct PvRect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    color: Color,
+    radius: f32,
+}
+
+/// 折角/尖角朝向：更多按钮向下折角，翻页器左右尖角。
+#[derive(Clone, Copy, PartialEq)]
+enum PvDir {
+    Down,
+    Left,
+    Right,
+}
+
+/// 三折线图标（更多按钮、翻页器尖角），圆头线帽 + 圆角连接。
+struct PvChev {
+    cx: f32,
+    cy: f32,
+    w: f32,
+    hh: f32,
+    pen: f32,
+    color: Color,
+    dir: PvDir,
+}
+
+impl PvScene {
+    fn label(
+        &mut self,
+        s: impl Into<String>,
+        x: f32,
+        y: f32,
+        px: f32,
+        color: Color,
+        font: iced::Font,
+        align_x: iced::advanced::text::Alignment,
+    ) {
+        self.labels.push(PvLabel { s: s.into(), x, y, px, color, font, align_x, emb: 0.0 });
+    }
+    /// 伪粗体标签：绘制时在 `x` 与 `x + emb` 各画一遍（模拟 GDI 合成粗体）。
+    fn label_emb(
+        &mut self,
+        s: impl Into<String>,
+        x: f32,
+        y: f32,
+        px: f32,
+        color: Color,
+        font: iced::Font,
+        align_x: iced::advanced::text::Alignment,
+        emb: f32,
+    ) {
+        self.labels.push(PvLabel { s: s.into(), x, y, px, color, font, align_x, emb });
+    }
+    fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: Color, radius: f32) {
+        if w > 0.0 && h > 0.0 {
+            self.rects.push(PvRect { x, y, w, h, color, radius });
+        }
+    }
+    fn chev(&mut self, cx: f32, cy: f32, w: f32, hh: f32, pen: f32, color: Color, dir: PvDir) {
+        self.chevrons.push(PvChev { cx, cy, w, hh, pen, color, dir });
+    }
+}
+
+impl canvas::Program<Message> for PvScene {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &iced::Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        // 让内容对齐物理像素网格：布局给画布的位置可能带小数（居中留白分不出整数像素），
+        // 2px 高的批注线若不校正会被抗锯齿摊成 3 行、颜色发虚。
+        let ox = bounds.x.round() - bounds.x;
+        let oy = bounds.y.round() - bounds.y;
+        // 纸面：圆角 12 填充 + 1px 描边（颜色与真实窗 theme border 同值）
+        let win = canvas::Path::rounded_rectangle(
+            Point::new(ox + 0.5, oy + 0.5),
+            Size::new(self.w - 1.0, self.h - 1.0),
+            iced::border::Radius::from(PV_WIN_RADIUS - 0.5),
+        );
+        frame.fill(&win, self.pv.bg);
+        frame.stroke(
+            &win,
+            canvas::Stroke::default().with_color(self.pv.border).with_width(1.0),
+        );
+        for r in &self.rects {
+            if r.radius > 0.0 {
+                let p = canvas::Path::rounded_rectangle(
+                    Point::new(r.x + ox, r.y + oy),
+                    Size::new(r.w, r.h),
+                    iced::border::Radius::from(r.radius),
+                );
+                frame.fill(&p, r.color);
+            } else {
+                frame.fill_rectangle(Point::new(r.x + ox, r.y + oy), Size::new(r.w, r.h), r.color);
+            }
+        }
+        for c in &self.chevrons {
+            let (p1, p2, p3) = match c.dir {
+                PvDir::Down => (
+                    (c.cx - c.w + ox, c.cy - c.hh + oy),
+                    (c.cx + ox, c.cy + c.hh + oy),
+                    (c.cx + c.w + ox, c.cy - c.hh + oy),
+                ),
+                PvDir::Left => (
+                    (c.cx + c.w / 2.0 + ox, c.cy - c.hh + oy),
+                    (c.cx - c.w / 2.0 + ox, c.cy + oy),
+                    (c.cx + c.w / 2.0 + ox, c.cy + c.hh + oy),
+                ),
+                PvDir::Right => (
+                    (c.cx - c.w / 2.0 + ox, c.cy - c.hh + oy),
+                    (c.cx + c.w / 2.0 + ox, c.cy + oy),
+                    (c.cx - c.w / 2.0 + ox, c.cy + c.hh + oy),
+                ),
+            };
+            let path = canvas::Path::new(|pb| {
+                pb.move_to(Point::new(p1.0, p1.1));
+                pb.line_to(Point::new(p2.0, p2.1));
+                pb.line_to(Point::new(p3.0, p3.1));
+            });
+            frame.stroke(
+                &path,
+                canvas::Stroke::default()
+                    .with_color(c.color)
+                    .with_width(c.pen)
+                    .with_line_cap(canvas::LineCap::Round)
+                    .with_line_join(canvas::LineJoin::Round),
+            );
+        }
+        for l in &self.labels {
+            frame.fill_text(canvas::Text {
+                content: l.s.clone(),
+                position: Point::new(l.x + ox, l.y + oy),
+                color: l.color,
+                size: l.px.into(),
+                font: l.font,
+                align_x: l.align_x,
+                align_y: iced::alignment::Vertical::Center,
+                ..Default::default()
+            });
+            if l.emb > 0.0 {
+                // 伪粗体：右移 1/2、2/2 个 emb 再叠画两遍（共三遍），逼近 GDI 合成粗体的笔画厚度
+                for k in 1..=2 {
+                    let dx = l.emb * k as f32 / 2.0;
+                    frame.fill_text(canvas::Text {
+                        content: l.s.clone(),
+                        position: Point::new(l.x + ox + dx, l.y + oy),
+                        color: l.color,
+                        size: l.px.into(),
+                        font: l.font,
+                        align_x: l.align_x,
+                        align_y: iced::alignment::Vertical::Center,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        vec![frame.into_geometry()]
+    }
 }
 
 /// 界面统一字体族：Windows 自带的「微软雅黑 UI」。
@@ -3402,7 +3727,8 @@ fn ui_font_with(family: &'static str, weight: iced::font::Weight) -> iced::Font 
 /// 按名字缓存，每个名字只泄露一次；空串 = 默认 Microsoft YaHei UI。
 fn static_font_name(name: &str) -> &'static str {
     let name = name.trim();
-    if name.is_empty() {
+    // 与服务端 theme::set_face 同口径：空串 / "-" / "default" 都表示默认字体族
+    if name.is_empty() || name == "-" || name.eq_ignore_ascii_case("default") {
         return "Microsoft YaHei UI";
     }
     thread_local! {
@@ -3420,132 +3746,269 @@ fn static_font_name(name: &str) -> &'static str {
     })
 }
 
-/// 预览里的拼音文本（双行在行首、单行在分隔线左侧、面板在底栏左侧）。
-/// 字体跟随「外观 → 拼音字体」（空串为默认 Microsoft YaHei UI）。
-fn pv_pinyin<'a>(s: &str, px: f32, col: Color, family: &'static str) -> Element<'a, Message> {
-    text(s.to_string())
-        .size(px)
-        .font(ui_font_with(family, iced::font::Weight::Normal))
-        .color(col)
-        .into()
-}
-
-/// 预览里的朱砂输入光标：2px 宽圆角竖条，高度约等于字号。
-fn pv_caret(pv: &Pv, px: f32) -> Element<'static, Message> {
-    let acc = pv.accent;
-    let h = (px * 0.92).round().max(8.0);
-    container(Space::new())
-        .width(Length::Fixed(2.0))
-        .height(Length::Fixed(h))
-        .style(move |_: &Theme| container::Style {
-            background: Some(Background::Color(acc)),
-            border: Border { radius: 1.0.into(), ..Default::default() },
-            ..Default::default()
-        })
-        .into()
-}
-
-/// 预览里的单行分隔线：1×14。（单行形态已不画拼音与分隔线，保留供以后形态扩展）
-#[allow(dead_code)]
-fn pv_divider(pv: &Pv) -> Element<'static, Message> {
-    let line = pv.line;
-    container(Space::new())
-        .width(Length::Fixed(1.0))
-        .height(Length::Fixed(14.0))
-        .style(move |_: &Theme| container::Style {
-            background: Some(Background::Color(line)),
-            ..Default::default()
-        })
-        .into()
-}
-
-/// 预览里的面板底栏上沿分隔线：通栏 1px。
-fn pv_hline(pv: &Pv) -> Element<'static, Message> {
-    let line = pv.line;
-    container(Space::new())
-        .width(Length::Fill)
-        .height(Length::Fixed(1.0))
-        .style(move |_: &Theme| container::Style {
-            background: Some(Background::Color(line)),
-            ..Default::default()
-        })
-        .into()
-}
-
-/// 预览里的面板翻页器：‹ 页码 ›（真实窗口里是 24×24 圆角按钮 + 等宽页码）。
-fn pv_pager(pv: &Pv, px: f32) -> Element<'static, Message> {
-    row![
-        text("‹").size(px + 5.0).color(pv.ink2),
-        Space::new().width(6),
-        text("1").size(px).color(pv.ink3),
-        Space::new().width(6),
-        text("›").size(px + 5.0).color(pv.ink2),
-    ]
-    .align_y(iced::Alignment::Center)
-    .into()
-}
-
-/// 预览里的单个候选项：序号 + 词条。
-/// 选中态 = 朱砂序号 + 词条加粗（字重 +250，封顶 700）+ 词条下方 2px 朱砂批注线；不铺底色。
-fn pv_chip(
-    pv: &Pv,
+/// 画一个候选项：序号（选中朱砂加粗 700，未选中三级墨 500）+ 词条（选中加粗 `sel_w`）+
+/// 选中时紧贴文字下沿的 2px 朱砂批注线（与 `window.rs` 同一公式：
+/// `y1 = 行顶 + (行高 + 正文字号) / 2 + 1`，整数除，高 2px，直角）。
+/// `num_left` / `word_left` 为序号与词条左缘，`top` 为所在项顶，`row_h` 为项高，`max_w` 为批注线宽度上限。
+fn pv_item(
+    sc: &mut PvScene,
     i: usize,
     word: &'static str,
-    selected: bool,
+    num_left: f32,
+    word_left: f32,
+    top: f32,
+    row_h: f32,
+    max_w: f32,
     idx_px: f32,
     word_px: f32,
-    pad_x: f32,
-    first: bool,
-) -> Element<'static, Message> {
-    let pv = *pv;
-    let idx_col = if selected { pv.accent } else { pv.ink3 };
-    let num: Element<'static, Message> = text(format!("{}", i + 1))
-        .size(idx_px)
-        .font(ui_font_with(
-            pv.f_cn,
-            if selected { iced::font::Weight::Bold } else { iced::font::Weight::Normal },
-        ))
-        .color(idx_col)
-        .into();
-    let wtxt: Element<'static, Message> = text(word.to_string())
-        .size(word_px)
-        .font(ui_font_with(pv.f_cn, if selected { pv.sel_w } else { pv.w }))
-        .color(pv.ink)
-        .into();
-    let word_el: Element<'static, Message> = if selected {
-        let bar_w = (word.chars().count() as f32 * word_px).round().max(4.0);
-        let acc = pv.accent;
-        let bar: Element<'static, Message> = container(
-            container(Space::new())
-                .width(Length::Fixed(bar_w))
-                .height(Length::Fixed(2.0))
-                .style(move |_: &Theme| container::Style {
-                    background: Some(Background::Color(acc)),
-                    border: Border { radius: 1.0.into(), ..Default::default() },
-                    ..Default::default()
-                }),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_y(iced::Alignment::End)
-        .padding(iced::Padding { top: 0.0, right: 0.0, bottom: 1.0, left: 0.0 })
-        .into();
-        stack(vec![wtxt, bar]).into()
+) {
+    let pv = sc.pv;
+    let sel = i == 0;
+    let cy = top + row_h / 2.0;
+    sc.label(
+        (i + 1).to_string(),
+        num_left,
+        cy,
+        idx_px,
+        if sel { pv.accent } else { pv.ink3 },
+        pv.f_cn(if sel { iced::font::Weight::Bold } else { iced::font::Weight::Medium }),
+        iced::advanced::text::Alignment::Left,
+    );
+    let pv2 = sc.pv;
+    let font_w_sel = pv.f_cn(if sel { pv.sel_w } else { pv.w });
+    if sel {
+        // 选中加粗：iced 对无粗体字面的字体族不做合成粗体，叠画 0.6px 偏移模拟 GDI 合成粗体
+        sc.label_emb(
+            word,
+            word_left,
+            cy,
+            word_px,
+            pv.ink,
+            font_w_sel,
+            iced::advanced::text::Alignment::Left,
+            0.9,
+        );
     } else {
-        wtxt
-    };
-    container(
-        row![num, Space::new().width(4.0), word_el].align_y(iced::Alignment::Center),
-    )
-    .height(Length::Fixed((word_px + 17.0).max(32.0)))
-    .padding(iced::Padding {
-        top: 0.0,
-        right: pad_x,
-        bottom: 0.0,
-        left: if first { 0.0 } else { pad_x },
-    })
-    .align_y(iced::Alignment::Center)
-    .into()
+        sc.label(word, word_left, cy, word_px, pv.ink, font_w_sel, iced::advanced::text::Alignment::Left);
+    }
+    if sel {
+        // 批注线宽 = 加粗量宽（真实窗 `uw = ww_b.min(word_right - wl)`），不随排布预留宽走
+        let uw = pv2.w_word_bold(word, word_px).min(max_w).max(0.0);
+        if uw > 0.0 {
+            let y1 = top + ((row_h + word_px) / 2.0).floor() + 1.0;
+            let y2 = (y1 + 2.0).min(top + row_h);
+            sc.rect(word_left, y1, uw, y2 - y1, pv.accent, 0.0);
+        }
+    }
+}
+
+/// 双行 / 单行共用的横向流式排布（对应 `window.rs` 的 `flow` 闭包）：
+/// 每项 = 左内边距（首项 0、其余 8）+ 序号宽 + 4 + 词宽 + 右内边距 8，
+/// 超出 `limit_right` 时截断并返回 `(x_end, true)`。
+fn pv_flow(
+    sc: &mut PvScene,
+    items: &[&'static str],
+    x_start: f32,
+    item_top: f32,
+    limit_right: f32,
+    idx_px: f32,
+    word_px: f32,
+) -> (f32, bool) {
+    let mut x = x_start;
+    let mut trunc = false;
+    for (i, &word) in items.iter().enumerate() {
+        let pad_l = if i == 0 { 0.0 } else { PV_ITEM_PAD_X };
+        let pvm = sc.pv;
+        let num = (i + 1).to_string();
+        let nw = pvm.w_idx(&num, idx_px);
+        let ww = pvm.w_word(word, word_px);
+        let mut total = pad_l + nw + PV_WORD_GAP + ww + PV_ITEM_PAD_X;
+        if i > 0 && x + total > limit_right {
+            trunc = true;
+            break;
+        }
+        if i == 0 && x + total > limit_right {
+            // 首个候选就超宽：截到可用宽度（与真实窗一致，留出序号 + 间距 + 右内边距 + 12）
+            total = (limit_right - x).max(pad_l + nw + PV_WORD_GAP + PV_ITEM_PAD_X + 12.0);
+        }
+        let num_left = x + pad_l;
+        let word_left = num_left + nw + PV_WORD_GAP;
+        let max_w = (x + total - PV_ITEM_PAD_X - word_left).max(0.0);
+        pv_item(sc, i, word, num_left, word_left, item_top, PV_ITEM_H, max_w, idx_px, word_px);
+        x += total;
+    }
+    (x, trunc)
+}
+
+/// 截断处的右侧渐隐：24px 内由透明渐变到表面色（对应 `shapes::fade(surface, 0, 236)`）。
+fn pv_fade(sc: &mut PvScene, x1: f32, y1: f32, x2: f32, y2: f32) {
+    let bg = sc.pv.bg;
+    let n = (x2 - x1).round().max(1.0) as i32;
+    for i in 0..n {
+        let t = (i as f32 + 0.5) / n as f32;
+        let a = (t * 236.0 / 255.0).clamp(0.0, 1.0);
+        sc.rect(x1 + i as f32, y1, 1.0, y2 - y1, Color::from_rgba(bg.r, bg.g, bg.b, a), 0.0);
+    }
+}
+
+/// 「更多」按钮的向下折角：宽 3.5、半高 1.8、线宽 1.3（常态三级墨）。
+fn pv_chev_down(sc: &mut PvScene, cx: f32, cy: f32, color: Color) {
+    sc.chev(cx, cy, 3.5, 1.8, 1.3, color, PvDir::Down);
+}
+
+/// 双行形态：上沿左侧组字串 + 朱砂光标、右侧等宽页码 `-1-`；下一行候选流（行高 34、项高 32）
+/// 与右侧 28×28 更多按钮；窗口高 8 + 20 + 2 + 34 + 6 = 70。
+fn pv_double(
+    sc: &mut PvScene,
+    items: &[&'static str],
+    idx_px: f32,
+    word_px: f32,
+    py_px: f32,
+    page_px: f32,
+) {
+    let pv = sc.pv;
+    let pad_t = PV_D_PAD_T;
+    let pad_l = PV_D_PAD_L;
+    let pad_r = PV_D_PAD_R;
+    let row_top = pad_t + PV_D_TOP_H + PV_D_GAP;
+    let item_top = row_top + (PV_D_ROW_H - PV_ITEM_H) / 2.0;
+    let limit_right = PV_MAX_W - pad_r - PV_MORE_ML - PV_MORE;
+    let (x_end, trunc) = pv_flow(sc, items, pad_l, item_top, limit_right, idx_px, word_px);
+    let base_right = if trunc { limit_right } else { x_end };
+    let w = (base_right + PV_MORE_ML + PV_MORE + pad_r).max(PV_MIN_W);
+    let more_left = w - pad_r - PV_MORE;
+    pv_chev_down(sc, more_left + PV_MORE / 2.0, row_top + PV_D_ROW_H / 2.0, pv.ink3);
+    if trunc {
+        let fr = limit_right.min(more_left - PV_MORE_ML);
+        pv_fade(sc, (fr - PV_FADE_W).max(pad_l), item_top, fr, item_top + PV_ITEM_H);
+    }
+    // 组字串行：拼音 + 朱砂光标（上沿左侧），页码右对齐
+    let top_cy = pad_t + PV_D_TOP_H / 2.0;
+    let py_w = pv.w_py(PV_SPELLING, py_px);
+    sc.label(PV_SPELLING, pad_l, top_cy, py_px, pv.ink2, pv.f_py(), iced::advanced::text::Alignment::Left);
+    sc.rect(pad_l + py_w + 2.0, top_cy - PV_CARET_H / 2.0, PV_CARET_W, PV_CARET_H, pv.accent, 0.0);
+    sc.label("-1-", w - pad_r - 2.0, top_cy, page_px, pv.ink3, pv.f_mono(), iced::advanced::text::Alignment::Right);
+    sc.w = w;
+    sc.h = row_top + PV_D_ROW_H + PV_D_PAD_B;
+}
+
+/// 单行紧凑形态：不显示拼音与页码；候选项自左排起（行高 32、项高 32）+ 右侧更多按钮；
+/// 窗口高 6 + 32 + 6 = 44。
+fn pv_single(sc: &mut PvScene, items: &[&'static str], idx_px: f32, word_px: f32) {
+    let pv = sc.pv;
+    let row_top = PV_S_PAD_T;
+    let limit_right = PV_MAX_W - PV_S_PAD_R - PV_MORE_ML - PV_MORE;
+    let (x_end, trunc) = pv_flow(sc, items, PV_S_PAD_L, row_top, limit_right, idx_px, word_px);
+    let base_right = if trunc { limit_right } else { x_end };
+    let w = (base_right + PV_MORE_ML + PV_MORE + PV_S_PAD_R).max(PV_MIN_W);
+    let more_left = w - PV_S_PAD_R - PV_MORE;
+    pv_chev_down(sc, more_left + PV_MORE / 2.0, row_top + PV_S_ROW_H / 2.0, pv.ink3);
+    if trunc {
+        let fr = limit_right.min(more_left - PV_MORE_ML);
+        pv_fade(sc, (fr - PV_FADE_W).max(PV_S_PAD_L), row_top, fr, row_top + PV_ITEM_H);
+    }
+    sc.w = w;
+    sc.h = row_top + PV_S_ROW_H + PV_S_PAD_B;
+}
+
+/// 展开面板：固定宽 392，5 列网格（格高 32、间隙 2、左右内边距 8、格内边距 6），
+/// 底栏上沿画左右各留 8px 的 1px 分隔线；底栏左侧组字串 + 光标，右侧翻页器
+/// （24×24 尖角按钮 + 等宽 `-1-`；首页时左尖角禁用，右尖角可用）。
+fn pv_panel(
+    sc: &mut PvScene,
+    items: &[&'static str],
+    idx_px: f32,
+    word_px: f32,
+    py_px: f32,
+    page_px: f32,
+) {
+    let pv = sc.pv;
+    let w = PV_P_W;
+    let pad_t = PV_P_PAD_T;
+    let pad_x = PV_P_PAD_X;
+    let ggap = PV_P_GRID_GAP;
+    let cp = PV_P_CELL_PAD;
+    let cols = PV_P_COLS;
+    let cell_h = PV_ITEM_H;
+    let inner = w - pad_x * 2.0;
+    let cell_w = ((inner - ggap * (cols as f32 - 1.0)) / cols as f32).floor();
+    let rows = items.len().div_ceil(cols).max(1);
+    for (i, &word) in items.iter().enumerate() {
+        let r = i / cols;
+        let c = i % cols;
+        let left = pad_x + c as f32 * (cell_w + ggap);
+        let right = if c + 1 == cols { w - pad_x } else { left + cell_w };
+        let top = pad_t + r as f32 * (cell_h + ggap);
+        let num = (i + 1).to_string();
+        let nw = pv.w_idx(&num, idx_px);
+        let num_left = left + cp;
+        let word_left = num_left + nw + PV_WORD_GAP;
+        let max_w = (right - cp - word_left).max(0.0);
+        pv_item(sc, i, word, num_left, word_left, top, cell_h, max_w, idx_px, word_px);
+    }
+    let grid_bottom = pad_t + rows as f32 * cell_h + (rows as f32 - 1.0) * ggap;
+    let foot_top = grid_bottom + PV_P_FOOT_MT;
+    let h = foot_top + PV_P_FOOT_H;
+    sc.rect(pad_x, foot_top, w - pad_x * 2.0, 1.0, pv.line, 0.0);
+    // 底栏内容垂直中心：真实窗 cy = (foot_top + 1 + h) / 2
+    let cy = (foot_top + 1.0 + h) / 2.0;
+    let ftx = pad_x + 4.0;
+    let py_w = pv.w_py(PV_SPELLING, py_px);
+    sc.label(PV_SPELLING, ftx, cy, py_px, pv.ink2, pv.f_py(), iced::advanced::text::Alignment::Left);
+    sc.rect(ftx + py_w + 2.0, cy - PV_CARET_H / 2.0, PV_CARET_W, PV_CARET_H, pv.accent, 0.0);
+    // 翻页器：24×24 按钮 + 4 + 页码宽 + 4 + 24×24，靠右内边距 2
+    let btn = PV_P_PGBTN;
+    let g4 = 4.0;
+    let pw = pv.w_mono("-1-", page_px);
+    let right = w - pad_x - 2.0;
+    let total = btn + g4 + pw + g4 + btn;
+    let x0 = right - total;
+    let bcy = cy - 0.5;
+    let off = mixc(pv.bg, pv.ink2, 0.35);
+    sc.chev(x0 + btn / 2.0, bcy, 3.25, 3.25, 1.15, off, PvDir::Left);
+    sc.chev(right - btn / 2.0, bcy, 3.25, 3.25, 1.15, pv.ink2, PvDir::Right);
+    sc.label("-1-", x0 + btn + g4 + pw, cy, page_px, pv.ink3, pv.f_mono(), iced::advanced::text::Alignment::Right);
+    sc.w = w;
+    sc.h = h;
+}
+
+/// 竖向排列：字号取 19/21 档（序号 15/19 档），行高 max(34, 字号 + 15)、内边距 4/6、
+/// 行内边距 8、列宽至少 104；多页时底部 26px 翻页区居中一对尖角（宽 4、半高 5、线宽 2；
+/// 左禁用、右可用），窗口高 = 4×2 + 行高×项数 + 26。
+fn pv_vertical(sc: &mut PvScene, items: &[&'static str], base: f32) {
+    let pv = sc.pv;
+    let word_px = (base * 19.0 / 21.0).round().max(11.0);
+    let idx_px = (word_px * 15.0 / 19.0).round().max(8.0);
+    let row_h = PV_V_ROW_H.max(word_px + 15.0);
+    let pad_x = PV_V_PAD_X;
+    let pad_y = PV_V_PAD_Y;
+    let ipad = PV_ITEM_PAD_X;
+    let pag_h = PV_V_PAGER_H;
+    let mut col_w = PV_V_MIN_W;
+    for (i, &word) in items.iter().enumerate() {
+        let nw = pv.w_idx(&(i + 1).to_string(), idx_px);
+        let ww = pv.w_word(word, word_px);
+        col_w = col_w.max(ipad * 2.0 + nw + PV_WORD_GAP + ww);
+    }
+    let w = col_w + pad_x * 2.0;
+    let h = pad_y * 2.0 + row_h * items.len() as f32 + pag_h;
+    for (i, &word) in items.iter().enumerate() {
+        let top = pad_y + row_h * i as f32;
+        let num = (i + 1).to_string();
+        let nw = pv.w_idx(&num, idx_px);
+        let num_left = pad_x + ipad;
+        let word_left = num_left + nw + PV_WORD_GAP;
+        let max_w = pv.w_word(word, word_px);
+        pv_item(sc, i, word, num_left, word_left, top, row_h, max_w, idx_px, word_px);
+    }
+    // 翻页器：prev 区 cx-28..cx-4、next 区 cx+4..cx+28 → 中心 cx∓16
+    let cx = (w / 2.0).floor();
+    let pcy = h - pag_h / 2.0;
+    let off = mixc(pv.bg, pv.ink3, 0.38);
+    sc.chev(cx - 16.0, pcy, 4.0, 5.0, 2.0, off, PvDir::Left);
+    sc.chev(cx + 16.0, pcy, 4.0, 5.0, 2.0, pv.ink2, PvDir::Right);
+    sc.w = w;
+    sc.h = h;
 }
 
 /// 字重数值 → iced 字重（预览条按所选字重显示）。
@@ -4339,7 +4802,7 @@ impl Ui {
                 pressed: Color::from_rgb8(0x38, 0x38, 0x35),
                 footer_bg: Color::from_rgb8(0x1F, 0x1F, 0x1D),
                 footer_border: Color::from_rgb8(0x33, 0x33, 0x2F),
-                preview_border: Color::from_rgb8(0x38, 0x38, 0x34),
+                preview_border: Color::from_rgb8(0x30, 0x30, 0x2E),
                 ok: Color::from_rgb8(0x5C, 0xC9, 0x94),
                 warn: Color::from_rgb8(0xE3, 0xA4, 0x4F),
                 sub_on_accent: Color::from_rgb8(0xFF, 0xE9, 0xE2),
@@ -4357,7 +4820,7 @@ impl Ui {
                 pressed: Color::from_rgb8(0xEC, 0xEA, 0xE6),
                 footer_bg: Color::from_rgb8(0xFA, 0xF9, 0xF7),
                 footer_border: Color::from_rgb8(0xE7, 0xE5, 0xE0),
-                preview_border: Color::from_rgb8(0xEA, 0xEA, 0xE9),
+                preview_border: Color::from_rgb8(0xED, 0xED, 0xEC),
                 ok: OK,
                 warn: WARN,
                 sub_on_accent: Color::from_rgb8(0xFF, 0xE9, 0xE2),

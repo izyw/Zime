@@ -1492,10 +1492,17 @@ fn paint(h: HWND, dc: HDC) {
                 t.surface,
             );
         }
-        // 序号（固定 500 字重；选中变朱砂）
+        // 序号（未选中 500 字重；选中变朱砂并加粗 700，与设置实时预览一致）
         if let Some(nr) = l.num_rects.get(i).copied() {
             let fg = if sel { t.accent } else { t.ink3 };
-            draw_gdi(dc, &(i + 1).to_string(), nr, font_w(l.font_idx, 500), fg, DT_LEFT);
+            draw_gdi(
+                dc,
+                &(i + 1).to_string(),
+                nr,
+                font_w(l.font_idx, if sel { 700 } else { 500 }),
+                fg,
+                DT_LEFT,
+            );
         }
         // 置顶钉子（面板网格内不画）
         let pinned = l.pinned.get(i).copied().unwrap_or(false);
@@ -1536,12 +1543,14 @@ fn paint(h: HWND, dc: HDC) {
             } else {
                 draw_word(dc, item, wr, f, l.font_word, weight, t.ink, item_bg);
             }
-            // 选中批注线：正文下方 2px 直条（GDI 填充，省一次 GDI+ 调用）
+            // 选中批注线：紧贴正文视觉下沿的 2px 直条（GDI 填充，省一次 GDI+ 调用）。
+            // 位置随字号走：行垂直中心 + 字号一半 + 1，避免大字号时压字（与设置预览同一公式）。
             if sel {
                 let uw = l.word_w.get(i).copied().unwrap_or(0);
                 if uw > 0 {
-                    let y1 = r.bottom - sc(5);
-                    let y2 = y1 + sc(2).max(1);
+                    let rh = r.bottom - r.top;
+                    let y1 = r.top + (rh + l.font_word) / 2 + 1;
+                    let y2 = (y1 + sc(2).max(1)).min(r.bottom);
                     let ur = RECT {
                         left: wr.left,
                         top: y1,

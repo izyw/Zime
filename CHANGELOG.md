@@ -1,6 +1,23 @@
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.3.7`，每段 1~9、逢 9 进位：1.3.9 → 1.4.1），对外显示为 `V1.3.7`。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.3.8`，每段 1~9、逢 9 进位：1.3.9 → 1.4.1），对外显示为 `V1.3.8`。
+
+## [V1.3.8] — 2026-12-22
+
+版本号 `1.3.7 → 1.3.8`。本版修复两处用户反馈：截图复制后粘贴到 WorkBuddy 提示「文件 image.png 处理失败，请重试」；设置-外观「实时预览」的候选栏与实际候选窗不一致。验证：`cargo test --workspace` 81 项全过；`tools/regress.py` 全量 279 项 PASS 275、FAIL 4（4 项均为既有环境 / 数据问题，与本次改动无关：`ctrl+alt+a` 被本机占用，恢复 `hot_shot_key` 默认 / CONF 默认 / badspec 不改已有键位 3 项均保留旧键位 `ctrl+shift+9`；学习词库「中國」繁体条目致 `词库 中国` 返回 `中國` 1 项；18 张界面基线已重录，截图对比全部通过，平均差 ≤ 0.04）；`tools/daily_use_test.py` 85/87（`da` 首位「搭」、`zhongguo` 首位「中國」、`laoshi` 首位「老是」为历史词频 / 学习库数据，与 V1.3.7 同源）；引擎快检 12/13 同因；`zime-sim --e2e` 13/13；截图剪贴板三格式实测 16/16（`CF_DIB` 480040 B、`CF_DIBV5` 480124 B 含 `LCS_sRGB` / `LCS_GM_IMAGES`、注册格式 `PNG` 可解码 400×300 RGBA，WorkBuddy 宿主粘贴需用户复验）；设置-外观实时预览单行 / 双行 / 面板 / 竖向 / 深色 / 雅黑与真实候选窗逐像素对照一致（用户配置楷体_GB2312、字号 21、字重 400 下前 6 项序号与词条起点、截断位置、渐隐一致，批注线 y30–31 精确 `(194,70,44)` 与真实窗逐值相同）；本机 1.3.8 服务 `HELLO → OK 5 zime-server-1.3.8`。安装包 `dist\Zime-1.3.8-setup.exe`（65379869 字节，SHA-256 `ad3711c014bbd0ba3cd2328a8d994e784fb2bbbf065490e27981a65f4fae52fe`），在线更新清单 `manifest.txt`。
+
+### 修复
+
+- **截图复制后在 WorkBuddy 等宿主粘贴提示「文件 image.png 处理失败，请重试」**（`crates/zime-server/src/shot.rs`）：
+  - 根因：截图写剪贴板只有 `CF_DIB` 一种格式；微信等截图工具同时提供注册格式 `PNG` 与 `CF_DIBV5`，Chromium / Electron 系宿主粘贴图片优先读 `PNG` 字节，读不到时转换 `CF_DIB` 失败即报该错。
+  - 修复：`put_clipboard_formats` 在 `CF_DIB` 之外追加 `CF_DIBV5`（`BITMAPV5HEADER` 124 字节，`BI_BITFIELDS`，RGBA 掩码，`LCS_sRGB` / `LCS_GM_IMAGES`）与注册格式 `PNG`（GDI+ `GdipSaveImageToStream` 编码到内存流再拷出）；附加格式尽力而为，失败只记日志（`SHOT clipboard …`）不拖累 `CF_DIB`。
+
+- **设置-外观「实时预览」的候选栏与实际候选窗不一致**（`crates/zime-settings/src/main.rs`、`Cargo.toml`）：
+  - 根因：预览是 iced 控件拼的简化版，字号 / 序号与词条间距 / 项宽 / 截断渐隐 / 更多按钮 / 页码位置都与 `window.rs` 的 GDI 绘制不同；宽度按 em 系数估算，楷体_GB2312 每字 16px（加粗 17px）而估算按 15px，导致第 2 项起逐项左移、9 项全排下挤进更多按钮区。
+  - 修复：预览改为 `canvas::Program` 画布，按 `window.rs` 同一套设计像素（圆角 12、行高 / 内边距、更多按钮 28、等宽页码 `-1-`、面板 5 列网格 + 底栏翻页器、竖向行高与尖角翻页）绘制；设置进程内用 GDI `GetTextExtentPoint32W`（与真实窗 `tw()` 同源，缓存 HFONT 与量宽结果）实测序号（500 字重）、词条（`max(常规, 选中加粗)`）、拼音、等宽页码宽度；选中批注线宽取加粗量宽 `min(ww_b, 可用宽)`；选中词条叠画三遍模拟合成粗体（楷体_GB2312 无粗体字面，iced 不合成）；画布内容按布局给的小数偏移取整对齐物理像素，2px 批注线不再被抗锯齿摊成 3 行；示例候选改为双字词为主 + 单字穿插；`iced` 开启 `advanced` feature 以取文字对齐类型。
+
+- **候选窗选中项序号字重与批注线位置校准**（`crates/zime-server/src/window.rs`）：
+  - 选中项序号改为加粗 700，批注线从行中收窄为紧贴文字下沿的 2px（`y1 = 行顶 + (行高 + 正文字号) / 2 + 1`，宽 = 加粗量宽 `uw`），与设置预览逐像素一致。
 
 ## [V1.3.7] — 2026-12-22
 
