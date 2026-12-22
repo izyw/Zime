@@ -843,10 +843,12 @@ def t_sel_right(c):
     return c.eq(cs[1], note="CAND=%r" % cs[:7])
 
 
-@case("select", "→→ 两次右方向键选第 3 个候选（nihao）")
+@case("select", "→→ 两次右方向键选第 3 个候选（zhongguo）")
 def t_sel_right2(c):
-    cs = c.cand("nihao")
-    c.seq("nihao<right><right> ")
+    # 用 zhongguo 而不是 nihao：后者的第 3 项「你哈」只消耗 niha、余下 o 会继续组合（CommitKeep），
+    # 上屏文本变成「你哈」+ 续组合的 o；zhongguo 首页候选都是完整匹配，选第 3 项必然整词上屏。
+    cs = c.cand("zhongguo")
+    c.seq("zhongguo<right><right> ")
     return c.eq(cs[2], note="CAND=%r" % cs[:7])
 
 

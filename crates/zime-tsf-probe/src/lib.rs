@@ -404,7 +404,137 @@ unsafe extern "system" fn sink_wndproc(
         }
         return windows::Win32::Foundation::LRESULT(0);
     }
+    if msg == WM_TIMER && wparam.0 == TIMER_ARROW {
+        // 成对符号补全后的方向键补发：等当前按键（如 Shift+9 的 '('）的修饰键松开、
+        // 且宿主仍停留在补全刚完成的状态时，再发 ←/→，让宿主自己移动光标。
+        let pending = PENDING_ARROW.with(|c| c.get());
+        let mut keep = false;
+        if pending != 0 {
+            let busy = with_host(|h| !h.spelling.is_empty() || h.composition.is_some());
+            let expired = ARROW_DEADLINE.with(|c| {
+                c.get()
+                    .map(|d| std::time::Instant::now() > d)
+                    .unwrap_or(true)
+            });
+            if busy || expired {
+                log(&format!(
+                    "  arrow timer: cancel vk=0x{:02X} busy={} expired={}",
+                    pending, busy, expired
+                ));
+                PENDING_ARROW.with(|c| c.set(0));
+            } else if modifier_down() {
+                keep = true;
+            } else if !focused_is_host_context() {
+                log("  arrow timer: focus left, cancel");
+                PENDING_ARROW.with(|c| c.set(0));
+            } else {
+                log(&format!("  arrow timer: inject vk=0x{:02X}", pending));
+                inject_arrow(pending);
+                PENDING_ARROW.with(|c| c.set(0));
+            }
+        }
+        if keep {
+            let _ = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::SetTimer(
+                    Some(h),
+                    TIMER_ARROW,
+                    ARROW_TICK_MS,
+                    None,
+                )
+            };
+        } else {
+            let _ = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(h), TIMER_ARROW)
+            };
+        }
+        return windows::Win32::Foundation::LRESULT(0);
+    }
     windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(h, msg, wparam, lparam)
+}
+
+/// 合成一次方向键（0x25 = ←，0x27 = →）按下并抬起。
+/// 成对符号补全后的光标移动统一走这里：Chromium 系宿主（Chrome/Edge/Electron）不采纳
+/// 输入法编辑会话里的 SetSelection —— 渲染进程总把光标放回刚提交文本的末尾，
+/// 只有宿主自己处理的原生方向键才能真正移动它的光标；记事本/Word 等经典控件
+/// 收到方向键同样会把光标左移/右移一个字符，各宿主行为一致。
+/// keybd_event 把事件排进系统输入队列，等当前按键的处理返回后再由宿主处理。
+fn inject_arrow(vk: u8) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        keybd_event, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+    };
+    let scan = match vk {
+        0x25 => 0x4B,
+        0x27 => 0x4D,
+        _ => 0,
+    };
+    unsafe {
+        keybd_event(vk, scan, KEYEVENTF_EXTENDEDKEY, 0);
+        keybd_event(vk, scan, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0);
+    }
+}
+
+/// 窗口定时器消息与补发方向键的定时器参数。
+const WM_TIMER: u32 = 0x0113;
+const TIMER_ARROW: usize = 0x5A4D;
+const ARROW_TICK_MS: u32 = 10;
+/// 最多等多久（毫秒）：超时仍被修饰键卡住或前台换了就放弃补发。
+const ARROW_WAIT_MAX_MS: u64 = 600;
+
+thread_local! {
+    /// 待补发的方向键（0 = 无，0x25 = ←，0x27 = →）。
+    static PENDING_ARROW: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// 待补发方向键的截止时刻。
+    static ARROW_DEADLINE: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// 安排补发一次方向键：不立即发（此刻 Shift 等修饰键还按着，Shift+← 会变成选字），
+/// 由 TSF 线程的 WM_TIMER 每 10ms 轮询，等修饰键全部松开且状态没变再发。
+fn arm_arrow(vk: u8) {
+    PENDING_ARROW.with(|c| c.set(vk));
+    ARROW_DEADLINE.with(|c| {
+        c.set(Some(
+            std::time::Instant::now() + std::time::Duration::from_millis(ARROW_WAIT_MAX_MS),
+        ))
+    });
+    let hwnd = ensure_sink_window();
+    if hwnd == 0 {
+        return;
+    }
+    let _ = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::SetTimer(
+            Some(core::mem::transmute::<isize, windows::Win32::Foundation::HWND>(hwnd)),
+            TIMER_ARROW,
+            ARROW_TICK_MS,
+            None,
+        )
+    };
+}
+
+/// 任一修饰键（Shift/Ctrl/Alt/Win）当前是否按下（异步查询，不干扰消息队列）。
+fn modifier_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    for vk in [0x10i32, 0x11, 0x12, 0x5B, 0x5C] {
+        if (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// 当前 TSF 焦点是否仍是补全发生时的那个文档上下文（防止补发按键打到别的窗口）。
+fn focused_is_host_context() -> bool {
+    let Some(fc) = focused_context() else {
+        return false;
+    };
+    let ours = with_host(|h| h.context.clone());
+    match ours {
+        Some(c) => {
+            use windows::core::Interface;
+            c.as_raw() == fc.as_raw()
+        }
+        None => false,
+    }
 }
 
 /// 当前焦点文档顶层的 ITfContext（语音通道不经过按键，靠它拿到可写入的上下文）。
@@ -496,37 +626,6 @@ fn char_after_caret(context: &ITfContext, ec: u32) -> Option<char> {
     t.chars().next()
 }
 
-/// 光标向后跳过 1 个字符（遇到已自动补全的右括号 / 右引号时用）。
-fn move_caret_over_next(context: &ITfContext, ec: u32) -> bool {
-    let mut sel: [TF_SELECTION; 1] = unsafe { zeroed() };
-    let mut fetched = 0u32;
-    if unsafe { context.GetSelection(ec, TF_DEFAULT_SELECTION, &mut sel, &mut fetched) }.is_err()
-        || fetched == 0
-    {
-        return false;
-    }
-    let range = match &*sel[0].range {
-        Some(r) => r.clone(),
-        None => {
-            unsafe { ManuallyDrop::drop(&mut sel[0].range) };
-            return false;
-        }
-    };
-    unsafe { ManuallyDrop::drop(&mut sel[0].range) };
-    if unsafe { range.Collapse(ec, TF_ANCHOR_END) }.is_err() {
-        return false;
-    }
-    let mut shifted = 0i32;
-    if unsafe { range.ShiftEnd(ec, 1, &mut shifted, ptr::null()) }.is_err() || shifted == 0 {
-        return false;
-    }
-    if unsafe { range.Collapse(ec, TF_ANCHOR_END) }.is_err() {
-        return false;
-    }
-    set_selection_at(context, ec, range);
-    true
-}
-
 /// 右半闭符号（右括号 / 右引号）。
 fn is_closing_pair(c: char) -> bool {
     matches!(
@@ -560,6 +659,12 @@ fn is_pair_of(o: char, c: char) -> bool {
             | ('"', '"')
             | ('\'', '\'')
     )
+}
+
+/// 字符串是否恰好是一个两码元的成对符号（如 `（）`、`“”`、`【】`）。
+fn is_pair_str(s: &str) -> bool {
+    let v: Vec<char> = s.chars().collect();
+    v.len() == 2 && is_pair_of(v[0], v[1]) && s.encode_utf16().count() == 2
 }
 
 /// 语音组合通道的命令处理（在 TSF 线程上执行）：
@@ -1405,59 +1510,6 @@ fn set_caret_end(context: &ITfContext, ec: u32, range: &windows::Win32::UI::Text
     set_selection_at(context, ec, caret);
 }
 
-/// 把光标放到 range（已写入文本）的倒数第 1 个码元之前 —— 即成对符号 `（）`/`“”` 的中间。
-/// 先用「结束收缩 1 码元再折叠到末尾」；宿主不接受负向 ShiftEnd 时，改用
-/// 「折叠到起点后正向移动 len-1 码元」重试。都失败才退回文本末尾。
-fn set_caret_mid(
-    context: &ITfContext,
-    ec: u32,
-    range: &windows::Win32::UI::TextServices::ITfRange,
-    text_units: usize,
-) {
-    let moved = (|| -> bool {
-        let caret = match unsafe { range.Clone() } {
-            Ok(c) => c,
-            Err(_) => return false,
-        };
-        let mut shifted = 0i32;
-        if unsafe { caret.ShiftEnd(ec, -1, &mut shifted, ptr::null()) }.is_err() {
-            return false;
-        }
-        if unsafe { caret.Collapse(ec, TF_ANCHOR_END) }.is_err() {
-            return false;
-        }
-        set_selection_at(context, ec, caret);
-        true
-    })();
-    if moved {
-        return;
-    }
-    let moved2 = (|| -> bool {
-        if text_units < 2 {
-            return false;
-        }
-        let caret = match unsafe { range.Clone() } {
-            Ok(c) => c,
-            Err(_) => return false,
-        };
-        if unsafe { caret.Collapse(ec, TF_ANCHOR_START) }.is_err() {
-            return false;
-        }
-        let mut shifted = 0i32;
-        if unsafe { caret.ShiftEnd(ec, text_units as i32 - 1, &mut shifted, ptr::null()) }.is_err() {
-            return false;
-        }
-        set_selection_at(context, ec, caret);
-        true
-    })();
-    if !moved2 {
-        log("  set_caret_mid: both strategies failed, fall back to end");
-        set_caret_end(context, ec, range);
-    } else {
-        log("  set_caret_mid: fallback forward-shift used");
-    }
-}
-
 thread_local! {
     /// 显示属性 GUID 的 TSF 分类 atom 缓存（连同分类管理器接口一起缓存）。
     /// 旧实现每次 Update 都 CoCreateInstance(CLSID_TF_CategoryMgr) + RegisterGUID，每键一次 COM 激活。
@@ -1624,8 +1676,6 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
         log("  do_edit: no context");
         return Ok(());
     };
-    // CommitMid：提交后光标要落在末尾成对符号中间（文本末尾 2 个码元为成对符号）。
-    let mid_mode = matches!(action, Action::CommitMid(_));
     log(&format!(
         "  do_edit ec={} action={:?} has_comp={}",
         ec,
@@ -1752,9 +1802,10 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 _ => None,
             };
             if let Some(close) = skip_close {
-                if char_after_caret(&context, ec) == Some(close) && move_caret_over_next(&context, ec)
-                {
+                if char_after_caret(&context, ec) == Some(close) {
                     log(&format!("  InsertPunct {:?} skip over {:?}", text, close));
+                    // 光标跳过右半符号：补发一次原生右方向键，让宿主自己把光标右移一格
+                    arm_arrow(0x27);
                     return Ok(());
                 }
             }
@@ -1765,13 +1816,10 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 unsafe { ias.InsertTextAtSelection(ec, INSERT_TEXT_AT_SELECTION_FLAGS(0), &w) },
                 "InsertTextAtSelection(punct)"
             );
-            let pair_len = out.chars().count() == 2 && w.len() == 2;
-            if *mid && pair_len {
-                // 成对符号：把插入结果 range 的结束收缩 1 个码元再折叠到末尾 → 光标落在两符号之间
-                set_caret_mid(&context, ec, &r, w.len());
-            } else {
-                set_caret_end(&context, ec, &r);
-            }
+            // 成对符号（mid）这里只负责把光标放到插入文本末尾，居中由调用方在会话返回后
+            // 补发一次原生左方向键完成（见 inject_arrow 注释）。
+            let _ = mid;
+            set_caret_end(&context, ec, &r);
             log(&format!(
                 "  InsertPunct {:?} mid={} full={} final={:?}",
                 text, mid, full, out
@@ -1837,12 +1885,8 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 step!(unsafe { comp.EndComposition(ec) }, "EndComposition");
                 t_endc = std::time::Instant::now();
                 // 提交完成后把光标放到刚上屏文本的末尾，下一轮预编辑才从正确位置开始。
-                // CommitMid（组合中按成对符号）：光标落在末尾成对符号中间。
-                if mid_mode {
-                    set_caret_mid(&context, ec, &range, w.len());
-                } else {
-                    set_caret_end(&context, ec, &range);
-                }
+                // CommitMid（组合中按成对符号）的「光标居中」由调用方补发原生左方向键完成。
+                set_caret_end(&context, ec, &range);
             } else {
                 log("  Commit: no composition! 退而用 InsertTextAtSelection 插入");
                 if !text.is_empty() {
@@ -1854,11 +1898,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                         },
                         "InsertTextAtSelection(commit)"
                     );
-                    if mid_mode {
-                        set_caret_mid(&context, ec, &r, w.len());
-                    } else {
-                        set_caret_end(&context, ec, &r);
-                    }
+                    set_caret_end(&context, ec, &r);
                 }
             }
             with_host(|host| {
@@ -2297,6 +2337,8 @@ fn compose_punct_commit(context: &ITfContext, ks: i32) -> bool {
     if pair {
         log(&format!("  compose_punct CommitMid {}{:?}", cand, p));
         if request_edit(context, Action::CommitMid(text)) {
+            // 上屏完成后再补发一次原生左方向键，把光标移到末尾成对符号中间
+            arm_arrow(0x25);
             return true;
         }
         // 极少数宿主拒绝这次会话：退化为只上屏左半字（旧行为），保证文字不丢
@@ -2767,7 +2809,18 @@ impl ITfKeyEventSink_Impl for ZimeService_Impl {
                                 "  punct vk=0x{:02X} ks=0x{:X} mid={} full={} -> {:?}",
                                 vk, ks, mid as u8, full as u8, t
                             ));
-                            request_edit(context, Action::InsertPunct { text: t, mid, full });
+                            let ok = request_edit(
+                                context,
+                                Action::InsertPunct {
+                                    text: t.clone(),
+                                    mid,
+                                    full,
+                                },
+                            );
+                            if ok && mid && is_pair_str(&t) {
+                                // 成对符号补全：补发一次原生左方向键，把光标移到两符号中间
+                                arm_arrow(0x25);
+                            }
                             return Ok(BOOL(1));
                         }
                     }

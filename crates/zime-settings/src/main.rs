@@ -2786,6 +2786,8 @@ impl App {
             accent,
             w: iced_weight(fw),
             sel_w: iced_weight(fw.saturating_add(250).min(700)),
+            f_cn: static_font_name(&self.draft.font_cn),
+            f_py: static_font_name(&self.draft.font_py),
         }
     }
 
@@ -2839,7 +2841,7 @@ impl App {
                 grid = grid.push(r);
             }
             let foot = row![
-                pv_pinyin("ni hao", py_px, pv.ink2),
+                pv_pinyin("ni hao", py_px, pv.ink2, pv.f_py),
                 Space::new().width(4),
                 pv_caret(&pv, py_px),
                 Space::new().width(Length::Fill),
@@ -2858,7 +2860,7 @@ impl App {
         } else {
             // 双行（默认）：上行拼音 + 光标 + 页码，下行候选
             let mut top = row![
-                pv_pinyin("ni hao", py_px, pv.ink2),
+                pv_pinyin("ni hao", py_px, pv.ink2, pv.f_py),
                 Space::new().width(4),
                 pv_caret(&pv, py_px),
                 Space::new().width(Length::Fill),
@@ -3023,7 +3025,7 @@ impl App {
             .spacing(18),
         );
         col = col.push(
-            text("「中文字体」用于候选词、序号与提示；「拼音字体」用于候选窗里的组字串。默认均为 Microsoft YaHei UI。点「应用」后候选窗立即换字体；上方预览不体现字体变化。")
+            text("「中文字体」用于候选词、序号与提示；「拼音字体」用于候选窗里的组字串。默认均为 Microsoft YaHei UI。上方预览会立刻按所选字体渲染，点「应用」或「确定」后候选窗才会换字体并保存生效。")
                 .size(11)
                 .color(u.muted),
         );
@@ -3380,17 +3382,52 @@ struct Pv {
     accent: Color,
     w: iced::font::Weight,
     sel_w: iced::font::Weight,
+    /// 草稿里选中的中文字体族（候选词 / 序号）与拼音字体族（组字串），默认均为 Microsoft YaHei UI。
+    f_cn: &'static str,
+    f_py: &'static str,
 }
 
 /// 界面统一字体族：Windows 自带的「微软雅黑 UI」。
 /// 不指定字体族时 iced 走泛型 sans-serif 回退，在部分系统上缺省/Medium 字重会命中符号字体。
 fn ui_font(weight: iced::font::Weight) -> iced::Font {
-    iced::Font { family: iced::font::Family::Name("Microsoft YaHei UI"), weight, ..Default::default() }
+    ui_font_with("Microsoft YaHei UI", weight)
+}
+
+/// 指定字体族 + 字重的 iced 字体。
+fn ui_font_with(family: &'static str, weight: iced::font::Weight) -> iced::Font {
+    iced::Font { family: iced::font::Family::Name(family), weight, ..Default::default() }
+}
+
+/// 把草稿里选中的字体名（运行时 String）转成 iced 需要的 `&'static str`。
+/// 按名字缓存，每个名字只泄露一次；空串 = 默认 Microsoft YaHei UI。
+fn static_font_name(name: &str) -> &'static str {
+    let name = name.trim();
+    if name.is_empty() {
+        return "Microsoft YaHei UI";
+    }
+    thread_local! {
+        static FONT_NAMES: std::cell::RefCell<std::collections::HashMap<String, &'static str>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    FONT_NAMES.with(|cell| {
+        let mut m = cell.borrow_mut();
+        if let Some(s) = m.get(name) {
+            return *s;
+        }
+        let leaked: &'static str = Box::leak(name.to_string().into_boxed_str());
+        m.insert(name.to_string(), leaked);
+        leaked
+    })
 }
 
 /// 预览里的拼音文本（双行在行首、单行在分隔线左侧、面板在底栏左侧）。
-fn pv_pinyin<'a>(s: &str, px: f32, col: Color) -> Element<'a, Message> {
-    text(s.to_string()).size(px).color(col).into()
+/// 字体跟随「外观 → 拼音字体」（空串为默认 Microsoft YaHei UI）。
+fn pv_pinyin<'a>(s: &str, px: f32, col: Color, family: &'static str) -> Element<'a, Message> {
+    text(s.to_string())
+        .size(px)
+        .font(ui_font_with(family, iced::font::Weight::Normal))
+        .color(col)
+        .into()
 }
 
 /// 预览里的朱砂输入光标：2px 宽圆角竖条，高度约等于字号。
@@ -3464,12 +3501,15 @@ fn pv_chip(
     let idx_col = if selected { pv.accent } else { pv.ink3 };
     let num: Element<'static, Message> = text(format!("{}", i + 1))
         .size(idx_px)
-        .font(ui_font(if selected { iced::font::Weight::Bold } else { iced::font::Weight::Normal }))
+        .font(ui_font_with(
+            pv.f_cn,
+            if selected { iced::font::Weight::Bold } else { iced::font::Weight::Normal },
+        ))
         .color(idx_col)
         .into();
     let wtxt: Element<'static, Message> = text(word.to_string())
         .size(word_px)
-        .font(ui_font(if selected { pv.sel_w } else { pv.w }))
+        .font(ui_font_with(pv.f_cn, if selected { pv.sel_w } else { pv.w }))
         .color(pv.ink)
         .into();
     let word_el: Element<'static, Message> = if selected {

@@ -1,6 +1,20 @@
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.3.6`，每段 1~9、逢 9 进位：1.3.9 → 1.4.1），对外显示为 `V1.3.6`。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.3.7`，每段 1~9、逢 9 进位：1.3.9 → 1.4.1），对外显示为 `V1.3.7`。
+
+## [V1.3.7] — 2026-12-22
+
+版本号 `1.3.6 → 1.3.7`。本版修复 V1.3.6 的两处遗留问题：设置-外观「实时预览」不跟随所选字体、对称符号补全后光标在 Chromium 系宿主中不居中。验证：`cargo test --workspace` 81 项全过；`tools/regress.py` 全量 279/279（重录 16 张受版本号 / 预览文案影响的界面基线；词库计数在测试提交后由 383 刷到 414，复跑即 279/279）；`tools/daily_use_test.py` 85/87（2 项失败均为本机历史词频数据所致，与本次改动无关：da 首位「搭」（V1.3.6 同样复现）、zhongguo 首位「中國」（历史繁体测试上屏累积进学习词库）；引擎快检 12/13 同因；select 第 3 候选用例改测 zhongguo——原 nihao 第 3 项「你哈」只匹配 niha、余下 o 按设计续组合）；`zime-sim --e2e` 13/13；Chrome 实测 `(`→`（a）`、`nihao(`→`你好（a）`、`(zhongguo`→`（zhongguo）`、`"`→`“a”`、`()`→`（）` 后 `a` 得 `（）a`、`[`→`【a】`，记事本成对符号光标居中回归全过；设置外观页以 font_cn=楷体_GB2312 与 font_cn=SimHei / font_py=Georgia 双行预览实测截图确认候选词 / 序号 / 组字串均随所选字体渲染；本机 1.3.7 服务 `HELLO → OK 5 zime-server-1.3.7`。安装包 `dist\Zime-1.3.7-setup.exe`（65270962 字节，SHA-256 `551dbb7a4f520deec666b9c23a8a8c199c60972ad0c6acd3483bea0055f7fa1d`），在线更新清单 `manifest.txt`。
+
+### 修复
+
+- **设置-外观「实时预览」不跟随所选字体（始终显示微软雅黑）**（`crates/zime-settings/src/main.rs`）：
+  - 根因：预览组件里序号、候选词、组字串的字体全部写死 `Microsoft YaHei UI`，`Pv` 也不携带草稿里的 `font_cn` / `font_py`，换下拉只改了草稿与配置，预览不变。
+  - 修复：`Pv` 新增 `f_cn` / `f_py`（取自 `draft.font_cn` / `draft.font_py`，空串按默认 `Microsoft YaHei UI`）；新增 `ui_font_with` 与 `static_font_name`（字体族名按名缓存为 `&'static str`）；`pv_chip` 的序号与候选词改用 `f_cn`，`pv_pinyin` 的组字串改用 `f_py`；提示文案改为「上方预览会立刻按所选字体渲染，点应用或确定后候选窗才换字体并保存生效」。
+
+- **对称符号补全后光标没有移进两个符号中间（Chrome / Edge / Electron 等 Chromium 系宿主）**（`crates/zime-tsf-probe/src/lib.rs`）：
+  - 根因：Chromium 的 `TSFTextStore` 对输入法（`IsInputIME()` 为真）在插入 / 提交会话内调用的 `SetSelection` 只更新 TSF 内部选区，不会通过 `SetEditableSelectionRange` 转发给渲染进程；渲染进程的光标由 `InsertText(..., kMoveCursorAfterText)` 放在文本末尾，光标停在右半符号之后。
+  - 修复：探针不再在编辑会话内移动光标（删除 `set_caret_mid`、`Action::CaretIntoPair` 与延迟定时器），`InsertPunct` / `CommitMid` 完成后调用 `arm_arrow(0x25)` 登记补发 ←（输入右半符号跳过时 `arm_arrow(0x27)` 补发 →），由 message-only 隐藏窗口的 `WM_TIMER` 每 10 ms 轮询，等 Shift / Ctrl / Alt / Win 全部松开、当前拼写为空且无组合、TSF 焦点仍在原输入上下文（`focused_is_host_context`）后，用 `keybd_event` 发一次扩展方向键，由宿主自己移动光标；600 ms 内条件不满足自动取消。记事本等原生宿主同样生效。
 
 ## [V1.3.6] — 2026-12-22
 
