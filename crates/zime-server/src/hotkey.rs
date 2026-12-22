@@ -235,17 +235,21 @@ pub fn normalize(spec: &str) -> Option<String> {
 struct Shared {
     on: [bool; N],
     spec: [String; N],
+    /// 输入法切换热键（输入法标识, 键位），槽位号 = N + 下标
+    im: Vec<(String, String)>,
     seq: u64,
     done_seq: u64,
-    ok: [bool; N],
+    /// 长度 = N + im.len()；每槽是否可用（关掉 / 未配置视为可用）
+    ok: Vec<bool>,
 }
 
 static SHARED: Mutex<Shared> = Mutex::new(Shared {
     on: [false; N],
     spec: [const { String::new() }; N],
+    im: Vec::new(),
     seq: 0,
     done_seq: 0,
-    ok: [true; N],
+    ok: Vec::new(),
 });
 static CVAR: Condvar = Condvar::new();
 static TID: AtomicU32 = AtomicU32::new(0);
@@ -254,15 +258,18 @@ fn lock_shared() -> std::sync::MutexGuard<'static, Shared> {
     SHARED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// 应用所有热键的开关与键位，并等待注册结果。
-/// 返回每个动作是否可用：关掉视为可用；开启但被占用 / 写法非法为 false。
-pub fn apply(on: &[bool; N], specs: &[String; N]) -> [bool; N] {
+/// 应用所有热键（含输入法切换热键），并等待注册结果。
+/// `im` 为 (输入法标识, 键位) 列表，槽位在固定动作之后；
+/// 返回长度 N + im.len() 的可用性数组：关掉 / 未配置视为可用，开启但被占用或写法非法为 false。
+pub fn apply_all(on: &[bool; N], specs: &[String; N], im: &[(String, String)]) -> Vec<bool> {
+    let total = N + im.len();
     let seq = {
         let mut s = lock_shared();
         s.on = *on;
         for i in 0..N {
             s.spec[i] = specs[i].clone();
         }
+        s.im = im.to_vec();
         s.seq += 1;
         s.seq
     };
@@ -282,14 +289,31 @@ pub fn apply(on: &[bool; N], specs: &[String; N]) -> [bool; N] {
         let (g, _) = CVAR.wait_timeout(s, left).unwrap_or_else(|e| e.into_inner());
         s = g;
     }
-    if s.done_seq >= seq {
-        s.ok
+    if s.done_seq >= seq && s.ok.len() == total {
+        s.ok.clone()
     } else {
-        [false; N]
+        vec![false; total]
     }
 }
 
-/// 启动热键线程。`on_act` 是动作回调，参数为 `ACTS` 里的下标；`on_shift_tap` 是 Shift 单击回调。
+/// 第 j 个输入法切换热键当前对应的输入法标识（热键回调里按槽位查）。
+pub fn im_spec(j: usize) -> Option<String> {
+    let s = lock_shared();
+    s.im.get(j).map(|(spec, _)| spec.clone())
+}
+
+/// 槽位日志名：固定动作取 `ACTS` 的 id，输入法切换槽按序号标注。
+fn slot_label(idx: usize) -> String {
+    if idx < N {
+        ACTS[idx].id.to_string()
+    } else {
+        format!("im{}", idx - N)
+    }
+}
+
+/// 启动热键线程。`on_act` 是动作回调，参数为槽位号：小于 `N` 时是 `ACTS` 里的下标，
+/// 大于等于 `N` 时是输入法切换槽位（`N + j`，用 `im_spec(j)` 取对应输入法）；
+/// `on_shift_tap` 是 Shift 单击回调。
 pub fn start(on_act: fn(usize), on_shift_tap: fn()) {
     let _ = SHIFT_TAP_FN.set(on_shift_tap);
     let _ = std::thread::Builder::new()
@@ -302,33 +326,45 @@ pub fn start(on_act: fn(usize), on_shift_tap: fn()) {
                 Ok(h) => crate::log(&format!("HOTKEY shift-tap hook ok hhook=0x{:X}", h.0 as usize)),
                 Err(e) => crate::log(&format!("HOTKEY shift-tap hook fail err={}", e)),
             }
-            // 当前已注册的键位（None = 未注册）
-            let mut reg: [Option<Hot>; N] = Default::default();
+            // 当前已注册的键位（None = 未注册）；槽位：固定动作 0..N，输入法切换 N..
+            let mut reg: Vec<Option<Hot>> = Vec::new();
             let mut last_done: u64 = 0;
             loop {
                 // ---- 同步：把共享状态落实为注册/注销
                 let (want, seq) = {
                     let s = lock_shared();
-                    let mut want: [Option<Hot>; N] = Default::default();
+                    let mut want: Vec<Option<Hot>> = vec![None; N + s.im.len()];
                     for i in 0..N {
                         if s.on[i] {
                             want[i] = parse(&s.spec[i]);
                         }
                     }
+                    for (j, (_, key)) in s.im.iter().enumerate() {
+                        want[N + j] = parse(key);
+                    }
                     (want, s.seq)
                 };
                 if seq != last_done {
-                    let mut ok = [true; N];
-                    for i in 0..N {
+                    // 槽位数量变了（输入法增删）：全部注销后按新表重来
+                    if want.len() != reg.len() {
+                        for (i, r) in reg.iter().enumerate() {
+                            if r.is_some() {
+                                let _ = UnregisterHotKey(None, ID_BASE + i as i32);
+                            }
+                        }
+                        reg = vec![None; want.len()];
+                    }
+                    let mut ok = vec![true; want.len()];
+                    for i in 0..want.len() {
                         if want[i] == reg[i] {
-                            // 两边都未注册（关闭）或都已按同一键位注册：可用
+                            // 两边都未注册（关闭 / 未配置）或都已按同一键位注册：可用
                             ok[i] = true;
                             continue;
                         }
                         let id = ID_BASE + i as i32;
                         if reg[i].is_some() {
                             let _ = UnregisterHotKey(None, id);
-                            crate::log(&format!("HOTKEY {} unregistered", ACTS[i].id));
+                            crate::log(&format!("HOTKEY {} unregistered", slot_label(i)));
                         }
                         reg[i] = None;
                         if let Some(h) = &want[i] {
@@ -341,7 +377,9 @@ pub fn start(on_act: fn(usize), on_shift_tap: fn()) {
                             let registered = r.is_ok();
                             crate::log(&format!(
                                 "HOTKEY {} register ok={} spec={}",
-                                ACTS[i].id, registered, h.canonical
+                                slot_label(i),
+                                registered,
+                                h.canonical
                             ));
                             if registered {
                                 reg[i] = Some(h.clone());
@@ -371,7 +409,8 @@ pub fn start(on_act: fn(usize), on_shift_tap: fn()) {
                 if msg.message == WM_HOTKEY {
                     let id = msg.wParam.0 as i32;
                     let idx = id - ID_BASE;
-                    if idx >= 0 && (idx as usize) < N {
+                    let total = N + lock_shared().im.len();
+                    if idx >= 0 && (idx as usize) < total {
                         on_act(idx as usize);
                     }
                 }

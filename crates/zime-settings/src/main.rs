@@ -30,16 +30,18 @@ enum Tab {
     General,
     Appearance,
     Shortcuts,
+    InputMethods,
     Voice,
     Dict,
     Update,
     About,
 }
 
-const TABS: [(Tab, &str); 7] = [
+const TABS: [(Tab, &str); 8] = [
     (Tab::General, "常用"),
     (Tab::Appearance, "外观"),
     (Tab::Shortcuts, "快捷键"),
+    (Tab::InputMethods, "输入法"),
     (Tab::Voice, "语音"),
     (Tab::Dict, "词库"),
     (Tab::Update, "更新"),
@@ -413,6 +415,23 @@ struct Draft {
     learn: bool,
     /// 用户词库同步目录（空串 = 默认 %LOCALAPPDATA%\Zime\rime\sync）
     syncdir: String,
+    /// 输入法管理器：切换到某款输入法的全局热键（输入法标识, 键位）
+    im_hot: Vec<(String, String)>,
+}
+
+/// 「输入法」标签页：系统已安装的一款输入法（来自服务端 IMLIST）。
+#[derive(Clone, PartialEq)]
+struct ImRow {
+    /// 输入法标识（`0804:{CLSID}{GUID}` 或 `0804:00000409`）
+    spec: String,
+    /// 显示名
+    name: String,
+    /// true = TSF 文本服务；false = 键盘布局
+    tip: bool,
+    /// 是否系统默认输入法
+    default: bool,
+    /// 是否当前会话正在使用
+    active: bool,
 }
 
 /// 词库概况（来自服务端 DICTINFO）。
@@ -569,6 +588,13 @@ struct App {
     sys_fonts: Vec<String>,
     /// 字体下拉的筛选关键字（按子串过滤系统字体列表）
     font_filter: String,
+    /// 输入法管理器：草稿顺序（可上下移动、切换默认）、已生效顺序、是否已取回、提示语、
+    /// 正在录快捷键的输入法标识
+    ims: Vec<ImRow>,
+    saved_ims: Vec<ImRow>,
+    ims_loaded: bool,
+    im_note: String,
+    im_recording: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -675,6 +701,16 @@ enum Message {
     HotRecord(usize),
     CancelRecord,
     KeyCaptured(Key, Modifiers),
+    /// 输入法管理器：上移 / 下移 / 设为默认 / 立即切换 / 录制热键 / 清除热键 / 刷新列表
+    ImUp(usize),
+    ImDown(usize),
+    ImDefault(String),
+    ImSwitch(String),
+    /// 立即切换的结果（输入法标识, 服务回包）
+    ImSwitched(String, Option<String>),
+    ImRecord(String),
+    ImClearHot(String),
+    ReloadIms,
     Apply,
     Ok,
     Cancel,
@@ -743,6 +779,7 @@ impl Draft {
             .to_string(),
             learn: c.flag("learn", true),
             syncdir: c.get("syncdir", "").trim().to_string(),
+            im_hot: parse_im_hot_list(&c.get("im_hot", "")),
         }
     }
 
@@ -777,6 +814,7 @@ impl Draft {
             voice_mode: "hold".to_string(),
             learn: true,
             syncdir: String::new(),
+            im_hot: Vec::new(),
         }
     }
 }
@@ -789,6 +827,7 @@ impl App {
         let tab = match std::env::var("ZIME_SETTINGS_TAB").unwrap_or_default().as_str() {
             "appearance" => Tab::Appearance,
             "shortcuts" => Tab::Shortcuts,
+            "im" | "inputmethods" => Tab::InputMethods,
             "voice" => Tab::Voice,
             "dict" => Tab::Dict,
             "update" => Tab::Update,
@@ -827,6 +866,11 @@ impl App {
             dict_expand: false,
             sys_fonts: list_system_fonts(),
             font_filter: String::new(),
+            ims: Vec::new(),
+            saved_ims: Vec::new(),
+            ims_loaded: false,
+            im_note: String::new(),
+            im_recording: None,
             upd: UpdState::default(),
             upd_url: String::new(),
         };
@@ -885,6 +929,23 @@ impl App {
         self.voice_loaded = true;
     }
 
+    /// 从服务端拉取系统输入法列表（顺序 / 默认 / 当前激活，输入法标签页用）。
+    fn reload_ims(&mut self) {
+        if !self.service_ok {
+            return;
+        }
+        let Some(r) = server_request("IMLIST") else {
+            return;
+        };
+        if !r.trim().starts_with("OK imlist") {
+            return;
+        }
+        let rows = parse_imlist(&r);
+        self.saved_ims = rows.clone();
+        self.ims = rows;
+        self.ims_loaded = true;
+    }
+
     /// 从服务端取更新清单地址（界面展示前隐去 URL 里的账号密码）。
     fn reload_update_url(&mut self) {
         if let Some(r) = server_request("UPDATEURL") {
@@ -896,7 +957,7 @@ impl App {
 
     /// 录制热键时监听按键；平时不订阅键盘。
     fn subscription(&self) -> Subscription<Message> {
-        if self.recording.is_some() {
+        if self.recording.is_some() || self.im_recording.is_some() {
             iced::keyboard::listen().filter_map(|ev| match ev {
                 iced::keyboard::Event::KeyPressed { key, modifiers, .. } => {
                     Some(Message::KeyCaptured(key, modifiers))
@@ -922,7 +983,7 @@ impl App {
     }
 
     fn dirty(&self) -> bool {
-        self.draft != self.saved
+        self.draft != self.saved || self.ims != self.saved_ims
     }
 
     /// 把草稿与已生效值的差异逐项推给服务：「SET <键> <值>」，并落盘。
@@ -1022,6 +1083,43 @@ impl App {
         if d.syncdir.trim() != s.syncdir.trim() {
             changes.push(("syncdir".into(), if d.syncdir.trim().is_empty() { "-".into() } else { hex_or_dash(d.syncdir.trim()) }));
         }
+        if d.im_hot != s.im_hot {
+            changes.push(("im_hot".into(), hex_or_dash(&im_hot_list_str(&d.im_hot))));
+        }
+        // 系统的输入法顺序 / 默认输入法：直接写注册表（不在 config.ini 的 SET 体系里）
+        let new_order: Vec<String> = self.ims.iter().map(|r| r.spec.clone()).collect();
+        let old_order: Vec<String> = self.saved_ims.iter().map(|r| r.spec.clone()).collect();
+        if new_order != old_order && !new_order.is_empty() {
+            let mut cmd = String::from("IMORDER");
+            for sp in &new_order {
+                cmd.push(' ');
+                cmd.push_str(&hex_or_dash(sp));
+            }
+            match server_request(&cmd) {
+                Some(r) if r.starts_with("OK") => {}
+                Some(r) => errors.push(format!("输入法顺序：{}", resp_reason(&r))),
+                None => errors.push("输入法顺序：服务未响应".into()),
+            }
+        }
+        let new_def = self
+            .ims
+            .iter()
+            .find(|r| r.default)
+            .map(|r| r.spec.clone())
+            .unwrap_or_default();
+        let old_def = self
+            .saved_ims
+            .iter()
+            .find(|r| r.default)
+            .map(|r| r.spec.clone())
+            .unwrap_or_default();
+        if !new_def.is_empty() && new_def != old_def {
+            match server_request(&format!("IMDEFAULT {}", hex_or_dash(&new_def))) {
+                Some(r) if r.starts_with("OK") => {}
+                Some(r) => errors.push(format!("默认输入法：{}", resp_reason(&r))),
+                None => errors.push("默认输入法：服务未响应".into()),
+            }
+        }
         let mut key_touched = false;
         for (key, val) in &changes {
             match server_request(&format!("SET {} {}", key, val)) {
@@ -1038,6 +1136,8 @@ impl App {
                         cfg.set(key, if d.font_cn.trim().is_empty() { "-" } else { d.font_cn.trim() });
                     } else if key == "font_py" {
                         cfg.set(key, if d.font_py.trim().is_empty() { "-" } else { d.font_py.trim() });
+                    } else if key == "im_hot" {
+                        cfg.set(key, &im_hot_list_str(&d.im_hot));
                     } else {
                         cfg.set(key, val);
                     }
@@ -1071,6 +1171,8 @@ impl App {
         }
         // 应用后刷新词库概况（学习开关 / 同步目录可能刚变过）
         self.reload_dict();
+        // 刷新系统输入法列表（顺序 / 默认以系统实际值为准）
+        self.reload_ims();
     }
 
     fn update(&mut self, msg: Message) -> Task<Message> {
@@ -1148,17 +1250,24 @@ impl App {
                         .strip_prefix("OK updateurl ")
                         .map(|hex| redact_url(&unhex_or_empty(hex)))
                         .unwrap_or_default();
+                    if self.tab == Tab::InputMethods {
+                        self.reload_ims();
+                    }
                 }
             }
             Message::Tab(t) => {
                 self.tab = t;
                 self.recording = None;
+                self.im_recording = None;
                 self.confirm_clear = false;
                 if t == Tab::Dict {
                     self.reload_dict();
                 }
                 if t == Tab::Update {
                     self.reload_update_url();
+                }
+                if t == Tab::InputMethods {
+                    self.reload_ims();
                 }
             }
             Message::Schema(id) => self.draft.schema = id.to_string(),
@@ -1765,6 +1874,7 @@ impl App {
             }
             Message::ResetDefaults => {
                 self.recording = None;
+                self.im_recording = None;
                 self.draft = Draft::defaults();
                 self.note = "已重置为默认（点「应用」生效）。".to_string();
             }
@@ -1775,27 +1885,109 @@ impl App {
             }
             Message::HotRecord(idx) => {
                 if idx < HOT_N {
+                    self.im_recording = None;
                     self.recording = Some(idx);
                 }
             }
-            Message::CancelRecord => self.recording = None,
+            Message::CancelRecord => {
+                self.recording = None;
+                self.im_recording = None;
+            }
             Message::KeyCaptured(key, mods) => {
-                let Some(which) = self.recording else {
+                if self.recording.is_none() && self.im_recording.is_none() {
                     return Task::none();
-                };
+                }
                 if key == Key::Named(Named::Escape) {
                     self.recording = None;
+                    self.im_recording = None;
                     return Task::none();
                 }
                 if let Some(spec) = key_to_spec(&key, mods) {
-                    if which < HOT_N {
-                        self.draft.hot_key[which] = spec;
+                    if let Some(im) = self.im_recording.clone() {
+                        // 输入法切换热键：与正在启用的全局动作 / 其它输入法重键时提示并放弃本次录制
+                        if let Some(who) = self.im_hot_conflict(&spec, &im) {
+                            self.im_note = format!("该快捷键已被「{}」占用，请换一组。", who);
+                        } else {
+                            self.draft.im_hot.retain(|(s, _)| !s.eq_ignore_ascii_case(&im));
+                            self.draft.im_hot.push((im, spec));
+                            self.im_note =
+                                "快捷键已暂存，点「应用」或「确定」后生效。".to_string();
+                        }
+                        self.im_recording = None;
+                        return Task::none();
                     }
-                    self.recording = None;
+                    if let Some(which) = self.recording {
+                        if which < HOT_N {
+                            self.draft.hot_key[which] = spec;
+                        }
+                        self.recording = None;
+                    }
                 }
+            }
+            Message::ImUp(i) => {
+                if i > 0 && i < self.ims.len() {
+                    self.ims.swap(i - 1, i);
+                    self.im_note.clear();
+                }
+            }
+            Message::ImDown(i) => {
+                if i + 1 < self.ims.len() {
+                    self.ims.swap(i, i + 1);
+                    self.im_note.clear();
+                }
+            }
+            Message::ImDefault(spec) => {
+                for r in &mut self.ims {
+                    r.default = r.spec.eq_ignore_ascii_case(&spec);
+                }
+                self.im_note = "已设为默认（点「应用」或「确定」后写入系统）。".to_string();
+            }
+            Message::ImRecord(spec) => {
+                self.recording = None;
+                self.im_recording = Some(spec);
+                self.im_note.clear();
+            }
+            Message::ImClearHot(spec) => {
+                self.draft.im_hot.retain(|(s, _)| !s.eq_ignore_ascii_case(&spec));
+                self.im_recording = None;
+                self.im_note = "已清除该输入法的快捷键（点「应用」或「确定」后生效）。".to_string();
+            }
+            Message::ImSwitch(spec) => {
+                // 切换要注入 Win+空格并逐步回读（最长约 2 秒），放后台线程等结果，
+                // 绝不阻塞 UI 线程：窗口消息循环卡住时，注入的按键会排队到请求返回后才处理。
+                self.im_note = "正在切换…".to_string();
+                let s = spec.clone();
+                return Task::perform(
+                    async move { server_request(&format!("IMSWITCH {}", hex_or_dash(&s))) },
+                    move |r| Message::ImSwitched(spec.clone(), r),
+                );
+            }
+            Message::ImSwitched(spec, resp) => match resp {
+                Some(r) if r.starts_with("OK") => {
+                    let name = self
+                        .ims
+                        .iter()
+                        .find(|r| r.spec.eq_ignore_ascii_case(&spec))
+                        .map(|r| r.name.clone())
+                        .unwrap_or_default();
+                    for r in &mut self.ims {
+                        r.active = r.spec.eq_ignore_ascii_case(&spec);
+                    }
+                    for r in &mut self.saved_ims {
+                        r.active = r.spec.eq_ignore_ascii_case(&spec);
+                    }
+                    self.im_note = format!("已切换到「{}」。", name);
+                }
+                Some(r) => self.im_note = format!("切换失败：{}", resp_reason(&r)),
+                None => self.im_note = "切换失败：服务未响应".to_string(),
+            },
+            Message::ReloadIms => {
+                self.im_note.clear();
+                self.reload_ims();
             }
             Message::Apply => {
                 self.recording = None;
+                self.im_recording = None;
                 self.apply_draft();
             }
             Message::Ok => {
@@ -1871,6 +2063,7 @@ impl App {
             Tab::General => "body-general",
             Tab::Appearance => "body-appearance",
             Tab::Shortcuts => "body-shortcuts",
+            Tab::InputMethods => "body-im",
             Tab::Voice => "body-voice",
             Tab::Dict => "body-dict",
             Tab::Update => "body-update",
@@ -1973,6 +2166,9 @@ impl App {
             Tab::Shortcuts => {
                 items.push(self.view_shortcuts(u));
                 items.push(self.view_keys_help(u));
+            }
+            Tab::InputMethods => {
+                items.push(self.view_input_methods(u));
             }
             Tab::Voice => {
                 items.push(self.view_voice_models(u));
@@ -3087,6 +3283,204 @@ impl App {
         card(col.into(), u)
     }
 
+    /// 录制输入法切换快捷键时的冲突检查：命中另一个输入法或已启用的全局动作时返回占用者。
+    fn im_hot_conflict(&self, key: &str, for_spec: &str) -> Option<String> {
+        if let Some((s, _)) = self
+            .draft
+            .im_hot
+            .iter()
+            .find(|(s, k)| k == key && !s.eq_ignore_ascii_case(for_spec))
+        {
+            let name = self
+                .ims
+                .iter()
+                .find(|r| r.spec.eq_ignore_ascii_case(s))
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| s.clone());
+            return Some(format!("输入法「{}」", name));
+        }
+        for i in 0..HOT_N {
+            if self.draft.hot_on[i] && self.draft.hot_key[i] == key {
+                return Some(format!("全局快捷键「{}」", HOT_ACTS[i].title));
+            }
+        }
+        None
+    }
+
+    /// 输入法管理器：一款输入法的卡片行。
+    fn im_row(&self, idx: usize, u: Ui) -> Element<'_, Message> {
+        let r = &self.ims[idx];
+        let n = self.ims.len();
+        let recording = self
+            .im_recording
+            .as_ref()
+            .map(|s| s.eq_ignore_ascii_case(&r.spec))
+            .unwrap_or(false);
+        let hot_key = self
+            .draft
+            .im_hot
+            .iter()
+            .find(|(s, _)| s.eq_ignore_ascii_case(&r.spec))
+            .map(|(_, k)| k.clone());
+        let badge = container(text(format!("{}", idx + 1)).size(12).color(u.muted))
+            .padding([2, 8])
+            .style(move |_: &Theme| container::Style {
+                background: Some(Background::Color(u.hover)),
+                border: Border { color: u.border, width: 1.0, radius: 6.0.into() },
+                ..Default::default()
+            });
+        let mut top = row![badge, text(r.name.clone()).size(13).color(u.txt)]
+            .spacing(8)
+            .align_y(iced::Alignment::Center);
+        if r.default {
+            top = top.push(im_tag("默认", u.ok));
+        }
+        if r.active {
+            top = top.push(im_tag("使用中", u.accent));
+        }
+        top = top.push(text(if r.tip { "文本服务" } else { "键盘布局" }).size(11).color(u.muted));
+        top = top
+            .push(Space::new().width(Length::Fill))
+            .push(
+                button(text("上移").size(12))
+                    .padding([4, 10])
+                    .style(secondary_button)
+                    .on_press_maybe(if idx > 0 { Some(Message::ImUp(idx)) } else { None }),
+            )
+            .push(
+                button(text("下移").size(12))
+                    .padding([4, 10])
+                    .style(secondary_button)
+                    .on_press_maybe(if idx + 1 < n { Some(Message::ImDown(idx)) } else { None }),
+            );
+
+        let key_txt = if recording {
+            "请按下新组合…".to_string()
+        } else if let Some(k) = &hot_key {
+            pretty_hot(k)
+        } else {
+            "未设置".to_string()
+        };
+        let key_col = if recording {
+            u.accent
+        } else if hot_key.is_some() {
+            u.txt
+        } else {
+            u.muted
+        };
+        let rec_msg = if recording {
+            Message::CancelRecord
+        } else {
+            Message::ImRecord(r.spec.clone())
+        };
+        let rec_label = if recording {
+            "取消录制"
+        } else if hot_key.is_some() {
+            "改键"
+        } else {
+            "设置快捷键"
+        };
+        let mut bottom = row![
+            text("切换快捷键".to_string()).size(11).color(u.muted),
+            text(key_txt).size(12).color(key_col),
+            button(text(rec_label).size(12))
+                .padding([4, 10])
+                .style(secondary_button)
+                .on_press(rec_msg),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
+        if hot_key.is_some() && !recording {
+            bottom = bottom.push(
+                button(text("清除").size(12))
+                    .padding([4, 10])
+                    .style(secondary_button)
+                    .on_press(Message::ImClearHot(r.spec.clone())),
+            );
+        }
+        bottom = bottom.push(Space::new().width(Length::Fill));
+        bottom = bottom.push(
+            button(text("立即切换").size(12))
+                .padding([4, 10])
+                .style(secondary_button)
+                .on_press_maybe(if r.active {
+                    None
+                } else {
+                    Some(Message::ImSwitch(r.spec.clone()))
+                }),
+        );
+        if r.default {
+            bottom = bottom.push(text("当前默认").size(12).color(u.ok));
+        } else {
+            bottom = bottom.push(
+                button(text("设为默认").size(12))
+                    .padding([4, 10])
+                    .style(secondary_button)
+                    .on_press(Message::ImDefault(r.spec.clone())),
+            );
+        }
+        let bg = u.hover;
+        let bd = u.border;
+        container(column![top, bottom].spacing(6))
+            .padding([8, 10])
+            .width(Length::Fill)
+            .style(move |_: &Theme| container::Style {
+                background: Some(Background::Color(bg)),
+                border: Border { color: bd, width: 1.0, radius: 8.0.into() },
+                ..Default::default()
+            })
+            .into()
+    }
+
+    /// 输入法管理器标签页：系统输入法顺序、默认输入法与每款输入法的切换快捷键。
+    fn view_input_methods(&self, u: Ui) -> Element<'_, Message> {
+        let mut col = column![
+            section_title("输入法管理器", u),
+            text("下面是本机系统已安装的输入法，顺序就是 Win + 空格 的切换顺序。用「上移 / 下移」调整顺序、点「设为默认」指定系统默认输入法、点「设置快捷键」为每款输入法录制全局切换键（在任意窗口按下即可切过去）。顺序、默认与快捷键都在点「应用」或「确定」后写入系统并生效；「立即切换」马上切到该输入法。")
+                .size(11)
+                .color(u.muted),
+        ]
+        .spacing(10);
+        if !self.ims_loaded || self.ims.is_empty() {
+            col = col.push(
+                text(if self.service_ok {
+                    "正在读取系统输入法列表…（若一直为空，点「刷新列表」）"
+                } else {
+                    "后台服务未运行，暂时读不到输入法列表；请点击右上角「服务未运行 · 点击启动」。"
+                })
+                .size(12)
+                .color(u.muted),
+            );
+        } else {
+            for i in 0..self.ims.len() {
+                col = col.push(self.im_row(i, u));
+            }
+        }
+        if self.im_recording.is_some() {
+            col = col.push(
+                text("请按下新的快捷键组合（需含 Ctrl / Alt / Shift / Win 之一，可加字母、数字、方向键、F1–F24 等），Esc 取消。")
+                    .size(11)
+                    .color(u.accent),
+            );
+        }
+        if !self.im_note.is_empty() {
+            col = col.push(text(self.im_note.clone()).size(11).color(u.warn));
+        }
+        col = col.push(
+            row![button(text("刷新列表").size(12))
+                .padding([5, 12])
+                .style(secondary_button)
+                .on_press(Message::ReloadIms)]
+            .spacing(8),
+        );
+        col = col.push(
+            text("快捷键由 Zime 后台服务注册、全局生效，不需要时会释放按键；若提示被占用，说明别的程序先用这组键，换一组即可。切换只影响当前登录会话，不改系统的默认输入法。")
+                .size(11)
+                .color(u.muted),
+        );
+        card(col.into(), u)
+    }
+
     /// 输入时的固定按键（不可改，给用户当速查表）。
     fn view_keys_help(&self, u: Ui) -> Element<'_, Message> {
         let rows: [(&str, &str); 7] = [
@@ -3247,6 +3641,7 @@ fn label_of(key: &str) -> &'static str {
         "voice_mode" => "语音触发方式",
         "learn" => "用户词典学习",
         "syncdir" => "同步目录",
+        "im_hot" => "输入法切换快捷键",
         _ => "设置",
     }
 }
@@ -3254,6 +3649,10 @@ fn label_of(key: &str) -> &'static str {
 fn describe_err(key: &str, resp: &str) -> String {
     if resp.contains("hotkey busy") {
         format!("{}：已被其他程序占用，已保留原键位", label_of(key))
+    } else if resp.contains("im_hot dupkey") {
+        format!("{}：与另一款输入法的快捷键重复", label_of(key))
+    } else if resp.contains("im_hot badspec") {
+        format!("{}：组合无效或输入法不可用", label_of(key))
     } else if resp.contains("hotkey badspec") {
         format!("{}：组合无效（需至少一个修饰键）", label_of(key))
     } else if resp.starts_with("ERR theme") {
@@ -4165,6 +4564,78 @@ fn unhex_or_empty(h: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+/// 解析 config.ini 里的 `im_hot` 值：`spec=key;spec=key` → (标识, 键位) 列表。
+fn parse_im_hot_list(s: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for part in s.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((spec, key)) = part.split_once('=') {
+            let spec = spec.trim();
+            let key = key.trim();
+            if !spec.is_empty() && !key.is_empty() {
+                out.push((spec.to_string(), key.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// (标识, 键位) 列表 → `spec=key;spec=key`。
+fn im_hot_list_str(v: &[(String, String)]) -> String {
+    v.iter()
+        .map(|(s, k)| format!("{}={}", s, k))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// 解析服务端 IMLIST 回包：
+/// `OK imlist <hex 当前激活|-> <n> <hex spec>:<hex 名称>:<默认0|1>:<TIP0|1> ...`
+fn parse_imlist(resp: &str) -> Vec<ImRow> {
+    let mut it = resp.split_whitespace();
+    let _ok = it.next();
+    let cmd = it.next().unwrap_or("");
+    if cmd != "imlist" {
+        return Vec::new();
+    }
+    let active = it.next().map(unhex_or_empty).unwrap_or_default();
+    let _n: usize = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut rows: Vec<ImRow> = Vec::new();
+    for tok in it {
+        let parts: Vec<&str> = tok.split(':').collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let spec = unhex_or_empty(parts[0]);
+        if spec.is_empty() {
+            continue;
+        }
+        let name = unhex_or_empty(parts[1]);
+        rows.push(ImRow {
+            active: !active.is_empty() && active.eq_ignore_ascii_case(&spec),
+            spec,
+            name,
+            default: parts[2] == "1",
+            tip: parts[3] == "1",
+        });
+    }
+    rows
+}
+
+/// 从 `ERR xxx <hex原因>` 这类应答里取可读原因；解不出 hex 时原样返回。
+fn resp_reason(resp: &str) -> String {
+    let t = resp.trim();
+    let last = t.split_whitespace().last().unwrap_or("");
+    let s = unhex_or_empty(last);
+    if s.is_empty() {
+        t.to_string()
+    } else {
+        s
+    }
+}
+
 /// 解析服务端 `VPACKLIST` 回包。
 fn parse_vpacklist(resp: &str) -> Vec<ModelRow> {
     let t = resp.trim();
@@ -4837,6 +5308,18 @@ impl Ui {
 
 fn section_title(s: &str, u: Ui) -> Element<'static, Message> {
     text(s.to_string()).size(15).color(u.txt).into()
+}
+
+/// 输入法状态小标签（默认 / 使用中）：彩色圆角底 + 白字。
+fn im_tag(label: &str, color: Color) -> Element<'static, Message> {
+    container(text(label.to_string()).size(10).color(Color::WHITE))
+        .padding([1, 6])
+        .style(move |_: &Theme| container::Style {
+            background: Some(Background::Color(color)),
+            border: Border { radius: 5.0.into(), ..Default::default() },
+            ..Default::default()
+        })
+        .into()
 }
 
 fn option_style(t: &Theme, status: button::Status, selected: bool) -> button::Style {

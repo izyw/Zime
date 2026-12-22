@@ -2,15 +2,15 @@
 
 **纯 Rust 编写的 Windows 中文输入法 · 本地离线语音 · 开源（GPL-3.0-or-later）**
 
-[![Version](https://img.shields.io/badge/version-V1.3.8-2C6BEA)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-V1.3.9-2C6BEA)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-2C6BEA)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6)](https://github.com/izyw/zime/releases/latest)
 [![Rust](https://img.shields.io/badge/language-Rust-orange)](https://www.rust-lang.org/)
 
 Zime 面向 Windows 10/11（64 位）的简体中文输入：输入方案基于 Rime（雾凇拼音），支持全拼与三套双拼、模糊音、符号与 Emoji 候选、可定制的候选窗与状态栏，并内置纯本地的离线语音输入。程序由「进程内 TSF 轻量外壳 + 常驻后台服务 + 独立设置界面」协作运行，配置、词库与语音数据全部留在本机。
 
-- **当前版本**：`V1.3.8`（[更新日志](CHANGELOG.md)）
-- **下载安装包**：[GitHub Releases · 最新版](https://github.com/izyw/zime/releases/latest)（`Zime-1.3.8-setup.exe`，65379869 字节）
+- **当前版本**：`V1.3.9`（[更新日志](CHANGELOG.md)）
+- **下载安装包**：[GitHub Releases · 最新版](https://github.com/izyw/zime/releases/latest)（`Zime-1.3.9-setup.exe`，65430864 字节）
 - **问题反馈**：[GitHub Issues](https://github.com/izyw/zime/issues)
 
 **目录**：[这是什么](#这是什么) · [核心特性](#核心特性) · [安装与使用](#安装与使用) · [实现方式与原理](#实现方式与原理) · [技术方案与质量](#技术方案与质量) · [开发与构建](#开发与构建) · [版权与致谢](#版权与致谢)
@@ -27,7 +27,7 @@ Zime 是一款 **Windows 中文输入法**（基于 Text Services Framework 文�
 | 运行平台 | Windows 10 / Windows 11，64 位（x64） |
 | 软件形态 | TSF 外壳 DLL + 常驻后台服务 + 独立设置界面 + 单文件安装器；无主窗口，登录后自动在后台运行 |
 | 输入方案 | 全拼（雾凇拼音 `rime_ice` + 增强词库）、双拼（自然码 / 微软 / 小鹤） |
-| 主要功能 | 智能候选与用户词库学习、模糊音、自动纠错、符号与 Emoji 候选、候选窗与状态栏外观定制、全局快捷键、截图（窗口预选 / 标注 / 旋转 / 保存）、本地离线语音输入、在线更新 |
+| 主要功能 | 智能候选与用户词库学习、模糊音、自动纠错、符号与 Emoji 候选、候选窗与状态栏外观定制、全局快捷键、系统输入法管理（顺序 / 默认输入法 / 快捷键切换）、截图（窗口预选 / 标注 / 旋转 / 保存）、本地离线语音输入、在线更新 |
 | 语音识别 | 默认纯本地离线（X-ASR 480ms 流式模型，按需下载语音包）；可选自备 OpenAI 兼容云端接口（默认关闭） |
 | 网络与账号 | 无需注册或登录；除检查更新、下载安装包 / 语音包及用户主动开启的云端识别外，不访问网络 |
 | 开发语言 | 纯 Rust（直接调用 Windows 原生 API，无 Electron / WebView 等运行时） |
@@ -61,6 +61,15 @@ Zime 是一款 **Windows 中文输入法**（基于 Text Services Framework 文�
 - **外观可定制**：候选窗形态、排列（横排 / 竖排，竖排固定单列）、每页 3–10 个候选、字号 15–32 px、字重、候选背景色、候选文字色、强调色；文字颜色设为「自动」时按背景明暗配深 / 浅字。设置「外观」页顶部带实时预览。
 - **状态栏**：随 Zime 激活自动显隐的置顶小窗。左侧「中 / 英」文字开关（激活态朱砂），其后半 / 全角、中 / 英文标点、简 / 繁文字开关与分隔线，右侧相机按钮（点击进入截图，与截图热键同一入口）、麦克风按钮（点击开始 / 结束语音输入）与设置齿轮。可拖动并记住位置，右键菜单可切换方案、排列方向、每页候选数、截图或打开设置。
 - **8 个全局热键**（设置「快捷键」逐个开关、录制改键，冲突时当场提示并保留原键）：截图（`Ctrl+Alt+A`，默认开）、简繁切换（`Ctrl+Shift+F`，默认开）、中英切换（`Ctrl+Alt+E`）、半角 / 全角（`Ctrl+Alt+F`）、中英标点（`Ctrl+Alt+H`）、显示 / 隐藏状态栏（`Ctrl+Alt+B`）、打开设置（`Ctrl+Alt+S`）、语音输入（`Ctrl+Alt+V`，默认关）。
+
+### 系统输入法管理
+
+设置「输入法」页内置输入法管理器：列出本机系统已安装的全部输入法（TSF 文本服务与键盘布局，来自当前用户的系统输入法清单），按 `Win+空格` 的切换顺序排列，并标出「默认」与「使用中」。
+
+- **调整顺序**：每行「上移 / 下移」调整草稿顺序，点「应用」或「确定」后才写入系统（`HKCU\Control Panel\International\User Profile\<语言>`，与系统「语言和区域 → 输入」的排列一致），同时广播设置变更让任务栏输入指示器刷新；写入前校验提交的清单与系统现有清单一致，漏项或过期会被拒绝，点「刷新列表」重新读取即可。
+- **设定默认输入法**：每行「设为默认」指定系统默认输入法（写 `InputMethodOverride`，与系统「高级键盘设置 → 默认输入法」同一处）。
+- **每款输入法的快捷键**：点「设置快捷键」直接按下组合键录制（「改键」重录、「清除」删除），在任意窗口按下即可切到该输入法；与 8 个固定热键或其它输入法的快捷键重复时当场提示并放弃本次录制，保存时若被系统占用（`ERR im_hot dupkey` / `badspec`）整体回滚保留旧键位。快捷键配置保存在 `config.ini` 的 `im_hot=`。
+- **立即切换**：每行「立即切换」马上切到该输入法并全局生效——切换走系统自己的 `Win+空格` 切换路径（注册表顺序即循环顺序），对普通桌面程序与 WinUI 程序都有效；当前激活项由系统全局状态读取，界面「使用中」标记随之更新。前台是 Zime 设置窗口时，服务端注入的 `Win+空格` 会被 iced 窗口吞掉，因此切换前先把焦点临时让给桌面、切完再还回设置窗口，整个切换在 0.1~0.3 秒内完成。
 
 ### 截图
 
@@ -106,15 +115,15 @@ Zime 是一款 **Windows 中文输入法**（基于 Text Services Framework 文�
 |:---:|:---:|
 | <img src="docs/screenshots/bar_light.png" width="300" alt="状态栏 浅色"> | <img src="docs/screenshots/bar_dark.png" width="300" alt="状态栏 深色"> |
 
-**设置界面（七个标签页，另附深色主题示例）**
+**设置界面（八个标签页，另附深色主题示例）**
 
 | 常用 | 外观 | 快捷键 |
 |:---:|:---:|:---:|
 | <img src="docs/screenshots/settings_light_general.png" width="240" alt="常用"> | <img src="docs/screenshots/settings_light_appearance.png" width="240" alt="外观"> | <img src="docs/screenshots/settings_light_shortcuts.png" width="240" alt="快捷键"> |
 | **语音** | **词库** | **更新** |
 | <img src="docs/screenshots/settings_light_voice.png" width="240" alt="语音"> | <img src="docs/screenshots/settings_light_dict.png" width="240" alt="词库"> | <img src="docs/screenshots/settings_light_update.png" width="240" alt="更新"> |
-| **关于** | **深色主题（外观页）** | |
-| <img src="docs/screenshots/settings_light_about.png" width="240" alt="关于"> | <img src="docs/screenshots/settings_dark_appearance.png" width="240" alt="深色主题外观页"> | |
+| **输入法** | **关于** | **深色主题（输入法页）** |
+| <img src="docs/screenshots/settings_light_im.png" width="240" alt="输入法"> | <img src="docs/screenshots/settings_light_about.png" width="240" alt="关于"> | <img src="docs/screenshots/settings_dark_im.png" width="240" alt="深色主题输入法页"> |
 
 > 截图取自项目回归测试的自动截图基线（`tools/baseline/`），设置界面为 `716×799` 的实际窗口内容。
 
@@ -127,23 +136,23 @@ Zime 是一款 **Windows 中文输入法**（基于 Text Services Framework 文�
 正式安装包**只从本仓库的 GitHub Releases 获取**。普通用户无需下载源码，也不需要运行仓库里的任何 `.cmd` 脚本：`dev.cmd` 等仅用于开发者本地编译和部署，不是安装入口。
 
 1. 打开 [GitHub Releases · 最新版](https://github.com/izyw/zime/releases/latest)。
-2. 在最新正式版（当前 `v1.3.8`）的 **Assets** 中下载 `Zime-1.3.8-setup.exe`。
-   直链：<https://github.com/izyw/zime/releases/latest/download/Zime-1.3.8-setup.exe>
+2. 在最新正式版（当前 `v1.3.9`）的 **Assets** 中下载 `Zime-1.3.9-setup.exe`。
+   直链：<https://github.com/izyw/zime/releases/latest/download/Zime-1.3.9-setup.exe>
 3. 可选：核对文件大小与 SHA-256：
-   - 大小：`65379869` 字节
-   - SHA-256：`ad3711c014bbd0ba3cd2328a8d994e784fb2bbbf065490e27981a65f4fae52fe`
-   - PowerShell 校验：`Get-FileHash .\Zime-1.3.8-setup.exe -Algorithm SHA256`
+   - 大小：`65430864` 字节
+   - SHA-256：`2e4d6042650f6373252f0d0723c7b0d11ebf4bd796aef12bcc0f1b67c804c2c4`
+   - PowerShell 校验：`Get-FileHash .\Zime-1.3.9-setup.exe -Algorithm SHA256`
 
 > 请仅使用 `V1.2.7` 及之后的安装包。自 V1.2.7 起，源码与安装包已移除历史遗留的内嵌第三方网盘凭据，在线更新与语音包全部通过公开的 GitHub Releases 分发；更早的安装包不再分发。
 
 ### 安装步骤
 
-1. 双击 `Zime-1.3.8-setup.exe`，在 UAC 提示中点击「是」。
+1. 双击 `Zime-1.3.9-setup.exe`，在 UAC 提示中点击「是」。
 2. 出现视窗安装界面：默认安装到 `C:\Program Files\Zime`，可直接点「安装」，也可在输入框里改成其它带盘符的路径（或点「浏览…」选择文件夹）。
 3. 等待进度条完成：程序注册 TSF 输入法、创建开始菜单与桌面快捷方式、开启开机自启、预热词库并启动后台服务；完成后点「完成」打开设置界面。
 4. 打开任意 64 位可打字应用（记事本、浏览器等），按 `Win+空格` 切换到「Zime 输入法」。若输入法列表中尚未出现，注销或重启一次。
 
-静默参数：`Zime-1.3.8-setup.exe /S` 为静默安装（控制台 / 脚本用，不显示窗口）；`/S /UPDATE` 供在线更新静默覆盖安装使用（完成后自动启动新版后台服务）。
+静默参数：`Zime-1.3.9-setup.exe /S` 为静默安装（控制台 / 脚本用，不显示窗口）；`/S /UPDATE` 供在线更新静默覆盖安装使用（完成后自动启动新版后台服务）。
 
 ### 基本使用
 
@@ -156,13 +165,14 @@ Zime 是一款 **Windows 中文输入法**（基于 Text Services Framework 文�
 
 ### 设置界面
 
-七个标签页；改动先保存在界面草稿中，点底部「应用」或「确定」后立即生效并写入 `%LOCALAPPDATA%\Zime\config.ini`，点「取消」放弃未应用的改动。
+八个标签页；改动先保存在界面草稿中，点底部「应用」或「确定」后立即生效并写入 `%LOCALAPPDATA%\Zime\config.ini`，点「取消」放弃未应用的改动。
 
 | 标签页 | 功能 |
 |---|---|
 | 常用 | 选择输入方案（全拼 / 双拼·自然码 / 双拼·微软 / 双拼·小鹤）；逐项勾选模糊音 |
 | 外观 | 外观主题（跟随系统 / 浅色 / 深色）；候选窗口：形态（双行 · 默认 / 单行 · 紧凑 / 展开面板）、单行时是否在行首显示拼音、排列（横排 / 竖排）、每页候选数、字号、字重；颜色：候选背景色、候选文字色、强调色；是否显示 Emoji 候选；顶部实时预览 |
 | 快捷键 | 逐个开关并录制 8 个全局热键；设置语音热键触发方式（按住说话，松手结束 / 按一下开始，再按一下结束） |
+| 输入法 | 输入法管理器：查看系统已安装输入法（按 `Win+空格` 顺序）；上移 / 下移调整顺序；设为默认输入法；为每款输入法录制全局切换快捷键；立即切换到某款输入法；刷新列表 |
 | 语音 | 查看、下载或从本地安装离线语音包；打开模型目录与用户词典；配置可选的云端识别 |
 | 词库 | 开关用户词典学习；查看主词库 / 用户词库规模；浏览与删除最近词条；导入 / 导出 TSV；立即同步；更改同步目录；清空用户词库 |
 | 更新 | 检查更新、查看版本说明与校验信息、下载并安装新版本 |
@@ -200,6 +210,7 @@ Zime 是一款 **Windows 中文输入法**（基于 Text Services Framework 文�
 - **显示与缩放**：多显示器不同缩放比例（混合 DPI）尚未按显示器逐屏适配；Win10 没有 DWM 原生圆角，候选窗与状态栏改为区域裁剪，圆角效果略逊于 Win11。
 - **词库同步**：只在本机同步目录（默认 `%LOCALAPPDATA%\Zime\rime\sync`）生成用户词库快照，并支持 TSV 导入 / 导出；不做云端同步或多机自动合并。同步目录可指向网盘文件夹由外部工具搬运，但多机并发写入冲突未处理。
 - **升级后旧程序**：覆盖升级后，仍在运行的记事本 / 浏览器等进程可能继续使用旧版探针 DLL（状态栏在这些进程中可能暂不显示）；重启这些程序或注销一次即可加载新版。
+- **输入法管理器**：顺序、默认输入法与切换快捷键均写入当前用户（`HKCU`）的输入法配置，只对当前登录用户生效；「立即切换」与切换快捷键走系统自己的 `Win+空格` 切换路径，独占全屏程序（部分游戏）中可能不生效；在系统「语言和区域」或本页调整过输入法后，若界面清单与系统不一致，点「刷新列表」重新读取；调整顺序只对输入法列表做重排，不会新增或卸载系统输入法。
 
 ---
 
@@ -226,7 +237,7 @@ flowchart LR
     RIME["librime 1.18 + 雾凇拼音<br/>全拼 / 双拼 · 模糊音 · 符号 · 用户词库"]
     VOICE["zime-voice<br/>sherpa-onnx 流式识别 · WASAPI · VAD"]
     WIN["候选窗 / 状态栏<br/>Win32 自绘窗口"]
-    UI["zime-settings.exe<br/>iced 设置界面（7 个标签页）"]
+    UI["zime-settings.exe<br/>iced 设置界面（8 个标签页）"]
     DATA[("本地数据<br/>%LOCALAPPDATA%/Zime")]
     GH["GitHub Releases<br/>manifest.txt · 安装包 · 语音包"]
 
@@ -338,7 +349,7 @@ flowchart TD
 | 网络下载 | WinHTTP（直连优先，失败回退系统代理）+ Range 续传 | 处理 206 / 200 / 416，按 `Content-Length` 与 `Range` 判断完整性；清单大小与 SHA-256 双重校验 |
 | 安装部署 | 单文件安装器 `zime-setup`（自解压载荷）+ 注册库 `zime-reg` | 视窗安装 / 卸载界面（Win32 GDI 自绘，不弹命令提示符窗口）：提权安装、目录选择与浏览、进度条与重试；TSF 注册、自启项、快捷方式、词库预热、静默安装 `/S` 与静默更新 `/S /UPDATE`、卸载移入回收站或登记重启后删除 |
 | 安全与隐私 | 最小联网面 + DPAPI + SHA-256 | 无账号、无遥测；只有检查更新、下载资源或用户明确同意的云端识别才会联网 |
-| 测试与质量 | Rust 单元测试 70 项 + 279 项集成回归 + 18 张 UI 截图基线 | `cargo test` 覆盖服务、语音与设置；`tools/regress.py` 覆盖协议、配置、热键、词库、语音包与界面回归；`zime-bench` / `zime-sim` / `zime-ctl` 提供性能与端到端验收工具 |
+| 测试与质量 | Rust 单元测试 86 项 + 281 项集成回归 + 20 张 UI 截图基线 | `cargo test` 覆盖服务、语音与设置；`tools/regress.py` 覆盖协议、配置、热键、词库、语音包、输入法管理与界面回归；`zime-bench` / `zime-sim` / `zime-ctl` 提供性能与端到端验收工具 |
 
 **性能实测**（本机 i9-13900H、记事本宿主）：首字母到候选窗可见 P50 约 2.2 ms，空格上屏约 10.9 ms，连续长文输入约 2442 字 / 分；语音 100 条基准整句 CER 0.64%，松手到定稿平均 33.8 ms。实际表现随硬件与宿主程序而异。
 
@@ -351,7 +362,7 @@ flowchart TD
 - **源码结构**：`crates/` 按职责拆分——`zime-tsf-probe`（TSF 外壳）、`zime-server`（后台服务与候选窗 / 状态栏）、`zime-voice`（语音与语音包）、`zime-settings`（设置界面）、`zime-reg`（输入法注册公共库）、`zime-setup`（安装器 / 卸载器），以及 `zime-ctl`、`zime-sim`、`zime-bench` 等开发、自动化与性能工具。
 - **环境要求**：Windows 10/11 x64、Rust（MSVC 工具链）；`.cargo/config.toml` 默认开启静态 CRT。仓库不包含第三方二进制构建输入（`.gitignore` 已排除 `vendor/` 与 `dist/`），自行构建前需按 `tools/pack.py`、`tools/optimize_rime.py` 与 `tools/make_voice_pack.py` 的说明准备 librime 运行库、rime-ice 数据及 sherpa-onnx 运行库。
 - **常用命令**：`cargo test` 运行单元测试；`python tools/regress.py` 运行集成回归套件（需要后台服务在运行）；`python tools/pack.py` 生成 `dist/Zime-<版本>-setup.exe`。
-- **版本号管理**：产品版本号唯一来源是根 `Cargo.toml` 的 `[workspace.package] version`（当前 `1.3.8`），各 crate 通过 `version.workspace = true` 继承。版本号三段每段只能取 1~9，逢 9 进位到前一段、末段回到 1：`1.3.9` 的下一版是 `1.4.1`，不出现 `1.3.10` 也不出现 `1.4.0`；每次发版同步更新 `CHANGELOG.md`，并在 GitHub 创建对应 tag 的 Release，上传安装包与 `manifest.txt`。
+- **版本号管理**：产品版本号唯一来源是根 `Cargo.toml` 的 `[workspace.package] version`（当前 `1.3.9`），各 crate 通过 `version.workspace = true` 继承。版本号三段每段只能取 1~9，逢 9 进位到前一段、末段回到 1：`1.3.9` 的下一版是 `1.4.1`，不出现 `1.3.10` 也不出现 `1.4.0`；每次发版同步更新 `CHANGELOG.md`，并在 GitHub 创建对应 tag 的 Release，上传安装包与 `manifest.txt`。
 - **问题反馈**：欢迎通过 [GitHub Issues](https://github.com/izyw/zime/issues) 反馈问题或提交改进建议；反馈时请附上版本号、复现步骤，以及设置「关于」页导出的诊断包（如适用）。
 
 ---

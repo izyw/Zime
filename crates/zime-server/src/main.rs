@@ -26,6 +26,7 @@ mod dict;
 mod emojitext;
 mod gfx;
 mod hotkey;
+mod im;
 mod rime;
 mod shapes;
 mod shot;
@@ -150,6 +151,8 @@ struct Config {
     voice_refine: String,
     /// 在线更新清单地址（http/https；空 = 编译期默认 DEFAULT_UPDATE_URL）
     update_url: String,
+    /// 输入法管理器：切换到某款输入法的全局热键，`spec=key;spec=key`（见 im.rs）
+    im_hot: String,
 }
 
 impl Default for Config {
@@ -193,6 +196,7 @@ impl Default for Config {
             voice_stream: String::new(),
             voice_refine: String::new(),
             update_url: String::new(),
+            im_hot: String::new(),
         }
     }
 }
@@ -336,6 +340,8 @@ fn load_config() -> Config {
                 c.voice_refine = v.trim().to_string();
             } else if let Some(v) = line.strip_prefix("update_url=") {
                 c.update_url = v.trim().to_string();
+            } else if let Some(v) = line.strip_prefix("im_hot=") {
+                c.im_hot = v.trim().to_string();
             }
         }
     }
@@ -427,7 +433,7 @@ fn save_config(c: &Config) -> std::io::Result<()> {
     std::fs::write(
         &p,
         format!(
-            "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nfuzzy={}\n{}theme={}\nfontsize={}\nfontweight={}\nfont_cn={}\nfont_py={}\ncand_bg={}\ncand_text={}\ncand_hl={}\ncand_style={}\nsingle_py={}\nsym_mid={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\n",
+            "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nfuzzy={}\n{}theme={}\nfontsize={}\nfontweight={}\nfont_cn={}\nfont_py={}\ncand_bg={}\ncand_text={}\ncand_hl={}\ncand_style={}\nsingle_py={}\nsym_mid={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\nim_hot={}\n",
             c.schema,
             c.emoji as u8,
             0u8, // ascii 是会话态，不落盘（始终写 0）
@@ -464,7 +470,8 @@ fn save_config(c: &Config) -> std::io::Result<()> {
             c.vpack_url,
             c.voice_stream,
             c.voice_refine,
-            c.update_url
+            c.update_url,
+            c.im_hot
         ),
     )?;
     if let Ok(mut g) = CFG_CACHE.lock() {
@@ -2475,13 +2482,96 @@ fn set_syncdir(dir: &str) -> String {
     format!("OK syncdir {}\n", hex_or_dash(&eff.display().to_string()))
 }
 
-/// 把配置里的热键开关与键位交给热键线程注册。返回每项是否可用。
-fn apply_hotkeys(c: &Config) -> [bool; hotkey::N] {
-    hotkey::apply(&c.hot_on, &c.hot_key)
+/// 解析配置里的输入法切换热键串 `spec=key;spec=key`（空串 → 空表）。
+/// spec 形如 `0804:{CLSID}{GUID}` 或 `0804:00000409`，不含 `=` 与 `;`。
+fn parse_im_hot(s: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for part in s.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((spec, key)) = part.split_once('=') {
+            let spec = spec.trim();
+            let key = key.trim();
+            if !spec.is_empty() && !key.is_empty() {
+                out.push((spec.to_string(), key.to_string()));
+            }
+        }
+    }
+    out
 }
 
-/// 全局热键回调：按下哪个动作就执行哪个（下标见 hotkey::ACTS）。
+/// 把配置里的热键开关与键位（含输入法切换热键）交给热键线程注册。返回固定动作每项是否可用。
+fn apply_hotkeys(c: &Config) -> [bool; hotkey::N] {
+    let im_pairs = parse_im_hot(&c.im_hot);
+    let all = hotkey::apply_all(&c.hot_on, &c.hot_key, &im_pairs);
+    let mut out = [true; hotkey::N];
+    for i in 0..hotkey::N {
+        out[i] = all.get(i).copied().unwrap_or(false);
+    }
+    out
+}
+
+/// `SET im_hot <hex 或 ->`：校验并注册输入法切换热键（固定动作失败不影响），
+/// 全部输入法热键可用才落盘；改写前先规范化输入法标识与键位写法。
+fn set_im_hot(encoded: &str) -> String {
+    let raw = match dash_or_hex(encoded) {
+        Some(s) => s,
+        None => return "ERR im_hot badspec\n".to_string(),
+    };
+    let entries = im::entries();
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for (spec, key) in parse_im_hot(&raw) {
+        let Some(e) = entries.iter().find(|e| e.spec.eq_ignore_ascii_case(&spec)) else {
+            return "ERR im_hot badspec\n".to_string();
+        };
+        let Some(norm) = hotkey::normalize(&key) else {
+            return "ERR im_hot badspec\n".to_string();
+        };
+        // 同一输入法重复出现：后一条覆盖前一条
+        pairs.retain(|(s, _)| !s.eq_ignore_ascii_case(&e.spec));
+        if pairs.iter().any(|(_, k)| k == &norm) {
+            return "ERR im_hot dupkey\n".to_string();
+        }
+        pairs.push((e.spec.clone(), norm));
+    }
+    let old = load_config();
+    let mut c = old.clone();
+    c.im_hot = pairs
+        .iter()
+        .map(|(s, k)| format!("{}={}", s, k))
+        .collect::<Vec<_>>()
+        .join(";");
+    let all = hotkey::apply_all(&c.hot_on, &c.hot_key, &pairs);
+    let im_ok = all.len() == hotkey::N + pairs.len() && all[hotkey::N..].iter().all(|b| *b);
+    if im_ok {
+        let _ = save_config(&c);
+        log(&format!("SET im_hot n={}", pairs.len()));
+        format!("OK im_hot {}\n", pairs.len())
+    } else {
+        let _ = apply_hotkeys(&old);
+        log("SET im_hot failed: busy");
+        "ERR hotkey busy\n".to_string()
+    }
+}
+
+/// 全局热键回调：按下哪个动作就执行哪个（下标见 hotkey::ACTS）；
+/// 下标 >= N 时是输入法切换槽位（N + j → 第 j 个输入法）。
 fn hotkey_action(idx: usize) {
+    if idx >= hotkey::N {
+        if let Some(spec) = hotkey::im_spec(idx - hotkey::N) {
+            log(&format!("HOTKEY im switch spec={}", spec));
+            // 切换要注入 Win+空格并等待回读（每步约 0.4 秒），放后台线程做，不阻塞热键线程与低级键盘钩子
+            let _ = std::thread::Builder::new()
+                .name("zime-im-switch".into())
+                .spawn(move || match im::switch_to(&spec) {
+                    Ok(()) => log(&format!("HOTKEY im switch ok spec={}", spec)),
+                    Err(e) => log(&format!("HOTKEY im switch fail spec={} err={}", spec, e)),
+                });
+        }
+        return;
+    }
     let id = hotkey::ACTS[idx].id;
     match id {
         "shot" => {
@@ -4209,6 +4299,81 @@ fn handle_line(line: &str) -> (String, bool) {
             }
             ("OK\n".to_string(), false)
         }
+        // ---- 输入法管理器（设置页「输入法」标签用）
+        // IMLIST：系统已安装输入法（按系统顺序）
+        // → OK imlist <hex 当前激活|-> <n> <hex spec>:<hex 名称>:<默认0|1>:<TIP0|1> ...
+        "IMLIST" => {
+            let es = im::entries();
+            let active = im::active_spec();
+            let mut line = format!("OK imlist {} {}", hex_or_dash(&active), es.len());
+            for e in &es {
+                line.push_str(&format!(
+                    " {}:{}:{}:{}",
+                    hex_or_dash(&e.spec),
+                    hex_or_dash(&e.name),
+                    e.default as u8,
+                    e.tip as u8
+                ));
+            }
+            line.push('\n');
+            (line, false)
+        }
+        // IMORDER <hex spec> ...：按给定顺序改写系统输入法顺序 → OK imorder <n> / ERR imorder <hex原因>
+        "IMORDER" => {
+            let mut specs: Vec<String> = Vec::new();
+            let mut bad = false;
+            while let Some(tok) = it.next() {
+                match dash_or_hex(tok) {
+                    Some(s) if !s.is_empty() => specs.push(s),
+                    _ => {
+                        bad = true;
+                        break;
+                    }
+                }
+            }
+            if bad {
+                ("ERR imorder badarg\n".to_string(), false)
+            } else {
+                match im::reorder(&specs) {
+                    Ok(n) => {
+                        log(&format!("IMORDER ok n={}", n));
+                        (format!("OK imorder {}\n", n), false)
+                    }
+                    Err(e) => {
+                        log(&format!("IMORDER err {}", e));
+                        (format!("ERR imorder {}\n", hex_or_dash(&e)), false)
+                    }
+                }
+            }
+        }
+        // IMDEFAULT <hex spec>：设定系统默认输入法 → OK imdefault <hex spec> / ERR imdefault <hex原因>
+        "IMDEFAULT" => match dash_or_hex(it.next().unwrap_or("")) {
+            Some(s) if !s.is_empty() => match im::set_default(&s) {
+                Ok(()) => {
+                    log(&format!("IMDEFAULT ok spec={}", s));
+                    (format!("OK imdefault {}\n", hex_or_dash(&s)), false)
+                }
+                Err(e) => {
+                    log(&format!("IMDEFAULT err {}", e));
+                    (format!("ERR imdefault {}\n", hex_or_dash(&e)), false)
+                }
+            },
+            _ => ("ERR imdefault badarg\n".to_string(), false),
+        },
+        // IMSWITCH <hex spec>：立即切到指定输入法（会话级）→ OK imswitch <hex spec> / ERR imswitch <hex原因>
+        "IMSWITCH" => match dash_or_hex(it.next().unwrap_or("")) {
+            Some(s) if !s.is_empty() => match im::switch_to(&s) {
+                Ok(()) => {
+                    log(&format!("IMSWITCH ok spec={}", s));
+                    (format!("OK imswitch {}\n", hex_or_dash(&s)), false)
+                }
+                Err(e) => {
+                    log(&format!("IMSWITCH err spec={} err={}", s, e));
+                    (format!("ERR imswitch {}\n", hex_or_dash(&e)), false)
+                }
+            },
+            _ => ("ERR imswitch badarg\n".to_string(), false),
+        },
         // VPACKLIST：已装离线语音包列表（设置页「语音」标签用）
         "VPACKLIST" => (format!("{}\n", vpack_list_line()), false),
         // VPACKTIERS：可下载语音包（单档 X-ASR 480ms 流式）的说明与下载地址
@@ -4504,6 +4669,8 @@ fn handle_line(line: &str) -> (String, bool) {
                         }
                     }
                 },
+                // SET im_hot <hex>：输入法切换热键（`spec=key;spec=key`）→ 注册成功才落盘
+                "im_hot" => (set_im_hot(val), false),
                 // SET autostart <0|1>：开机自启 → 写/删 HKCU Run，成功才落盘
                 "autostart" => {
                     let on = truthy(val);
@@ -5437,6 +5604,20 @@ mod tests {
         let c = candidates("shuru");
         assert_eq!(c[0], "输入");
         assert!(c.contains(&"输入法".to_string()));
+    }
+
+    #[test]
+    fn im_hot_parse() {
+        let v = parse_im_hot("0804:{AAA}{BBB}=ctrl+alt+1; 0804:00000409=ctrl+alt+2 ;");
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].0, "0804:{AAA}{BBB}");
+        assert_eq!(v[0].1, "ctrl+alt+1");
+        assert_eq!(v[1].0, "0804:00000409");
+        assert_eq!(v[1].1, "ctrl+alt+2");
+        assert!(parse_im_hot("").is_empty());
+        assert!(parse_im_hot("bad").is_empty());
+        assert!(parse_im_hot("=ctrl+alt+1").is_empty());
+        assert!(parse_im_hot("0804:x=").is_empty());
     }
 
     #[test]

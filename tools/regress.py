@@ -199,7 +199,7 @@ class Runner:
 
 def sec_proto(r, srv):
     print("\n[proto] 协议基础")
-    r.eq("HELLO 5", srv.rq("HELLO 5"), "OK 5 zime-server-%s" % os.environ.get("ZIME_VER", "1.3.8"))
+    r.eq("HELLO 5", srv.rq("HELLO 5"), "OK 5 zime-server-%s" % os.environ.get("ZIME_VER", "1.3.9"))
     r.eq("HELLO 4 拒绝", srv.rq("HELLO 4"), "ERR version expect 5")
     r.eq("PING", srv.rq("PING"), "PONG")
 
@@ -1086,13 +1086,13 @@ def sec_ui(r, srv, update):
         hb = find_window(cls="ZimeStatusBar")
         shoot("bar_%s" % mode, print_window(hb[0]) if hb else None)
 
-    # --- 设置界面 7 个标签页（浅色、深色各 7 次）：用 ZIME_SETTINGS_TAB 直接开在对应页，
+    # --- 设置界面 8 个标签页（浅色、深色各 8 次）：用 ZIME_SETTINGS_TAB 直接开在对应页，
     #     不模拟真实鼠标点击——桌面上别的窗口（置顶应用/游戏）会把屏幕坐标上的点击吃掉，
     #     基线测试也不应该动用户的光标。
     for mode in ("dark", "light"):
         srv.rq("SET theme %s" % mode)
         time.sleep(0.4)
-        for tab in ("general", "appearance", "shortcuts", "voice", "dict", "update", "about"):
+        for tab in ("general", "appearance", "shortcuts", "im", "voice", "dict", "update", "about"):
             hwnd = None
             # 偶发启动慢或上一次实例尚未退净：最多启动两次，每次等 20 秒
             for _attempt in range(2):

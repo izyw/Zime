@@ -1,6 +1,26 @@
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.3.8`，每段 1~9、逢 9 进位：1.3.9 → 1.4.1），对外显示为 `V1.3.8`。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.3.9`，每段 1~9、逢 9 进位：1.4.1 → 1.4.2），对外显示为 `V1.3.9`。
+
+## [V1.3.9] — 2026-12-22
+
+版本号 `1.3.8 → 1.3.9`。本版新增「输入法管理器」（设置「输入法」页）：列出本机系统已安装的输入法，可调整系统输入法顺序、设定系统默认输入法、为每款输入法录制全局切换快捷键并立即切换。验证：`cargo test --workspace` 86 项全过（zime-server 55 项，含新增 `im_hot_parse`）；`tools/regress.py` 全量 281 项 PASS 271、FAIL 10（4 项为既有环境 / 数据问题：`ctrl+alt+a` 被本机占用致 `hot_shot_key` 3 项、学习词库「中國」致 `词库 中国` 1 项；6 项词典条数断言因测试期间用户实时打字写入学习词库出现瞬态变化，停手后复跑 `--only dict` 46/46 PASS）；20 张界面基线全部重录（含新增「输入法」页浅 / 深两张），UI 段全部通过；`tools/daily_use_test.py` 82/87（两次运行失败项不同，差异项为实时操作干扰，另含既有词频 / 学习库项），引擎快检 12/13；`zime-sim --e2e` 13/13；设置端真实点击全链路实测：设为默认（草稿徽章变化）、立即切换（0.39 秒成功，界面转「使用中」+「已切换到「WeType」。」）、录制快捷键 + 应用（`config.ini` `im_hot=…=ctrl+alt+shift+f9`，日志 `HOTKEY im0 register ok=true`、`SET im_hot n=1`）、清除 + 应用（`im_hot=` 空、`SET im_hot n=0`）、上移 + 设为默认 + 应用（系统注册表顺序变为 `1*WeType …`、`IMORDER ok n=5`、`IMDEFAULT ok spec=…`，实测后已恢复原顺序与原默认）；本机 1.3.9 服务 `HELLO → OK 5 zime-server-1.3.9`。安装包 `dist\Zime-1.3.9-setup.exe`（65429781 字节，SHA-256 `601de36b83c0e38c9ada7ec390db1555f3fcd72203e8a1e878057095f00b359e`），在线更新清单 `manifest.txt`。
+
+### 新增
+
+- **输入法管理器（设置「输入法」页）**（新增 `crates/zime-server/src/im.rs`，`crates/zime-server/src/main.rs`、`crates/zime-server/src/hotkey.rs`、`crates/zime-settings/src/main.rs`）：
+  - 服务端 `im.rs`：枚举当前用户的系统输入法与顺序（`HKCU\Control Panel\International\User Profile\<语言>` 下的 DWORD 值，值名即输入法标识 `0804:{CLSID}{GUID}` 文本服务或 `0804:00000409` 键盘布局，数据 1..n 为 `Win+空格` 顺序）；显示名取 TSF `LanguageProfile` 的 `Description`、退而取 CLSID 默认名，键盘布局取 `Keyboard Layouts\<KLID>` 显示名；`reorder` 校验提交清单与系统现有清单一致后改写顺序并广播设置变更（任务栏输入指示器会重读列表）；`set_default` 写 `InputMethodOverride`（与系统「高级键盘设置 → 默认输入法」同一处）；`active_spec` 每次新开线程调 `GetActiveProfile` 读取桌面全局激活项；`switch_to` 等修饰键松开后注入系统自己的 `Win+空格` 循环至目标输入法，每次注入后 60ms 轮询全局激活变化（单步上限 1800ms，最多 n+2 次）。
+  - 新增管道命令：`IMLIST` → `OK imlist <hex active> <n>` 后跟每项 `<spec hex>:<name hex>:<default 0/1>:<tip 0/1>`；`IMORDER <hex spec>…` → `OK imorder <n>` / `ERR imorder <hex原因>`；`IMDEFAULT <hex spec>` → `OK imdefault <hex spec>` / `ERR imdefault <hex原因>`；`IMSWITCH <hex spec>` → `OK imswitch <hex spec>` / `ERR imswitch <hex原因>`；`SET im_hot <hex|->`：解码后为 `spec=key;spec=key`，逐项校验输入法与键位（非法 `ERR im_hot badspec`，重复键 `ERR im_hot dupkey`，同一输入法重复出现后者覆盖），注册成功才落盘并 `OK im_hot <n>`，被占用则回滚旧热键并 `ERR hotkey busy`；`CONF` 增加 `im_hot=` 字段。
+  - 热键模块 `hotkey.rs`：`apply` 扩展为 `apply_all`（槽位 = 8 个固定动作 + 每款输入法的切换热键；槽位数量变化时先全部注销再按新表注册）；输入法切换槽位回调按 `im_spec(j)` 取目标输入法并调用 `switch_to`，日志 `HOTKEY im0 register ok=true spec=…`、`HOTKEY im switch ok spec=…`。
+  - 设置端：新增「输入法」标签页（标签顺序：常用 / 外观 / 快捷键 / 输入法 / 语音 / 词库 / 更新 / 关于，共八个）；每款输入法一行——序号徽章、名称、文本服务 / 键盘布局类型、「默认」「使用中」徽章、上移 / 下移、切换快捷键（「设置快捷键 / 改键 / 取消录制」与「清除」）、「立即切换」、「设为默认」；底部「刷新列表」。顺序、默认与快捷键走草稿，点「应用」或「确定」后发送 `IMORDER` / `IMDEFAULT` / `SET im_hot`；「立即切换」经 `Task::perform` 异步发送 `IMSWITCH` 并由 `ImSwitched` 回执更新「使用中」徽章与提示「已切换到「X」。」；录制快捷键与 8 个固定热键或其它输入法重键时当场提示并放弃本次录制。
+  - 同步测试：`tools/regress.py` UI 段设置页标签列表加入 `im`（基线共 20 张）、默认期望版本改为 `1.3.9`。
+
+### 修复
+
+- **设置窗口在前台时「立即切换」与输入法切换快捷键无法切换输入法**（`crates/zime-server/src/im.rs`）：
+  - 根因：注入的 `Win+空格` 被前台的 Zime 设置窗口（iced/winit）吞掉——实测设置窗口前台直发 `IMSWITCH` 耗时 10.95 秒、连续 7 次注入激活项仍停在旧值；微信等其它窗口前台则约 0.10 秒 / 次、12 次走完整轮循环。
+  - 修复：`YieldFg` 在前台窗口属 `zime-settings.exe` 时，先用 `GetShellWindow()` + `AttachThreadInput` + `SetForegroundWindow` 把焦点让给桌面（失败兜底 `ShowWindow(SW_MINIMIZE)`），注入完成由 `Drop` 调 `bring_to_front` 还给设置窗口（失败补一次单按 `Alt` 解除前台锁）；实测让位后 `IMSWITCH` 0.13~0.27 秒成功，恢复焦点后全局激活保持新值。
+- **设置端同步请求管道会阻塞界面消息循环**（`crates/zime-settings/src/main.rs`）：「立即切换」由同步调用改为 `Task::perform` 异步执行并新增 `ImSwitched` 回执，请求期间显示「正在切换…」，界面保持响应。
 
 ## [V1.3.8] — 2026-12-22
 
