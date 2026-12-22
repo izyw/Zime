@@ -36,8 +36,9 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
-    HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_MULTI_SZ, REG_SZ, REG_VALUE_TYPE,
+    RegCloseKey, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, HKEY,
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_EXPAND_SZ,
+    REG_MULTI_SZ, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::UI::Shell::SHLoadIndirectString;
 use windows::Win32::UI::TextServices::{
@@ -146,7 +147,7 @@ fn query_raw(h: HKEY, name: Option<&str>) -> Option<(REG_VALUE_TYPE, Vec<u8>)> {
 
 fn query_str(h: HKEY, name: Option<&str>) -> String {
     match query_raw(h, name) {
-        Some((ty, buf)) if ty == REG_SZ => utf16(&buf),
+        Some((ty, buf)) if ty == REG_SZ || ty == REG_EXPAND_SZ => utf16(&buf),
         _ => String::new(),
     }
 }
@@ -255,8 +256,14 @@ fn display_name(spec: &str) -> String {
                 cs, lang, gs
             );
             if let Some(k) = open(HKEY_LOCAL_MACHINE, &ctf, false) {
+                // `Display Description` 才是系统语言栏 / 设置里显示的名字（如「微软拼音」「微信输入法」），
+                // `Description` 是安装时写死的英文资源名（Microsoft Pinyin / WeType）。优先后者存在时用它。
+                let disp = resolve_indirect(&query_str(k.0, Some("Display Description")));
+                if !disp.is_empty() && !disp.starts_with('@') {
+                    return disp;
+                }
                 let d = resolve_indirect(&query_str(k.0, Some("Description")));
-                if !d.is_empty() {
+                if !d.is_empty() && !d.starts_with('@') {
                     return d;
                 }
             }
@@ -297,6 +304,7 @@ fn display_name(spec: &str) -> String {
 }
 
 /// 系统里安装的一个输入法条目。
+#[derive(Clone)]
 pub struct ImEntry {
     /// 注册表与 ActivateProfile 用的输入法标识
     pub spec: String,
@@ -306,6 +314,8 @@ pub struct ImEntry {
     pub tip: bool,
     /// 是否系统默认输入法（`InputMethodOverride`；未设置时首项视为默认）
     pub default: bool,
+    /// 是否 Zime 输入法自身（输入法管理器里不允许删除自己）
+    pub me: bool,
 }
 
 /// 枚举当前用户的输入法列表（按系统顺序）。
@@ -361,7 +371,13 @@ pub fn entries() -> Vec<ImEntry> {
 
     let mut out: Vec<ImEntry> = Vec::with_capacity(list.len());
     for (i, (_, spec)) in list.iter().enumerate() {
-        let tip = matches!(parse_spec(spec), Some((_, SpecKind::Tip { .. })));
+        let parsed = parse_spec(spec);
+        let tip = matches!(parsed, Some((_, SpecKind::Tip { .. })));
+        let me = matches!(
+            parsed,
+            Some((_, SpecKind::Tip { clsid, guid }))
+                if clsid == zime_reg::CLSID_TIP && guid == zime_reg::GUID_PROFILE
+        );
         let default = if has_override {
             spec.eq_ignore_ascii_case(&override_spec)
         } else {
@@ -372,6 +388,7 @@ pub fn entries() -> Vec<ImEntry> {
             name: display_name(spec),
             tip,
             default,
+            me,
         });
     }
     out
@@ -437,6 +454,86 @@ pub fn set_default(spec: &str) -> Result<(), String> {
     .map_err(|e| format!("写入默认输入法失败：{}", e))?;
     notify_users();
     Ok(())
+}
+
+/// 从当前用户的输入法列表里移除一款输入法（只删用户列表项，不卸载程序本身）。
+///
+/// - 不允许删 Zime 自身，也不允许删到一款不剩；
+/// - 删掉 `HKCU\...\User Profile\<语言>` 下对应的 DWORD 值，剩余条目按原顺序重排为 1..n；
+/// - 若 `InputMethodOverride` 指向被删项，一并清掉，系统默认回到列表首项（与语言设置的行为一致）；
+/// - 删除前把该条目追加记到 `%LOCALAPPDATA%\Zime\im_removed.tsv`，留痕便于事后核查与手工恢复。
+pub fn remove(spec: &str) -> Result<usize, String> {
+    let cur = entries();
+    let (pos, found) = cur
+        .iter()
+        .enumerate()
+        .find(|(_, e)| e.spec.eq_ignore_ascii_case(spec))
+        .map(|(i, e)| (i, e.clone()))
+        .ok_or_else(|| format!("系统里找不到输入法 {}", spec))?;
+    if found.me {
+        return Err(
+            "Zime 输入法自身不能在这里删除；要移除 Zime 请到 Windows 设置或卸载程序里处理"
+                .to_string(),
+        );
+    }
+    if cur.len() <= 1 {
+        return Err("至少需要保留一款输入法".to_string());
+    }
+    let lang = user_lang();
+    let sub = lang_subkey(&lang);
+    let Some(k) = open(HKEY_CURRENT_USER, &sub, true) else {
+        return Err("打不开用户输入法列表注册表键".to_string());
+    };
+    let nw = w(&found.spec);
+    let err = unsafe { RegDeleteValueW(k.0, PCWSTR(nw.as_ptr())) };
+    if err != ERROR_SUCCESS {
+        return Err(format!("删除注册表值失败（错误码 {}）", err.0));
+    }
+    drop(k);
+    let rest: Vec<&ImEntry> = cur
+        .iter()
+        .filter(|e| !e.spec.eq_ignore_ascii_case(spec))
+        .collect();
+    for (i, e) in rest.iter().enumerate() {
+        zime_reg::set_dword(HKEY_CURRENT_USER, &sub, Some(&e.spec), (i + 1) as u32)
+            .map_err(|e| format!("写入顺序失败：{}", e))?;
+    }
+    let mut override_spec = String::new();
+    if let Some(k) = open(HKEY_CURRENT_USER, USER_PROFILE, false) {
+        override_spec = query_str(k.0, Some("InputMethodOverride"));
+    }
+    if override_spec.eq_ignore_ascii_case(&found.spec) {
+        if let Some(k) = open(HKEY_CURRENT_USER, USER_PROFILE, true) {
+            let nw = w("InputMethodOverride");
+            let _ = unsafe { RegDeleteValueW(k.0, PCWSTR(nw.as_ptr())) };
+        }
+    }
+    backup_removed(&found, (pos + 1) as u32);
+    notify_users();
+    Ok(rest.len())
+}
+
+/// 追加记录一条被移除的输入法：`UTC时间 \t 原顺序 \t 标识 \t 名称 \t default?`。
+fn backup_removed(e: &ImEntry, order: u32) {
+    use std::io::Write;
+    let dir = zime_reg::data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("im_removed.tsv");
+    let line = format!(
+        "{}\t{}\t{}\t{}\t{}\r\n",
+        zime_reg::stamp_utc(),
+        order,
+        e.spec,
+        e.name.replace(['\t', '\r', '\n'], " "),
+        if e.default { "default" } else { "" }
+    );
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = f.write_all(line.as_bytes());
+    }
 }
 
 fn mgr() -> Option<ITfInputProcessorProfileMgr> {

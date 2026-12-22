@@ -199,7 +199,7 @@ class Runner:
 
 def sec_proto(r, srv):
     print("\n[proto] 协议基础")
-    r.eq("HELLO 5", srv.rq("HELLO 5"), "OK 5 zime-server-%s" % os.environ.get("ZIME_VER", "1.3.9"))
+    r.eq("HELLO 5", srv.rq("HELLO 5"), "OK 5 zime-server-%s" % os.environ.get("ZIME_VER", "1.4.1"))
     r.eq("HELLO 4 拒绝", srv.rq("HELLO 4"), "ERR version expect 5")
     r.eq("PING", srv.rq("PING"), "PONG")
 
@@ -243,21 +243,34 @@ def sec_proto(r, srv):
     r.eq("词库 输入法", cands(srv, "shurufa")[0], "输入法")
     srv.rq("HIDE")
 
-    # 符号/数字/表情候选：前 4 位必须是汉字/词，符号类最早第 5 位（下标 4）出现
+    # 符号/数字/表情候选：字词优先占满首页，符号只补首页剩余空位（不再固定挤在第 5 位）
     def _word(s):
         return bool(s) and all(0x3400 <= ord(ch) <= 0x9FFF or 0xF900 <= ord(ch) <= 0xFAFF for ch in s)
+    def _sym_from(cs):
+        """返回首个非汉字候选的下标（之前全部为汉字）；没有非汉字返回 -1。"""
+        for i, x in enumerate(cs):
+            if not _word(x):
+                return i
+        return -1
     shi = cands(srv, "shi")
+    si = _sym_from(shi)
     r.check("候选排位：shi 前四位都是汉字", len(shi) >= 5 and all(_word(x) for x in shi[:4]), shi)
-    r.check("符号候选：shi 第 5 位起是 🔟/⑩/❿", len(shi) > 4 and shi[4] in ("🔟", "⑩", "❿"), shi)
-    r.eq("符号上屏：shi #4 与候选一致", commit(srv, "shi", 4), shi[4])
+    r.check("符号候选：shi 汉字之后补 🔟/⑩/❿", si >= 4 and shi[si] in ("🔟", "⑩", "❿")
+            and all(not _word(x) for x in shi[si:]), shi)
+    if si >= 0:
+        r.eq("符号上屏：shi 符号候选与显示一致", commit(srv, "shi", si), shi[si])
     wx = cands(srv, "weixiao")
+    wi = _sym_from(wx)
     r.check("候选排位：weixiao 前四位都是汉字", len(wx) >= 5 and all(_word(x) for x in wx[:4]), wx)
-    r.check("符号候选：weixiao 第 5 位起是表情", len(wx) > 4 and not _word(wx[4]), wx)
-    r.eq("符号上屏：weixiao #4 与候选一致", commit(srv, "weixiao", 4), wx[4])
+    r.check("符号候选：weixiao 汉字之后补表情", wi >= 4 and all(not _word(x) for x in wx[wi:]), wx)
+    if wi >= 0:
+        r.eq("符号上屏：weixiao 符号候选与显示一致", commit(srv, "weixiao", wi), wx[wi])
     for sp in ("hao", "yi", "a"):
         cs = cands(srv, sp)
-        r.check("候选排位：%s 前四位汉字、第 5 位起是符号" % sp,
-                len(cs) >= 5 and all(_word(x) for x in cs[:4]) and not _word(cs[4]), cs)
+        ci = _sym_from(cs)
+        r.check("候选排位：%s 前四位汉字、其后空位补符号" % sp,
+                len(cs) >= 5 and all(_word(x) for x in cs[:4]) and ci >= 4
+                and all(not _word(x) for x in cs[ci:]), cs)
     srv.rq("HIDE")
 
     # 部分提交：多音节词先选其中一段，剩余拼音保留继续输入（telangpu → 特 + langpu）

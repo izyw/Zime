@@ -13,6 +13,7 @@
 #![windows_subsystem = "windows"]
 
 mod symbols;
+mod symbols_v;
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -706,10 +707,6 @@ fn init_engine() {
 /// 首页最多展示的符号候选数（数字/符号/表情）
 const SYMBOL_MAX: usize = 3;
 
-/// 符号类候选最早出现的位置（0 起：下标 4 = 第 5 位）。
-/// 前 4 位只放引擎候选（常用汉字/词），符号最多只能从第 5 位开始插空。
-const SYMBOL_MIN_POS: usize = 4;
-
 /// 首页候选槽位的来源：引擎第 i 个候选，或符号表第 i 个候选。
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Slot {
@@ -791,10 +788,9 @@ fn ordered_engine(spelling: &str, items: &[String]) -> (Vec<String>, Vec<usize>)
     (order.iter().map(|&i| items[i].clone()).collect(), order)
 }
 
-/// 首页（第 0 页）的候选排布：前 4 位只放汉字/词候选（引擎里的符号、表情先挑出去），
-/// 符号/数字/表情类候选一律排到第 5 位（下标 `SYMBOL_MIN_POS`）之后：
-///   前 4 个汉字/词 → 引擎自带的符号类 + 符号表补充（去重）→ 还有空位再补后面的汉字/词。
-/// 引擎汉字候选不足 4 个、或每页放不下第 5 位时，不插符号类（宁可没有符号，也不让符号排到汉字前面）。
+/// 首页（第 0 页）的候选排布：先按引擎顺序把汉字/词候选放满首页（常用字词最优先），
+/// 只有字词还不够填满一页时，才用引擎自带的符号/表情与符号表补充空位；
+/// 符号绝不抢占字词的位置（避免「jian」首页被 ⚔️ － − ⊖ 挤掉「键 渐 简」）。
 fn page_layout(engine: &[String], extra: &[&'static str], page_len: usize, ascii_input: bool) -> Vec<Slot> {
     let page_len = page_len.max(1);
     let words: Vec<usize> = engine
@@ -804,27 +800,23 @@ fn page_layout(engine: &[String], extra: &[&'static str], page_len: usize, ascii
         .map(|(i, _)| i)
         .collect();
     let mut out: Vec<Slot> = Vec::new();
-    let head = words.len().min(SYMBOL_MIN_POS).min(page_len);
-    for &wi in words.iter().take(head) {
-        out.push(Slot::Engine(wi));
-    }
-    if words.len() < SYMBOL_MIN_POS || page_len <= SYMBOL_MIN_POS {
-        for &wi in words.iter().skip(head) {
-            if out.len() >= page_len {
-                break;
-            }
-            out.push(Slot::Engine(wi));
-        }
-        return out;
-    }
-    // 第 5 位起：先放引擎自带的符号/表情，再放符号表里映射出的（去重）
-    let mut seen: Vec<&str> = engine.iter().map(|x| x.as_str()).collect();
-    for (i, s) in engine.iter().enumerate() {
-        if is_word_candidate(s, ascii_input) {
-            continue;
-        }
+    for &wi in &words {
         if out.len() >= page_len {
             break;
+        }
+        out.push(Slot::Engine(wi));
+    }
+    if out.len() >= page_len {
+        return out;
+    }
+    // 字词不足一页：先用引擎自带的非词候选（符号/表情），再用符号表补充（去重）
+    let mut seen: Vec<&str> = engine.iter().map(|x| x.as_str()).collect();
+    for (i, s) in engine.iter().enumerate() {
+        if out.len() >= page_len {
+            break;
+        }
+        if is_word_candidate(s, ascii_input) {
+            continue;
         }
         out.push(Slot::Engine(i));
     }
@@ -837,13 +829,6 @@ fn page_layout(engine: &[String], extra: &[&'static str], page_len: usize, ascii
         }
         seen.push(s);
         out.push(Slot::Symbol(si));
-    }
-    // 符号不够填满一页时，再用剩下的汉字/词补齐
-    for &wi in words.iter().skip(SYMBOL_MIN_POS) {
-        if out.len() >= page_len {
-            break;
-        }
-        out.push(Slot::Engine(wi));
     }
     out
 }
@@ -1474,7 +1459,182 @@ enum PSlot {
     Sym(usize),
     /// 长句补充候选：按音节给出的常用字（下标指向 LongState::pieces）
     Long(usize),
+    /// v 键符号面板的分类项：选中后把组合拼写切到该代码（如 "vfh"），
+    /// 由引擎原生输出该分类的符号候选（COMMIT 回 ENTER，不上屏）
+    SymCat(String),
+    /// v 键符号面板分类内的具体符号（文本直接来自内置的 symbols_v 数据）
+    VStr(String),
 }
+
+/// v 键符号面板的分类表：(引擎拼写代码, 面板显示名)。
+/// 键名与 rime-ice 的 symbols_v.yaml 一致（直接送 librime 的 `v` 模式出符号候选）；
+/// 顺序按常用程度排：第一页是符号/标点/箭头/数学/圆数字/电脑键盘/表情/天气/音乐。
+const V_SYMBOL_CATS: &[(&str, &str)] = &[
+    ("vfh", "符号"),
+    ("vbd", "中文标点"),
+    ("vjt", "箭头"),
+    ("vsx", "数学"),
+    ("vszq", "圆数字"),
+    ("vdn", "电脑键盘"),
+    ("vbq", "表情"),
+    ("vtq", "天气"),
+    ("vyy", "音乐"),
+    ("vdh", "点号"),
+    ("vjz", "夹注"),
+    ("vfjz", "非夹注"),
+    ("vhj", "行间"),
+    ("vxq", "象棋"),
+    ("vmj", "麻将"),
+    ("vsz", "色子"),
+    ("vpk", "扑克"),
+    ("vlx", "两性"),
+    ("vbg", "八卦"),
+    ("vbgm", "八卦名"),
+    ("vlssg", "六十四卦"),
+    ("vlssgm", "六十四卦名"),
+    ("vtxj", "太玄经"),
+    ("vtt", "天体"),
+    ("vxz", "星座"),
+    ("vxzm", "星座名"),
+    ("vxzg", "十二宫"),
+    ("vxh", "星号"),
+    ("vfk", "方块"),
+    ("vjh", "几何"),
+    ("vszh", "弧数字"),
+    ("vszd", "点数字"),
+    ("vzmq", "圈字母"),
+    ("vzmh", "弧字母"),
+    ("vfs", "分数"),
+    ("vszm", "苏州码"),
+    ("vlm", "罗马数字"),
+    ("vlmd", "罗马大写"),
+    ("vsb", "上标"),
+    ("vxb", "下标"),
+    ("vxl", "希腊字母"),
+    ("vxld", "希腊大写"),
+    ("vey", "俄语字母"),
+    ("veyd", "俄语大写"),
+    ("vyf", "月份"),
+    ("vrq", "日期"),
+    ("vyr", "曜日"),
+    ("vsj", "时间"),
+    ("vtg", "天干"),
+    ("vdz", "地支"),
+    ("vgz", "干支"),
+    ("vjq", "节气"),
+    ("vdw", "单位"),
+    ("vhb", "货币"),
+    ("vjg", "汉字结构"),
+    ("vpp", "偏旁"),
+    ("vkx", "部首"),
+    ("vbh", "笔画"),
+    ("vbdz", "竖排标点"),
+    ("vbdzy", "中英标点"),
+    ("vpy", "拼音"),
+    ("vpyd", "拼音大写"),
+    ("vzy", "注音"),
+    ("vsd", "声调"),
+    ("vhzq", "汉字圈"),
+    ("vhzh", "汉字弧"),
+    ("viro", "伊吕波"),
+    ("vjm", "假名"),
+    ("vhw", "韩文"),
+    ("vvv", "常用表情"),
+    ("vdui", "对勾"),
+    ("vcuo", "叉号"),
+];
+
+/// v 键符号面板当前页（0 起）。
+static V_PANEL: Mutex<usize> = Mutex::new(0);
+
+/// 面板每页放几项：跟引擎当前候选页大小一致（候选窗一页能放几个就放几个）。
+fn v_panel_ps() -> usize {
+    match with_engine(|r| r.page_size()) {
+        Some(v) if v > 0 => v as usize,
+        _ => load_config().page.max(1) as usize,
+    }
+}
+
+/// 生成 v 键符号面板第 page 页（分类名 + SymCat 槽位），并写入 LAST_PAGE/LAST_ITEMS。
+/// 返回（本页分类名，槽位，实际页号，是否面板尾页）。
+fn v_panel_show(page: usize) -> (Vec<String>, Vec<PSlot>, usize, bool) {
+    let ps = v_panel_ps();
+    let total = V_SYMBOL_CATS.len().div_ceil(ps).max(1);
+    let page = page.min(total - 1);
+    let start = page * ps;
+    let end = (start + ps).min(V_SYMBOL_CATS.len());
+    let mut items = Vec::with_capacity(end - start);
+    let mut slots = Vec::with_capacity(end - start);
+    for &(key, name) in &V_SYMBOL_CATS[start..end] {
+        items.push(name.to_string());
+        slots.push(PSlot::SymCat(key.to_string()));
+    }
+    if let Ok(mut g) = V_PANEL.lock() {
+        *g = page;
+    }
+    if let Ok(mut g) = LAST_PAGE.lock() {
+        *g = ("v".to_string(), slots.clone());
+    }
+    if let Ok(mut g) = LAST_ITEMS.lock() {
+        *g = ("v".to_string(), items.clone());
+    }
+    if let Ok(mut g) = LAST_INJECTED.lock() {
+        *g = (String::new(), Vec::new());
+    }
+    (items, slots, page, page + 1 >= total)
+}
+
+/// v 键符号面板进入某个分类后的状态：(拼写代码, 当前页)。
+static V_SYM: Mutex<(String, usize)> = Mutex::new((String::new(), 0));
+
+/// 生成分类 code 的符号列表第 page 页（数据来自内置 symbols_v），并写入 LAST_PAGE/LAST_ITEMS。
+/// 返回 None 表示 code 不是已知符号分类。
+fn v_sym_show(code: &str, page: usize) -> Option<(Vec<String>, Vec<PSlot>, usize, bool)> {
+    let syms = symbols_v::lookup(code)?;
+    let ps = v_panel_ps();
+    let total = syms.len().div_ceil(ps).max(1);
+    let page = page.min(total - 1);
+    let start = page * ps;
+    let end = (start + ps).min(syms.len());
+    let mut items = Vec::with_capacity(end - start);
+    let mut slots = Vec::with_capacity(end - start);
+    for &s in &syms[start..end] {
+        items.push(s.to_string());
+        slots.push(PSlot::VStr(s.to_string()));
+    }
+    if let Ok(mut g) = V_SYM.lock() {
+        *g = (code.to_string(), page);
+    }
+    if let Ok(mut g) = LAST_PAGE.lock() {
+        *g = (code.to_string(), slots.clone());
+    }
+    if let Ok(mut g) = LAST_ITEMS.lock() {
+        *g = (code.to_string(), items.clone());
+    }
+    if let Ok(mut g) = LAST_INJECTED.lock() {
+        *g = (String::new(), Vec::new());
+    }
+    Some((items, slots, page, page + 1 >= total))
+}
+
+/// 首页被符号注入/emoji 挤掉、未能显示出来的 librime 首页候选（溢出页）。
+/// 它们原本在 librime 第 0 页里，但首页重排只显示了其中一部分；
+/// librime 自己的下一页从第 10 项开始，被挤掉的项若不顺延就永远翻不到。
+#[derive(Clone)]
+struct OverflowPage {
+    /// 实际引擎拼写（纠错后的）
+    spelling: String,
+    items: Vec<String>,
+    /// 每个位置对应 librime 第 0 页的原始下标（COMMIT 直接选它）
+    slots: Vec<PSlot>,
+    /// librime 第 0 页是否已是尾页（决定溢出页是否也是最后一页）
+    last: bool,
+}
+static OVERFLOW: Mutex<Option<OverflowPage>> = Mutex::new(None);
+
+/// 当前虚拟页状态：(拼写, 页码)。页码 -1 = 正在显示溢出页（librime 实际停在 0 页）；
+/// 0 = 首页；k≥1 = librime 实际第 k 页。翻页时用它判断方向与是否需要回首页/回溢出页。
+static VPAGE: Mutex<(String, i32)> = Mutex::new((String::new(), 0));
 
 /// 最近一次排好的页面（实际拼写, 每个显示位置的来源）。
 static LAST_PAGE: Mutex<(String, Vec<PSlot>)> = Mutex::new((String::new(), Vec::new()));
@@ -1660,12 +1820,48 @@ fn arrange_slots(spelling: &str, c: &rime::Candidates) -> (Vec<String>, Vec<PSlo
             items.push(w.clone());
             slots.push(PSlot::Engine(i));
         }
+        if let Ok(mut g) = VPAGE.lock() {
+            *g = (spelling.to_string(), c.page_no.max(0));
+        }
         return (items, slots, false);
     }
     let (eng0, orig0) = ordered_engine(spelling, &c.items);
     let (eng, orig) = rank_items(spelling, &eng0, &orig0);
     let extra = symbol_slice(spelling, load_config().emoji);
     let layout = page_layout(&eng, &extra, c.page_size.max(1) as usize, ascii_word_input(spelling));
+    // 首页没能排进去的 librime 首页候选（被 emoji/符号注入挤掉的尾部项）：
+    // 按重排后的顺序记下来，下一翻页先显示它们，避免这些字永远翻不到。
+    let mut used = vec![false; eng.len()];
+    for sl in &layout {
+        if let Slot::Engine(ei) = *sl {
+            if let Some(u) = used.get_mut(ei) {
+                *u = true;
+            }
+        }
+    }
+    let mut over_items: Vec<String> = Vec::new();
+    let mut over_slots: Vec<PSlot> = Vec::new();
+    for ei in 0..eng.len() {
+        if !used[ei] {
+            over_items.push(eng[ei].clone());
+            over_slots.push(PSlot::Engine(orig.get(ei).copied().unwrap_or(ei)));
+        }
+    }
+    if let Ok(mut g) = OVERFLOW.lock() {
+        *g = if over_items.is_empty() {
+            None
+        } else {
+            Some(OverflowPage {
+                spelling: spelling.to_string(),
+                items: over_items,
+                slots: over_slots,
+                last: c.is_last_page,
+            })
+        };
+    }
+    if let Ok(mut g) = VPAGE.lock() {
+        *g = (spelling.to_string(), 0);
+    }
     let mut items = Vec::with_capacity(layout.len());
     let mut slots = Vec::with_capacity(layout.len());
     let mut shown: Vec<String> = Vec::new();
@@ -1726,9 +1922,58 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
     if let Ok(mut g) = LAST_RAW.lock() {
         *g = spelling.to_string();
     }
+    // 新拼写重新评估：先清掉上一轮的溢出页状态（首页重排时会按本次候选重写）
+    if let Ok(mut g) = OVERFLOW.lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = VPAGE.lock() {
+        *g = (String::new(), 0);
+    }
     // 每次重新查询（新的拼写）都重置长句补充状态，稍后在首页按需重建
     if let Ok(mut g) = LONG_STATE.lock() {
         *g = None;
+    }
+    // v 键符号面板：单独一个 v 时不问引擎要英文词，改为展示内置符号分类面板；
+    // 选中分类后探针会把拼写切成 v<代码>（如 vfh），后续由引擎原生出该分类符号。
+    if spelling == "v" {
+        if let Ok(mut g) = LAST_SPELLING.lock() {
+            g.clear();
+            g.push_str("v");
+        }
+        if let Ok(mut g) = LAST_EFF.lock() {
+            *g = ("v".to_string(), "v".to_string());
+        }
+        if let Ok(mut g) = SHOWN_SYMS.lock() {
+            *g = ("v".to_string(), Vec::new());
+        }
+        if let Ok(mut g) = V_SYM.lock() {
+            *g = (String::new(), 0);
+        }
+        let (items, _slots, page, is_last) = v_panel_show(0);
+        return (items, "sympanel", page, is_last);
+    }
+    if let Ok(mut g) = V_PANEL.lock() {
+        *g = 0;
+    }
+    // v 键符号面板的分类内页：拼写命中符号代码（如 vfh、vyy、v1）时直接用内置符号数据分页显示，
+    // 不送 librime（引擎的 v 模式会把同拼写的拼音词/英文词混进符号里，如 vsz 首页出现"吧在"）。
+    if symbols_v::lookup(spelling).is_some() {
+        if let Ok(mut g) = LAST_SPELLING.lock() {
+            g.clear();
+            g.push_str(spelling);
+        }
+        if let Ok(mut g) = LAST_EFF.lock() {
+            *g = (spelling.to_string(), spelling.to_string());
+        }
+        if let Ok(mut g) = SHOWN_SYMS.lock() {
+            *g = (spelling.to_string(), Vec::new());
+        }
+        if let Some((items, _slots, page, is_last)) = v_sym_show(spelling, 0) {
+            return (items, "vsym", page, is_last);
+        }
+    }
+    if let Ok(mut g) = V_SYM.lock() {
+        *g = (String::new(), 0);
     }
     let mut eff = spelling.to_string();
     let mut queried = with_engine(|r| r.candidates(spelling));
@@ -1810,32 +2055,163 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
 fn window_flip(forward: bool) -> bool {
     let dir = if forward { "1" } else { "-1" };
     let sp0 = LAST_SPELLING.lock().map(|g| g.clone()).unwrap_or_default();
-    if let Some((items, slots, page, is_last)) = long_flip(&sp0, forward) {
+    match flip_page(&sp0, forward) {
+        Some(r) => {
+            log(&format!(
+                "FLIP(win) {} page={} last={} n={} {:?}",
+                dir, r.page, r.is_last, r.items.len(), r.items
+            ));
+            window::update_items(sp0, r.items, r.page, r.is_last);
+            true
+        }
+        None => false,
+    }
+}
+
+/// 一次翻页的结果（候选文本、槽位、展示页号、是否尾页）。
+struct FlipOut {
+    items: Vec<String>,
+    slots: Vec<PSlot>,
+    page: usize,
+    is_last: bool,
+}
+
+/// 首页被符号注入/emoji 挤出的候选（溢出页）翻页。
+/// 返回 Some 表示这一翻由溢出页/首页接管（不调 librime 翻页）；None 表示交给后面的长句补充/librime 翻页。
+fn overflow_flip(sp: &str, forward: bool) -> Option<FlipOut> {
+    let over = {
+        let g = OVERFLOW.lock().ok()?;
+        match g.as_ref() {
+            Some(o) if o.spelling == sp && !o.items.is_empty() => o.clone(),
+            _ => return None,
+        }
+    };
+    let vp = {
+        let g = VPAGE.lock().ok()?;
+        if g.0 != sp {
+            return None;
+        }
+        g.1
+    };
+    if forward && vp == 0 {
+        // 首页 → 溢出页：librime 会话保持在首页，COMMIT 直接按首页下标选词
+        if let Ok(mut g) = VPAGE.lock() {
+            *g = (sp.to_string(), -1);
+        }
+        return Some(FlipOut {
+            items: over.items,
+            slots: over.slots,
+            page: 1,
+            is_last: over.last,
+        });
+    }
+    if !forward && vp == -1 {
+        // 溢出页 → 首页：librime 仍在首页，重新取一次首页上下文并按同规则重排
+        let c = with_engine(|r| r.candidates(sp))?;
+        if c.items.is_empty() {
+            return None;
+        }
+        let (items, _) = page_items(sp, &c);
+        let slots = LAST_PAGE.lock().ok().map(|g| g.1.clone()).unwrap_or_default();
+        return Some(FlipOut {
+            items,
+            slots,
+            page: c.page_no.max(0) as usize,
+            is_last: c.is_last_page,
+        });
+    }
+    if !forward && vp == 1 {
+        // librime 第 1 页 → 溢出页：先把 librime 翻回首页，再显示溢出页
+        let _ = with_engine(|r| r.flip(false));
+        if let Ok(mut g) = VPAGE.lock() {
+            *g = (sp.to_string(), -1);
+        }
+        return Some(FlipOut {
+            items: over.items,
+            slots: over.slots,
+            page: 1,
+            is_last: over.last,
+        });
+    }
+    if forward && vp == -1 && over.last {
+        // 溢出页已是最后一页：原地不动（is_last 让窗口/探针不再往后翻）
+        return Some(FlipOut {
+            items: over.items,
+            slots: over.slots,
+            page: 1,
+            is_last: true,
+        });
+    }
+    None
+}
+
+/// 翻页统一入口（协议 FLIP 与候选窗箭头共用）：溢出页 → 长句补充 → librime 翻页。
+fn flip_page(sp: &str, forward: bool) -> Option<FlipOut> {
+    // v 键符号面板：服务端自己翻分类页，不问 librime
+    if sp == "v" {
+        let cur = V_PANEL.lock().map(|g| *g).unwrap_or(0);
+        let next = if forward { cur + 1 } else { cur.saturating_sub(1) };
+        let (items, slots, page, is_last) = v_panel_show(next);
+        return Some(FlipOut {
+            items,
+            slots,
+            page,
+            is_last,
+        });
+    }
+    // v 键符号面板分类内翻页：按内置符号数据翻页，不问 librime
+    if symbols_v::lookup(sp).is_some() {
+        let cur = V_SYM
+            .lock()
+            .ok()
+            .filter(|g| g.0 == sp)
+            .map(|g| g.1)
+            .unwrap_or(0);
+        let next = if forward { cur + 1 } else { cur.saturating_sub(1) };
+        if let Some((items, slots, page, is_last)) = v_sym_show(sp, next) {
+            return Some(FlipOut {
+                items,
+                slots,
+                page,
+                is_last,
+            });
+        }
+    }
+    if let Some(r) = overflow_flip(sp, forward) {
         if let Ok(mut g) = LAST_PAGE.lock() {
-            *g = (sp0.clone(), slots);
+            *g = (sp.to_string(), r.slots.clone());
         }
         if let Ok(mut g) = LAST_ITEMS.lock() {
-            *g = (sp0.clone(), items.clone());
+            *g = (sp.to_string(), r.items.clone());
         }
-        log(&format!(
-            "FLIP(win) {} long page={} last={} n={} {:?}",
-            dir, page, is_last, items.len(), items
-        ));
-        window::update_items(sp0, items, page, is_last);
-        return true;
+        return Some(r);
+    }
+    if let Some((items, slots, page, is_last)) = long_flip(sp, forward) {
+        if let Ok(mut g) = LAST_PAGE.lock() {
+            *g = (sp.to_string(), slots.clone());
+        }
+        if let Ok(mut g) = LAST_ITEMS.lock() {
+            *g = (sp.to_string(), items.clone());
+        }
+        return Some(FlipOut {
+            items,
+            slots,
+            page,
+            is_last,
+        });
     }
     match with_engine(|r| r.flip(forward)) {
         Some(c) if !c.items.is_empty() => {
-            let sp = LAST_SPELLING.lock().map(|g| g.clone()).unwrap_or_default();
-            let (items, _) = page_items(&sp, &c);
-            log(&format!(
-                "FLIP(win) {} page={} last={} n={} {:?}",
-                dir, c.page_no, c.is_last_page, items.len(), items
-            ));
-            window::update_items(sp, items, c.page_no.max(0) as usize, c.is_last_page);
-            true
+            let (items, _) = page_items(sp, &c);
+            let slots = LAST_PAGE.lock().ok().map(|g| g.1.clone()).unwrap_or_default();
+            Some(FlipOut {
+                items,
+                slots,
+                page: c.page_no.max(0) as usize,
+                is_last: c.is_last_page,
+            })
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -4133,47 +4509,23 @@ fn handle_line(line: &str) -> (String, bool) {
         "FLIP" => {
             let dir = it.next().unwrap_or("1");
             let forward = !dir.starts_with('-');
-            // 长句补充候选：翻到引擎尾页后再往后翻，接按音节补充的常用字候选页
-            let sp_now = LAST_SPELLING.lock().map(|g| g.clone()).unwrap_or_default();
-            if let Some((items, slots, page, is_last)) = long_flip(&sp_now, forward) {
-                if let Ok(mut g) = LAST_PAGE.lock() {
-                    *g = (sp_now.clone(), slots);
-                }
-                if let Ok(mut g) = LAST_ITEMS.lock() {
-                    *g = (sp_now.clone(), items.clone());
-                }
-                log(&format!(
-                    "FLIP {} long page={} last={} n={} {:?}",
-                    dir, page, is_last, items.len(), items
-                ));
-                window::update_items(sp_now, items.clone(), page, is_last);
-                let mut resp = format!("LIST {}", items.len());
-                for x in &items {
-                    resp.push(' ');
-                    resp.push_str(&hex_encode(x));
-                }
-                resp.push('\n');
-                return (resp, false);
-            }
-            match with_engine(|r| r.flip(forward)) {
-                Some(c) if !c.items.is_empty() => {
-                    let sp = LAST_SPELLING.lock().map(|g| g.clone()).unwrap_or_default();
-                    let (items, _) = page_items(&sp, &c);
+            let sp = LAST_SPELLING.lock().map(|g| g.clone()).unwrap_or_default();
+            match flip_page(&sp, forward) {
+                Some(r) => {
                     log(&format!(
                         "FLIP {} page={} last={} n={} {:?}",
-                        dir, c.page_no, c.is_last_page, items.len(), items
+                        dir, r.page, r.is_last, r.items.len(), r.items
                     ));
-                    window::update_items(sp, items.clone(), c.page_no.max(0) as usize, c.is_last_page);
-                    let mut resp = format!("LIST {}", items.len());
-                    for x in &items {
+                    window::update_items(sp, r.items.clone(), r.page, r.is_last);
+                    let mut resp = format!("LIST {}", r.items.len());
+                    for x in &r.items {
                         resp.push(' ');
                         resp.push_str(&hex_encode(x));
                     }
                     resp.push('\n');
                     (resp, false)
                 }
-                Some(_) => ("OK\n".to_string(), false),
-                None => ("ERR noengine\n".to_string(), false),
+                None => ("OK\n".to_string(), false),
             }
         }
         "HIDE" => {
@@ -4181,6 +4533,18 @@ fn handle_line(line: &str) -> (String, bool) {
             window::hide();
             if let Ok(mut g) = LONG_STATE.lock() {
                 *g = None;
+            }
+            if let Ok(mut g) = OVERFLOW.lock() {
+                *g = None;
+            }
+            if let Ok(mut g) = VPAGE.lock() {
+                *g = (String::new(), 0);
+            }
+            if let Ok(mut g) = V_PANEL.lock() {
+                *g = 0;
+            }
+            if let Ok(mut g) = V_SYM.lock() {
+                *g = (String::new(), 0);
             }
             // 组合结束（提交/取消/失活）：清掉「当前正在组合」的痕迹，避免 Shift 误判
             if let Ok(mut g) = LAST_RAW.lock() {
@@ -4206,13 +4570,14 @@ fn handle_line(line: &str) -> (String, bool) {
             VOICE_SINK.store(h, Ordering::SeqCst);
             (format!("OK sink {}\n", h), false)
         }
-        // IMEACTIVE <0|1> <pid> <tid>：探针上报 Zime 在某宿主进程/线程的激活态
-        // （Activate/OnSetFocus=1、Deactivate=0）→ 更新激活宿主集合并按前台进程同步状态栏显隐
-        // → OK imeactive <0|1 当前是否显示>
+        // IMEACTIVE <0|1> <pid> <tid> [act|foc|off]：探针上报 Zime 在某宿主进程/线程的激活态
+        // （Activate=1/act、OnSetFocus=1/foc、Deactivate=0/off；旧探针不带事件类型）
+        // → 更新激活宿主集合并按前台进程同步状态栏显隐；重新激活时把会话态「英」归零 → OK imeactive <0|1 当前是否显示>
         "IMEACTIVE" => {
             let on = it.next().unwrap_or("1") != "0";
             let pid: u32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
             let tid: u32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let ev = it.next().unwrap_or("").to_string();
             let fg_pid = unsafe {
                 let h = GetForegroundWindow();
                 if h.0.is_null() {
@@ -4224,21 +4589,39 @@ fn handle_line(line: &str) -> (String, bool) {
                 }
             };
             let pid = if pid != 0 { pid } else { fg_pid };
+            let mut reentered = false;
             if let Ok(mut g) = IME_THREADS.lock() {
                 if on {
                     if !g.iter().any(|&(t, _)| t == tid) {
                         g.push((tid, pid));
+                        reentered = true;
                     }
                 } else {
                     g.retain(|&(t, _)| t != tid);
                 }
             }
+            // 切回 Zime：Activate 事件（真正从别的输入法 / 停用状态重新激活），或该线程此前不在激活集合里。
+            // 「中/英」是引擎会话态、不落盘；用户停在英文时切走再切回来，这里把 ascii_mode 归零并刷新状态栏，
+            // 避免切回后仍显示「英」、打不出中文。单纯窗口内焦点移动（foc 且线程已在集合里）不重置。
+            if on && (ev == "act" || reentered) {
+                let ok = with_engine(|r| r.set_option(OPTIONS[0], false)).is_some();
+                if ok {
+                    let st = status_now();
+                    bar_set(st);
+                    log(&format!(
+                        "IMEACTIVE reset ascii_mode=0 ev={} ascii={}",
+                        ev,
+                        st.ascii as u8
+                    ));
+                }
+            }
             let vis = ime_sync_bar();
             log(&format!(
-                "IMEACTIVE on={} pid={} tid={} visible={} set={:?}",
+                "IMEACTIVE on={} pid={} tid={} ev={} visible={} set={:?}",
                 on as u8,
                 pid,
                 tid,
+                ev,
                 vis as u8,
                 IME_THREADS.lock().map(|g| g.clone()).unwrap_or_default()
             ));
@@ -4301,23 +4684,39 @@ fn handle_line(line: &str) -> (String, bool) {
         }
         // ---- 输入法管理器（设置页「输入法」标签用）
         // IMLIST：系统已安装输入法（按系统顺序）
-        // → OK imlist <hex 当前激活|-> <n> <hex spec>:<hex 名称>:<默认0|1>:<TIP0|1> ...
+        // → OK imlist <hex 当前激活|-> <n> <hex spec>:<hex 名称>:<默认0|1>:<TIP0|1>:<Zime自身0|1> ...
         "IMLIST" => {
             let es = im::entries();
             let active = im::active_spec();
             let mut line = format!("OK imlist {} {}", hex_or_dash(&active), es.len());
             for e in &es {
                 line.push_str(&format!(
-                    " {}:{}:{}:{}",
+                    " {}:{}:{}:{}:{}",
                     hex_or_dash(&e.spec),
                     hex_or_dash(&e.name),
                     e.default as u8,
-                    e.tip as u8
+                    e.tip as u8,
+                    e.me as u8
                 ));
             }
             line.push('\n');
             (line, false)
         }
+        // IMREMOVE <hex spec>：从当前用户输入法列表移除一款（不卸载程序）
+        // → OK imremove <剩余数量> / ERR imremove <hex原因>
+        "IMREMOVE" => match dash_or_hex(it.next().unwrap_or("")) {
+            Some(s) if !s.is_empty() => match im::remove(&s) {
+                Ok(n) => {
+                    log(&format!("IMREMOVE ok spec={} rest={}", s, n));
+                    (format!("OK imremove {}\n", n), false)
+                }
+                Err(e) => {
+                    log(&format!("IMREMOVE err spec={} err={}", s, e));
+                    (format!("ERR imremove {}\n", hex_or_dash(&e)), false)
+                }
+            },
+            _ => ("ERR imremove badarg\n".to_string(), false),
+        },
         // IMORDER <hex spec> ...：按给定顺序改写系统输入法顺序 → OK imorder <n> / ERR imorder <hex原因>
         "IMORDER" => {
             let mut specs: Vec<String> = Vec::new();
@@ -5015,12 +5414,25 @@ fn handle_line(line: &str) -> (String, bool) {
                     }
                     let mut text: Option<String>;
                     let mut rest: Option<String> = None;
+                    // v 键符号面板选了某个分类：回复 ENTER <hex代码>，探针把组合拼写切成该代码继续出候选
+                    let mut enter: Option<String> = None;
                     // 学习门槛：真正选词前按本页展示文本判断这次是否允许 librime 学词
                     let learning_on = load_config().learn;
                     let mut gate_word = String::new();
                     let mut gate_allow = false;
                     let mut gate_track = false;
                     match slot {
+                        Some(PSlot::SymCat(code)) => {
+                            src = "symcat";
+                            enter = Some(code);
+                            text = None;
+                            with_engine(|r| r.clear());
+                        }
+                        Some(PSlot::VStr(s)) => {
+                            // v 键符号面板分类内的符号：直接上屏内置符号数据里的文本
+                            src = "vsym";
+                            text = Some(s);
+                        }
                         Some(PSlot::Inj(w)) => {
                             src = "inject";
                             text = Some(w);
@@ -5123,6 +5535,18 @@ fn handle_line(line: &str) -> (String, bool) {
                     if let Ok(mut g) = LONG_STATE.lock() {
                         *g = None;
                     }
+                    if let Ok(mut g) = OVERFLOW.lock() {
+                        *g = None;
+                    }
+                    if let Ok(mut g) = VPAGE.lock() {
+                        *g = (String::new(), 0);
+                    }
+                    if let Ok(mut g) = V_PANEL.lock() {
+                        *g = 0;
+                    }
+                    if let Ok(mut g) = V_SYM.lock() {
+                        *g = (String::new(), 0);
+                    }
                     // 组合结束（完整上屏 / 符号上屏 / 空槽）：清掉「正在组合」的痕迹，
                     // 避免探针未发 HIDE 时下一次单击 Shift 被误判为组合中。
                     if rest.is_none() {
@@ -5139,6 +5563,14 @@ fn handle_line(line: &str) -> (String, bool) {
                         // 部分提交：组合继续，当前拼写变为剩余部分
                         *g = rest.clone().unwrap_or_default();
                     }
+                    // v 键符号面板选了分类：不上屏，回 ENTER <hex代码>，探针把拼写换成 v<代码> 继续出候选
+                    if let Some(code) = enter {
+                        log(&format!(
+                            "COMMIT {:?} #{} src=symcat -> ENTER {}",
+                            spelling, idx, code
+                        ));
+                        return (format!("ENTER {}\n", hex_encode(&code)), false);
+                    }
                     if text.is_none() {
                         // 回退：清掉 Rime 组合，用演示词表取候选（没有则原拼写上屏）
                         with_engine(|r| r.clear());
@@ -5149,7 +5581,7 @@ fn handle_line(line: &str) -> (String, bool) {
                     }
                     let mut text = text.unwrap_or_else(|| eff.clone());
                     // 动态词频：整词上屏成功记一次（部分提交只选了一个字、符号、演示词表、长句补充字都不计）
-                    if rest.is_none() && src != "symbol" && src != "demo" && src != "long" {
+                    if rest.is_none() && src != "symbol" && src != "vsym" && src != "demo" && src != "long" {
                         bump_freq(&text);
                     }
                     // 学习门槛记账：只对完整上屏的引擎词生效（部分提交/符号/注入/演示不算）

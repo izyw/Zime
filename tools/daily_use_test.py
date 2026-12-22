@@ -917,11 +917,17 @@ def t_sel_flip_end(c):
 
 @case("select", "数字键 7 选本页第 7 项（nihao）")
 def t_sel_digit7(c):
-    # 先打到预编辑态再读候选：候选顺序随用户选词词频动态变化，按键前的探测才算数
+    # 先打到预编辑态再读候选：候选顺序随用户选词词频动态变化，按键前的探测才算数。
+    # 首页字词优先占满后，第 7 项可能是单字（如「你」属 ni 音节）：选中它只上屏该字，
+    # 余下 hao 作预编辑保留（部分提交设计），因此同时接受「整词」与「单字 + 剩余拼音」。
     c.seq("nihao")
     cs = c.cand("nihao")
     c.seq("7")
-    return c.eq(cs[6] if len(cs) > 6 else None, note="CAND=%r" % cs[:7])
+    pick = cs[6] if len(cs) > 6 else None
+    ok, d = c.eq(pick, note="CAND=%r" % cs[:7])
+    if not ok and pick and len(pick) == 1:
+        ok, d = c.eq(pick + "hao", note="单字部分提交，剩余拼音保留")
+    return ok, d
 
 
 # ------------------------------ 标点与符号 ------------------------------

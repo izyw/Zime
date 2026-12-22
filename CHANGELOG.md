@@ -1,10 +1,41 @@
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.3.9`，每段 1~9、逢 9 进位：1.4.1 → 1.4.2），对外显示为 `V1.3.9`。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.4.1`，每段 1~9、逢 9 进位：1.4.1 → 1.4.2），对外显示为 `V1.4.1`。
+
+## [V1.4.1] — 2026-12-22
+
+版本号 `1.3.9 → 1.4.1`（三段版本号逢 9 进位）。本版新增 `v` 键特殊符号面板，并修复用户反馈的 4 项问题：设置界面候选栏预览与真实候选窗观感不一致（真实窗 ClearType 彩边）、从其它输入法切回 Zime 经常默认英文、输入法管理器显示名不准（`WeType` / `Microsoft Pinyin`）且不能删除、许多汉字（如「键」）打不出来。验证：`cargo test --workspace` 86 项全过（2+2+55+5+4+18）；`tools/regress.py` 全量 281 项 PASS 280、FAIL 1（唯一失败为既有数据问题：学习词库繁体「中國」致 `词库 中国` 1 项；20 张界面基线全部重录并对比通过，含输入法页「删除」按钮与「关于」页 V1.4.1）；`tools/daily_use_test.py` 85/87 + 引擎快检 12/13（差异项均为既有本机词频 / 学习库数据：`da` 首位「打」、`zhongguo` 首位「中國」、`laoshi` 首位「老是」）；`zime-sim --e2e` 13/13；全量扫描 414 个音节缺失字 0；实机 / 管道验证见各条目；本机 1.4.1 服务 `HELLO → OK 5 zime-server-1.4.1`。安装包 `dist\Zime-1.4.1-setup.exe`（65472367 字节，SHA-256 `228f2d3d0d158c9cdb345e0349121c75b1d6e8c314135ee4880dd74dcaf2386e`），在线更新清单 `manifest.txt`。
+
+### 新增
+
+- **v 键特殊符号面板**（`crates/zime-server/src/main.rs`、`crates/zime-server/src/symbols_v.rs`、`crates/zime-tsf-probe/src/lib.rs`）：
+  - 服务端：输入 `v` 弹出 72 类特殊符号分类面板（`V_SYMBOL_CATS`：标点、数学、箭头、货币、音标、序号、几何图形等，每页项数与候选窗每页候选数一致），`FLIP ±1` 翻分类页（`v_panel_show`）；选中分类返回 `ENTER <hex code>`（16 进制分类键，如 `v11`→`76663131`）；内置 `symbols_v.rs` 共 264 个分类键、4826 个符号（`lookup(code)`）；输入分类键（`v11`、`v32`、`vfh1`…）或经面板选中后进入分页符号网格（`v_sym_show`，`PSlot::VStr` 上屏，来源 `vsym`），`Esc` / `HIDE` 退出。
+  - 探针：新增 `Trans::Enter`——收到 `ENTER <code>` 时把当前拼写替换为分类键并 `Action::Update`，让面板选中的分类与直接键入该分类键等价。
+  - 实测：管道 / 真机 `v` → 分类面板 → 选分类 → 选符号上屏全链路通过；`v11`→`©`、`v32`→`↓`、`vfh1`→`©`、`vyy4`→`♯`。
+
+### 修复
+
+- **设置界面候选栏预览比真实候选窗更平滑，真实候选窗的字有彩色毛刺**（`crates/zime-server/src/window.rs`）：
+  - 根因：真实候选窗用 GDI `DrawTextW` + `CLEARTYPE_QUALITY`（ClearType 子像素渲染，细笔画边缘出现橙 / 蓝彩边），设置「外观」页预览是 iced 灰度抗锯齿，两者观感不一致。
+  - 修复：`make_font` 改用 `ANTIALIASED_QUALITY`（灰度抗锯齿），与设置预览同观感；Emoji 走 Direct2D `D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE` 不变。改前 / 改后 / 设置预览三张放大截图对照：改后无彩边、平滑度与预览一致。
+
+- **从其它输入法切回 Zime 后经常默认英文（状态栏最左显示「英」）**（`crates/zime-tsf-probe/src/lib.rs`、`crates/zime-server/src/main.rs`）：
+  - 根因：`ascii_mode` 是引擎会话态、不落盘；切走再切回时 TSF 只触发 Activate / OnSetFocus，不经过重置路径，服务端 `IMEACTIVE` 分支原先只更新 `IME_THREADS` 与状态栏、不复位英文模式。
+  - 修复：探针 `report_ime_active` 增加事件参数 `ev`（`act`=Activate、`foc`=OnSetFocus、`off`=Deactivate），协议变为 `IMEACTIVE <0|1> <pid> <tid> <ev>`。服务端在 `ev == "act"` 或该线程新进入激活集合（reentered）时 `set_option("ascii_mode", false)` 并刷新 `status_now()` / `bar_set`。实机（记事本）验证：Shift 切英文 → 切到其它输入法 → 切回 Zime，`STAT ascii=0`，上屏「你好」；日志 `IMEACTIVE reset ascii_mode=0 ev=act ascii=0`。
+
+- **设置-输入法：名称显示不准（微信输入法显示 `WeType`、微软拼音显示 `Microsoft Pinyin`），且无法删除输入法**（`crates/zime-server/src/im.rs`、`crates/zime-server/src/main.rs`、`crates/zime-settings/src/main.rs`）：
+  - 名称根因：TSF 语言配置的 `Description` 是安装时写死的英文名，系统语言栏实际显示的是 `Display Description` 间接字符串（如 `@C:\Windows\system32\wetype_tip.dll,-102`、`@%SystemRoot%\SYSTEM32\input.dll,-5300`）。修复：`display_name` 优先解析 `Display Description`（`SHLoadIndirectString`），为空或仍以 `@` 开头再依次回退 `Description` → CLSID 默认名 → TIP 根 `Description` → 键盘布局名 → `spec`；`query_str` 同时接受 `REG_SZ` / `REG_EXPAND_SZ`。实测 `IMLIST` 返回「美式键盘 / Zime 输入法 / 微信输入法 / 豆包输入法 / 微软拼音」。
+  - 删除：`im::remove(spec)` 删除 `HKCU\Control Panel\International\User Profile\<语言>` 下的对应值，剩余项重排为 1..n；被删项若是默认输入法则清掉 `InputMethodOverride`；被删记录追加到 `%LOCALAPPDATA%\Zime\im_removed.tsv`（UTC 时间、原顺序、标识、名称）；Zime 自身与最后一项禁止删除，返回 `ERR imremove <hex 原因>`。新增管道命令 `IMREMOVE <hex spec>` → `OK imremove <剩余数量>`；`IMLIST` 每项追加 `me` 字段（`<spec>:<name>:<default>:<tip>:<me>`）。
+  - 设置端：每行右上角新增「删除」按钮（Zime 自身或只剩一项时置灰），点击弹出行内二次确认「确定从系统移除「X」？移除后需重新安装或在 Windows 设置里重新添加才能恢复」+「确认删除 / 取消」；删除走草稿，「应用」时先发 `IMREMOVE` 再 `IMORDER` / `IMDEFAULT`，任一步失败即中止后续写入并提示原因；应用成功后清掉「已标记删除…」草稿提示。实测：管道删除 Zime 自身被拒、删除微软拼音 → `OK imremove 4` 且列表重排；设置界面真实点击（删除 → 确认删除 → 标记 → 应用）后 `IMLIST` 变 4 项且 Zime 排第 1；测试后注册表已用备份 `up_backup.reg` 恢复原样，测试留痕 `im_removed.tsv` 已清。
+
+- **许多汉字打不出来（如「键」）**（`crates/zime-server/src/main.rs`）：
+  - 根因：首页布局 `page_layout` 让符号 / Emoji 固定挤占首页候选位，把部分汉字词挤出首页；librime 下一页从第 10 项起，被挤掉的词与单字翻页也找不回。
+  - 修复：首页改为「字词优先占满首页、符号只补剩余空位」；保留溢出页兜底（`OVERFLOW` / `VPAGE` / `overflow_flip`：正向从首页进溢出页、反向回首页，承接原本属于 librime 第 0 页却未显示的候选），`flip_page` 顺序为 v 面板 → 溢出页 → 长句补充 → librime 翻页。全量扫描 414 个音节缺失字 0（仅 `dia` / `ei` / `lia` 三个音节的首选字不在首页、翻页可找到）；`jian` 首页即见「键」（第 2 项：建、键、见、间、剑、件、渐、简）。
+  - 同步测试：`tools/regress.py` 符号排位断言由「前 4 位汉字、第 5 位起是符号」改为「前 4 位汉字、汉字之后补符号」（`_sym_from` 找首个非汉字位置再断言与提交）；`tools/daily_use_test.py` 数字键 7 用例同时接受整词与单字部分提交（单字 + 剩余拼音保留）。
 
 ## [V1.3.9] — 2026-12-22
 
-版本号 `1.3.8 → 1.3.9`。本版新增「输入法管理器」（设置「输入法」页）：列出本机系统已安装的输入法，可调整系统输入法顺序、设定系统默认输入法、为每款输入法录制全局切换快捷键并立即切换。验证：`cargo test --workspace` 86 项全过（zime-server 55 项，含新增 `im_hot_parse`）；`tools/regress.py` 全量 281 项 PASS 271、FAIL 10（4 项为既有环境 / 数据问题：`ctrl+alt+a` 被本机占用致 `hot_shot_key` 3 项、学习词库「中國」致 `词库 中国` 1 项；6 项词典条数断言因测试期间用户实时打字写入学习词库出现瞬态变化，停手后复跑 `--only dict` 46/46 PASS）；20 张界面基线全部重录（含新增「输入法」页浅 / 深两张），UI 段全部通过；`tools/daily_use_test.py` 82/87（两次运行失败项不同，差异项为实时操作干扰，另含既有词频 / 学习库项），引擎快检 12/13；`zime-sim --e2e` 13/13；设置端真实点击全链路实测：设为默认（草稿徽章变化）、立即切换（0.39 秒成功，界面转「使用中」+「已切换到「WeType」。」）、录制快捷键 + 应用（`config.ini` `im_hot=…=ctrl+alt+shift+f9`，日志 `HOTKEY im0 register ok=true`、`SET im_hot n=1`）、清除 + 应用（`im_hot=` 空、`SET im_hot n=0`）、上移 + 设为默认 + 应用（系统注册表顺序变为 `1*WeType …`、`IMORDER ok n=5`、`IMDEFAULT ok spec=…`，实测后已恢复原顺序与原默认）；本机 1.3.9 服务 `HELLO → OK 5 zime-server-1.3.9`。安装包 `dist\Zime-1.3.9-setup.exe`（65429781 字节，SHA-256 `601de36b83c0e38c9ada7ec390db1555f3fcd72203e8a1e878057095f00b359e`），在线更新清单 `manifest.txt`。
+版本号 `1.3.8 → 1.3.9`。本版新增「输入法管理器」（设置「输入法」页）：列出本机系统已安装的输入法，可调整系统输入法顺序、设定系统默认输入法、为每款输入法录制全局切换快捷键并立即切换。验证：`cargo test --workspace` 86 项全过（zime-server 55 项，含新增 `im_hot_parse`）；`tools/regress.py` 全量 281 项 PASS 271、FAIL 10（4 项为既有环境 / 数据问题：`ctrl+alt+a` 被本机占用致 `hot_shot_key` 3 项、学习词库「中國」致 `词库 中国` 1 项；6 项词典条数断言因测试期间用户实时打字写入学习词库出现瞬态变化，停手后复跑 `--only dict` 46/46 PASS）；20 张界面基线全部重录（含新增「输入法」页浅 / 深两张），UI 段全部通过；`tools/daily_use_test.py` 82/87（两次运行失败项不同，差异项为实时操作干扰，另含既有词频 / 学习库项），引擎快检 12/13；`zime-sim --e2e` 13/13；设置端真实点击全链路实测：设为默认（草稿徽章变化）、立即切换（0.39 秒成功，界面转「使用中」+「已切换到「WeType」。」）、录制快捷键 + 应用（`config.ini` `im_hot=…=ctrl+alt+shift+f9`，日志 `HOTKEY im0 register ok=true`、`SET im_hot n=1`）、清除 + 应用（`im_hot=` 空、`SET im_hot n=0`）、上移 + 设为默认 + 应用（系统注册表顺序变为 `1*WeType …`、`IMORDER ok n=5`、`IMDEFAULT ok spec=…`，实测后已恢复原顺序与原默认）；本机 1.3.9 服务 `HELLO → OK 5 zime-server-1.3.9`。安装包 `dist\Zime-1.3.9-setup.exe`（65430864 字节，SHA-256 `2e4d6042650f6373252f0d0723c7b0d11ebf4bd796aef12bcc0f1b67c804c2c4`），在线更新清单 `manifest.txt`。
 
 ### 新增
 

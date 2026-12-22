@@ -900,22 +900,25 @@ fn server_alive() -> bool {
     Conn::open().is_ok()
 }
 
-/// 上报 Zime 输入法在某宿主进程/线程的激活态：`IMEACTIVE <0|1> <pid> <tid>`（服务据此自动显隐状态栏）。
+/// 上报 Zime 输入法在某宿主进程/线程的激活态：`IMEACTIVE <0|1> <pid> <tid> <ev>`（服务据此自动显隐状态栏）。
+/// `ev` 是事件类型：`act` = Activate（真正重新激活，切回 Zime）、`foc` = OnSetFocus（窗口内焦点移动）、
+/// `off` = Deactivate；服务端据此决定是否把会话态的「英」归零。
 /// `spawn_if_down=true` 走 `server_request`（服务不在会拉起并重试）；false 只在服务可达时发一条，
 /// 用于 Deactivate——服务已退出时不能因为切走输入法又把它拉起来。
-fn report_ime_active(on: bool, tid: u32, spawn_if_down: bool) {
+fn report_ime_active(on: bool, tid: u32, spawn_if_down: bool, ev: &str) {
     let pid = unsafe { windows::Win32::System::Threading::GetCurrentProcessId() };
-    let line = format!("IMEACTIVE {} {} {}\n", on as u8, pid, tid);
+    let line = format!("IMEACTIVE {} {} {} {}\n", on as u8, pid, tid, ev);
     let r: Option<String> = if spawn_if_down {
         server_request(&line)
     } else {
         Conn::open().ok().and_then(|mut c| c.request(&line))
     };
     log(&format!(
-        "  IMEACTIVE {} pid={} tid={} resp={:?}",
+        "  IMEACTIVE {} pid={} tid={} ev={} resp={:?}",
         on as u8,
         pid,
         tid,
+        ev,
         r.map(|s| s.trim_end().to_string())
     ));
 }
@@ -1117,10 +1120,31 @@ fn parse_list(resp: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// 问服务要上屏结果：COMMIT <hex拼写> [序号] → `TEXT <hex>[ REM <hex>]`。
-/// 返回 (上屏文本, 剩余拼写)；部分提交（telangpu 选「特」）时剩余拼写为 Some("langpu")。
-fn server_translate(spelling: &str, index: usize) -> Option<(String, Option<String>)> {
+/// 服务端 COMMIT 的响应：
+/// - Commit(text, rest)：文本上屏（rest 非空时部分提交，剩余拼写继续组合）
+/// - Enter(code)：v 键符号面板选了分类，不上屏，把当前组合拼写切到 code（如 vfh）继续出候选
+enum Trans {
+    Commit(String, Option<String>),
+    Enter(String),
+}
+
+impl Trans {
+    /// 只要上屏文本（供「先提交当前候选再跟标点」这类旧逻辑使用；Enter 时没有文本）
+    fn into_text(self) -> String {
+        match self {
+            Trans::Commit(t, _) => t,
+            Trans::Enter(_) => String::new(),
+        }
+    }
+}
+
+/// 问服务要上屏结果：COMMIT <hex拼写> [序号] → `TEXT <hex>[ REM <hex>]` 或 `ENTER <hex代码>`。
+/// 返回（上屏文本, 剩余拼写）；部分提交（telangpu 选「特」）时剩余拼写为 Some("langpu")。
+fn server_translate(spelling: &str, index: usize) -> Option<Trans> {
     let resp = server_request(&format!("COMMIT {} {}\n", hex_encode(spelling), index))?;
+    if let Some(rest) = resp.trim().strip_prefix("ENTER ") {
+        return Some(Trans::Enter(hex_decode(rest.trim())?));
+    }
     let line = resp.strip_prefix("TEXT ")?.trim();
     let mut parts = line.split_whitespace();
     let text = hex_decode(parts.next()?)?;
@@ -1128,7 +1152,7 @@ fn server_translate(spelling: &str, index: usize) -> Option<(String, Option<Stri
         Some("REM") => parts.next().and_then(hex_decode),
         _ => None,
     };
-    Some((text, rest))
+    Some(Trans::Commit(text, rest))
 }
 
 /// 让服务计算候选并弹出候选窗（位置为预编辑串左下角的屏幕坐标），返回候选列表。
@@ -2331,7 +2355,7 @@ fn compose_punct_commit(context: &ITfContext, ks: i32) -> bool {
         return false;
     }
     let sel = with_host(|host| host.sel);
-    let (cand, _rest) = resolve_commit(context.clone(), sel);
+    let cand = resolve_commit(context.clone(), sel).into_text();
     let text = format!("{}{}", cand, p);
     let pair = mid && p.chars().count() == 2 && p.encode_utf16().count() == 2;
     if pair {
@@ -2351,7 +2375,7 @@ fn compose_punct_commit(context: &ITfContext, ks: i32) -> bool {
 /// 上屏结果由服务提供（按候选序号）：COMMIT 一次往返拿到上屏文本与剩余拼写
 /// （部分提交时服务同时回报剩余拼写，必须实时问服务，不能再走候选缓存）。
 /// 服务不可用时退回候选缓存 / 本地硬编码词表。
-fn resolve_commit(context: ITfContext, index: usize) -> (String, Option<String>) {
+fn resolve_commit(context: ITfContext, index: usize) -> Trans {
     let (s, cached) = with_host(|host| {
         host.context = Some(context);
         let cached = if host.cached_spelling == host.spelling && index < host.cached_cands.len() {
@@ -2362,30 +2386,54 @@ fn resolve_commit(context: ITfContext, index: usize) -> (String, Option<String>)
         (host.spelling.clone(), cached)
     });
     match server_translate(&s, index) {
-        Some((t, rest)) => {
-            log(&format!("  engine=server {:?} #{} -> {:?} rest={:?}", s, index, t, rest));
-            (t, rest)
+        Some(t) => {
+            match &t {
+                Trans::Commit(txt, rest) => log(&format!(
+                    "  engine=server {:?} #{} -> {:?} rest={:?}",
+                    s, index, txt, rest
+                )),
+                Trans::Enter(code) => log(&format!(
+                    "  engine=server {:?} #{} -> ENTER {:?}",
+                    s, index, code
+                )),
+            }
+            t
         }
         None => {
             log("  engine=local fallback (server unreachable)");
             let t = cached
                 .unwrap_or_else(|| candidate(&s).unwrap_or(s.as_str()).to_string());
-            (t, None)
+            Trans::Commit(t, None)
         }
     }
 }
 
-/// 选第 index 个候选上屏：完整提交结束组合；部分提交（有剩余拼写）则继续输入剩余拼音。
-fn commit_candidate(context: &ITfContext, index: usize) {
-    let (text, rest) = resolve_commit(context.clone(), index);
-    match rest {
-        Some(r) if !r.is_empty() => {
+/// 把 resolve_commit 的结果落地：ENTER 切拼写继续组合；部分提交保留剩余拼写；其余整词上屏。
+fn apply_commit(context: &ITfContext, res: Trans) {
+    match res {
+        Trans::Enter(code) => {
+            log(&format!("  Enter panel spelling={:?}", code));
+            with_host(|host| {
+                host.context = Some(context.clone());
+                host.spelling = code;
+                host.sel = 0;
+            });
+            request_edit(context, Action::Update);
+        }
+        Trans::Commit(text, Some(r)) if !r.is_empty() => {
             request_edit(context, Action::CommitKeep(text, r));
         }
-        _ => {
+        Trans::Commit(text, _) => {
             request_edit(context, Action::Commit(text));
         }
     }
+}
+
+/// 选第 index 个候选上屏：完整提交结束组合；部分提交（有剩余拼写）则继续输入剩余拼音；
+/// 符号面板选了分类则进入该分类的符号列表（不上屏）。
+fn commit_candidate(context: &ITfContext, index: usize) {
+    let res = resolve_commit(context.clone(), index);
+    apply_commit(context, res);
 }
 
 /// 返回 (会话是否真正执行, 是否成功)。
@@ -2638,7 +2686,7 @@ impl ITfTextInputProcessor_Impl for ZimeService_Impl {
                 ));
             }
             // 告诉服务：本线程正在用 Zime → 状态栏显示
-            report_ime_active(true, tid_now, true);
+            report_ime_active(true, tid_now, true, "act");
         });
         log("Activate ok");
         Ok(())
@@ -2675,7 +2723,7 @@ impl ITfTextInputProcessor_Impl for ZimeService_Impl {
         hide_candidates();
         // 告诉服务：本线程已停用 Zime（切到别的输入法 / 停用 TIP）→ 状态栏隐藏
         let tid_now = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
-        std::thread::spawn(move || report_ime_active(false, tid_now, false));
+        std::thread::spawn(move || report_ime_active(false, tid_now, false, "off"));
         Ok(())
     }
 }
@@ -2724,7 +2772,7 @@ impl ITfKeyEventSink_Impl for ZimeService_Impl {
         }
         // 获焦时补报一次激活态：服务晚起 / 重启后 Activate 那一次上报可能丢失
         let tid_now = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
-        report_ime_active(true, tid_now, true);
+        report_ime_active(true, tid_now, true, "foc");
         Ok(())
     }
 
@@ -2774,7 +2822,7 @@ impl ITfKeyEventSink_Impl for ZimeService_Impl {
             let caps_on = unsafe { GetKeyState(0x14) } as i16 & 1 != 0;
             if !spelling_now.is_empty() && (shift_down || caps_on) {
                 let sel = with_host(|host| host.sel);
-                let (cand, _rest) = resolve_commit(context.clone(), sel);
+                let cand = resolve_commit(context.clone(), sel).into_text();
                 if !cand.is_empty() {
                     request_edit(&context, Action::Commit(cand));
                 } else {
@@ -2902,16 +2950,9 @@ impl ITfKeyEventSink_Impl for ZimeService_Impl {
             v if v == VK_SPACE.0 as u32 => {
                 let t_re = std::time::Instant::now();
                 let sel = with_host(|host| host.sel);
-                let (text, rest) = resolve_commit(context.clone(), sel);
+                let res = resolve_commit(context.clone(), sel);
                 let t_res = t_re.elapsed();
-                match rest {
-                    Some(r) if !r.is_empty() => {
-                        request_edit(context, Action::CommitKeep(text, r));
-                    }
-                    _ => {
-                        request_edit(context, Action::Commit(text));
-                    }
-                }
+                apply_commit(&context, res);
                 if prof_on() {
                     log(&format!(
                         "  prof key vk=0x20 resolve={:.2} request_edit_total={:.2}",

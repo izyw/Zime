@@ -432,6 +432,8 @@ struct ImRow {
     default: bool,
     /// 是否当前会话正在使用
     active: bool,
+    /// 是否 Zime 自身（不允许在这里删除）
+    me: bool,
 }
 
 /// 词库概况（来自服务端 DICTINFO）。
@@ -595,6 +597,8 @@ struct App {
     ims_loaded: bool,
     im_note: String,
     im_recording: Option<String>,
+    /// 输入法管理器：正在等待二次确认删除的输入法标识
+    im_del_confirm: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -701,7 +705,7 @@ enum Message {
     HotRecord(usize),
     CancelRecord,
     KeyCaptured(Key, Modifiers),
-    /// 输入法管理器：上移 / 下移 / 设为默认 / 立即切换 / 录制热键 / 清除热键 / 刷新列表
+    /// 输入法管理器：上移 / 下移 / 设为默认 / 立即切换 / 录制热键 / 清除热键 / 刷新列表 / 删除
     ImUp(usize),
     ImDown(usize),
     ImDefault(String),
@@ -711,6 +715,10 @@ enum Message {
     ImRecord(String),
     ImClearHot(String),
     ReloadIms,
+    /// 点击「删除」→ 进入行内二次确认；确认后从草稿移除并在应用时写入系统；取消退出确认
+    ImDeleteAsk(String),
+    ImDeleteCancel,
+    ImDelete(String),
     Apply,
     Ok,
     Cancel,
@@ -871,6 +879,7 @@ impl App {
             ims_loaded: false,
             im_note: String::new(),
             im_recording: None,
+            im_del_confirm: None,
             upd: UpdState::default(),
             upd_url: String::new(),
         };
@@ -1086,10 +1095,31 @@ impl App {
         if d.im_hot != s.im_hot {
             changes.push(("im_hot".into(), hex_or_dash(&im_hot_list_str(&d.im_hot))));
         }
-        // 系统的输入法顺序 / 默认输入法：直接写注册表（不在 config.ini 的 SET 体系里）
+        // 系统的输入法顺序 / 默认输入法 / 删除：直接写注册表（不在 config.ini 的 SET 体系里）
+        // 先按已生效清单找出草稿里被移除的输入法，逐个从系统列表删掉；全部成功后才继续排顺序与默认。
+        let removed: Vec<String> = self
+            .saved_ims
+            .iter()
+            .filter(|s| !self.ims.iter().any(|r| r.spec.eq_ignore_ascii_case(&s.spec)))
+            .map(|s| s.spec.clone())
+            .collect();
+        let mut del_ok = true;
+        for sp in &removed {
+            match server_request(&format!("IMREMOVE {}", hex_or_dash(sp))) {
+                Some(r) if r.starts_with("OK") => {}
+                Some(r) => {
+                    del_ok = false;
+                    errors.push(format!("删除输入法：{}", resp_reason(&r)));
+                }
+                None => {
+                    del_ok = false;
+                    errors.push("删除输入法：服务未响应".into());
+                }
+            }
+        }
         let new_order: Vec<String> = self.ims.iter().map(|r| r.spec.clone()).collect();
         let old_order: Vec<String> = self.saved_ims.iter().map(|r| r.spec.clone()).collect();
-        if new_order != old_order && !new_order.is_empty() {
+        if del_ok && new_order != old_order && !new_order.is_empty() {
             let mut cmd = String::from("IMORDER");
             for sp in &new_order {
                 cmd.push(' ');
@@ -1113,7 +1143,7 @@ impl App {
             .find(|r| r.default)
             .map(|r| r.spec.clone())
             .unwrap_or_default();
-        if !new_def.is_empty() && new_def != old_def {
+        if del_ok && !new_def.is_empty() && new_def != old_def {
             match server_request(&format!("IMDEFAULT {}", hex_or_dash(&new_def))) {
                 Some(r) if r.starts_with("OK") => {}
                 Some(r) => errors.push(format!("默认输入法：{}", resp_reason(&r))),
@@ -1161,12 +1191,17 @@ impl App {
             self.saved.voice_key_set = !cfg.get("voice_key", "").trim().is_empty();
             self.saved.voice_key_clear = false;
             self.draft = self.saved.clone();
+            // 输入法页的草稿提示（如「已标记删除…」）在真正应用成功后清掉，避免残留误导
+            self.im_note.clear();
+            self.im_del_confirm = None;
             self.note = "设置已保存并生效。".to_string();
         } else {
             // 有失败项：以磁盘上的实际状态为准回填，避免界面显示未生效的值
             let real = Draft::load();
             self.saved = real.clone();
             self.draft = real;
+            self.im_note.clear();
+            self.im_del_confirm = None;
             self.note = format!("部分设置未生效：{}", errors.join("；"));
         }
         // 应用后刷新词库概况（学习开关 / 同步目录可能刚变过）
@@ -1259,6 +1294,7 @@ impl App {
                 self.tab = t;
                 self.recording = None;
                 self.im_recording = None;
+                self.im_del_confirm = None;
                 self.confirm_clear = false;
                 if t == Tab::Dict {
                     self.reload_dict();
@@ -1928,29 +1964,71 @@ impl App {
                 if i > 0 && i < self.ims.len() {
                     self.ims.swap(i - 1, i);
                     self.im_note.clear();
+                    self.im_del_confirm = None;
                 }
             }
             Message::ImDown(i) => {
                 if i + 1 < self.ims.len() {
                     self.ims.swap(i, i + 1);
                     self.im_note.clear();
+                    self.im_del_confirm = None;
                 }
             }
             Message::ImDefault(spec) => {
                 for r in &mut self.ims {
                     r.default = r.spec.eq_ignore_ascii_case(&spec);
                 }
+                self.im_del_confirm = None;
                 self.im_note = "已设为默认（点「应用」或「确定」后写入系统）。".to_string();
             }
             Message::ImRecord(spec) => {
                 self.recording = None;
                 self.im_recording = Some(spec);
+                self.im_del_confirm = None;
                 self.im_note.clear();
             }
             Message::ImClearHot(spec) => {
                 self.draft.im_hot.retain(|(s, _)| !s.eq_ignore_ascii_case(&spec));
                 self.im_recording = None;
                 self.im_note = "已清除该输入法的快捷键（点「应用」或「确定」后生效）。".to_string();
+            }
+            Message::ImDeleteAsk(spec) => {
+                self.im_recording = None;
+                self.recording = None;
+                let row = self
+                    .ims
+                    .iter()
+                    .find(|r| r.spec.eq_ignore_ascii_case(&spec));
+                match row {
+                    Some(r) if r.me => {
+                        self.im_del_confirm = None;
+                        self.im_note = "Zime 输入法自身不能在这里删除。".to_string();
+                    }
+                    _ if self.ims.len() <= 1 => {
+                        self.im_del_confirm = None;
+                        self.im_note = "至少需要保留一款输入法。".to_string();
+                    }
+                    Some(_) => {
+                        self.im_del_confirm = Some(spec);
+                        self.im_note.clear();
+                    }
+                    None => self.im_del_confirm = None,
+                }
+            }
+            Message::ImDeleteCancel => {
+                self.im_del_confirm = None;
+            }
+            Message::ImDelete(spec) => {
+                let before = self.ims.len();
+                self.ims.retain(|r| !r.spec.eq_ignore_ascii_case(&spec));
+                self.im_del_confirm = None;
+                self.im_recording = None;
+                if self.ims.len() < before {
+                    // 同时清掉挂在它上面的切换快捷键（随「应用」一并落盘）
+                    self.draft.im_hot.retain(|(s, _)| !s.eq_ignore_ascii_case(&spec));
+                    self.im_note =
+                        "已标记删除，点「应用」或「确定」后从系统移除。".to_string();
+                }
             }
             Message::ImSwitch(spec) => {
                 // 切换要注入 Win+空格并逐步回读（最长约 2 秒），放后台线程等结果，
@@ -1983,6 +2061,7 @@ impl App {
             },
             Message::ReloadIms => {
                 self.im_note.clear();
+                self.im_del_confirm = None;
                 self.reload_ims();
             }
             Message::Apply => {
@@ -3353,6 +3432,18 @@ impl App {
                     .style(secondary_button)
                     .on_press_maybe(if idx + 1 < n { Some(Message::ImDown(idx)) } else { None }),
             );
+        // Zime 自身与最后一项不允许删除（服务端也会拒绝）
+        let can_del = !r.me && n > 1;
+        top = top.push(
+            button(text("删除").size(12))
+                .padding([4, 10])
+                .style(danger_button)
+                .on_press_maybe(if can_del {
+                    Some(Message::ImDeleteAsk(r.spec.clone()))
+                } else {
+                    None
+                }),
+        );
 
         let key_txt = if recording {
             "请按下新组合…".to_string()
@@ -3421,7 +3512,36 @@ impl App {
         }
         let bg = u.hover;
         let bd = u.border;
-        container(column![top, bottom].spacing(6))
+        let confirming = self
+            .im_del_confirm
+            .as_ref()
+            .map(|s| s.eq_ignore_ascii_case(&r.spec))
+            .unwrap_or(false);
+        let mut inner = column![top, bottom].spacing(6);
+        if confirming {
+            inner = inner.push(
+                row![
+                    text(format!(
+                        "确定从系统移除「{}」？移除后需重新安装或在 Windows 设置里重新添加才能恢复。",
+                        r.name
+                    ))
+                    .size(11)
+                    .color(u.warn),
+                    Space::new().width(Length::Fill),
+                    button(text("确认删除").size(12))
+                        .padding([4, 10])
+                        .style(danger_button)
+                        .on_press(Message::ImDelete(r.spec.clone())),
+                    button(text("取消").size(12))
+                        .padding([4, 10])
+                        .style(secondary_button)
+                        .on_press(Message::ImDeleteCancel),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+            );
+        }
+        container(inner)
             .padding([8, 10])
             .width(Length::Fill)
             .style(move |_: &Theme| container::Style {
@@ -3436,7 +3556,7 @@ impl App {
     fn view_input_methods(&self, u: Ui) -> Element<'_, Message> {
         let mut col = column![
             section_title("输入法管理器", u),
-            text("下面是本机系统已安装的输入法，顺序就是 Win + 空格 的切换顺序。用「上移 / 下移」调整顺序、点「设为默认」指定系统默认输入法、点「设置快捷键」为每款输入法录制全局切换键（在任意窗口按下即可切过去）。顺序、默认与快捷键都在点「应用」或「确定」后写入系统并生效；「立即切换」马上切到该输入法。")
+            text("下面是本机系统已安装的输入法，顺序就是 Win + 空格 的切换顺序。用「上移 / 下移」调整顺序、点「设为默认」指定系统默认输入法、点「设置快捷键」为每款输入法录制全局切换键（在任意窗口按下即可切过去）、点「删除」把不用的输入法从系统输入法列表里移除。顺序、默认、删除与快捷键都在点「应用」或「确定」后写入系统并生效；「立即切换」马上切到该输入法。")
                 .size(11)
                 .color(u.muted),
         ]
@@ -3474,7 +3594,7 @@ impl App {
             .spacing(8),
         );
         col = col.push(
-            text("快捷键由 Zime 后台服务注册、全局生效，不需要时会释放按键；若提示被占用，说明别的程序先用这组键，换一组即可。切换只影响当前登录会话，不改系统的默认输入法。")
+            text("快捷键由 Zime 后台服务注册、全局生效，不需要时会释放按键；若提示被占用，说明别的程序先用这组键，换一组即可。切换只影响当前登录会话，不改系统的默认输入法。「删除」只把输入法从当前用户的系统输入法列表里移除（不卸载程序本身），删除 Zime 自身或最后一项会被禁止；误删后需重新安装或在 Windows 设置 → 时间和语言 → 语言和区域里重新添加。")
                 .size(11)
                 .color(u.muted),
         );
@@ -4619,6 +4739,7 @@ fn parse_imlist(resp: &str) -> Vec<ImRow> {
             name,
             default: parts[2] == "1",
             tip: parts[3] == "1",
+            me: parts.get(4).map(|v| *v == "1").unwrap_or(false),
         });
     }
     rows
@@ -5377,6 +5498,23 @@ fn secondary_button(t: &Theme, status: button::Status) -> button::Style {
     let (bg, border, txt) = match status {
         button::Status::Hovered => (u.hover, u.accent, u.txt),
         button::Status::Pressed => (u.pressed, u.accent, u.txt),
+        button::Status::Disabled => (Color::TRANSPARENT, u.border, u.muted),
+        _ => (u.card, u.border, u.txt),
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: txt,
+        border: Border { color: border, width: 1.0, radius: 8.0.into() },
+        ..Default::default()
+    }
+}
+
+/// 警示按钮（删除输入法）：与次按钮同形，悬停/按下时描边与文字转为警示色。
+fn danger_button(t: &Theme, status: button::Status) -> button::Style {
+    let u = Ui::of_theme(t);
+    let (bg, border, txt) = match status {
+        button::Status::Hovered => (u.hover, u.warn, u.warn),
+        button::Status::Pressed => (u.pressed, u.warn, u.warn),
         button::Status::Disabled => (Color::TRANSPARENT, u.border, u.muted),
         _ => (u.card, u.border, u.txt),
     };
