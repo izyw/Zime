@@ -1388,7 +1388,9 @@ def t_cand_click(c):
     old = wintypes.POINT()
     USER32.GetCursorPos(ctypes.byref(old))
     x = rc[0] + 28
-    y = (rc[1] + rc[3]) // 2
+    # 候选窗一行放不下会换行：第 1 项永远在第一行，点第一行的纵向中心
+    # （单行样式 S_PAD_T=6 + S_ROW_H/2=16）；整窗中心在两行时会落到第二行，误点成别的候选。
+    y = rc[1] + 22
     USER32.SetCursorPos(x, y)
     time.sleep(0.12)
     USER32.mouse_event(0x0002, 0, 0, 0, 0)

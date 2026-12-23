@@ -2,6 +2,35 @@
 
 格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.4.2`，每段 1~9、逢 9 进位：1.4.2 → 1.4.3），对外显示为 `V1.4.2`。
 
+## [未发布] — 2026-12-24
+
+> 自 `v1.4.2`（commit `4c66122`）起的工作区改动，未升版本号、未出包（下个版本候选 `1.4.3`）。验证：`cargo test --workspace --release` 92 项全过（`zime-server` 59、`zime-voice` 20、其余 13）；`tools/regress.py` 全量 281/281 PASS（16+4 张界面基线重录后对比通过）；`tools/daily_use_test.py` 84/87 + 引擎快检 13/13（3 个失败场景均为既有本机词频 / 词典数据：`biden→壁灯`、`shangpin→上屏`、`da→打`、`laoshi→老是`，与本批改动无关；日志无异常关键字）；`zime-sim --e2e` 13/13。
+
+### 修复
+
+- **多音节拼音串逐字选不到常用字（`huxiaowei` 找不到「胡」）**（`crates/zime-server/src/main.rs`）：
+  - 新增多音节补充模式（`LONG_MIN_SYLLABLES = 2`、`LONG_CHARS_PER_SYL = 15`；`LongState` / `LongPiece` / `long_pieces` / `long_extra_page` / `long_flip` / `long_active` / `long_in_extra` / `PSlot::Long`）：纯小写字母且可切成不少于 2 个音节时，按音节顺序为每个音节补充词频最高的 15 个常用单字，每 `page_size` 个字一页（与设置「每页候选数」一致）。
+  - 翻页顺序：首页（原有整句 / 词候选）→ 溢出页（若有）→ 补充字页（显示页号 `1..N`）→ librime 引擎第 2 页起（显示页号 `N+1..`），反向对称；补充页期间 librime 停在首页，`long_in_extra` 防止 `overflow_flip` 把补充页当首页处理，从补充首页翻回溢出页时复位 `extra_page`；首页 / 溢出页的尾页标志计入 `long_active`，不提前显示为最后一页。
+  - 上屏：`PSlot::Long(pi)` 提交「已确定音节前缀整句＋该字」并回 `REM` 剩余音节。实测 `huxiaowei`：p2 含「胡」→ 上屏「胡」`REM=xiaowei` → p1 含「小」→ 上屏「小」`REM=wei` → p2 含「伟」→ 上屏「伟」；`SET page 7` 下 p2 / p4 / p8 分别含「胡 / 小 / 伟」，每页 7 项不丢。
+
+- **候选窗一行放不下时尾部候选被隐藏（每页 7 个时第 8、9 个找不回；每页 9 个时首页只显示 6 个）**（`crates/zime-server/src/window.rs`、`crates/zime-server/src/main.rs`）：
+  - `window.rs`：候选窗由固定单行宽度改为放不下自动换行（`rows` 行），不再截断隐藏尾部候选。
+  - `main.rs`：`page_items` 首页注入词（置顶 / 自定义 / 自造词）超 `page_size` 的尾部顺延到溢出页最前，修复 `zhongguo` 首页一次返回 10 项（每页 9）或 8 项（每页 7）；首页字词先占满 `page_size`，剩余空位才补引擎自带符号 / 表情；非首页 `arrange_slots` 改为「汉字词在前、非汉字（emoji / 符号 / 英文）在后」稳定分区，并按 `SHOWN_SYMS` 剔除首页已出现过的符号——表情与字共存、不互相替换，跨页不丢不重。
+  - 测试同步：`zime-sim` e2e 与 `tools/daily_use_test.py` 点击第 1 候选的坐标改为首行中心（`x = 左 + 28`、`y = 顶 + 22`），适配两行候选窗（整窗纵向中心会点到第二行）；`tools/baseline/*.bmp` 6 张重录（`cand_light` / `cand_dark` 452×70 → 449×104 两行，`settings_*` 随词条数据更新）。
+
+- **繁体模式上屏的词污染 Zime 自造词库**（`crates/zime-server/src/main.rs`，`learn_gate_commit`）：
+  - 现象：繁体模式选「中國」后，简体模式 `zhongguo` 首位也变成「中國」。根因：繁体候选来自 librime 繁简转换，却写入 `%LOCALAPPDATA%\Zime\learned_words.tsv`，简体模式又被 `inject_words` 注入首位。
+  - 修复：`status_now().trad` 为真时只让 librime 自己记录，不写入 Zime 自造词库。本机测试遗留的 `zhongguo 中國` 条目已删除（备份 `E:\test\scratch\learned_words.20261224.bak.tsv`），`zhongguo` 首选恢复「中国」。
+
+- **检查更新只连单个 github.com 地址，连不上就永远查不到新版**（`crates/zime-voice/src/cloud.rs`、`crates/zime-server/src/main.rs`）：
+  - 新增 `http_get_text_first`（`cloud.rs`）：并发请求一组候选 URL（每源 `try_ms` 超时、总等待上限 `total_ms`），取最先返回且 `accept` 通过的内容；单源被墙、限流、超时或返回错误页面均跳过；全部失败时按 `源0：…；源1：…` 汇总原因返回（超过 4 个源追加「等 N 个源」）。
+  - `update_check_line` 清单地址改用 `vpack_sources(update_manifest_url())`（与安装包下载同一套候选源：直链 + 8 个加速镜像 + kkgithub 域名镜像共 10 源；自定义 `update_url=` 不套镜像），调用参数 `try_ms = 4_000`、`total_ms = 9_000`。此前实测直链不可达时经 `gh-proxy.com` 镜像 1.54 秒取到清单。`README.md`「在线更新」「版本发现」与 mermaid 流程图 3 处同步。
+
+### 测试
+
+- `crates/zime-server/src/main.rs` 新增 3 条不依赖词典的纯逻辑单测：`long_pieces_rejects_non_lowercase_or_empty`、`long_extra_pages_split_and_number`（18 字 / 每页 7 个 → 7 / 7 / 4 三页、显示页号 1..3、引擎只有一页时仅补充末页为尾页、整除不多空页、`page_size = 0` 不除零）、`arrange_slots_keeps_symbols_after_words_on_later_pages`（非首页汉字词在前、emoji / 英文在后，`PSlot::Engine` 仍指向引擎原始下标）。
+- `crates/zime-voice/src/cloud.rs` 新增 2 条：`http_get_text_first_reports_each_failed_source`（空候选列表 / 全失败按源汇总）、`http_get_text_first_skips_rejected_source_and_picks_valid`（本地回环 HTTP 服务：坏源被 `accept` 拒绝后改取合法源并返回其下标），不访问外网。
+
 ## [V1.4.2] — 2026-12-24
 
 版本号 `1.4.1 → 1.4.2`。本版修复两项用户反馈：成对符号（括号 / 引号 / 书名号等）中间输入内容后光标不会自动移到右符号右边（选词上屏、粘贴两条路径），以及设置「输入法」页调整系统输入法顺序 / 默认输入法后系统实际切换顺序不生效。验证：`cargo test --workspace` 86 项全过（2+2+55+5+4+18）；`tools/regress.py` 全量 281 项 PASS 280、FAIL 1（唯一失败为既有数据问题：学习词库繁体「中國」致 `词库 中国` 1 项；20 张界面基线已重录并对比通过，含「关于」页 V1.4.2）；`tools/daily_use_test.py` 85/87 + 引擎快检 12/13（差异项均为既有词频 / 学习库数据：`da` 首位「打」、`zhongguo` 首位「中國」、`laoshi` 首位「老是」）；`zime-sim --e2e` 13/13；实机 / 管道验证见各条目；本机 1.4.2 服务 `HELLO → OK 5 zime-server-1.4.2`。安装包 `dist\Zime-1.4.2-setup.exe`（65482208 字节，SHA-256 `953e1f6ca567f611a3ed8361fe1b438777228f3b685b062af3781af97379d72c`），在线更新清单 `manifest.txt`。

@@ -574,9 +574,11 @@ fn e2e() -> i32 {
     unsafe {
         let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut old_pos);
     }
-    let click_ok = if let Some((l, t, r, b)) = candidate_window_rect() {
+    let click_ok = if let Some((l, t, _r, _b)) = candidate_window_rect() {
         let x = l + 28; // 第 1 项命中的横向位置（PAD_X=12，第 1 项很宽）
-        let y = (t + b) / 2;
+        // 候选窗一行放不下会换行：第 1 项永远在第一行，点第一行的纵向中心
+        // （S_PAD_T=6 + S_ROW_H/2=16）。不能用整窗中心：两行时它会落到第二行，误点成别的候选。
+        let y = t + 22;
         unsafe {
             let _ = SetCursorPos(x, y);
         }
@@ -585,7 +587,6 @@ fn e2e() -> i32 {
             mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
             mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
         }
-        let _ = r;
         true
     } else {
         false

@@ -190,9 +190,9 @@ Zime 是一款 **Windows 中文输入法**（基于 Text Services Framework 文�
 
 ### 在线更新
 
-打开「设置 → 更新」：点「检查更新」→ 读取 `https://github.com/izyw/zime/releases/latest/download/manifest.txt` 并与当前版本比较 → 有新版时显示版本号、大小、SHA-256 与更新说明 → 点「下载更新」→ 校验通过后点「安装更新并重启服务」：程序以管理员权限静默运行新版安装包 `/S /UPDATE`，覆盖安装并自动拉起新版后台服务，配置、词库与语音包都保留。
+打开「设置 → 更新」：点「检查更新」→ 并发向 GitHub 直链与 8 个加速镜像及 kkgithub 域名镜像（共 10 个候选源）请求 `https://github.com/izyw/zime/releases/latest/download/manifest.txt`，取最先返回且能解析为合法清单的源，与当前版本比较 → 有新版时显示版本号、大小、SHA-256 与更新说明 → 点「下载更新」→ 校验通过后点「安装更新并重启服务」：程序以管理员权限静默运行新版安装包 `/S /UPDATE`，覆盖安装并自动拉起新版后台服务，配置、词库与语音包都保留。
 
-下载优先直连，失败自动回退系统代理；中途断开时按已下载字节续传重试。
+检查更新时单源连不上、被限流或返回错误页面都会自动跳过（单源 4 秒超时，总等待上限 9 秒），不再依赖单个 github.com 地址可达。下载优先直连，失败自动回退系统代理；中途断开时按已下载字节续传重试。
 
 **使用自建镜像**：在 `%LOCALAPPDATA%\Zime\config.ini` 中设置 `update_url=` 指向自建 `manifest.txt` 地址（空值或 `-` 恢复默认）；语音包下载地址可用 `vpack_url=` 覆盖。`manifest.txt` 为 `key=value` 文本，至少包含 `version=` 与 `file=`（安装包与清单同目录），可附带 `size=`、`sha256=` 与多行 `notes=`。
 
@@ -298,7 +298,7 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    A["设置 → 更新 → 检查更新"] --> B["读取 GitHub Releases latest 的 manifest.txt"]
+    A["设置 → 更新 → 检查更新"] --> B["并发读取 GitHub 直链与镜像的 manifest.txt<br/>先到且合法者为准"]
     B --> C{"version 比当前版本新？"}
     C -- "否" --> D["已是最新版本"]
     C -- "是" --> E["展示版本、大小、SHA-256 与更新说明"]
@@ -309,7 +309,7 @@ flowchart TD
     I --> J["静默覆盖安装并启动新版服务"]
 ```
 
-- **版本发现**：更新清单固定从 `https://github.com/izyw/zime/releases/latest/download/manifest.txt` 读取（可用 `config.ini` 的 `update_url=` 覆盖）。正式版 Release 同时上传 `manifest.txt` 与安装包，`latest` 始终指向最新正式版；清单中的 `file=` 相对清单地址解析。
+- **版本发现**：更新清单默认地址为 `https://github.com/izyw/zime/releases/latest/download/manifest.txt`（可用 `config.ini` 的 `update_url=` 覆盖；仅 `github.com/izyw/zime/releases/...` 地址会自动追加镜像，自定义地址只请求它本身）。检查时与安装包下载复用同一套候选源（直链 + 8 个加速镜像 + kkgithub 域名镜像，共 10 个）：并发请求，每源 4 秒超时、总等待上限 9 秒，取最先返回且能解析为合法清单的源，单源被墙、限流、超时或返回错误页面都会被跳过；不再单点依赖 github.com。正式版 Release 同时上传 `manifest.txt` 与安装包，`latest` 始终指向最新正式版；清单中的 `file=` 相对清单地址解析。
 - **下载与续传**：使用 WinHTTP 下载到 `%LOCALAPPDATA%\Zime\update\`。优先直连；直连失败或有非 200 响应时回退系统代理重试；连接中途正常结束但字节未读满时，按已落盘字节发 `Range: bytes=<offset>-` 续传（206 追加、200 从头覆盖、416 丢弃残片重试），连续无进展才判定失败并保留半成品。语音包下载使用同一套逻辑。
 - **校验与安装**：下载完成后按清单核对大小与 SHA-256，一致才允许安装；安装阶段再次校验 SHA-256，然后以管理员权限运行 `setup.exe /S /UPDATE`，安装器覆盖程序与运行库后直接拉起新版 `zime-server.exe`，并清理上一次卸载 / 安装遗留的临时文件。
 - **语音包发布**：语音包作为单独 Release（`voicepack-2026-06-05`）的附件 `Zime-voicepack-streaming-2026-06-05.zip` 发布，客户端内置默认下载地址指向它；语音包 Release 不占用 `latest`，不影响更新清单解析。

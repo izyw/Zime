@@ -943,6 +943,220 @@ fn http_get_via(
     }
 }
 
+/// 从一组候选地址并发拉取一个小文本（如 1KB 的更新清单）：谁先返回**通过 `accept` 校验**的内容
+/// 就用谁，其余源不再等待。每个源独立线程，先直连（NO_PROXY）、失败或拿不到正常响应再用系统
+/// 自动代理（AUTOMATIC_PROXY）试一次；每次尝试的解析/连接/发送/接收超时都是 `try_ms`，
+/// 主线程最多等 `total_ms`。返回（采用的内容，在 `urls` 中的下标）。
+/// 全部失败或超时返回汇总错误（每个源给一句简短原因）。
+pub fn http_get_text_first<F>(
+    urls: &[String],
+    max_bytes: usize,
+    accept: F,
+    try_ms: i32,
+    total_ms: u64,
+) -> Result<(String, usize), String>
+where
+    F: Fn(&str) -> Result<(), String> + Send + Sync + 'static,
+{
+    use std::sync::mpsc;
+    use std::sync::Arc;
+    if urls.is_empty() {
+        return Err("没有可用的候选地址".into());
+    }
+    let accept = Arc::new(accept);
+    let (tx, rx) = mpsc::channel::<(usize, Result<String, String>)>();
+    for (i, u) in urls.iter().enumerate() {
+        let u = u.clone();
+        let tx = tx.clone();
+        let accept = accept.clone();
+        std::thread::spawn(move || {
+            let r = http_get_small(&u, max_bytes, try_ms)
+                .and_then(|text| match accept(&text) {
+                    Ok(()) => Ok(text),
+                    Err(e) => Err(e),
+                });
+            let _ = tx.send((i, r));
+        });
+    }
+    drop(tx);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(total_ms.max(200));
+    let mut errs: Vec<Option<String>> = vec![None; urls.len()];
+    let mut done = 0usize;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok((i, Ok(text))) => return Ok((text, i)),
+            Ok((i, Err(e))) => {
+                done += 1;
+                errs[i] = Some(e);
+                if done >= urls.len() {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for (i, e) in errs.iter().enumerate() {
+        match e {
+            Some(e) => parts.push(format!("源{}：{}", i, e)),
+            None => parts.push(format!("源{}：超时", i)),
+        }
+    }
+    let shown = 4.min(parts.len());
+    let mut msg = parts[..shown].join("；");
+    if parts.len() > shown {
+        msg.push_str(&format!(" 等 {} 个源", parts.len()));
+    }
+    Err(format!("所有候选源均未取到有效内容（{}）", msg))
+}
+
+/// 抓取小文本到内存：先直连（NO_PROXY），失败或拿不到正常响应（非 200/206）时再用系统自动代理
+/// （AUTOMATIC_PROXY）试一次。响应超过 `max_bytes` 或超时即报错。
+fn http_get_small(url: &str, max_bytes: usize, try_ms: i32) -> Result<String, String> {
+    let (clean_url, creds) = split_userinfo(url);
+    let (secure, host, port, path) = parse_url(&clean_url)?;
+    let direct = http_get_small_via(&host, port, &path, secure, &creds, max_bytes, try_ms, false);
+    if let Ok(t) = direct {
+        return Ok(t);
+    }
+    match http_get_small_via(&host, port, &path, secure, &creds, max_bytes, try_ms, true) {
+        Ok(t) => Ok(t),
+        Err(pe) => Err(format!(
+            "直连失败：{}；系统代理失败：{}",
+            direct.err().unwrap_or_default(),
+            pe
+        )),
+    }
+}
+
+/// 单次小文本 GET（直连或系统自动代理），返回响应体文本；只接受 HTTP 200/206。
+fn http_get_small_via(
+    host: &str,
+    port: u16,
+    path: &str,
+    secure: bool,
+    creds: &Option<(String, String)>,
+    max_bytes: usize,
+    try_ms: i32,
+    use_proxy: bool,
+) -> Result<String, String> {
+    let agent = wide(&format!("Zime/{}", env!("CARGO_PKG_VERSION")));
+    let hostw = wide(host);
+    let pathw = wide(path);
+    let verb = wide("GET");
+    unsafe {
+        let access = if use_proxy {
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+        } else {
+            WINHTTP_ACCESS_TYPE_NO_PROXY
+        };
+        let session = WinHttpOpen(PCWSTR(agent.as_ptr()), access, PCWSTR::null(), PCWSTR::null(), 0);
+        if session.is_null() {
+            return Err("WinHttpOpen 失败".into());
+        }
+        let t = try_ms.max(500).min(15_000);
+        let _ = WinHttpSetTimeouts(session, t, t, t, t);
+        let connect = WinHttpConnect(session, PCWSTR(hostw.as_ptr()), port, 0);
+        if connect.is_null() {
+            let _ = WinHttpCloseHandle(session);
+            return Err(format!("无法连接 {}", host));
+        }
+        let flags = if secure {
+            WINHTTP_FLAG_SECURE
+        } else {
+            WINHTTP_OPEN_REQUEST_FLAGS(0)
+        };
+        let req = WinHttpOpenRequest(
+            connect,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(pathw.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            flags,
+        );
+        let close_all = || {
+            if !req.is_null() {
+                let _ = WinHttpCloseHandle(req);
+            }
+            let _ = WinHttpCloseHandle(connect);
+            let _ = WinHttpCloseHandle(session);
+        };
+        if req.is_null() {
+            close_all();
+            return Err("WinHttpOpenRequest 失败".into());
+        }
+        if let Some((u, p)) = creds {
+            let uw = wide(u);
+            let pw = wide(p);
+            if let Err(e) = WinHttpSetCredentials(
+                req,
+                WINHTTP_AUTH_TARGET_SERVER,
+                WINHTTP_AUTH_SCHEME_BASIC.0,
+                PCWSTR(uw.as_ptr()),
+                PCWSTR(pw.as_ptr()),
+                std::ptr::null_mut(),
+            ) {
+                close_all();
+                return Err(format!("设置下载认证失败: {}", e));
+            }
+        }
+        let r = (|| -> Result<String, String> {
+            let pol: u32 = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+            let _ = WinHttpSetOption(
+                Some(req as *const core::ffi::c_void),
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                Some(std::slice::from_raw_parts(&pol as *const u32 as *const u8, 4)),
+            );
+            WinHttpSendRequest(req, None, None, 0, 0, 0)
+                .map_err(|e| format!("发送请求失败: {}", e))?;
+            WinHttpReceiveResponse(req, std::ptr::null_mut())
+                .map_err(|e| format!("等待响应失败: {}", e))?;
+            let mut status: u32 = 0;
+            let mut len = std::mem::size_of::<u32>() as u32;
+            let _ = WinHttpQueryHeaders(
+                req,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some(&mut status as *mut u32 as *mut core::ffi::c_void),
+                &mut len,
+                std::ptr::null_mut(),
+            );
+            if status != 200 && status != 206 {
+                return Err(format!("服务器返回 HTTP {}", status));
+            }
+            let mut out: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 16 * 1024];
+            loop {
+                let mut n: u32 = 0;
+                match WinHttpReadData(
+                    req,
+                    chunk.as_mut_ptr() as *mut core::ffi::c_void,
+                    chunk.len() as u32,
+                    &mut n,
+                ) {
+                    Ok(()) if n == 0 => break,
+                    Ok(()) => {
+                        if out.len() + n as usize > max_bytes {
+                            return Err(format!("响应超过 {} 字节上限", max_bytes));
+                        }
+                        out.extend_from_slice(&chunk[..n as usize]);
+                    }
+                    Err(e) => return Err(format!("读取响应失败: {}", e)),
+                }
+            }
+            String::from_utf8(out).map_err(|_| "响应不是 UTF-8 文本".to_string())
+        })();
+        close_all();
+        r
+    }
+}
+
 // ---------- OpenAI 兼容适配器 ----------
 
 pub struct OpenAiCompat {
@@ -1250,5 +1464,68 @@ mod tests {
         );
         let _ = std::fs::remove_file(&dst);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 检查更新等多源竞速：空候选列表直接报错；所有源都失败时错误信息按源逐条汇总，
+    /// 不能只报「全部失败」而吞掉每个源的原因。
+    #[test]
+    fn http_get_text_first_reports_each_failed_source() {
+        let r = http_get_text_first(&[], 1024, |_t: &str| -> Result<(), String> { Ok(()) }, 500, 1000);
+        assert!(r.is_err(), "没有任何候选源时必须报错");
+
+        let urls = vec![
+            "http://127.0.0.1:1/manifest.txt".to_string(),
+            "not-a-url".to_string(),
+        ];
+        let e = http_get_text_first(&urls, 1024, |_t: &str| -> Result<(), String> { Ok(()) }, 500, 3000)
+            .expect_err("所有源都不可达时必须报错");
+        assert!(e.contains("源0"), "错误信息应包含源0：{}", e);
+        assert!(e.contains("源1"), "错误信息应包含源1：{}", e);
+    }
+
+    /// 多源竞速：先返回但内容不合法的源被 accept 拒绝后，必须继续等到合法源并返回其下标。
+    #[test]
+    fn http_get_text_first_skips_rejected_source_and_picks_valid() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let serve = |body: &'static str| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                for _ in 0..8 {
+                    let Ok((mut s, _)) = listener.accept() else { break };
+                    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(body.as_bytes());
+                    let _ = s.flush();
+                }
+            });
+            format!("http://127.0.0.1:{}/manifest.txt", port)
+        };
+        let bad = serve("not-a-manifest");
+        let good = serve("version=9.9.9\nfile=a.exe\nsha256=abc\nsize=1\n");
+        let urls = vec![bad, good];
+        let (text, idx) = http_get_text_first(
+            &urls,
+            4096,
+            |t: &str| -> Result<(), String> {
+                if t.starts_with("version=") {
+                    Ok(())
+                } else {
+                    Err("不是合法清单".into())
+                }
+            },
+            2000,
+            6000,
+        )
+        .expect("坏源被拒后应取到合法源");
+        assert_eq!(idx, 1, "应返回合法源的下标");
+        assert!(text.starts_with("version=9.9.9"));
     }
 }

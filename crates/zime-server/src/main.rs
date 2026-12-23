@@ -1068,7 +1068,12 @@ fn learn_gate_commit(eff: &str, word: &str, allowed: bool) {
     if allowed {
         st.known.insert(word.to_string());
         st.pending.remove(&key);
-        learned_add(eff, word);
+        // 繁体模式下上屏的词来自 librime 的繁简转换，不是「词典未收录的自造词」：
+        // 只让 librime 自己记，不写入 Zime 自造词库，否则回到简体模式后会被注入到简体词前面
+        // （例如繁体模式选过「中國」后，简体模式打 zhongguo 首位变成「中國」）。
+        if !status_now().trad {
+            learned_add(eff, word);
+        }
         log(&format!("LEARN allow word={:?} eff={:?}", word, eff));
     } else {
         let cnt = match st.pending.get(&key) {
@@ -1645,10 +1650,12 @@ static LAST_ITEMS: Mutex<(String, Vec<String>)> = Mutex::new((String::new(), Vec
 /// 首页已注入的符号候选（拼写, 文本）：后续页从引擎候选里剔除同项，避免同一条符号翻页后又出现。
 static SHOWN_SYMS: Mutex<(String, Vec<String>)> = Mutex::new((String::new(), Vec::new()));
 
-/// 长句补充候选的长度阈值：拼写能切成不少于这么多音节时启用（短词走原引擎候选）。
-const LONG_MIN_SYLLABLES: usize = 4;
-/// 每个音节补充多少个常用单字（按词频取前几名）。
-const LONG_CHARS_PER_SYL: usize = 3;
+/// 多音节补充候选的长度阈值：拼写能切成不少于这么多音节时启用（单音节走原引擎候选）。
+/// 2~3 音节的「名字 / 逐字」输入（huxiaowei、xiaowei）同样需要能逐音节选到常用字。
+const LONG_MIN_SYLLABLES: usize = 2;
+/// 每个音节补充多少个常用单字（按词典词频取前几名）。
+/// 取 15：hu 的第 6 位是「胡」、wei 的第 13 位是「伟」——名字里常见的字也要覆盖到。
+const LONG_CHARS_PER_SYL: usize = 15;
 
 #[derive(Clone)]
 struct LongPiece {
@@ -1657,21 +1664,19 @@ struct LongPiece {
     word: String,
 }
 
-/// 长句模式的一次会话状态：翻到引擎尾页后再往后翻，就接着显示按音节补充的常用字候选。
+/// 多音节补充模式的一次会话状态：首页之后先显示按音节补充的常用字页（逐字页），
+/// 翻完再接着进入 librime 引擎的后续页（第 2 页起）。
 struct LongState {
     spelling: String,
     syls: Vec<String>,
     pieces: Vec<LongPiece>,
     page_size: usize,
-    /// 当前停留在补充候选第几页（None = 还在引擎候选页里）
+    /// 当前停留在补充字第几页（None = 在 librime 引擎页里）
     extra_page: Option<usize>,
-    /// 引擎当前页号与「当前是否已停在引擎尾页」（用来判断尾页再往后翻）
+    /// librime 引擎当前页号（在补充页时引擎已翻回首页 0）
     cur_engine_page: usize,
-    engine_tail: bool,
-    /// 引擎尾页的候选/来源/页号（从补充首页往回翻时直接恢复，不再问引擎）
-    last_items: Vec<String>,
-    last_slots: Vec<PSlot>,
-    last_page_no: usize,
+    /// librime 首页是否就是尾页（引擎只有一页：补完字后没有引擎后续页可翻）
+    engine_tail_on_first: bool,
 }
 
 static LONG_STATE: Mutex<Option<LongState>> = Mutex::new(None);
@@ -1699,7 +1704,8 @@ fn long_pieces(spelling: &str) -> Option<(Vec<String>, Vec<LongPiece>)> {
 }
 
 /// 补充候选的第 page 页（从 0 起）：每页 page_size 个常用字，来源记 PSlot::Long。
-/// 返回（本页文本，本页来源，显示页号，是否补充候选尾页）。
+/// 补充页排在首页之后（显示页号从 1 起）；返回（本页文本，本页来源，显示页号，是否整体尾页）。
+/// 补充末页只有在 librime 引擎本身只有一页（首页即尾页）时才算整体尾页。
 fn long_extra_page(st: &LongState, page: usize) -> (Vec<String>, Vec<PSlot>, usize, bool) {
     let ps = st.page_size.max(1);
     let total = st.pieces.len().div_ceil(ps).max(1);
@@ -1711,92 +1717,194 @@ fn long_extra_page(st: &LongState, page: usize) -> (Vec<String>, Vec<PSlot>, usi
         items.push(st.pieces[pi].word.clone());
         slots.push(PSlot::Long(pi));
     }
-    (items, slots, st.last_page_no + 1 + page, page + 1 >= total)
+    (
+        items,
+        slots,
+        1 + page,
+        page + 1 >= total && st.engine_tail_on_first,
+    )
 }
 
-/// 长句模式翻页：引擎尾页之后接补充候选页，往回翻可回到引擎尾页。
-/// 返回（本页文本，本页来源，显示页号，是否尾页）；None 表示不在长句模式或应由引擎翻页。
+/// 当前拼写是否处在多音节补充模式（LONG_STATE 有效）。
+/// 溢出页 / 首页的 is_last 要据此把后面还有的补充页算进去（不能提前显示成最后一页）。
+fn long_active(spelling: &str) -> bool {
+    LONG_STATE
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|st| st.spelling == spelling))
+        .unwrap_or(false)
+}
+
+/// 当前拼写是否正停在多音节补充字页上（extra_page 为 Some）。
+/// 此时 VPAGE 仍是 0（librime 停在首页），overflow_flip 不能把这一页当成首页处理。
+fn long_in_extra(spelling: &str) -> bool {
+    LONG_STATE
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.as_ref()
+                .map(|st| st.spelling == spelling && st.extra_page.is_some())
+        })
+        .unwrap_or(false)
+}
+
+/// 多音节补充翻页：翻页顺序为 首页 → 溢出页(若有) → 补充字页 0..N-1 → librime 引擎第 2 页起。
+/// 往回翻对称（引擎第 2 页 → 补充末页 → … → 补充首页 → 溢出页/首页）。
+/// 在补充页时 librime 始终停在首页，离开补充页往引擎方向翻时才让它翻到第 1 页。
+/// 返回（本页文本，本页来源，显示页号，是否尾页）；None 表示不在补充模式或该由 librime 自己翻页。
+/// 显示页号：首页 0；补充页 1..total；引擎第 p 页（p≥1）为 total+p（保持连续不重号）。
 fn long_flip(spelling: &str, forward: bool) -> Option<(Vec<String>, Vec<PSlot>, usize, bool)> {
-    enum Step {
-        Engine,
-        Extra(usize),
-        BackToLast,
-    }
-    let step = {
-        let mut g = LONG_STATE.lock().ok()?;
-        let st = g.as_mut()?;
+    let (extra, cur_page, total, tail_on_first) = {
+        let g = LONG_STATE.lock().ok()?;
+        let st = g.as_ref()?;
         if st.spelling != spelling {
             return None;
         }
-        match st.extra_page {
-            Some(cur) => {
-                if forward {
-                    let ps = st.page_size.max(1);
-                    let total = st.pieces.len().div_ceil(ps).max(1);
-                    Step::Extra((cur + 1).min(total - 1))
-                } else if cur == 0 {
-                    if st.last_items.is_empty() {
-                        return None;
-                    }
-                    st.extra_page = None;
-                    Step::BackToLast
-                } else {
-                    Step::Extra(cur - 1)
+        (
+            st.extra_page,
+            st.cur_engine_page,
+            st.pieces.len().div_ceil(st.page_size.max(1)).max(1),
+            st.engine_tail_on_first,
+        )
+    };
+    let set_state = |extra_page: Option<usize>, cur_engine_page: usize, engine_tail_on_first: bool| {
+        if let Ok(mut g) = LONG_STATE.lock() {
+            if let Some(st) = g.as_mut() {
+                if st.spelling == spelling {
+                    st.extra_page = extra_page;
+                    st.cur_engine_page = cur_engine_page;
+                    st.engine_tail_on_first = engine_tail_on_first;
                 }
             }
-            None => Step::Engine,
         }
     };
-    match step {
-        Step::BackToLast => {
-            let g = LONG_STATE.lock().ok()?;
-            let st = g.as_ref()?;
-            Some((st.last_items.clone(), st.last_slots.clone(), st.last_page_no, true))
+    let extra_result = |page: usize| -> Option<(Vec<String>, Vec<PSlot>, usize, bool)> {
+        let g = LONG_STATE.lock().ok()?;
+        let st = g.as_ref()?;
+        if st.spelling != spelling {
+            return None;
         }
-        Step::Extra(p) => {
-            let mut g = LONG_STATE.lock().ok()?;
-            let st = g.as_mut()?;
-            st.extra_page = Some(p);
-            Some(long_extra_page(st, p))
+        Some(long_extra_page(st, page))
+    };
+    // 把一次 librime 翻页结果整理成对外返回：走 page_items（非首页原样透传＋汉字分区）并取回槽位。
+    let engine_page = |c: &rime::Candidates, page_no: usize, tail: bool| -> Option<(Vec<String>, Vec<PSlot>, usize, bool)> {
+        let (items, _) = page_items(spelling, c);
+        let slots = LAST_PAGE
+            .lock()
+            .ok()
+            .and_then(|g| if g.0 == spelling { Some(g.1.clone()) } else { None })
+            .unwrap_or_default();
+        Some((items, slots, total + page_no, tail))
+    };
+    match extra {
+        Some(k) => {
+            if forward {
+                if k + 1 < total {
+                    set_state(Some(k + 1), 0, tail_on_first);
+                    return extra_result(k + 1);
+                }
+                // 补充末页再往后：进入 librime 引擎第 2 页；引擎只有一页时原地不动（已是整体尾页）
+                if tail_on_first {
+                    return extra_result(k);
+                }
+                let c = with_engine(|r| r.flip(true))?;
+                if c.items.is_empty() {
+                    return None;
+                }
+                let page_no = c.page_no.max(0) as usize;
+                if page_no == 0 {
+                    // 引擎翻不动（只有首页）：停在补充末页
+                    set_state(Some(k), 0, true);
+                    return extra_result(k);
+                }
+                set_state(None, page_no, false);
+                engine_page(&c, page_no, c.is_last_page)
+            } else if k > 0 {
+                set_state(Some(k - 1), 0, tail_on_first);
+                extra_result(k - 1)
+            } else {
+                // 补充首页往回：有溢出页先回溢出页，否则回首页（librime 仍停在首页）
+                let over = {
+                    let g = OVERFLOW.lock().ok()?;
+                    match g.as_ref() {
+                        Some(o) if o.spelling == spelling && !o.items.is_empty() => Some(o.clone()),
+                        _ => None,
+                    }
+                };
+                if let Some(o) = over {
+                    // 已离开补充页回到溢出页：extra_page 复位为 None（否则在溢出页往回翻会再次落进本分支）
+                    set_state(None, 0, tail_on_first);
+                    if let Ok(mut g) = VPAGE.lock() {
+                        *g = (spelling.to_string(), -1);
+                    }
+                    return Some((o.items, o.slots, 1, false));
+                }
+                let c = with_engine(|r| r.candidates(spelling))?;
+                if c.items.is_empty() {
+                    return None;
+                }
+                let (items, _) = page_items(spelling, &c);
+                let slots = LAST_PAGE
+                    .lock()
+                    .ok()
+                    .and_then(|g| if g.0 == spelling { Some(g.1.clone()) } else { None })
+                    .unwrap_or_default();
+                set_state(None, 0, c.is_last_page);
+                Some((items, slots, 0, false))
+            }
         }
-        Step::Engine => {
-            let c = with_engine(|r| r.flip(forward))?;
-            if c.items.is_empty() {
-                return None;
-            }
-            let page_no = c.page_no.max(0) as usize;
-            let is_last = c.is_last_page;
-            // 引擎尾页再往后翻时 librime 会重复返回同一页 → 转入补充候选第 0 页
-            let at_tail = {
-                let g = LONG_STATE.lock().ok()?;
-                g.as_ref()
-                    .map(|st| forward && is_last && st.engine_tail && st.cur_engine_page == page_no)
-                    .unwrap_or(false)
-            };
-            if at_tail {
-                let mut g = LONG_STATE.lock().ok()?;
-                let st = g.as_mut()?;
-                st.extra_page = Some(0);
-                return Some(long_extra_page(st, 0));
-            }
-            let (items, _) = page_items(spelling, &c);
-            let slots = LAST_PAGE
-                .lock()
-                .ok()
-                .and_then(|g| if g.0 == spelling { Some(g.1.clone()) } else { None })
-                .unwrap_or_default();
-            if let Ok(mut g) = LONG_STATE.lock() {
-                if let Some(st) = g.as_mut() {
-                    st.cur_engine_page = page_no;
-                    st.engine_tail = is_last;
-                    if is_last {
-                        st.last_items = items.clone();
-                        st.last_slots = slots.clone();
-                        st.last_page_no = page_no;
+        None => {
+            if forward {
+                if cur_page == 0 {
+                    // 首页 → 补充字页 0（librime 停在首页；顺带把溢出页的 vp=-1 复位为首页）
+                    set_state(Some(0), 0, tail_on_first);
+                    if let Ok(mut g) = VPAGE.lock() {
+                        if g.0 == spelling {
+                            g.1 = 0;
+                        }
+                    }
+                    return extra_result(0);
+                }
+                // 引擎第 2 页起：正常往后翻；已在尾页再往后则原地返回同一页
+                let c = with_engine(|r| r.flip(true))?;
+                if c.items.is_empty() {
+                    return None;
+                }
+                let page_no = c.page_no.max(0) as usize;
+                if page_no == cur_page && c.is_last_page {
+                    return engine_page(&c, page_no, true);
+                }
+                if page_no <= cur_page {
+                    return None;
+                }
+                set_state(None, page_no, tail_on_first);
+                engine_page(&c, page_no, c.is_last_page)
+            } else if cur_page == 0 {
+                None
+            } else if cur_page == 1 {
+                // 引擎第 2 页往回 → 补充末页（librime 翻回首页）
+                let _ = with_engine(|r| r.flip(false));
+                set_state(Some(total - 1), 0, tail_on_first);
+                if let Ok(mut g) = VPAGE.lock() {
+                    if g.0 == spelling {
+                        g.1 = 0;
                     }
                 }
+                extra_result(total - 1)
+            } else {
+                let c = with_engine(|r| r.flip(false))?;
+                if c.items.is_empty() {
+                    return None;
+                }
+                let page_no = c.page_no.max(0) as usize;
+                if page_no == 0 {
+                    // 理论上不会（cur_page==1 已单独处理）：保守回到补充末页
+                    set_state(Some(total - 1), 0, tail_on_first);
+                    return extra_result(total - 1);
+                }
+                set_state(None, page_no, tail_on_first);
+                engine_page(&c, page_no, c.is_last_page)
             }
-            Some((items, slots, page_no, is_last))
         }
     }
 }
@@ -1805,20 +1913,30 @@ fn long_flip(spelling: &str, forward: bool) -> Option<(Vec<String>, Vec<PSlot>, 
 fn arrange_slots(spelling: &str, c: &rime::Candidates) -> (Vec<String>, Vec<PSlot>, bool) {
     let n = c.items.len();
     if c.page_no.max(0) != 0 {
-        // 非首页：原样显示（只剔除首页已注入过的符号项，它们已经在首页出现过），
-        // 每个位置的来源仍是引擎原始下标，COMMIT 取自 c.items 不受影响。
+        // 非首页：剔除首页已注入过的符号项（它们已经在首页出现过），其余候选按「汉字词在前、
+        // 非汉字（表情/符号/英文词）在后」稳定分区显示——表情与字共存于同一页，既不被删掉、
+        // 也不再插在字词中间占字词的位置。每个位置的来源仍是引擎原始下标，COMMIT 取自 c.items 不受影响。
         let shown = SHOWN_SYMS
             .lock()
             .map(|g| if g.0 == spelling { g.1.clone() } else { Vec::new() })
             .unwrap_or_default();
-        let mut items = Vec::with_capacity(n);
-        let mut slots = Vec::with_capacity(n);
+        let mut words: Vec<(String, PSlot)> = Vec::with_capacity(n);
+        let mut others: Vec<(String, PSlot)> = Vec::with_capacity(n);
         for (i, w) in c.items.iter().enumerate() {
             if shown.iter().any(|s| s == w) {
                 continue;
             }
-            items.push(w.clone());
-            slots.push(PSlot::Engine(i));
+            if is_word_text(w) {
+                words.push((w.clone(), PSlot::Engine(i)));
+            } else {
+                others.push((w.clone(), PSlot::Engine(i)));
+            }
+        }
+        let mut items = Vec::with_capacity(n);
+        let mut slots = Vec::with_capacity(n);
+        for (w, sl) in words.into_iter().chain(others) {
+            items.push(w);
+            slots.push(sl);
         }
         if let Ok(mut g) = VPAGE.lock() {
             *g = (spelling.to_string(), c.page_no.max(0));
@@ -1903,6 +2021,32 @@ fn page_items(spelling: &str, c: &rime::Candidates) -> (Vec<String>, bool) {
             for (k, w) in inj.into_iter().enumerate() {
                 items.insert(pos + k, w.clone());
                 slots.insert(pos + k, PSlot::Inj(w));
+            }
+        }
+        // 注入词（置顶 / 自定义 / 自造词）同样占首页槽位：超出 page_size 的尾部项顺延到溢出页最前面。
+        // 不能让首页多出一项——既与「每页 N 个」不符，也会让单行 N 格装不下。
+        let page_len = c.page_size.max(1) as usize;
+        if items.len() > page_len {
+            let over_items: Vec<String> = items.drain(page_len..).collect();
+            let over_slots: Vec<PSlot> = slots.drain(page_len..).collect();
+            if let Ok(mut g) = OVERFLOW.lock() {
+                let last = c.is_last_page;
+                let push_front = |o: &mut OverflowPage, oi: Vec<String>, os: Vec<PSlot>| {
+                    o.items.splice(0..0, oi);
+                    o.slots.splice(0..0, os);
+                    o.last = last;
+                };
+                match g.as_mut() {
+                    Some(o) if o.spelling == spelling => push_front(o, over_items, over_slots),
+                    _ => {
+                        *g = Some(OverflowPage {
+                            spelling: spelling.to_string(),
+                            items: over_items,
+                            slots: over_slots,
+                            last,
+                        });
+                    }
+                }
             }
         }
     }
@@ -2003,34 +2147,20 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
         if !c.items.is_empty() {
             let page_no = c.page_no.max(0) as usize;
             let (items, layout_has_sym) = page_items(&eff, &c);
-            // 长句拼写（音节数 ≥ 4）：准备按音节补充的常用字候选。
-            // 首页仍按原规则排列，翻到引擎尾页后再往后翻就接补充候选页（见 long_flip）。
+            // 多音节拼写（音节数 ≥ 2）：准备按音节补充的常用字候选。
+            // 首页仍按原规则排列；翻页顺序为 首页 → 溢出页(若有) → 补充字页 → librime 引擎第 2 页起（见 long_flip）。
+            let mut long_on = false;
             if page_no == 0 {
-                let slots = LAST_PAGE
-                    .lock()
-                    .ok()
-                    .and_then(|g| if g.0 == eff { Some(g.1.clone()) } else { None })
-                    .unwrap_or_default();
-                let is_last = c.is_last_page;
-                let st = long_pieces(&eff).map(|(syls, pieces)| {
-                    let (last_items, last_slots, last_page_no) = if is_last && slots.len() == items.len() {
-                        (items.clone(), slots.clone(), 0usize)
-                    } else {
-                        (Vec::new(), Vec::new(), 0usize)
-                    };
-                    LongState {
-                        spelling: eff.clone(),
-                        syls,
-                        pieces,
-                        page_size: c.page_size.max(1) as usize,
-                        extra_page: None,
-                        cur_engine_page: 0,
-                        engine_tail: is_last,
-                        last_items,
-                        last_slots,
-                        last_page_no,
-                    }
+                let st = long_pieces(&eff).map(|(syls, pieces)| LongState {
+                    spelling: eff.clone(),
+                    syls,
+                    pieces,
+                    page_size: c.page_size.max(1) as usize,
+                    extra_page: None,
+                    cur_engine_page: 0,
+                    engine_tail_on_first: c.is_last_page,
                 });
+                long_on = st.is_some();
                 if let Ok(mut g) = LONG_STATE.lock() {
                     *g = st;
                 }
@@ -2040,7 +2170,8 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
                 items,
                 if has_sym { "rime+symbols" } else { "rime" },
                 page_no,
-                c.is_last_page,
+                // 有补充字页时首页不是尾页（后面还有补充页可翻）
+                c.is_last_page && !long_on,
             );
         }
     }
@@ -2079,6 +2210,10 @@ struct FlipOut {
 /// 首页被符号注入/emoji 挤出的候选（溢出页）翻页。
 /// 返回 Some 表示这一翻由溢出页/首页接管（不调 librime 翻页）；None 表示交给后面的长句补充/librime 翻页。
 fn overflow_flip(sp: &str, forward: bool) -> Option<FlipOut> {
+    // 正停在多音节补充字页时由 long_flip 接管：此时 VPAGE 仍是 0，不能把这一页当成首页再送回溢出页
+    if long_in_extra(sp) {
+        return None;
+    }
     let over = {
         let g = OVERFLOW.lock().ok()?;
         match g.as_ref() {
@@ -2102,7 +2237,7 @@ fn overflow_flip(sp: &str, forward: bool) -> Option<FlipOut> {
             items: over.items,
             slots: over.slots,
             page: 1,
-            is_last: over.last,
+            is_last: over.last && !long_active(sp),
         });
     }
     if !forward && vp == -1 {
@@ -2117,10 +2252,10 @@ fn overflow_flip(sp: &str, forward: bool) -> Option<FlipOut> {
             items,
             slots,
             page: c.page_no.max(0) as usize,
-            is_last: c.is_last_page,
+            is_last: c.is_last_page && !long_active(sp),
         });
     }
-    if !forward && vp == 1 {
+    if !forward && vp == 1 && !long_active(sp) {
         // librime 第 1 页 → 溢出页：先把 librime 翻回首页，再显示溢出页
         let _ = with_engine(|r| r.flip(false));
         if let Ok(mut g) = VPAGE.lock() {
@@ -2134,6 +2269,10 @@ fn overflow_flip(sp: &str, forward: bool) -> Option<FlipOut> {
         });
     }
     if forward && vp == -1 && over.last {
+        // 有补充字页时溢出页之后还有补充页：交给 long_flip 继续往前翻
+        if long_active(sp) {
+            return None;
+        }
         // 溢出页已是最后一页：原地不动（is_last 让窗口/探针不再往后翻）
         return Some(FlipOut {
             items: over.items,
@@ -3578,7 +3717,8 @@ fn vpack_can_start(stage: u8, progress_ms: u64, now: u64) -> bool {
 }
 
 /// 语音包候选下载源：GitHub 直链 + 常用加速镜像；用户自定义地址（config 的 vpack_url
-/// 指向非本项目 GitHub Release）只测它自己，不套镜像前缀。
+/// 指向非本项目 GitHub Release）只测它自己，不套镜像前缀。更新清单 / 更新安装包同属
+/// 本项目 Release 资产，也复用这套候选源（见 `update_check_line` / `spawn_update_download`）。
 fn vpack_sources(url: &str) -> Vec<String> {
     let mut v = vec![url.to_string()];
     if let Some(rest) = url.strip_prefix("https://github.com/") {
@@ -4050,35 +4190,45 @@ static UPDATE: Mutex<UpdateState> = Mutex::new(UpdateState {
 /// → `OK updatecheck <0|1 有无新版本> latest=<ver> size=<n> sha256=<hex> notes=<hex>` / `ERR updatecheck <hex原因>`
 fn update_check_line() -> String {
     let url = update_manifest_url();
-    let dir = update_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let mf = dir.join("manifest.txt");
-    let _ = std::fs::remove_file(&mf);
     log(&format!("UPDATE check start url={:?}", redact_url(&url)));
-    // 清单很小，但慢代理下同样可能长时间阻塞；加停滞超时与总时限避免界面一直卡在「正在检查」
-    if let Err(e) = zime_voice::cloud::http_get_to_file_bounded(&url, &mf, &|_, _| {}, 15_000, 60_000) {
-        let _ = std::fs::remove_file(&mf);
-        let msg = format!("拉取更新清单失败：{}", e);
-        log(&format!("UPDATE check fetch err {:?}", e));
-        return format!("ERR updatecheck {}\n", hex_or_dash(&msg));
-    }
-    let text = match std::fs::read_to_string(&mf) {
-        Ok(t) => t,
+    // 更新清单与安装包同在 GitHub Release：复用下载侧的多源候选（直链 + 加速镜像 + kkgithub）。
+    // 与下载不同，这里不需要先测速排序：清单只有 1KB 左右，直接并发向所有源请求，谁先返回
+    // 「能解析成合法清单」的内容就用谁，其余源立即不再等待——直连 github.com 不通时照样能在
+    // 数秒内检查到新版本；单源每次尝试 4 秒超时、总等待上限 9 秒，不会长时间卡在「正在检查」。
+    let sources = vpack_sources(&url);
+    log(&format!("UPDATE check sources={}", sources.len()));
+    let got = zime_voice::cloud::http_get_text_first(
+        &sources,
+        1024 * 1024,
+        |t: &str| parse_update_manifest(t).map(|_| ()),
+        4_000,
+        9_000,
+    );
+    let (text, src_idx) = match got {
+        Ok(v) => v,
         Err(e) => {
-            let _ = std::fs::remove_file(&mf);
-            let msg = format!("读取更新清单失败：{}", e);
-            log(&format!("UPDATE check read err {:?}", e));
-            return format!("ERR updatecheck {}\n", hex_or_dash(&msg));
-        }
-    };
-    let _ = std::fs::remove_file(&mf);
-    let m = match parse_update_manifest(&text) {
-        Ok(m) => m,
-        Err(e) => {
-            log(&format!("UPDATE check parse err {:?}", e));
+            log(&format!("UPDATE check fetch err {:?}", e));
             return format!("ERR updatecheck {}\n", hex_or_dash(&e));
         }
     };
+    let m = match parse_update_manifest(&text) {
+        Ok(m) => m,
+        Err(e) => {
+            let msg = format!("更新清单内容非法：{}", e);
+            log(&format!(
+                "UPDATE check parse err src={} url={:?} err={:?}",
+                src_idx,
+                redact_url(&sources[src_idx]),
+                e
+            ));
+            return format!("ERR updatecheck {}\n", hex_or_dash(&msg));
+        }
+    };
+    log(&format!(
+        "UPDATE check src ok src={} url={:?}",
+        src_idx,
+        redact_url(&sources[src_idx])
+    ));
     let cur = zime_reg::VERSION;
     let avail = version_newer(&m.version, cur);
     let dl_url = resolve_update_download_url(&url, &m);
@@ -6146,6 +6296,22 @@ mod tests {
     }
 
     #[test]
+    fn update_manifest_url_gets_mirror_sources() {
+        // 默认更新清单地址必须套得上镜像候选：直连 github.com 不通时「检查更新」也有备用源
+        let s = vpack_sources(DEFAULT_UPDATE_URL);
+        assert_eq!(s[0], DEFAULT_UPDATE_URL, "原始地址必须排第一");
+        assert!(s.len() >= 10, "应含多个镜像候选，实际 {}", s.len());
+        assert!(
+            s.iter().skip(1).all(|u| u.ends_with("izyw/zime/releases/latest/download/manifest.txt")),
+            "镜像候选应指向同一份清单：{:?}",
+            s
+        );
+        // 自定义 update_url（非本项目地址）只用自己的，不套镜像
+        let c = "https://mirror.example/Zime/manifest.txt";
+        assert_eq!(vpack_sources(c), vec![c.to_string()]);
+    }
+
+    #[test]
     fn vpack_sources_adds_mirrors_only_for_project_releases() {
         let u = "https://github.com/izyw/zime/releases/download/voicepack-2026-06-05/Zime-voicepack-streaming-2026-06-05.zip";
         let s = vpack_sources(u);
@@ -6199,5 +6365,84 @@ mod tests {
         assert!(vpack_can_start(1, now - VPACK_STALE_MS * 3, now));
         // progress_ms 晚于 now（时钟异常）也不能误判为停滞
         assert!(!vpack_can_start(1, now + 5_000, now));
+    }
+
+    #[test]
+    fn long_pieces_rejects_non_lowercase_or_empty() {
+        // 只有纯小写字母串才进入多音节补充：空串、大写、空格、数字、汉字一律拒绝
+        // （不依赖词典数据，避免单测环境字典未初始化时误判）
+        assert!(long_pieces("").is_none());
+        assert!(long_pieces("Huxiaowei").is_none());
+        assert!(long_pieces("hu xiao").is_none());
+        assert!(long_pieces("hu2").is_none());
+        assert!(long_pieces("胡小伟").is_none());
+    }
+
+    #[test]
+    fn long_extra_pages_split_and_number() {
+        // 不依赖词典：手工构造 18 个补充字、每页 7 个 → 3 页（7 / 7 / 4）
+        let mk = |n: usize, tail: bool| LongState {
+            spelling: "zzlongtest".into(),
+            syls: vec!["zz".into(), "long".into(), "test".into()],
+            pieces: (0..n)
+                .map(|i| LongPiece { syl: i / 6, word: format!("字{}", i) })
+                .collect(),
+            page_size: 7,
+            extra_page: None,
+            cur_engine_page: 0,
+            engine_tail_on_first: tail,
+        };
+        let st = mk(18, false);
+        let (i0, s0, p0, last0) = long_extra_page(&st, 0);
+        assert_eq!((i0.len(), p0, last0), (7, 1, false));
+        assert_eq!(i0[0], "字0");
+        assert_eq!(i0[6], "字6");
+        assert!(
+            s0.iter().enumerate().all(|(i, sl)| matches!(sl, PSlot::Long(j) if *j == i)),
+            "每个补充字应记录来源下标 PSlot::Long(原下标)"
+        );
+        let (i1, s1, p1, last1) = long_extra_page(&st, 1);
+        assert_eq!((i1.len(), p1, last1), (7, 2, false));
+        assert_eq!(i1[0], "字7");
+        assert!(matches!(s1[0], PSlot::Long(7)));
+        let (i2, s2, p2, last2) = long_extra_page(&st, 2);
+        assert_eq!((i2.len(), p2, last2), (4, 3, false), "引擎还有后续页时补充末页不能算尾页");
+        assert_eq!((i2[0].as_str(), i2[3].as_str()), ("字14", "字17"));
+        assert!(matches!(s2[3], PSlot::Long(17)));
+        // 引擎只有一页（首页即尾页）：只有补充末页才是整体尾页，前面两页仍不是
+        let st = mk(18, true);
+        assert!(!long_extra_page(&st, 0).3);
+        assert!(!long_extra_page(&st, 1).3);
+        let (_, _, p2, last2) = long_extra_page(&st, 2);
+        assert_eq!((p2, last2), (3, true));
+        // 字数正好整除页大小：不多出空页
+        let st = mk(14, true);
+        let (i1, _, p1, last1) = long_extra_page(&st, 1);
+        assert_eq!((i1.len(), p1, last1), (7, 2, true));
+        // page_size 为 0 时按 1 处理，不除零
+        let st = LongState { page_size: 0, ..mk(3, true) };
+        let (i0, s0, p0, last0) = long_extra_page(&st, 0);
+        assert_eq!((i0, p0, last0), (vec!["字0".into()], 1, false));
+        assert!(matches!(s0[0], PSlot::Long(0)));
+    }
+
+    #[test]
+    fn arrange_slots_keeps_symbols_after_words_on_later_pages() {
+        // 非首页：表情/英文不占汉字位置、也不丢失——汉字词保持原顺序在前，非汉字按原顺序在后，
+        // 槽位仍指向引擎原始下标（COMMIT 取词不错位）
+        let c = rime::Candidates {
+            items: vec!["😄".into(), "中国".into(), "https".into(), "你好".into(), "🇨🇳".into()],
+            page_no: 1,
+            is_last_page: true,
+            ..Default::default()
+        };
+        let (items, slots, flag) = arrange_slots("zzlongtest", &c);
+        assert_eq!(items, vec!["中国", "你好", "😄", "https", "🇨🇳"]);
+        assert!(matches!(slots[0], PSlot::Engine(1)));
+        assert!(matches!(slots[1], PSlot::Engine(3)));
+        assert!(matches!(slots[2], PSlot::Engine(0)));
+        assert!(matches!(slots[3], PSlot::Engine(2)));
+        assert!(matches!(slots[4], PSlot::Engine(4)));
+        assert!(!flag, "非首页分支不额外标尾页，由调用方按引擎页码判定");
     }
 }

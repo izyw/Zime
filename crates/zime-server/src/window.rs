@@ -123,7 +123,6 @@ impl T {
     // —— 通用 ——
     const MIN_W: i32 = 288;
     const MAX_W: i32 = 452;
-    const FADE_W: i32 = 24;
     const ITEM_H: i32 = 32;
     const ITEM_PAD_X: i32 = 8;
     const ITEM_RADIUS: i32 = 8;
@@ -683,53 +682,65 @@ fn compute_layout(
     let pager = page > 0 || !is_last;
     l.pager = pager;
 
-    // 候选项（双行/单行共用）：水平流式排布，超出最大宽度则截断并做右侧渐隐。
+    // 候选项（双行/单行共用）：水平流式排布，一行装满就换行继续排——本页所有候选项
+    // 都排进 rects 显示出来，不再按最大宽度截断隐藏（被截断的项点「更多」直接翻页
+    // 跳过，用户永远看不到、也选不到）。只有行首单个候选本身就比整行宽时，才把它裁
+    // 到可用宽度、文字用省略号收尾。
     // 每项按「常规 + 选中加粗」两种字重量宽取较大者预留下来：选中状态不重算布局
     // （只切换高亮），预留不够会把加粗后的拉丁字母/符号裁成省略号（如 DeepSeek → DeepSe…）。
+    // 返回（各行中最右端的 x，行数）。
     let flow = |l: &mut Layout,
                 x_start: i32,
                 item_top: i32,
                 limit_right: i32,
+                row_step: i32,
                 f_idx: HFONT,
                 f_word: HFONT,
-                f_bold: HFONT| {
+                f_bold: HFONT|
+     -> (i32, i32) {
         let mut x = x_start;
-        let mut trunc = false;
+        let mut rows: i32 = 1;
+        let mut max_x = x_start;
         for (i, it) in items.iter().enumerate() {
-            let pad_l_i = if i == 0 { 0 } else { pad_item };
             let extra = if pins[i] { pin_w + pin_gap } else { 0 };
             let nw = tw(hdc, f_idx, &(i + 1).to_string());
             let ww_n = item_width(hdc, it, l.font_word, f_word, theme::font_weight());
             let ww_b = item_width(hdc, it, l.font_word, f_bold, bold_w);
             let ww = ww_n.max(ww_b);
+            let head = x == x_start;
+            let mut pad_l_i = if head { 0 } else { pad_item };
             let mut total = pad_l_i + nw + gap + extra + ww + pad_item;
-            if i > 0 && x + total > limit_right {
-                trunc = true;
-                break;
+            if !head && x + total > limit_right {
+                // 本行剩余宽度放不下：另起一行（换行后的行首不留项间距，与首行对齐）
+                x = x_start;
+                rows += 1;
+                pad_l_i = 0;
+                total = nw + gap + extra + ww + pad_item;
             }
-            if i == 0 && x + total > limit_right {
-                // 第一个候选就超宽：截到可用宽度，文字用省略号收尾
+            if x == x_start && x + total > limit_right {
+                // 行首这一项就比整行宽：截到可用宽度，文字用省略号收尾
                 total = (limit_right - x).max(pad_l_i + nw + gap + pad_item + sc(12));
             }
+            let top = item_top + (rows - 1) * row_step;
             let r = RECT {
                 left: x,
-                top: item_top,
+                top,
                 right: x + total,
-                bottom: item_top + item_h,
+                bottom: top + item_h,
             };
             let num = RECT {
                 left: x + pad_l_i,
-                top: item_top,
+                top,
                 right: x + pad_l_i + nw,
-                bottom: item_top + item_h,
+                bottom: top + item_h,
             };
             let wl = x + pad_l_i + nw + gap + extra;
             let word_right = (x + total - pad_item).max(wl);
             let word = RECT {
                 left: wl,
-                top: item_top,
+                top,
                 right: word_right,
-                bottom: item_top + item_h,
+                bottom: top + item_h,
             };
             let uw = (ww_b.min(word_right - wl)).max(0);
             l.rects.push(r);
@@ -742,8 +753,9 @@ fn compute_layout(
                 0
             });
             x += total;
+            max_x = max_x.max(x);
         }
-        (x, trunc)
+        (max_x, rows)
     };
 
     match kind {
@@ -772,9 +784,9 @@ fn compute_layout(
             let max_w = sc(T::MAX_W);
             let limit_right = max_w - pad_r - more_ml - more_w;
 
-            let (x_end, trunc) = flow(&mut l, pad_l, item_top, limit_right, f_idx, f_word, f_bold);
-            let base_right = if trunc { limit_right } else { x_end };
-            let mut w = base_right + more_ml + more_w + pad_r;
+            // 一行放不下就换行：rows 行把整页候选全部排出来（不再截断隐藏）
+            let (x_end, rows) = flow(&mut l, pad_l, item_top, limit_right, row_h, f_idx, f_word, f_bold);
+            let mut w = x_end + more_ml + more_w + pad_r;
             w = w.max(sc(T::MIN_W));
             let more_left = w - pad_r - more_w;
             let more_top = row_top + (row_h - more_w) / 2;
@@ -784,15 +796,6 @@ fn compute_layout(
                 right: more_left + more_w,
                 bottom: more_top + more_w,
             };
-            if trunc {
-                let fr = limit_right.min(more_left - more_ml);
-                l.fade = RECT {
-                    left: (fr - sc(T::FADE_W)).max(pad_l),
-                    top: item_top,
-                    right: fr,
-                    bottom: item_top + item_h,
-                };
-            }
 
             // 组字串行：拼音 + 朱砂光标
             l.py_draw = !spelling.is_empty();
@@ -823,7 +826,7 @@ fn compute_layout(
             };
 
             l.w = w;
-            l.h = row_top + row_h + pad_b;
+            l.h = row_top + rows * row_h + pad_b;
         }
         Kind::Single => {
             l.font_word = sc(font_px_word());
@@ -849,9 +852,8 @@ fn compute_layout(
             l.py_draw = false;
             let x = pad_l;
 
-            let (x_end, trunc) = flow(&mut l, x, row_top, limit_right, f_idx, f_word, f_bold);
-            let base_right = if trunc { limit_right } else { x_end };
-            let mut w = base_right + more_ml + more_w + pad_r;
+            let (x_end, rows) = flow(&mut l, x, row_top, limit_right, row_h, f_idx, f_word, f_bold);
+            let mut w = x_end + more_ml + more_w + pad_r;
             w = w.max(sc(T::MIN_W));
             let more_left = w - pad_r - more_w;
             let more_top = row_top + (row_h - more_w) / 2;
@@ -861,17 +863,8 @@ fn compute_layout(
                 right: more_left + more_w,
                 bottom: more_top + more_w,
             };
-            if trunc {
-                let fr = limit_right.min(more_left - more_ml);
-                l.fade = RECT {
-                    left: (fr - sc(T::FADE_W)).max(x),
-                    top: row_top,
-                    right: fr,
-                    bottom: row_top + item_h,
-                };
-            }
             l.w = w;
-            l.h = row_top + row_h + pad_b;
+            l.h = row_top + rows * row_h + pad_b;
         }
         Kind::Panel => {
             l.font_word = sc(font_px_word());
@@ -2467,11 +2460,10 @@ mod tests {
         RECT { left: l, top: t, right: rr, bottom: b }
     }
 
-    /// 一行放不下时布局会截断：rects 只含实际显示的项（少于 items），
-    /// 命中测试必须仍能命中可见项——旧判据要求 rects.len() == items.len()，
-    /// 截断后 hover/点击全部失效。
+    /// 布局的 rects 可能少于 items（如无候选/异常态）：命中测试不能要求两者等长，
+    /// 仍要命中实际有热区的可见项；items 数量变了（布局过期）时则不命中。
     #[test]
-    fn hit_test_truncated_row_still_hits_visible_item() {
+    fn hit_test_partial_rects_still_hits_visible_and_rejects_stale_layout() {
         let mut st = State::default();
         st.visible = true;
         st.items = (1..=9).map(|i| i.to_string()).collect();
@@ -2480,7 +2472,7 @@ mod tests {
         st.layout.rects = (0..7).map(|i| r(i * 50, 0, i * 50 + 48, 30)).collect();
         assert_eq!(hit_test(&st, 10, 10), Hit::Item(0));
         assert_eq!(hit_test(&st, 305, 15), Hit::Item(6));
-        // 被截断的第 8、9 项没有热区，不命中
+        // 没有热区的项不命中
         assert_eq!(hit_test(&st, 400, 10), Hit::None);
         // 布局与当前 items 数量不再对应（过期）时不命中
         st.items.push("x".into());
