@@ -1,6 +1,25 @@
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.4.1`，每段 1~9、逢 9 进位：1.4.1 → 1.4.2），对外显示为 `V1.4.1`。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.4.2`，每段 1~9、逢 9 进位：1.4.2 → 1.4.3），对外显示为 `V1.4.2`。
+
+## [V1.4.2] — 2026-12-24
+
+版本号 `1.4.1 → 1.4.2`。本版修复两项用户反馈：成对符号（括号 / 引号 / 书名号等）中间输入内容后光标不会自动移到右符号右边（选词上屏、粘贴两条路径），以及设置「输入法」页调整系统输入法顺序 / 默认输入法后系统实际切换顺序不生效。验证：`cargo test --workspace` 86 项全过（2+2+55+5+4+18）；`tools/regress.py` 全量 281 项 PASS 280、FAIL 1（唯一失败为既有数据问题：学习词库繁体「中國」致 `词库 中国` 1 项；20 张界面基线已重录并对比通过，含「关于」页 V1.4.2）；`tools/daily_use_test.py` 85/87 + 引擎快检 12/13（差异项均为既有词频 / 学习库数据：`da` 首位「打」、`zhongguo` 首位「中國」、`laoshi` 首位「老是」）；`zime-sim --e2e` 13/13；实机 / 管道验证见各条目；本机 1.4.2 服务 `HELLO → OK 5 zime-server-1.4.2`。安装包 `dist\Zime-1.4.2-setup.exe`（65482208 字节，SHA-256 `953e1f6ca567f611a3ed8361fe1b438777228f3b685b062af3781af97379d72c`），在线更新清单 `manifest.txt`。
+
+### 修复
+
+- **成对符号中间输入完内容后光标不自动跳到右符号右边**（`crates/zime-tsf-probe/src/lib.rs`）：
+  - 选词路径：左括号上屏后光标居中并记录配对状态（`PairArm{close, ctx}`）；选词上屏（`Action::Commit`）时若光标右邻仍是配对的闭符号，则 `arm_arrow(0x27)` 把光标移到右符号右边，随后无需点鼠标或按方向键即可继续输入。
+  - 粘贴路径：`Ctrl+V` / `Shift+Insert` 手势识别原先只在 `OnTestKeyDown` 里，但 Win11 记事本等宿主不调用它，只调 `OnKeyDown`。现移入 `OnKeyDown`（`wants_key` 放行前）识别并启动 `SetTimer` 粘贴监视（只读探测左侧快照 + 右邻仍为闭符号），粘贴落地即跳右；超时、失焦、进入组合或其它按键即取消。
+
+- **设置「输入法」页调整系统输入法顺序 / 默认输入法后不生效**（`crates/zime-server/src/im.rs`）：
+  - 根因：只改 `HKCU\Control Panel\International\User Profile\<语言>` 的序号并广播 `WM_SETTINGCHANGE` 时，注册表与 `Get-WinUserLanguageList` 都已更新，但系统运行中的切换顺序（`Win+空格` / 任务栏切换器）是 `TextInputFramework` 内存缓存，不会跟随刷新。
+  - 修复：`IMORDER` 写完注册表后调用 `Set-WinUserLanguageList` 重设该语言的 `InputMethodTips`，`IMDEFAULT` 后调用 `Set-WinDefaultInputMethodOverride`（`powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass`，`CREATE_NO_WINDOW` 不闪黑框），与 Windows 设置页同一条路径；接口失败时返回「已写入注册表，但通知系统即时生效失败（重新登录后生效）」，不阻止注册表落盘。实测改成非旋转顺序后 `Win+空格` 切换循环即时变为新顺序。
+
+### 测试
+
+- `tools/daily_use_test.py`：4 条成对符号用例同步新行为（`( nihao 空格 shi 空格` → `（你好）是` 等，选词上屏后自动跳右并可直接继续输入）；单独复跑标点分类 17/17 通过。
+- 其余回归：见本条目开头验证记录；`tools/regress.py --no-ui` 非界面部分 261 项中除 1 项既有词库「中國」外在回归途中出现 6 项用户词条数瞬态差异（内存计数 604 vs 磁盘 677），单独复跑词库段 46/46 通过。
 
 ## [V1.4.1] — 2026-12-22
 
