@@ -18,6 +18,8 @@
 //!   才是桌面全局激活值（同一线程调过 ActivateProfile 后会被本地值污染）。
 
 use std::cell::Cell;
+use std::os::windows::process::CommandExt;
+use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -407,6 +409,53 @@ fn notify_users() {
     }
 }
 
+/// 用 PowerShell 调系统设置接口（`Set-WinUserLanguageList` / `Set-WinDefaultInputMethodOverride`）。
+///
+/// 实测（Win11 26H2）：只改 `User Profile\<语言>` 的 DWORD 序号并广播 `WM_SETTINGCHANGE`，
+/// 注册表与 `Get-WinUserLanguageList` 都已是新顺序，但系统运行中的输入法切换顺序
+/// （Win+空格 / 任务栏切换器）仍按旧缓存循环——它是 `TextInputFramework` 的内存状态，
+/// 只有走 Windows 设置页同款的语言列表接口才会立刻刷新。所以这里在写完注册表后再调一次。
+fn run_ps(script: &str) -> Result<(), String> {
+    let exe = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+    let program = if std::path::Path::new(exe).exists() { exe } else { "powershell.exe" };
+    let out = Command::new(program)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW：不闪黑框
+        .output()
+        .map_err(|e| format!("启动 PowerShell 失败（{}）", e))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let code = out
+        .status
+        .code()
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "未知".to_string());
+    Err(format!("系统接口返回失败（退出码 {}）", code))
+}
+
+/// 让系统切换顺序与传入的新顺序即时一致（与 Windows 设置改键盘顺序走同一条路）。
+fn refresh_language_list(lang: &str, specs: &[String]) -> Result<(), String> {
+    let list = specs
+        .iter()
+        .map(|s| format!("'{}'", s.replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(",");
+    let script = format!(
+        "$ErrorActionPreference='Stop'; $l=Get-WinUserLanguageList; $z=$l|Where-Object{{$_.LanguageTag -eq '{lang}'}}; if(-not $z){{exit 3}}; $z.InputMethodTips.Clear(); foreach($s in @({list})){{[void]$z.InputMethodTips.Add($s)}}; Set-WinUserLanguageList -LanguageList $l -Force",
+        lang = lang.replace('\'', "''"),
+        list = list,
+    );
+    run_ps(&script)
+}
+
 /// 按给定顺序改写系统输入法顺序。要求给出的清单与系统现有清单一致（防止把漏项写成脏数据）。
 pub fn reorder(specs: &[String]) -> Result<usize, String> {
     let lang = user_lang();
@@ -435,6 +484,9 @@ pub fn reorder(specs: &[String]) -> Result<usize, String> {
             .map_err(|e| format!("写入顺序失败：{}", e))?;
     }
     notify_users();
+    // 再走系统接口把运行中的切换顺序缓存刷新掉（只写注册表不会立刻生效）
+    refresh_language_list(&lang, specs)
+        .map_err(|e| format!("顺序已写入注册表，但通知系统即时生效失败（重新登录后生效）：{}", e))?;
     Ok(specs.len())
 }
 
@@ -453,6 +505,13 @@ pub fn set_default(spec: &str) -> Result<(), String> {
     )
     .map_err(|e| format!("写入默认输入法失败：{}", e))?;
     notify_users();
+    // 与 Windows 设置「替代默认输入法」同路刷新，避免只改注册表后运行中的默认值缓存不更新
+    let tip = found.spec.replace('\'', "''");
+    run_ps(&format!(
+        "Set-WinDefaultInputMethodOverride -InputTip '{}'",
+        tip
+    ))
+    .map_err(|e| format!("默认输入法已写入注册表，但通知系统即时生效失败（重新登录后生效）：{}", e))?;
     Ok(())
 }
 

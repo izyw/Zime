@@ -33,8 +33,8 @@ use windows::Win32::UI::TextServices::{
     ITfInputProcessorProfileMgr, ITfInsertAtSelection, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, INSERT_TEXT_AT_SELECTION_FLAGS,
     ITfProperty, ITfRange, ITfTextInputProcessor, ITfTextInputProcessor_Impl, ITfThreadMgr,
     ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl, TF_AE_END, TF_ANCHOR_END, TF_ANCHOR_START, TF_ATTR_INPUT, TF_CONTEXT_EDIT_CONTEXT_FLAGS, TF_CT_NONE,
-    TF_DA_COLOR, TF_DA_COLOR_0, TF_DEFAULT_SELECTION, TF_DISPLAYATTRIBUTE, TF_ES_ASYNCDONTCARE, TF_ES_READWRITE,
-    TF_ES_SYNC, TF_IAS_QUERYONLY, TF_LS_DOT, TF_SELECTION, TF_SELECTIONSTYLE, TF_S_ASYNC, CLSID_TF_CategoryMgr,
+    TF_DA_COLOR, TF_DA_COLOR_0, TF_DEFAULT_SELECTION, TF_DISPLAYATTRIBUTE, TF_ES_ASYNCDONTCARE, TF_ES_READ,
+    TF_ES_READWRITE, TF_ES_SYNC, TF_IAS_QUERYONLY, TF_LS_DOT, TF_SELECTION, TF_SELECTIONSTYLE, TF_S_ASYNC, CLSID_TF_CategoryMgr,
     CLSID_TF_InputProcessorProfiles, GUID_PROP_ATTRIBUTE, GUID_TFCAT_TIP_KEYBOARD,
 };
 
@@ -147,6 +147,8 @@ enum Action {
     VoiceCancel,
     /// 诊断：读取当前文档文本、光标偏移与选区长度（只读，不写入）。
     ReadAll,
+    /// 只读探测光标上下文：右邻字符 + 光标左侧一段文本（粘贴监视用，不写入）。
+    ProbeCaret,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -404,6 +406,11 @@ unsafe extern "system" fn sink_wndproc(
         }
         return windows::Win32::Foundation::LRESULT(0);
     }
+    if msg == WM_TIMER && wparam.0 == TIMER_PASTE {
+        // 成对符号中间粘贴：轮询等粘贴内容落定后补发 →（见 handle_paste_tick）。
+        handle_paste_tick();
+        return windows::Win32::Foundation::LRESULT(0);
+    }
     if msg == WM_TIMER && wparam.0 == TIMER_ARROW {
         // 成对符号补全后的方向键补发：等当前按键（如 Shift+9 的 '('）的修饰键松开、
         // 且宿主仍停留在补全刚完成的状态时，再发 ←/→，让宿主自己移动光标。
@@ -520,6 +527,218 @@ fn modifier_down() -> bool {
         }
     }
     false
+}
+
+// ---------------------------------------------------------------------------
+// 成对符号「中间」状态与粘贴监视：
+// 1) sym_mid 补全插入一对符号、光标居中后记下闭符号（PairArm）；
+// 2) 选词上屏（Action::Commit）后若光标右邻仍是该闭符号，补发 → 跳到右符号右侧；
+// 3) 在中间按 Ctrl+V / Shift+Insert 时（OnTestKeyDown 才能看到，wants_key 会放行给宿主），
+//    记下光标左侧快照并轮询，等粘贴内容落定后补发 → 跳到右符号右侧。
+// ---------------------------------------------------------------------------
+
+/// 粘贴后等待内容落定的定时器（与方向键补发定时器分开）。
+const TIMER_PASTE: usize = 0x5A4E;
+const PASTE_TICK_MS: u32 = 12;
+/// 等宿主完成粘贴的最长时间（毫秒）：超时放弃自动跳右。
+const PASTE_WAIT_MAX_MS: u64 = 1500;
+/// 光标左侧快照/对比的 UTF-16 码元上限。
+const PASTE_SNAP_UNITS: i32 = 16;
+
+/// 成对符号「中间」状态：补全时插入的右半闭符号 + 上下文指针。
+#[derive(Clone, Copy, Debug)]
+struct PairArm {
+    close: char,
+    /// 补全发生时的 ITfContext 原始指针（防止切换窗口后误判）。
+    ctx: isize,
+}
+
+/// 正在等待宿主完成的一次粘贴。
+#[derive(Clone, Debug)]
+struct PasteWatch {
+    close: char,
+    ctx: isize,
+    /// 按下粘贴键前光标左侧一段文本（用于判断粘贴内容是否已落定）。
+    left_before: String,
+    deadline: std::time::Instant,
+}
+
+thread_local! {
+    static PAIR_ARM: RefCell<Option<PairArm>> = const { RefCell::new(None) };
+    static PASTE_WATCH: RefCell<Option<PasteWatch>> = const { RefCell::new(None) };
+    /// 只读探测结果：(光标右邻字符, 光标左侧快照文本)。
+    static CARET_PROBE: RefCell<(Option<char>, String)> =
+        const { RefCell::new((None, String::new())) };
+}
+
+fn set_pair_arm(close: char, context: &ITfContext) {
+    PAIR_ARM.with(|c| {
+        *c.borrow_mut() = Some(PairArm {
+            close,
+            ctx: context.as_raw() as isize,
+        });
+    });
+    log(&format!("  pair arm close={:?}", close));
+}
+
+fn clear_pair_arm() {
+    PAIR_ARM.with(|c| {
+        *c.borrow_mut() = None;
+    });
+}
+
+/// 是否是系统粘贴手势（Ctrl+V / Shift+Insert）。这类按键按住 Ctrl/Shift 时
+/// `wants_key` 返回 false、不走 OnKeyDown，只能从 `OnTestKeyDown` 看到。
+fn paste_gesture(vk: u32) -> Option<&'static str> {
+    let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } as u16 & 0x8000 != 0;
+    let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } as u16 & 0x8000 != 0;
+    let shift = unsafe { GetKeyState(0x10) } as u16 & 0x8000 != 0;
+    if vk == 0x56 && ctrl && !alt {
+        return Some("ctrl+v");
+    }
+    if vk == 0x2D && shift && !ctrl && !alt {
+        return Some("shift+insert");
+    }
+    None
+}
+
+/// 在同步只读编辑会话里探测光标（不写文档）。返回会话是否执行成功。
+fn request_edit_ro(context: &ITfContext) -> bool {
+    let tid = with_host(|host| host.client_id);
+    let session: ITfEditSession = EditSession {
+        action: Action::ProbeCaret,
+    }
+    .into();
+    let flags: TF_CONTEXT_EDIT_CONTEXT_FLAGS = TF_ES_SYNC | TF_ES_READ;
+    EDIT_OK.with(|c| c.set(false));
+    EDIT_RAN.with(|c| c.set(false));
+    match unsafe { context.RequestEditSession(tid, &session, flags) } {
+        Ok(hr) => EDIT_RAN.with(|c| c.get()) && EDIT_OK.with(|c| c.get()) && hr.0 >= 0,
+        Err(e) => {
+            log(&format!("  RequestEditSession(ro) FAIL 0x{:08X}", e.code().0 as u32));
+            false
+        }
+    }
+}
+
+/// 放行粘贴键前调用：若光标正停在补全的成对符号中间，记下快照并启动轮询。
+fn maybe_watch_paste(context: &ITfContext, how: &str) {
+    cancel_paste_watch();
+    // 组合中/有拼音时不监视（粘贴与输入法状态混杂）
+    if with_host(|h| !h.spelling.is_empty() || h.composition.is_some()) {
+        return;
+    }
+    let Some(arm) = PAIR_ARM.with(|c| *c.borrow()) else {
+        return;
+    };
+    if context.as_raw() as isize != arm.ctx {
+        return;
+    }
+    with_host(|h| h.context = Some(context.clone()));
+    if !request_edit_ro(context) {
+        log("  paste watch: probe ro failed");
+        return;
+    }
+    let (right, left) = CARET_PROBE.with(|c| {
+        let g = c.borrow();
+        (g.0, g.1.clone())
+    });
+    if right != Some(arm.close) {
+        clear_pair_arm();
+        return;
+    }
+    let hwnd = ensure_sink_window();
+    if hwnd == 0 {
+        return;
+    }
+    PASTE_WATCH.with(|c| {
+        *c.borrow_mut() = Some(PasteWatch {
+            close: arm.close,
+            ctx: arm.ctx,
+            left_before: left,
+            deadline: std::time::Instant::now()
+                + std::time::Duration::from_millis(PASTE_WAIT_MAX_MS),
+        });
+    });
+    let _ = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::SetTimer(
+            Some(core::mem::transmute::<isize, windows::Win32::Foundation::HWND>(
+                hwnd,
+            )),
+            TIMER_PASTE,
+            PASTE_TICK_MS,
+            None,
+        )
+    };
+    log(&format!("  paste watch start {} close={:?}", how, arm.close));
+}
+
+fn cancel_paste_watch() {
+    let had = PASTE_WATCH.with(|c| c.borrow_mut().take()).is_some();
+    if had {
+        let hwnd = SINK_HWND.with(|c| c.get());
+        if hwnd != 0 {
+            let _ = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                    Some(core::mem::transmute::<isize, windows::Win32::Foundation::HWND>(
+                        hwnd,
+                    )),
+                    TIMER_PASTE,
+                )
+            };
+        }
+    }
+}
+
+/// 粘贴监视轮询：光标右邻仍是补全的闭符号、且左侧快照变了 → 粘贴已落定，
+/// 解除配对状态并补发一次 →。
+fn handle_paste_tick() {
+    let Some(w) = PASTE_WATCH.with(|c| c.borrow().clone()) else {
+        cancel_paste_watch();
+        return;
+    };
+    let expired = std::time::Instant::now() > w.deadline;
+    let busy = with_host(|h| !h.spelling.is_empty() || h.composition.is_some());
+    if expired || busy || !focused_is_host_context() {
+        log(&format!(
+            "  paste watch cancel expired={} busy={} focus={}",
+            expired,
+            busy,
+            focused_is_host_context()
+        ));
+        cancel_paste_watch();
+        return;
+    }
+    let Some(ctx) = with_host(|h| h.context.clone()) else {
+        cancel_paste_watch();
+        return;
+    };
+    if ctx.as_raw() as isize != w.ctx {
+        cancel_paste_watch();
+        return;
+    }
+    if !request_edit_ro(&ctx) {
+        return; // 下一 tick 再试，超时兜底
+    }
+    let (right, left) = CARET_PROBE.with(|c| {
+        let g = c.borrow();
+        (g.0, g.1.clone())
+    });
+    if right != Some(w.close) {
+        log(&format!("  paste watch: caret left pair right={:?}", right));
+        cancel_paste_watch();
+        clear_pair_arm();
+        return;
+    }
+    if left != w.left_before {
+        cancel_paste_watch();
+        clear_pair_arm();
+        log(&format!(
+            "  paste landed: jump over {:?} left={:?}",
+            w.close, left
+        ));
+        arm_arrow(0x27);
+    }
 }
 
 /// 当前 TSF 焦点是否仍是补全发生时的那个文档上下文（防止补发按键打到别的窗口）。
@@ -665,6 +884,79 @@ fn is_pair_of(o: char, c: char) -> bool {
 fn is_pair_str(s: &str) -> bool {
     let v: Vec<char> = s.chars().collect();
     v.len() == 2 && is_pair_of(v[0], v[1]) && s.encode_utf16().count() == 2
+}
+
+/// 上屏文本末尾若是成对符号（如「你好（）」「“”」），返回它的右半字符。
+fn pair_close_of_end(s: &str) -> Option<char> {
+    let mut it = s.chars().rev();
+    let close = it.next()?;
+    let open = it.next()?;
+    if is_pair_of(open, close) {
+        Some(close)
+    } else {
+        None
+    }
+}
+
+/// 读某个 range 末尾之后紧邻的第一个字符（不移动光标、不改文档）。
+fn char_after_range(range: &ITfRange, ec: u32) -> Option<char> {
+    let r = unsafe { range.Clone() }.ok()?;
+    if unsafe { r.Collapse(ec, TF_ANCHOR_END) }.is_err() {
+        return None;
+    }
+    let mut shifted = 0i32;
+    if unsafe { r.ShiftEnd(ec, 1, &mut shifted, ptr::null()) }.is_err() || shifted == 0 {
+        return None;
+    }
+    let (t, _) = read_range_text(&r, ec);
+    t.chars().next()
+}
+
+/// 读光标左侧一小段文本（最多 `units` 个 UTF-16 码元；不改文档、不移动光标）。
+fn text_before_caret(context: &ITfContext, ec: u32, units: i32) -> String {
+    let mut sel: [TF_SELECTION; 1] = unsafe { zeroed() };
+    let mut fetched = 0u32;
+    if unsafe { context.GetSelection(ec, TF_DEFAULT_SELECTION, &mut sel, &mut fetched) }.is_err()
+        || fetched == 0
+    {
+        return String::new();
+    }
+    let range = match &*sel[0].range {
+        Some(r) => r.clone(),
+        None => {
+            unsafe { ManuallyDrop::drop(&mut sel[0].range) };
+            return String::new();
+        }
+    };
+    unsafe { ManuallyDrop::drop(&mut sel[0].range) };
+    if unsafe { range.Collapse(ec, TF_ANCHOR_END) }.is_err() {
+        return String::new();
+    }
+    let mut shifted = 0i32;
+    let _ = unsafe { range.ShiftStart(ec, -units, &mut shifted, ptr::null()) };
+    let (t, _) = read_range_text(&range, ec);
+    t
+}
+
+/// 提交/插入完成后的 range 末尾是否仍紧邻补全时的闭符号（是则返回该闭符号）。
+/// 不满足时顺手清掉配对状态（光标已离开或符号被删）。
+fn pair_arm_holds_after(range: &ITfRange, ec: u32, context: &ITfContext) -> Option<char> {
+    let arm = PAIR_ARM.with(|c| *c.borrow())?;
+    if context.as_raw() as isize != arm.ctx {
+        clear_pair_arm();
+        return None;
+    }
+    let right = char_after_range(range, ec).or_else(|| char_after_caret(context, ec));
+    if right == Some(arm.close) {
+        Some(arm.close)
+    } else {
+        log(&format!(
+            "  pair arm miss: right={:?} expect={:?}",
+            right, arm.close
+        ));
+        clear_pair_arm();
+        None
+    }
 }
 
 /// 语音组合通道的命令处理（在 TSF 线程上执行）：
@@ -1708,6 +2000,14 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
     ));
 
     match action {
+        Action::ProbeCaret => {
+            let right = char_after_caret(&context, ec);
+            let left = text_before_caret(&context, ec, PASTE_SNAP_UNITS);
+            CARET_PROBE.with(|c| {
+                *c.borrow_mut() = (right, left);
+            });
+            Ok(())
+        }
         Action::Update => {
             let spelling = with_host(|host| host.spelling.clone());
             let w = wide(&spelling);
@@ -1829,6 +2129,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 if char_after_caret(&context, ec) == Some(close) {
                     log(&format!("  InsertPunct {:?} skip over {:?}", text, close));
                     // 光标跳过右半符号：补发一次原生右方向键，让宿主自己把光标右移一格
+                    clear_pair_arm();
                     arm_arrow(0x27);
                     return Ok(());
                 }
@@ -1842,8 +2143,13 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
             );
             // 成对符号（mid）这里只负责把光标放到插入文本末尾，居中由调用方在会话返回后
             // 补发一次原生左方向键完成（见 inject_arrow 注释）。
-            let _ = mid;
             set_caret_end(&context, ec, &r);
+            if *mid && is_pair_str(&out) {
+                // 记下「光标居中后停在这对符号中间」：中间输入完内容（选词/粘贴）自动跳到右符号右侧
+                if let Some(close) = out.chars().nth(1) {
+                    set_pair_arm(close, &context);
+                }
+            }
             log(&format!(
                 "  InsertPunct {:?} mid={} full={} final={:?}",
                 text, mid, full, out
@@ -1890,6 +2196,8 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
             return do_edit(&Action::Update, ec);
         }
         Action::Commit(text) | Action::VoiceCommit(text) | Action::CommitMid(text) => {
+            let is_plain_commit = matches!(action, Action::Commit(_));
+            let is_mid_commit = matches!(action, Action::CommitMid(_));
             let w = wide(text);
             log(&format!("  Commit {:?}", text));
             let prof = prof_on();
@@ -1900,6 +2208,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
             let mut t_set = t_hide;
             let mut t_clr = t_hide;
             let mut t_endc = t_hide;
+            let mut after_range: Option<ITfRange> = None;
             if let Some(comp) = &composition {
                 let range = step!(unsafe { comp.GetRange() }, "comp.GetRange(commit)");
                 step!(unsafe { range.SetText(ec, 0, &w) }, "range.SetText(commit)");
@@ -1911,6 +2220,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 // 提交完成后把光标放到刚上屏文本的末尾，下一轮预编辑才从正确位置开始。
                 // CommitMid（组合中按成对符号）的「光标居中」由调用方补发原生左方向键完成。
                 set_caret_end(&context, ec, &range);
+                after_range = Some(range);
             } else {
                 log("  Commit: no composition! 退而用 InsertTextAtSelection 插入");
                 if !text.is_empty() {
@@ -1923,6 +2233,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                         "InsertTextAtSelection(commit)"
                     );
                     set_caret_end(&context, ec, &r);
+                    after_range = Some(r);
                 }
             }
             with_host(|host| {
@@ -1935,6 +2246,24 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 host.voice_host_prefix.clear();
                 host.in_voice = false;
             });
+            if is_plain_commit {
+                // 成对符号中间输入完成（选词上屏/回车）：光标仍在右半闭符号前 → 自动右移一格，
+                // 之后可直接继续输入，不必手动按 → 或点鼠标。
+                if let Some(close) = after_range
+                    .as_ref()
+                    .and_then(|rg| pair_arm_holds_after(rg, ec, &context))
+                {
+                    clear_pair_arm();
+                    log(&format!("  commit in pair: jump over {:?}", close));
+                    arm_arrow(0x27);
+                }
+            } else if is_mid_commit {
+                // 组合中按成对符号：一次上屏「候选词 + 成对符号」，居中后光标停在中间，
+                // 记下这对符号，等中间输入完成（选词/粘贴）再自动跳到右符号右侧。
+                if let Some(close) = pair_close_of_end(text) {
+                    set_pair_arm(close, &context);
+                }
+            }
             if prof {
                 let t1 = std::time::Instant::now();
                 let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1000.0;
@@ -2782,6 +3111,16 @@ impl ITfKeyEventSink_Impl for ZimeService_Impl {
             with_host(|host| host.context = Some(c.clone()));
         }
         let vk = wparam.0 as u32;
+        // 成对符号中间粘贴：按住 Ctrl/Shift 的组合键 wants_key 会放行给宿主、不走 OnKeyDown，
+        // 在按键前记下光标快照并启动粘贴监视；其它任何按键一律取消未完成的粘贴监视。
+        match paste_gesture(vk) {
+            Some(how) => {
+                if let Ok(c) = pic.ok() {
+                    maybe_watch_paste(c, how);
+                }
+            }
+            None => cancel_paste_watch(),
+        }
         let want = wants_key(vk);
         log(&format!("OnTestKeyDown vk=0x{:02X} want={}", vk, want));
         // 关键：这里返回 FALSE，TSF 不会调 OnKeyDown。
@@ -2806,6 +3145,13 @@ impl ITfKeyEventSink_Impl for ZimeService_Impl {
             return Ok(BOOL(0));
         };
         let vk = wparam.0 as u32;
+        // 成对符号中间粘贴：Ctrl+V / Shift+Insert 会被 wants_key 放行（want=false），必须在放行前
+        // 识别手势并启动粘贴监视。OnTestKeyDown 在部分宿主（实测 Win11 记事本）不被调用，只能靠这里；
+        // 其它按键一律取消未完成的粘贴监视。
+        match paste_gesture(vk) {
+            Some(how) => maybe_watch_paste(&context, how),
+            None => cancel_paste_watch(),
+        }
         let want = wants_key(vk);
         log(&format!("OnKeyDown vk=0x{:02X} want={}", vk, want));
         if !want {

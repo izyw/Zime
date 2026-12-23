@@ -956,44 +956,48 @@ def t_punct_cs(c):
     return c.eq("：；")
 
 
-@case("punct", "成对括号 + 光标居中：( nihao 空格 → （你好）")
+@case("punct", "成对括号 + 光标居中、选词后自动跳右：( nihao 空格 shi 空格 → （你好）是")
 def t_punct_paren_mid(c):
     top = c.cand("nihao")[0]
+    nxt = c.cand("shi")[0]
     c.seq("(")
     mid = c.text()
     c.seq("nihao ")
-    c.seq(")")
-    return c.eq("（%s）" % top, note="左括号后=%r" % mid)
+    c.seq("shi ")
+    return c.eq("（%s）%s" % (top, nxt), note="左括号后=%r" % mid)
 
 
-@case("punct", "成对引号 + 光标居中：\" nihao 空格 \" → “你好”")
+@case("punct", "成对引号 + 光标居中、选词后自动跳右：\" nihao 空格 shi 空格 → “你好”是")
 def t_punct_quote_mid(c):
     top = c.cand("nihao")[0]
+    nxt = c.cand("shi")[0]
     c.seq('"')
     mid = c.text()
     c.seq("nihao ")
-    c.seq('"')
-    return c.eq("“%s”" % top, note="左引号后=%r" % mid)
+    c.seq("shi ")
+    return c.eq("“%s”%s" % (top, nxt), note="左引号后=%r" % mid)
 
 
-@case("punct", "书名号《》：< zhongguo 空格 > → 《中国》")
+@case("punct", "书名号《》 + 选词后自动跳右：< zhongguo 空格 shi 空格 → 《中国》是")
 def t_punct_book(c):
     top = c.cand("zhongguo")[0]
+    nxt = c.cand("shi")[0]
     c.seq("<<")
     mid = c.text()
     c.seq("zhongguo ")
-    c.seq(">")
-    return c.eq("《%s》" % top, note="左书名号后=%r" % mid)
+    c.seq("shi ")
+    return c.eq("《%s》%s" % (top, nxt), note="左书名号后=%r" % mid)
 
 
-@case("punct", "方括号【】：[ shi 空格 ] → 【是】")
+@case("punct", "方括号【】 + 选词后自动跳右：[ shi 空格 nihao 空格 → 【是】你好")
 def t_punct_bracket(c):
     top = c.cand("shi")[0]
+    nxt = c.cand("nihao")[0]
     c.seq("[")
     mid = c.text()
     c.seq("shi ")
-    c.seq("]")
-    return c.eq("【%s】" % top, note="左方括号后=%r" % mid)
+    c.seq("nihao ")
+    return c.eq("【%s】%s" % (top, nxt), note="左方括号后=%r" % mid)
 
 
 @case("punct", "中文破折号（Shift+- → ——）")
