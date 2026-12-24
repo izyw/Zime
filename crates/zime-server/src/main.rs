@@ -62,9 +62,9 @@ const WM_ZIME_SHIFT_SURF: u32 = 0x8024;
 
 /// 语音组合通道：探针隐藏窗口句柄（激活/获焦时由探针上报；0 = 尚无宿主）。
 static VOICE_SINK: AtomicIsize = AtomicIsize::new(0);
-/// 当前处于激活态的 Zime 宿主：(线程号, 进程号)。探针在 Activate / OnSetFocus 上报 `IMEACTIVE 1 <pid> <tid>`，
-/// Deactivate 上报 `IMEACTIVE 0 <pid> <tid>`。只有前台窗口所在进程在集合里才认为当前应用在用 Zime
-/// （WinUI/打包应用的 TSF 线程不一定等于窗口线程，所以按进程匹配而不是线程）。
+/// 当前处于激活态的 Zime 宿主：(线程号, 进程号)。探针在 Activate / OnSetFocus / 文档焦点变化上报
+/// `IMEACTIVE 1 <pid> <tid>`，Deactivate 上报 `IMEACTIVE 0 <pid> <tid>`。只有前台窗口所在进程在集合里
+/// 才认为当前应用在用 Zime（WinUI/打包应用的 TSF 线程不一定等于窗口线程，所以按进程匹配而不是线程）。
 static IME_THREADS: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
 /// 语音组合命令序号（每来一条 VOICE 自增，用来对齐 VOICEGET / VOICEACK）。
 static VOICE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -2377,62 +2377,38 @@ fn flip_page(sp: &str, forward: bool) -> Option<FlipOut> {
     }
 }
 
-/// 候选窗右键菜单：对第 i 个候选执行「置顶/取消置顶」「加入/删除自定义词库」，操作后刷新候选。
+/// 候选窗右键菜单：把「弹菜单」委托给宿主进程里的探针（前台线程）执行，本函数只发消息不阻塞。
+/// 为什么不在本进程弹：Windows 菜单必须由拥有前台窗口的线程弹出才能正常收键盘（Esc 关菜单）
+/// 和响应点菜单外部关闭；服务端线程弹的菜单收不到 Esc，Esc 会漏给宿主取消组合、菜单还卡在屏幕上。
+/// 探针弹完菜单把选择结果发回 `CMENU <候选下标> <操作>`，由服务端执行并刷新候选窗。
+/// 全程不改变前台、不让候选窗拿焦点，候选窗与 TSF 组合都不受影响。
 fn cand_menu(i: usize) {
-    use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, PostMessageW, SetForegroundWindow,
-        TrackPopupMenu, MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-        WM_NULL,
-    };
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
     let Some(word) = window::item_at(i) else { return };
     let (pinned, custom) = menu_state(&word);
+    let sink = LAST_SINK.load(Ordering::SeqCst);
+    let flags = (pinned as usize) | ((custom as usize) << 1);
+    let posted = sink != 0
+        && unsafe {
+            PostMessageW(
+                Some(HWND(sink as *mut core::ffi::c_void)),
+                window::WM_ZIME_MENU,
+                WPARAM(i),
+                LPARAM(flags as isize),
+            )
+            .is_ok()
+        };
     log(&format!(
-        "CMENU #{} word={:?} spelling={:?} pinned={} custom={}",
-        i, word, menu_spelling(), pinned as u8, custom as u8
+        "CMENU #{} word={:?} spelling={:?} pinned={} custom={} sink={} posted={}",
+        i,
+        word,
+        menu_spelling(),
+        pinned as u8,
+        custom as u8,
+        sink,
+        posted as u8
     ));
-    let Ok(m) = (unsafe { CreatePopupMenu() }) else { return };
-    const ID_PIN: usize = 1;
-    const ID_ADD: usize = 2;
-    const ID_DEL: usize = 3;
-    let flags = |ok: bool| if ok { MF_STRING } else { MF_STRING | MF_GRAYED };
-    unsafe {
-        let _ = AppendMenuW(
-            m,
-            flags(true),
-            ID_PIN,
-            PCWSTR(wide0(if pinned { "取消置顶" } else { "置顶该词" }).as_ptr()),
-        );
-        let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
-        // 只有未加入的词可选「加入」，只有已加入的词可选「删除」
-        let _ = AppendMenuW(m, flags(!custom), ID_ADD, PCWSTR(wide0("加入到自定义词库").as_ptr()));
-        let _ = AppendMenuW(m, flags(custom), ID_DEL, PCWSTR(wide0("删除出自定义词库").as_ptr()));
-    }
-    let owner = window::cand_hwnd().map(|v| HWND(v as *mut core::ffi::c_void));
-    let mut pt = POINT::default();
-    let _ = unsafe { GetCursorPos(&mut pt) };
-    if let Some(h) = owner {
-        // 不先 SetForegroundWindow，菜单点到外面时不会自动消失
-        let _ = unsafe { SetForegroundWindow(h) };
-    }
-    let owner_h = owner.unwrap_or_default();
-    let id = unsafe {
-        TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, Some(0), owner_h, None)
-    };
-    if let Some(h) = owner {
-        let _ = unsafe { PostMessageW(Some(h), WM_NULL, WPARAM(0), LPARAM(0)) };
-    }
-    let _ = unsafe { DestroyMenu(m) };
-    match id.0 as usize {
-        ID_PIN => {
-            menu_toggle_pin(&word);
-        }
-        ID_ADD | ID_DEL => {
-            menu_toggle_custom(&word);
-        }
-        _ => return,
-    }
-    menu_refresh();
 }
 
 fn wide0(s: &str) -> Vec<u16> {
@@ -4608,7 +4584,7 @@ fn thread_alive(tid: u32) -> bool {
 }
 
 /// 记录「前台进程是否在用 Zime」，返回状态栏当前是否可见（`OK imeactive <0|1>` 用）。
-/// 只记激活态，不改变状态栏显隐：显隐由输入活动与自动隐藏计时驱动。
+/// 激活态变化同时驱动状态栏显隐：进入输入处显示、切走输入法 / 离开宿主立即收起（见 `bar::set_ime_active`）。
 /// 前台是我们自己的窗口（状态栏、候选窗、右键菜单、关于框）时不动状态。
 fn ime_sync_bar() -> bool {
     unsafe {
@@ -4634,7 +4610,7 @@ fn ime_sync_bar() -> bool {
 }
 
 /// 前台窗口变化监视：刷新前台进程的 Zime 激活态记录、清理已退出的宿主线程。
-/// 不参与状态栏显隐（状态栏由输入活动驱动显示、停止输入后自动隐藏）。
+/// 切换窗口到别的应用（非 Zime 宿主）→ 激活态变 false → 状态栏立即收起；切到 Zime 宿主 → 显示。
 fn ime_watcher() {
     let mut last = u32::MAX;
     let mut tick = 0u32;
@@ -4680,6 +4656,32 @@ fn handle_line(line: &str) -> (String, bool) {
                 ),
                 false,
             )
+        }
+        // CMENU <候选下标> <操作>：宿主线程探针弹出的右键菜单返回的选择结果
+        // （操作：1 置顶/取消置顶切换，2 加入自定义词库，3 删除出自定义词库）
+        // → 执行操作并刷新候选窗 → OK cmenu <1 已执行|0 未执行>
+        "CMENU" => {
+            let idx: usize = it.next().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+            let op: usize = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let mut done = false;
+            if let Some(word) = window::item_at(idx) {
+                match op {
+                    1 => {
+                        menu_toggle_pin(&word);
+                        done = true;
+                    }
+                    2 | 3 => {
+                        menu_toggle_custom(&word);
+                        done = true;
+                    }
+                    _ => {}
+                }
+                if done {
+                    menu_refresh();
+                }
+            }
+            log(&format!("CMENU idx={} op={} done={}", idx, op, done as u8));
+            (format!("OK cmenu {}\n", done as u8), false)
         }
         // CAND <hex拼写> <x> <y> <sink句柄>：算候选并弹出候选窗 → LIST <n> <hex1> ...
         "CAND" => {
@@ -4786,10 +4788,10 @@ fn handle_line(line: &str) -> (String, bool) {
             VOICE_SINK.store(h, Ordering::SeqCst);
             (format!("OK sink {}\n", h), false)
         }
-        // IMEACTIVE <0|1> <pid> <tid> [act|foc|off]：探针上报 Zime 在某宿主进程/线程的激活态
-        // （Activate=1/act、OnSetFocus=1/foc、Deactivate=0/off；旧探针不带事件类型）
-        // → 更新激活宿主集合并记录前台进程是否在用 Zime（不再由激活态切换状态栏显隐，
-        //   状态栏只在有输入活动时显示、停止输入满等待时长后自动隐藏）；重新激活时把会话态「英」归零
+        // IMEACTIVE <0|1> <pid> <tid> [act|doc|foc|off]：探针上报 Zime 在某宿主进程/线程的激活态
+        // （Activate=1/act、文档焦点变化=1/doc、OnSetFocus=1/foc、Deactivate=0/off；旧探针不带事件类型）
+        // → 更新激活宿主集合并记录前台进程是否在用 Zime；激活时状态栏出现并重置计时（点击输入框光标闪烁即出现），
+        //   切到别的输入法 / 离开宿主时立即收起；重新激活时把会话态「英」归零
         // → OK imeactive <0|1 状态栏当前是否可见>
         "IMEACTIVE" => {
             let on = it.next().unwrap_or("1") != "0";
@@ -4834,6 +4836,11 @@ fn handle_line(line: &str) -> (String, bool) {
                 }
             }
             let vis = ime_sync_bar();
+            // 光标进入输入处（应用获焦 OnSetFocus / 文档焦点变化 / 切回 Zime）即算输入活动：
+            // 确认前台正在用 Zime 时立即显示状态栏并重置自动隐藏计时——只点击输入框、光标闪烁也出现。
+            if on && bar::is_ime_active() {
+                bar::note_input();
+            }
             log(&format!(
                 "IMEACTIVE on={} pid={} tid={} ev={} visible={} set={:?}",
                 on as u8,

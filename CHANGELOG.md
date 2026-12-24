@@ -1,6 +1,28 @@
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.4.5`，每段 1~9、逢 9 进位：1.4.4 → 1.4.5），对外显示为 `V1.4.5`。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.4.6`，每段 1~9、逢 9 进位：1.4.5 → 1.4.6），对外显示为 `V1.4.6`。
+
+## [V1.4.6] — 2026-12-25
+
+版本号 `1.4.5 → 1.4.6`。本版修四处问题：状态栏改为「光标在输入处即显示」与「切到别的输入法立即收起」；候选栏右键菜单改由探针在宿主 UI 线程弹出，修掉右键后第一候选变红圈、以及右键后左键点候选输出拼音串两个问题。验证：`cargo test --workspace --release` 94 项全过（`zime-server` 61、`zime-voice` 20、其余 13）；`tools/regress.py` 全量 324/324 PASS（含 `barhide` 15 项与 20 张界面基线对比，差异 ≤0.18%）；真实环境实测 17/17（见下）；`tools/daily_use_test.py` 85/88 + 引擎快检 13/13（3 个失败场景为既有本机词频数据：`biden→壁灯`、`shangpin→上屏`、`laoshi→老是`，与本批改动无关；日志无异常关键字）；`zime-sim --e2e` 13/13；`tools/rare_words_test.py` 120/120 词、378/378 字（100%）。本机 1.4.6 服务 `HELLO → OK 5 zime-server-1.4.6`。安装包 `dist\Zime-1.4.6-setup.exe`（65549660 字节，SHA-256 `63c2fee217dfa0d701d230ca6078a30b3feecbd9ef7f5cda4907355c3e7f4994`），在线更新清单 `manifest.txt`。
+
+### 状态栏：点击输入处即显示、切走输入法立即收起
+
+1. **点击输入框即显示**（`crates/zime-tsf-probe/src/lib.rs`、`crates/zime-server/src/main.rs`）：探针在 `ITfThreadMgrEventSink::OnSetFocus` 新增上报 `IMEACTIVE 1 <pid> <tid> doc`（此前仅 `Activate` → `act`、`ITfKeyEventSink::OnSetFocus` → `foc`，只点击输入框、不按键也不切输入法时没有上报）；服务端收到 `IMEACTIVE 1` 且本输入法处于激活态时调 `bar::note_input()`，`bar::set_ime_active(false→true)` 同样触发 `note_input()`，光标进入输入处即出现状态栏。
+2. **切到别的输入法立即收起**（`crates/zime-server/src/bar.rs`、`main.rs`）：`bar::set_ime_active` 由单向改为双向驱动显隐——`true→false` 调新增的 `bar::hide_now()`（`KillTimer` + `tip_hide` + `SW_HIDE`，不置 `USER_HIDDEN`），`false→true` 时 `note_input()`；`ime_watcher` 每 100ms 核对前台窗口进程，前台离开 Zime 即收起状态栏。
+
+### 候选栏：右键菜单不再抢焦点（修复首项红圈、右键后点候选输出拼音）
+
+3. **根因**：右键菜单原先在服务端线程对候选窗 `SetForegroundWindow` 后 `TrackPopupMenu`：候选窗拿到焦点便在 `paint()` 画焦点环并按不透明底色整块重绘，把第一候选文字盖成红框；同时宿主 TSF 失活、`host.spelling` 被清空，之后左键点候选时 `empty` 判定不 `commit_candidate`，于是直接把拼音串上屏；且非前台线程弹出的菜单 Esc / 点外部关不掉。
+4. **修法**（`crates/zime-server/src/main.rs`、`crates/zime-server/src/window.rs`、`crates/zime-tsf-probe/src/lib.rs`）：
+   - 服务端 `cand_menu(i)` 不再自己弹菜单，改为向探针 sink 发 `WM_ZIME_MENU`（wParam=候选下标，lParam 位标志 bit0 已置顶 / bit1 已在自定义词库）；删除已无引用的 `window::cand_hwnd`。
+   - 探针 `dispatch_cand_menu`：TSF 线程即前台窗口 UI 线程时直接弹；否则用 `SetWindowsHookExW(WH_GETMESSAGE)` 挂一次性钩子并以 `PostThreadMessageW(WM_NULL)` 唤醒 UI 线程，在钩子回调里卸钩、建 message-only 窗口 `ZimeProbeMenuUi`，由其窗口过程调用 `TrackPopupMenu(TPM_RETURNCMD | TPM_RIGHTBUTTON)`（owner=前台窗口），Esc / 点外部正常关闭。
+   - 菜单选中后探针经管道发 `CMENU <idx> <op>` 回服务端；服务端新增 `CMENU` 命令：op=1 置顶/取消置顶，op=2/3 加入/删除自定义词库，执行后 `menu_refresh()` 并回 `OK cmenu <0|1>`。全程不切前台窗口、不让候选窗取焦点：候选窗保持原貌，左键点候选正常上屏该候选。
+
+### 测试与回归
+
+5. **`tools/regress.py`**：`barhide` 段为三项新语义断言（无关键 `IMEACTIVE` 不闪现、`doc` 上报即显示、`off` 立即隐藏），15/15 通过；`dict` 段前先发 `DICTSYNC` 把此前学习积压写入自造词库，消除词库条数误报。
+6. **真实环境实测 17/17**（记事本 + SendInput + 服务/探针日志 + 截图像素对比）：点击输入处零按键状态栏出现且探针 `ev=doc`；按 `Win+Space` 切走立即隐藏（`ev=off`）、切回再显示；输入 `hao` 右键菜单弹出、Esc 关闭、候选窗仍在且首候选区像素变化 0.00%；右键→Esc→左键点首候选上屏「号」；右键→直接左键点首候选上屏「号」（一次点击即上屏）。菜单项「置顶该词」实测：探针 `op=1` → 服务端 `CMENU idx=4 op=1 done=1`、`PIN "👌" spelling="hao" -> 1`；自定义词库加入/删除同链路生效（测试后词库文件已还原）。
 
 ## [V1.4.5] — 2026-12-24
 

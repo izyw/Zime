@@ -81,6 +81,8 @@ const SHOW_RISE: i32 = 4;
 const EMPTY_HINT: &str = "无候选，回车可上屏拼音";
 /// 与探针约定的"点了某个候选"消息（wParam = 候选下标，0 起）。
 pub const WM_ZIME_CLICK: u32 = 0x8022;
+/// 与探针约定的"弹出候选右键菜单"消息（wParam = 候选下标，lParam = 位标志：bit0 已置顶、bit1 已在自定义词库）。
+pub const WM_ZIME_MENU: u32 = 0x8025;
 
 /// 排列方向。
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -2576,12 +2578,6 @@ pub fn item_at(i: usize) -> Option<String> {
         .lock()
         .ok()
         .and_then(|g| g.as_ref().and_then(|s| s.items.get(i).cloned()))
-}
-
-/// 候选窗句柄（右键菜单作为 owner / 前台窗口用）。
-pub fn cand_hwnd() -> Option<isize> {
-    let v = HWND_VAL.load(Ordering::Acquire);
-    if v == 0 { None } else { Some(v) }
 }
 
 /// 服务器启动时调用：起窗口线程（隐藏），之后通过 `show` / `hide` 控制。

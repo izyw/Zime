@@ -300,6 +300,9 @@ const WM_ZIME_CLICK: u32 = 0x8022;
 const WM_ZIME_VOICE: u32 = 0x8023;
 /// 组合中单击 Shift：服务端通知本进程隐藏窗口「把当前拼音原串作为英文上屏并结束组合」。
 const WM_ZIME_SHIFT_SURF: u32 = 0x8024;
+/// 候选窗右键菜单：服务端通知本进程隐藏窗口「在宿主前台线程弹出候选右键菜单」。
+/// wParam = 候选下标，lParam 位标志：bit0 已置顶、bit1 已在自定义词库。菜单选完由探针发 `CMENU` 回服务。
+const WM_ZIME_MENU: u32 = 0x8025;
 thread_local! {
     /// 本线程的隐藏消息窗口句柄（0 = 尚未创建）。
     /// 必须按线程各一个：TSF 在宿主的不同线程上各建一份 TIP 实例（各自 thread_local HOST），
@@ -359,12 +362,244 @@ fn ensure_sink_window() -> isize {
     }
 }
 
+// ------------------------- 候选右键菜单（交给宿主 UI 线程弹） -------------------------
+/// 待弹出的右键菜单参数：(候选下标, 标志位 bit0 已置顶 bit1 已在自定义词库)。
+static PENDING_MENU: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
+/// 给宿主 UI 线程装的一次性 WH_GETMESSAGE 钩子句柄（0 = 无）。
+static MENU_HOOK_RAW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+/// 探针在宿主 UI 线程上的隐藏窗口收到的「开始弹菜单」消息。
+const WM_ZIME_MENU_UI: u32 = 0x8051;
+thread_local! {
+    /// 宿主 UI 线程上的隐藏窗口句柄（0 = 尚未创建）。
+    static UI_MENU_HWND: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+/// 服务端要求弹候选右键菜单（运行在宿主 TSF 线程）。
+/// Windows 菜单必须由拥有前台窗口的线程弹出：TSF 线程通常不是宿主 UI 线程，
+/// 在那里 TrackPopupMenu 会立即返回 0（菜单弹不出来）。所以给拥有前台窗口的 UI 线程
+/// 装一次性 WH_GETMESSAGE 钩子，由 UI 线程创建隐藏窗口并 PostMessage 触发弹菜单。
+fn dispatch_cand_menu(idx: usize, flags: usize) {
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId, HHOOK, PostThreadMessageW, SetWindowsHookExW,
+        UnhookWindowsHookEx, WH_GETMESSAGE, WM_NULL,
+    };
+    let cur_tid = unsafe { GetCurrentThreadId() };
+    let fg = unsafe { GetForegroundWindow() };
+    let ui_tid = if fg.0.is_null() {
+        0
+    } else {
+        unsafe { GetWindowThreadProcessId(fg, None) }
+    };
+    if ui_tid == 0 || ui_tid == cur_tid {
+        // 前台窗口就在本线程（或没有前台窗口）：直接弹
+        show_cand_menu(idx, flags);
+        return;
+    }
+    if let Ok(mut g) = PENDING_MENU.lock() {
+        *g = Some((idx, flags));
+    }
+    unsafe {
+        let old = MENU_HOOK_RAW.swap(0, std::sync::atomic::Ordering::SeqCst);
+        if old != 0 {
+            let _ = UnhookWindowsHookEx(HHOOK(old as *mut core::ffi::c_void));
+        }
+        match SetWindowsHookExW(WH_GETMESSAGE, Some(getmsg_menu_hook), None, ui_tid) {
+            Ok(hk) => {
+                MENU_HOOK_RAW.store(hk.0 as isize, std::sync::atomic::Ordering::SeqCst);
+                let _ = PostThreadMessageW(ui_tid, WM_NULL, WPARAM(0), LPARAM(0));
+                log(&format!(
+                    "  cand menu forward ui_tid={} tsf_tid={} idx={} flags={}",
+                    ui_tid, cur_tid, idx, flags
+                ));
+            }
+            Err(e) => {
+                log(&format!(
+                    "  cand menu hook FAIL 0x{:08X} ui_tid={}",
+                    e.code().0 as u32, ui_tid
+                ));
+            }
+        }
+    }
+}
+
+/// WH_GETMESSAGE 钩子回调（运行在宿主 UI 线程）：摘掉钩子 → 创建隐藏窗口 → PostMessage 触发弹菜单。
+unsafe extern "system" fn getmsg_menu_hook(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{CallNextHookEx, HHOOK, PostMessageW, UnhookWindowsHookEx};
+    if code >= 0 {
+        let raw = MENU_HOOK_RAW.swap(0, std::sync::atomic::Ordering::SeqCst);
+        if raw != 0 {
+            let _ = UnhookWindowsHookEx(HHOOK(raw as *mut core::ffi::c_void));
+            let (idx, flags) = PENDING_MENU
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .unwrap_or((usize::MAX, 0));
+            let hwnd = ensure_ui_menu_window();
+            log(&format!(
+                "  getmsg hook(ui thread): hwnd=0x{:X} idx={}",
+                hwnd, idx
+            ));
+            if hwnd != 0 && idx != usize::MAX {
+                let _ = PostMessageW(
+                    Some(windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void)),
+                    WM_ZIME_MENU_UI,
+                    WPARAM(idx),
+                    LPARAM(flags as isize),
+                );
+            }
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+/// 在宿主 UI 线程创建（或复用）隐藏窗口，收 WM_ZIME_MENU_UI 后弹菜单。
+unsafe fn ensure_ui_menu_window() -> isize {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, IsWindow, RegisterClassW, HWND_MESSAGE, WINDOW_EX_STYLE,
+        WINDOW_STYLE, WNDCLASSW,
+    };
+    let cur = UI_MENU_HWND.with(|c| c.get());
+    if cur != 0 && IsWindow(Some(HWND(cur as *mut core::ffi::c_void))).as_bool() {
+        return cur;
+    }
+    let hinst = match windows::Win32::System::LibraryLoader::GetModuleHandleW(None) {
+        Ok(h) => h,
+        Err(_) => return 0,
+    };
+    let class: Vec<u16> = "ZimeProbeMenuUi".encode_utf16().chain(std::iter::once(0)).collect();
+    let title: Vec<u16> = "ZimeProbeMenuUi".encode_utf16().chain(std::iter::once(0)).collect();
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(menu_ui_wndproc),
+        hInstance: hinst.into(),
+        lpszClassName: PCWSTR(class.as_ptr()),
+        ..Default::default()
+    };
+    let _ = RegisterClassW(&wc);
+    match CreateWindowExW(
+        WINDOW_EX_STYLE(0),
+        PCWSTR(class.as_ptr()),
+        PCWSTR(title.as_ptr()),
+        WINDOW_STYLE(0),
+        0,
+        0,
+        0,
+        0,
+        Some(HWND_MESSAGE),
+        None,
+        Some(hinst.into()),
+        None,
+    ) {
+        Ok(h) => {
+            UI_MENU_HWND.with(|c| c.set(h.0 as isize));
+            h.0 as isize
+        }
+        Err(_) => 0,
+    }
+}
+
+/// 宿主 UI 线程隐藏窗口过程：收到 WM_ZIME_MENU_UI 就在本线程（前台线程）弹候选右键菜单。
+unsafe extern "system" fn menu_ui_wndproc(
+    h: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::DefWindowProcW;
+    if msg == WM_ZIME_MENU_UI {
+        let idx = wparam.0;
+        let flags = lparam.0 as usize;
+        log(&format!("  ui thread menu popup idx={} flags={}", idx, flags));
+        show_cand_menu(idx, flags);
+        return windows::Win32::Foundation::LRESULT(0);
+    }
+    DefWindowProcW(h, msg, wparam, lparam)
+}
+
+/// 候选右键菜单：在宿主 UI 线程（拥有前台窗口的线程）里弹出。
+/// Windows 菜单要求弹出线程拥有前台窗口：在服务端线程弹，菜单收不到 Esc、点菜单外部也关不掉；
+/// 这里由前台宿主 UI 线程弹，菜单键盘/鼠标行为正常，且不改变前台、不抢焦点——候选窗与 TSF 组合都不受影响。
+/// 菜单选完把 `CMENU <候选下标> <操作>` 发回服务端执行（1 置顶切换 / 2 加入自定义 / 3 删除自定义）。
+fn show_cand_menu(idx: usize, flags: usize) {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, GetForegroundWindow,
+        TrackPopupMenu, MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    };
+    let pinned = flags & 1 != 0;
+    let custom = flags & 2 != 0;
+    let w = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let pin_txt = w(if pinned { "取消置顶" } else { "置顶该词" });
+    let add_txt = w("加入到自定义词库");
+    let del_txt = w("删除出自定义词库");
+    unsafe {
+        let Ok(m) = CreatePopupMenu() else { return };
+        let _ = AppendMenuW(m, MF_STRING, 1, PCWSTR(pin_txt.as_ptr()));
+        let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(
+            m,
+            if custom { MF_STRING | MF_GRAYED } else { MF_STRING },
+            2,
+            PCWSTR(add_txt.as_ptr()),
+        );
+        let _ = AppendMenuW(
+            m,
+            if custom { MF_STRING } else { MF_STRING | MF_GRAYED },
+            3,
+            PCWSTR(del_txt.as_ptr()),
+        );
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let mut owner = GetForegroundWindow();
+        if owner.0.is_null() {
+            owner = HWND(SINK_HWND.with(|c| c.get()) as *mut core::ffi::c_void);
+        }
+        log(&format!(
+            "  cand menu idx={} pinned={} custom={} owner=0x{:X} at=({},{})",
+            idx, pinned as u8, custom as u8, owner.0 as isize, pt.x, pt.y
+        ));
+        let id = TrackPopupMenu(
+            m,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            Some(0),
+            owner,
+            None,
+        );
+        let _ = DestroyMenu(m);
+        let op = id.0 as usize;
+        log(&format!("  cand menu idx={} -> op={}", idx, op));
+        if op == 1 || op == 2 || op == 3 {
+            let r = Conn::open()
+                .ok()
+                .and_then(|mut c| c.request(&format!("CMENU {} {}\n", idx, op)));
+            log(&format!(
+                "  CMENU {} {} resp={:?}",
+                idx,
+                op,
+                r.map(|s| s.trim_end().to_string())
+            ));
+        }
+    }
+}
+
 unsafe extern "system" fn sink_wndproc(
     h: windows::Win32::Foundation::HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
+    if msg == WM_ZIME_MENU {
+        dispatch_cand_menu(wparam.0, lparam.0 as usize);
+        return windows::Win32::Foundation::LRESULT(0);
+    }
     if msg == WM_ZIME_CLICK {
         let idx = wparam.0;
         let ctx = with_host(|host| host.context.clone());
@@ -2880,11 +3115,15 @@ impl ITfThreadMgrEventSink_Impl for ZimeService_Impl {
         if let Ok(dm) = pdimfocus.ok() {
             match unsafe { dm.GetTop() } {
                 Ok(ctx) => {
+                    let tid_now = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
                     log(&format!(
                         "  tm sink OnSetFocus: got context tid={}",
-                        unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }
+                        tid_now
                     ));
                     push_ctx(ctx);
+                    // 光标进入输入处（点击输入框、焦点切到另一个文本控件）：后台告知服务
+                    // → 状态栏出现（无需等按键）；服务没起时顺带拉起。
+                    std::thread::spawn(move || report_ime_active(true, tid_now, true, "doc"));
                 }
                 Err(e) => log(&format!(
                     "  tm sink OnSetFocus: GetTop FAIL 0x{:08X}",

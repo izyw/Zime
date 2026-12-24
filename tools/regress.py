@@ -200,7 +200,7 @@ class Runner:
 
 def sec_proto(r, srv):
     print("\n[proto] 协议基础")
-    r.eq("HELLO 5", srv.rq("HELLO 5"), "OK 5 zime-server-%s" % os.environ.get("ZIME_VER", "1.4.5"))
+    r.eq("HELLO 5", srv.rq("HELLO 5"), "OK 5 zime-server-%s" % os.environ.get("ZIME_VER", "1.4.6"))
     r.eq("HELLO 4 拒绝", srv.rq("HELLO 4"), "ERR version expect 5")
     r.eq("PING", srv.rq("PING"), "PONG")
 
@@ -353,16 +353,43 @@ def sec_barhide(r, srv):
         time.sleep(1.5)
         r.check("停止输入满等待时长后自动隐藏", not bar_visible(), "")
 
-        # 3) 切换输入法 / 激活态变化不再直接控制显隐
+        # 3) 光标在输入处（无按键）即显示 / 切到别的输入法立即隐藏
         srv.rq("IMEACTIVE 1 424242 424242 act")
         time.sleep(0.35)
-        r.check("IMEACTIVE 1 不会让隐藏的状态栏闪现", not bar_visible(), "")
-        srv.rq("CAND %s 0 0 0" % hx("hao"))
-        time.sleep(0.3)
-        r.check("隐藏后再次输入立即重新显示", bar_visible(), "")
-        srv.rq("IMEACTIVE 0 424242 424242 off")
-        time.sleep(0.25)
-        r.check("IMEACTIVE 0 不立即隐藏（仍显示）", bar_visible(), "")
+        r.check("与前台无关的 IMEACTIVE 1 不会让隐藏的状态栏闪现", not bar_visible(), "")
+        fg = u.GetForegroundWindow()
+        fpid, ftid = 0, 0
+        if fg:
+            _p = wt.DWORD()
+            ftid = u.GetWindowThreadProcessId(fg, ctypes.byref(_p))
+            fpid = _p.value
+        if fpid:
+            # 点击输入框（文档焦点变化 doc，没有任何按键）→ 状态栏出现
+            srv.rq("IMEACTIVE 1 %d %d doc" % (fpid, ftid))
+            time.sleep(0.35)
+            r.check("点击输入处（IMEACTIVE 1 doc，无按键）状态栏出现", bar_visible(), "")
+            # 切到别的输入法（Deactivate off）→ 立即隐藏
+            srv.rq("IMEACTIVE 0 %d %d off" % (fpid, ftid))
+            time.sleep(0.25)
+            r.check("切到别的输入法（IMEACTIVE 0 off）立即隐藏状态栏", not bar_visible(), "")
+            # 切回 Zime（Activate act）→ 再次出现
+            srv.rq("IMEACTIVE 1 %d %d act" % (fpid, ftid))
+            time.sleep(0.35)
+            r.check("切回 Zime（IMEACTIVE 1 act）状态栏再次出现", bar_visible(), "")
+            srv.rq("IMEACTIVE 0 %d %d off" % (fpid, ftid))
+            time.sleep(0.3)
+            r.check("再次切走后状态栏隐藏", not bar_visible(), "")
+            srv.rq("CAND %s 0 0 0" % hx("hao"))
+            time.sleep(0.3)
+            r.check("隐藏后再次输入重新显示", bar_visible(), "")
+            srv.rq("IMEACTIVE 0 %d %d off" % (fpid, ftid))
+            time.sleep(0.25)
+        else:
+            srv.rq("CAND %s 0 0 0" % hx("hao"))
+            time.sleep(0.3)
+            r.check("隐藏后再次输入立即重新显示", bar_visible(), "")
+        srv.rq("HIDE")
+        time.sleep(0.2)
 
         # 4) 持续输入会续期：每 0.6 秒输入一次，总时长远超 1 秒仍保持显示
         for _ in range(4):
@@ -1349,6 +1376,9 @@ def main():
             sec_voice(r, srv)
         if do("dict"):
             srv.rq("SET learn %s" % orig_learn)
+            # 先把此前积压的学习词条落定（SET learn 恢复后才会写入自造词库），
+            # 否则段内读到的基线条数比随后 DICTSYNC 少一截，6 项条数断言全部误报。
+            srv.rq("DICTSYNC")
             sec_dict(r, srv)
         if do("ui"):
             sec_ui(r, srv, args.update_baseline)

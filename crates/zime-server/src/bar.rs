@@ -228,8 +228,8 @@ static STATE: Mutex<Status> = Mutex::new(Status {
 static HWND_VAL: AtomicIsize = AtomicIsize::new(0);
 /// 语音会话是否进行中（决定麦克风按钮是否高亮）；由 `set_voice` 更新。
 static VOICE_ON: AtomicBool = AtomicBool::new(false);
-/// Zime 当前是否处于激活态（前台窗口所在线程正在用本输入法）；由 `set_ime_active` 更新。
-/// 仅作状态记录（供 `is_ime_active` / 日志）；状态栏显隐改由输入活动 + 自动隐藏计时驱动。
+/// Zime 当前是否处于激活态（前台应用正在用本输入法的输入上下文）；由 `set_ime_active` 更新。
+/// 显隐跟它走：非激活→激活显示状态栏并重置计时（光标在输入处即出现），激活→非激活立即收起（切走输入法）。
 static IME_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// 用户用「显示/隐藏状态栏」热键手动隐藏后置真：切回 Zime / 继续输入不自动恢复显示，直到再按一次热键。
 static USER_HIDDEN: AtomicBool = AtomicBool::new(false);
@@ -1094,11 +1094,28 @@ pub fn is_visible() -> bool {
 }
 
 /// 记录 Zime 激活态并返回状态栏当前是否可见。
-/// 显隐不再跟激活态走（避免切窗口 / 切焦点时闪显闪隐）：输入时由 `note_input` 显示，
-/// 停止输入达到等待时长后由自动隐藏计时收起。
+/// - 非激活 → 激活：光标进入输入处（应用获焦 / 切回本输入法 / 点击输入框），立即显示状态栏并重置计时；
+/// - 激活 → 非激活：切到别的输入法 / 离开 Zime 输入上下文，立即收起状态栏（不等自动隐藏计时）。
+/// 状态没变时（如 `ime_watcher` 周期轮询）不动显隐与计时，避免拖延自动隐藏。
 pub fn set_ime_active(active: bool) -> bool {
-    IME_ACTIVE.store(active, Ordering::SeqCst);
+    let was = IME_ACTIVE.swap(active, Ordering::SeqCst);
+    if active && !was {
+        note_input();
+    } else if !active && was {
+        hide_now();
+    }
     is_visible()
+}
+
+/// 立即收起状态栏（切走输入法 / 离开 Zime 输入上下文）。不算用户手动收起（不置 `USER_HIDDEN`），
+/// 下次光标进入输入处或输入活动照常显示。任意线程可调用。
+pub fn hide_now() {
+    let Some(h) = hwnd() else { return };
+    unsafe {
+        let _ = KillTimer(Some(h), HIDE_TIMER);
+        tip_hide(h);
+        let _ = ShowWindow(h, SW_HIDE);
+    }
 }
 
 /// 记录一次输入活动：状态栏立即显示（手动热键隐藏的除外），并把自动隐藏计时重置为等待时长。
