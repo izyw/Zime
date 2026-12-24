@@ -1,10 +1,10 @@
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.4.2`，每段 1~9、逢 9 进位：1.4.2 → 1.4.3），对外显示为 `V1.4.2`。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.4.3`，每段 1~9、逢 9 进位：1.4.3 → 1.4.4），对外显示为 `V1.4.3`。
 
-## [未发布] — 2026-12-24
+## [V1.4.3] — 2026-12-24
 
-> 自 `v1.4.2`（commit `4c66122`）起的工作区改动，未升版本号、未出包（下个版本候选 `1.4.3`）。验证（截至皮肤 / 界面批次结束）：`cargo test --workspace --release` 93 项全过（`zime-server` 60、`zime-voice` 20、其余 13）；`tools/regress.py` 全量 286/286 PASS（20 张界面基线重录后对比通过）；`tools/daily_use_test.py` 85/87 + 引擎快检 13/13（2 个失败场景均为既有本机词频数据：`da→打`、`laoshi→老是`，与本批改动无关；日志无异常关键字）；`zime-sim --e2e` 13/13。
+版本号 `1.4.2 → 1.4.3`。本版为皮肤 / 界面 / 显示优化 21 项（设置界面素笺化与跟随系统、候选窗四态与无障碍 / Per-Monitor V2 DPI、语音胶囊主题化与状态栏悬停提示），并包含自 v1.4.2 起累积的候选不丢字、多音节逐字补充、检查更新多源回退、繁体不写自造词库与生僻词逐字测试脚本。验证：`cargo test --workspace --release` 93 项全过（`zime-server` 60、`zime-voice` 20、其余 13）；`tools/regress.py` 全量 286/286 PASS（20 张界面基线重录后对比通过）；`tools/daily_use_test.py` 84/87 + 引擎快检 13/13（3 个失败场景均为既有本机词频数据：`biden→壁灯`、`shangpin→上屏` 与 `da→打`、`laoshi→老是`，与本批改动无关；日志无异常关键字）；`zime-sim --e2e` 13/13；本机 1.4.3 服务 `HELLO → OK 5 zime-server-1.4.3`。安装包 `dist\Zime-1.4.3-setup.exe`（65531198 字节，SHA-256 `3a491fef21b67afd66b1c541b76f582220bb2f43736b076cab0aae24b5fa0178`），在线更新清单 `manifest.txt`。
 
 ### 界面、皮肤与显示优化（21 项，用户确认「全部采纳」）
 
@@ -42,7 +42,7 @@
 
 - `theme.rs` 新增单测 `sel_fill_toggles_and_derives_underlay`（开关生效、代次 bump、高对比返回 None、浅底值等于 4% / 8% 混色）；`capsule.rs` 单测同步新配色（浅 / 深主题胶囊底均暗、波形两端取 `palette()` 渐变、气泡取 `tip_text` / `tip_bg`，高对比下跳过亮度断言）。`cargo test --workspace --release` 93 项全过（`zime-server` 60、`zime-voice` 20、其余 13）。
 - `tools/regress.py`：`CHECK_FIELDS` 增 `sel_fill`，`sec_set` 增 4 条 `sel_fill` 断言，`sec_ui` 录制前 `SET sel_fill 1`，`restore` 增 `sel_fill` 回填；全量 **286/286 PASS**；20 张界面基线重录并对比通过（`cand_*` 449×104、`bar_*` 249×36、`settings_*` 716×799；平均差 ≤0.08、明显差异像素 ≤0.08%）。
-- 修复 `zime-sim --e2e` 与 `tools/daily_use_test.py` 的候选点击坐标：原写死 `y=顶+22` 只适用单行紧凑，双行时落到拼音行点不中 → 按窗口高度区分单行（22 设计像素）/ 双行（47 = `D_PAD_T` 8 + `D_TOP_H` 20 + `D_GAP` 2 + `D_ROW_H/2` 17）并按窗口 DPI 缩放（`GetDpiForWindow`）。`zime-sim --e2e` **13/13**；`tools/daily_use_test.py` **85/87** + 引擎快检 13/13（2 个失败为既有本机词频：`da→打`、`laoshi→老是`；日志无异常关键字）。
+- 修复 `zime-sim --e2e` 与 `tools/daily_use_test.py` 的候选点击坐标：原写死 `y=顶+22` 只适用单行紧凑，双行时落到拼音行点不中；一度按窗口高度区分单行（22）/ 双行（47），但 `cand_style=single` 在 25px 字号下 9 项也折成两行（高度 ≥ 56 阈值）被误判成双行、点到第二行第一项（第 7 个候选「你」）→ 改为读 `config.ini` 的 `cand_style=` 按形态取第一行中心：单行 22（`S_PAD_T` 6 + `S_ROW_H/2` 16）、双行 47（`D_PAD_T` 8 + `D_TOP_H` 20 + `D_GAP` 2 + `(D_ROW_H−ITEM_H)/2` 1 + `ITEM_H/2` 16）、面板 24（`P_PAD_T` 8 + `ITEM_H/2` 16），并乘窗口 DPI 缩放（`GetDpiForWindow`）。`zime-sim --e2e` **13/13**（单行 25px 折行态实测）；`tools/daily_use_test.py` **84/87** + 引擎快检 13/13（3 个失败均为既有本机词频：`biden→壁灯`、`shangpin→上屏`+`da→打`、`laoshi→老是`；日志无异常关键字）。
 - 实机：tooltip `TIP init addtool_ret=1 cnt=1`，4 个按钮悬停分别出现 66×22 / 170×22 / 104×22 / 37×22 提示窗（含「简体/繁体切换 · Ctrl+Shift+F」「语音输入 · Alt+V」），移开消失、相邻按钮 80ms 切换；状态栏拖动正常、右键菜单正常弹出并可用 `WM_CLOSE` 关闭。
 - 文档：`README.md` 更新素笺配色（选中浅底）、候选项四态与无障碍、三种形态（音节撇号、末页、多列随字号、Per-Monitor V2）、外观可定制、状态栏悬停提示、设置界面说明、显示与缩放限制、技术表与测试数字；`docs/screenshots/*.png` 20 张全部由新基线重转；`CHANGELOG.md` 本段。
 

@@ -1387,20 +1387,31 @@ def t_cand_click(c):
         return False, "候选窗不可见"
     old = wintypes.POINT()
     USER32.GetCursorPos(ctypes.byref(old))
-    # 候选项命中点按 96 DPI 设计度量乘 DPI 缩放：第 1 项永远在第一行，点第一行的纵向中心。
-    # 单行紧凑 S_PAD_T 6 + S_ROW_H/2 16 = 22；双行 D_PAD_T 8 + D_TOP_H 20 + D_GAP 2 + D_ROW_H/2 17
-    # = 47。用窗口高度区分形态（单行 44 设计像素，双行至少 70，换行更高）：一律写 22 在双行时
-    # 落到拼音行点不中；整窗中心在两行时会落到第二行，误点成别的候选。
+    # 候选项命中点按 96 DPI 设计度量乘 DPI 缩放：第 1 项永远在第一行，点第一行的纵向中心；
+    # 纵向中心只取决于形态（`cand_style`，服务端 SET 后即时落盘到 config.ini）、与折成几行无关：
+    #   单行紧凑 S_PAD_T 6 + S_ROW_H/2 16 = 22；双行 D_PAD_T 8 + D_TOP_H 20 + D_GAP 2 +
+    #   (D_ROW_H 34 - ITEM_H 32)/2 + ITEM_H/2 16 = 47；展开面板 P_PAD_T 8 + ITEM_H/2 16 = 24。
+    # 不能按窗口高度猜：单行紧凑放不下时同样折行（两行高 76 ≥ 56 设计像素），按双行取 47
+    # 会落到第二行第一项（第 7 个候选）。
+    try:
+        with open(os.path.join(os.environ.get("LOCALAPPDATA", ""), "Zime", "config.ini"),
+                  encoding="utf-8", errors="ignore") as f:
+            style = "double"
+            for ln in f:
+                ln = ln.strip()
+                if ln.startswith("cand_style="):
+                    style = ln.split("=", 1)[1].strip()
+                    break
+    except Exception:
+        style = "double"
     h = USER32.FindWindowW("ZimeCandidateWindow", None)
     try:
         scale = (USER32.GetDpiForWindow(h) or 96) / 96.0
     except Exception:
         scale = 1.0
     x = rc[0] + int(round(28 * scale))
-    if (rc[3] - rc[1]) >= 56 * scale:
-        y = rc[1] + int(round(47 * scale))
-    else:
-        y = rc[1] + int(round(22 * scale))
+    y0 = {"single": 22, "panel": 24}.get(style, 47)
+    y = rc[1] + int(round(y0 * scale))
     USER32.SetCursorPos(x, y)
     time.sleep(0.12)
     USER32.mouse_event(0x0002, 0, 0, 0, 0)

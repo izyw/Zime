@@ -53,6 +53,26 @@ fn candidate_window_rect() -> Option<(i32, i32, i32, i32, f64)> {
     Some((rc.left, rc.top, rc.right, rc.bottom, scale))
 }
 
+/// 当前候选窗形态：读 `%LOCALAPPDATA%\Zime\config.ini` 的 `cand_style=`（服务端 SET 后即时落盘），
+/// 缺省 double。
+fn cand_style_now() -> String {
+    let p = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default()
+        .join("Zime")
+        .join("config.ini");
+    std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|t| {
+            t.lines().find_map(|l| {
+                l.trim()
+                    .strip_prefix("cand_style=")
+                    .map(|v| v.trim().to_string())
+            })
+        })
+        .unwrap_or_else(|| "double".to_string())
+}
+
 const CLSID_TIP: GUID = GUID::from_u128(0x8e8e0c4e_3b6e_4c7e_9e2b_4d5a5f1c7a01);
 const GUID_PROFILE: GUID = GUID::from_u128(0x8e8e0c4e_3b6e_4c7e_9e2b_4d5a5f1c7a02);
 const LANGID_ZH_CN: u16 = 0x0804;
@@ -576,17 +596,21 @@ fn e2e() -> i32 {
     unsafe {
         let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut old_pos);
     }
-    let click_ok = if let Some((l, t, _r, b, scale)) = candidate_window_rect() {
-        // 候选项命中点按 96 DPI 设计度量乘 DPI 缩放：第 1 项永远在第一行，点第一行的纵向中心。
-        // 单行紧凑 S_PAD_T 6 + S_ROW_H/2 16 = 22；双行 D_PAD_T 8 + D_TOP_H 20 + D_GAP 2 +
-        // D_ROW_H/2 17 = 47。用窗口高度区分形态（单行 44 设计像素，双行至少 70，换行更高）：
-        // 一律写 22 在双行时会落到拼音行点不中；点整窗中心在两行时会落到第二行误点成别的候选。
-        let x = l + (28.0 * scale).round() as i32;
-        let y = if (b - t) as f64 >= 56.0 * scale {
-            t + (47.0 * scale).round() as i32
-        } else {
-            t + (22.0 * scale).round() as i32
+    let click_ok = if let Some((l, t, _r, _b, scale)) = candidate_window_rect() {
+        // 候选项命中点按 96 DPI 设计度量乘 DPI 缩放：第 1 项永远在第一行，点第一行的纵向中心；
+        // 纵向中心只取决于形态（`cand_style`）、与折成几行无关：
+        //   单行紧凑 S_PAD_T 6 + S_ROW_H/2 16 = 22
+        //   双行     D_PAD_T 8 + D_TOP_H 20 + D_GAP 2 + (D_ROW_H 34 − ITEM_H 32)/2 + ITEM_H/2 16 = 47
+        //   展开面板 P_PAD_T 8 + ITEM_H/2 16 = 24
+        // 不能拿窗口高度猜形态：单行紧凑放不下时同样折行（两行高 76 ≥ 56），按双行取 47
+        // 会落到第二行第一项（第 7 个候选），点成「你」而不是「你好」。
+        let y0 = match cand_style_now().as_str() {
+            "single" => 22.0,
+            "panel" => 24.0,
+            _ => 47.0,
         };
+        let x = l + (28.0 * scale).round() as i32;
+        let y = t + (y0 * scale).round() as i32;
         unsafe {
             let _ = SetCursorPos(x, y);
         }
