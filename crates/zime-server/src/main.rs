@@ -123,7 +123,7 @@ struct Config {
     cand_text: String,
     /// 强调色（选中候选的序号与批注线、输入光标、状态栏激活键）："auto" 跟随主题（朱砂），或 "#RRGGBB"
     cand_hl: String,
-    /// 候选窗形态：double（双行，默认）/ single（单行紧凑）/ panel（展开面板）
+    /// 候选窗形态：double（双行，默认）/ single（单行紧凑，不折行）/ single_wrap（单行折行）/ panel（展开面板）
     /// 仅在候选横向排布（layout=horizontal）时生效；layout=vertical 时沿用旧式竖排
     cand_style: String,
     /// 单行形态下是否在候选前显示当前拼音（默认开）
@@ -5550,7 +5550,8 @@ fn handle_line(line: &str) -> (String, bool) {
                         }
                     }
                 }
-                // SET cand_style <double|single|panel>：候选窗形态（双行 / 单行 / 展开面板）→ 立即重排重绘 + 落盘
+                // SET cand_style <double|single|single_wrap|panel>：候选窗形态
+                // （双行 / 单行紧凑 / 单行折行 / 展开面板）→ 立即重排重绘 + 落盘
                 "cand_style" => match theme::set_cand_style(val) {
                     Some(name) => {
                         let mut c = load_config();

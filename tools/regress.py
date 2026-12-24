@@ -200,7 +200,7 @@ class Runner:
 
 def sec_proto(r, srv):
     print("\n[proto] 协议基础")
-    r.eq("HELLO 5", srv.rq("HELLO 5"), "OK 5 zime-server-%s" % os.environ.get("ZIME_VER", "1.4.4"))
+    r.eq("HELLO 5", srv.rq("HELLO 5"), "OK 5 zime-server-%s" % os.environ.get("ZIME_VER", "1.4.5"))
     r.eq("HELLO 4 拒绝", srv.rq("HELLO 4"), "ERR version expect 5")
     r.eq("PING", srv.rq("PING"), "PONG")
 
@@ -452,9 +452,11 @@ def sec_set(r, srv):
     r.eq("SET cand_hl auto", srv.rq("SET cand_hl auto"), "OK cand_hl auto")
     r.eq("CONF cand_hl=auto", conf(srv).get("cand_hl"), "auto")
 
-    # 候选窗形态（双行 / 单行 / 展开面板）与单行拼音开关
+    # 候选窗形态（双行 / 单行紧凑 / 单行折行 / 展开面板）与单行拼音开关
     r.eq("SET cand_style single", srv.rq("SET cand_style single"), "OK cand_style single")
     r.eq("CONF cand_style=single", conf(srv).get("cand_style"), "single")
+    r.eq("SET cand_style single_wrap", srv.rq("SET cand_style single_wrap"), "OK cand_style single_wrap")
+    r.eq("CONF cand_style=single_wrap", conf(srv).get("cand_style"), "single_wrap")
     r.eq("SET cand_style panel", srv.rq("SET cand_style panel"), "OK cand_style panel")
     r.eq("CONF cand_style=panel", conf(srv).get("cand_style"), "panel")
     r.eq("SET cand_style bogus 拒绝", srv.rq("SET cand_style bogus"), "ERR cand_style")

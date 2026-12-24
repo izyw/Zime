@@ -424,7 +424,7 @@ struct Draft {
     cand_hl: String,
     /// 选中候选是否铺一层浅朱砂底（默认开；关闭后仅靠序号 / 加粗 / 批注线标识选中项）
     sel_fill: bool,
-    /// 候选窗形态：double（双行，默认）/ single（单行紧凑）/ panel（展开面板）
+    /// 候选窗形态：double（双行，默认）/ single（单行紧凑，不折行）/ single_wrap（单行折行）/ panel（展开面板）
     cand_style: String,
     /// 单行形态下是否在候选前显示拼音（旧开关，保留配置兼容；单行现在固定不显示拼音串）
     single_py: bool,
@@ -672,7 +672,7 @@ enum Message {
     CandHl(String),
     /// 选中候选是否铺浅朱砂底
     SelFill(bool),
-    /// 候选窗形态（double / single / panel）与中/拼音字体
+    /// 候选窗形态（double / single / single_wrap / panel）与中/拼音字体
     CandStyle(String),
     FontCn(String),
     FontPy(String),
@@ -3445,7 +3445,8 @@ impl App {
             pv_vertical(&mut sc, items, base);
         } else {
             match self.draft.cand_style.as_str() {
-                "single" => pv_single(&mut sc, items, idx_px, word_px),
+                "single" => pv_single(&mut sc, items, idx_px, word_px, false),
+                "single_wrap" => pv_single(&mut sc, items, idx_px, word_px, true),
                 "panel" => pv_panel(&mut sc, items, idx_px, word_px, py_px, page_px),
                 _ => pv_double(&mut sc, items, idx_px, word_px, py_px, page_px),
             }
@@ -3479,6 +3480,7 @@ impl App {
         let style_opts = vec![
             Opt::new("double".to_string(), "双行 · 默认".to_string()),
             Opt::new("single".to_string(), "单行 · 紧凑".to_string()),
+            Opt::new("single_wrap".to_string(), "单行 · 折行".to_string()),
             Opt::new("panel".to_string(), "展开面板".to_string()),
         ];
         let page_opts: Vec<Opt<u32>> = PAGES.iter().map(|&p| Opt::new(p, format!("{} 个", p))).collect();
@@ -3514,7 +3516,13 @@ impl App {
             );
             if self.draft.cand_style == "single" {
                 col = col.push(
-                    text("单行紧凑形态不显示拼音串：候选直接从左侧排起，输入内容仍以组字串形式显示在光标处。")
+                    text("单行紧凑形态不显示拼音串：候选栏宽度随候选词变宽，不折行（输入内容仍以组字串形式显示在光标处）。")
+                        .size(12)
+                        .color(u.muted),
+                );
+            } else if self.draft.cand_style == "single_wrap" {
+                col = col.push(
+                    text("单行折行形态不显示拼音串：候选栏保持固定宽度上限，一行放不下时折到下一行（输入内容仍以组字串形式显示在光标处）。")
                         .size(12)
                         .color(u.muted),
                 );
@@ -4195,7 +4203,7 @@ fn describe_err(key: &str, resp: &str) -> String {
     } else if resp.starts_with("ERR fontweight") {
         format!("{}：字重不受支持（400 / 500 / 600 / 700）", label_of(key))
     } else if resp.starts_with("ERR cand_style") {
-        format!("{}：取值无效（可选 double / single / panel）", label_of(key))
+        format!("{}：取值无效（可选 double / single / single_wrap / panel）", label_of(key))
     } else if resp.starts_with("ERR single_py") {
         format!("{}：取值无效（可选 0 / 1）", label_of(key))
     } else if resp.starts_with("ERR sel_fill") {
@@ -4888,23 +4896,53 @@ fn pv_double(
     sc.h = row_top + PV_D_ROW_H + PV_D_PAD_B;
 }
 
-/// 单行紧凑形态：不显示拼音与页码；候选项自左排起（行高 32、项高 32）+ 右侧更多按钮；
-/// 窗口高 6 + 32 + 6 = 44。
-fn pv_single(sc: &mut PvScene, items: &[&'static str], idx_px: f32, word_px: f32) {
+/// 单行形态：不显示拼音与页码；候选项自左排起（行高 32、项高 32）+ 右侧更多按钮；
+/// 窗口高 6 + 行数×32 + 6。
+/// - `wrap = false`（单行紧凑）：窗口宽度随候选内容变宽，不折行；
+/// - `wrap = true`（单行折行）：宽度上限 PV_MAX_W，一行放不下折到下一行。
+fn pv_single(sc: &mut PvScene, items: &[&'static str], idx_px: f32, word_px: f32, wrap: bool) {
     let pv = sc.pv;
-    let row_top = PV_S_PAD_T;
-    let limit_right = PV_MAX_W - PV_S_PAD_R - PV_MORE_ML - PV_MORE;
-    let (x_end, trunc) = pv_flow(sc, items, PV_S_PAD_L, row_top, limit_right, idx_px, word_px);
-    let base_right = if trunc { limit_right } else { x_end };
-    let w = (base_right + PV_MORE_ML + PV_MORE + PV_S_PAD_R).max(PV_MIN_W);
-    let more_left = w - PV_S_PAD_R - PV_MORE;
-    pv_chev_down(sc, more_left + PV_MORE / 2.0, row_top + PV_S_ROW_H / 2.0, pv.ink3);
-    if trunc {
-        let fr = limit_right.min(more_left - PV_MORE_ML);
-        pv_fade(sc, (fr - PV_FADE_W).max(PV_S_PAD_L), row_top, fr, row_top + PV_ITEM_H);
+    let pad_t = PV_S_PAD_T;
+    let pad_l = PV_S_PAD_L;
+    let pad_r = PV_S_PAD_R;
+    let pad_b = PV_S_PAD_B;
+    let row_h = PV_S_ROW_H;
+    let limit_right = if wrap { PV_MAX_W - pad_r - PV_MORE_ML - PV_MORE } else { 1.0e9 };
+    let mut x = pad_l;
+    let mut rows: i32 = 1;
+    let mut max_x = pad_l;
+    for (i, &word) in items.iter().enumerate() {
+        let pav = sc.pv;
+        let num = (i + 1).to_string();
+        let nw = pav.w_idx(&num, idx_px);
+        let ww = pav.w_word(word, word_px);
+        let head = x == pad_l;
+        let mut pad_l_i = if head { 0.0 } else { PV_ITEM_PAD_X };
+        let mut total = pad_l_i + nw + PV_WORD_GAP + ww + PV_ITEM_PAD_X;
+        if !head && x + total > limit_right {
+            // 本行剩余宽度放不下：另起一行（换行后的行首不留项间距，与首行对齐）
+            x = pad_l;
+            rows += 1;
+            pad_l_i = 0.0;
+            total = nw + PV_WORD_GAP + ww + PV_ITEM_PAD_X;
+        }
+        if x == pad_l && x + total > limit_right {
+            // 行首这一项就比整行宽：截到可用宽度（与真实窗一致）
+            total = (limit_right - x).max(pad_l_i + nw + PV_WORD_GAP + PV_ITEM_PAD_X + 12.0);
+        }
+        let top = pad_t + (rows - 1) as f32 * row_h;
+        let num_left = x + pad_l_i;
+        let word_left = num_left + nw + PV_WORD_GAP;
+        let max_w = (x + total - PV_ITEM_PAD_X - word_left).max(0.0);
+        pv_item(sc, i, word, num_left, word_left, top, PV_ITEM_H, max_w, (x, total), idx_px, word_px);
+        x += total;
+        max_x = max_x.max(x);
     }
+    let w = (max_x + PV_MORE_ML + PV_MORE + pad_r).max(PV_MIN_W);
+    let more_left = w - pad_r - PV_MORE;
+    pv_chev_down(sc, more_left + PV_MORE / 2.0, pad_t + row_h / 2.0, pv.ink3);
     sc.w = w;
-    sc.h = row_top + PV_S_ROW_H + PV_S_PAD_B;
+    sc.h = pad_t + rows as f32 * row_h + pad_b;
 }
 
 /// 展开面板：固定宽 392，5 列网格（格高 32、间隙 2、左右内边距 8、格内边距 6），
@@ -6290,6 +6328,7 @@ impl Config {
     fn cand_style(&self) -> String {
         match self.get("cand_style", "double").trim().to_ascii_lowercase().as_str() {
             "single" => "single",
+            "single_wrap" => "single_wrap",
             "panel" => "panel",
             _ => "double",
         }

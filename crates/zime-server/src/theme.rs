@@ -82,13 +82,15 @@ static GEN: AtomicU64 = AtomicU64::new(0);
 // ---------------------------------------------------------------- 候选窗形态
 //
 // double（双行，默认）：上行组字串 + 光标 + 页码，下行候选 + 更多按钮；
-// single（单行紧凑）：候选排一行，不显示拼音串（紧凑整洁）；
+// single（单行紧凑）：候选排一行，不显示拼音串；窗口宽度随候选内容变宽，不折行；
+// single_wrap（单行折行）：候选排一行，宽度上限 452，放不下时折到下一行；
 // panel （展开面板）：5 列 × 2 行大面板，底栏组字串 + 翻页器。
 
-pub const CAND_STYLES: [&str; 3] = ["double", "single", "panel"];
+pub const CAND_STYLES: [&str; 4] = ["double", "single", "single_wrap", "panel"];
 const STYLE_DOUBLE: u8 = 0;
 const STYLE_SINGLE: u8 = 1;
-const STYLE_PANEL: u8 = 2;
+const STYLE_SINGLE_WRAP: u8 = 2;
+const STYLE_PANEL: u8 = 3;
 
 static CAND_STYLE: AtomicU8 = AtomicU8::new(STYLE_DOUBLE);
 static SINGLE_PY: AtomicBool = AtomicBool::new(true);
@@ -102,6 +104,7 @@ pub fn parse_cand_style(s: &str) -> Option<&'static str> {
 fn style_code(canon: &str) -> u8 {
     match canon {
         "single" => STYLE_SINGLE,
+        "single_wrap" => STYLE_SINGLE_WRAP,
         "panel" => STYLE_PANEL,
         _ => STYLE_DOUBLE,
     }
@@ -117,10 +120,11 @@ pub fn set_cand_style(s: &str) -> Option<&'static str> {
     Some(canon)
 }
 
-/// 当前候选窗形态（"double" / "single" / "panel"），默认 "double"。
+/// 当前候选窗形态（"double" / "single" / "single_wrap" / "panel"），默认 "double"。
 pub fn cand_style() -> &'static str {
     match CAND_STYLE.load(Ordering::SeqCst) {
         STYLE_SINGLE => "single",
+        STYLE_SINGLE_WRAP => "single_wrap",
         STYLE_PANEL => "panel",
         _ => "double",
     }
@@ -666,6 +670,7 @@ mod tests {
         assert_eq!(cand_style(), "double");
         assert_eq!(parse_cand_style(" Single "), Some("single"));
         assert_eq!(parse_cand_style("PANEL"), Some("panel"));
+        assert_eq!(parse_cand_style(" SINGLE_WRAP "), Some("single_wrap"));
         assert_eq!(parse_cand_style("grid"), None);
         let g0 = gen();
         assert_eq!(set_cand_style("single"), Some("single"));
@@ -676,6 +681,8 @@ mod tests {
         assert_eq!(cand_style(), "single");
         assert_eq!(set_cand_style("panel"), Some("panel"));
         assert_eq!(cand_style(), "panel");
+        assert_eq!(set_cand_style("single_wrap"), Some("single_wrap"));
+        assert_eq!(cand_style(), "single_wrap");
         assert_eq!(set_cand_style("double"), Some("double"));
         // 单行拼音开关默认开
         assert!(single_py());

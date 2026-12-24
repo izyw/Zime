@@ -11,9 +11,10 @@
 //!   （系统关闭动画时不闪）；页码等宽小字靠右，最后一页标「末页」；
 //! - 更多按钮 28×28（向下折角，点击翻到下一页候选；末页时灰化禁用）。
 //!
-//! 三种候选窗形态（设置界面可选，`theme::cand_style()`）：
+//! 四种候选窗形态（设置界面可选，`theme::cand_style()`）：
 //! - 双行 `double`（默认）：上行组字串 + 页码，下行候选 + 更多按钮，高 70；
-//! - 单行 `single`：一行候选（高 44），不显示拼音串（紧凑整洁）；
+//! - 单行紧凑 `single`：一行候选（高 44），不显示拼音串；窗口宽度随候选词变宽，不折行；
+//! - 单行折行 `single_wrap`：一行候选（高 44），不显示拼音串；宽度上限 MAX_W，放不下折到下一行；
 //! - 展开面板 `panel`：多列网格（列数随字号自适应，空态同）、底栏组字串 + 翻页器 `‹ 1 / 3 ›`。
 //! 竖向列表（`layout=vertical`）继续保留：一项一行，底部尖角翻页。
 //!
@@ -113,7 +114,10 @@ fn orient() -> Orient {
 enum Kind {
     #[default]
     Double,
+    /// 单行紧凑：宽度随内容变宽，不折行（仅屏幕工作区宽为物理兜底上限）
     Single,
+    /// 单行折行：宽度上限 MAX_W，放不下折到下一行
+    SingleWrap,
     Panel,
     Vertical,
 }
@@ -124,6 +128,7 @@ fn cur_kind() -> Kind {
     }
     match theme::cand_style() {
         "single" => Kind::Single,
+        "single_wrap" => Kind::SingleWrap,
         "panel" => Kind::Panel,
         _ => Kind::Double,
     }
@@ -629,11 +634,13 @@ fn compute_layout(
     l.scale_q = scale_q();
     // 组字串按音节加撇号显示；下面所有量宽与绘制都用这份文本
     let disp = spelling_display(spelling);
-    // 候选窗最大宽度受锚点（光标所在显示器）可用工作区宽钳制：小屏/分屏下不撑出屏幕
-    let max_w = {
+    // 屏幕工作区可用宽：单行紧凑形态不受 MAX_W 限制，宽度随候选内容变宽，仅以它作物理兜底
+    let screen_w = {
         let (wl, _, wr, _) = work_area(anchor_x, anchor_y);
-        sc(T::MAX_W).min((wr - wl - sc(8)).max(sc(T::MIN_W)))
+        (wr - wl - sc(8)).max(sc(T::MIN_W))
     };
+    // 候选窗最大宽度受锚点（光标所在显示器）可用工作区宽钳制：小屏/分屏下不撑出屏幕
+    let max_w = sc(T::MAX_W).min(screen_w);
     // 无候选态：仍弹出候选窗，候选区画「无候选，回车可上屏拼音」（13px ink-3），
     // 不弹错误、不报错；拼音串与光标照常显示（形态跟随当前 cand_style）。
     if items.is_empty() {
@@ -649,8 +656,8 @@ fn compute_layout(
         let cw = caret_w();
         let ch = sc(12);
         let item_h = sc(T::ITEM_H);
-        // 单行紧凑形态不显示拼音串；双行/面板照常显示。
-        l.py_draw = !spelling.is_empty() && kind != Kind::Single;
+        // 单行紧凑/折行形态不显示拼音串；双行/面板照常显示。
+        l.py_draw = !spelling.is_empty() && !matches!(kind, Kind::Single | Kind::SingleWrap);
         let py_w = if l.py_draw { tw(hdc, f_py, &disp) } else { 0 };
 
         match kind {
@@ -697,7 +704,7 @@ fn compute_layout(
                     bottom: pad_t + (top_h - ch) / 2 + ch,
                 };
             }
-            Kind::Single => {
+            Kind::Single | Kind::SingleWrap => {
                 let pad_t = sc(T::S_PAD_T);
                 let pad_l = sc(T::S_PAD_L);
                 let pad_r = sc(T::S_PAD_R);
@@ -976,7 +983,7 @@ fn compute_layout(
             l.w = w;
             l.h = row_top + rows * row_h + pad_b;
         }
-        Kind::Single => {
+        Kind::Single | Kind::SingleWrap => {
             l.font_word = sc(font_px_word());
             l.font_idx = sc(font_px_idx());
             l.font_py = sc(font_px_py());
@@ -992,10 +999,15 @@ fn compute_layout(
             let row_h = sc(T::S_ROW_H);
             let more_w = sc(T::MORE);
             let more_ml = sc(T::MORE_ML);
-            let limit_right = max_w - pad_r - more_ml - more_w;
+            // 单行紧凑：窗口随候选内容变宽，只有整行超出屏幕工作区才折行兜底；
+            // 单行折行：沿用 MAX_W 宽度上限，放不下就折到下一行。
+            let limit_right = match kind {
+                Kind::Single => screen_w - pad_r - more_ml - more_w,
+                _ => max_w - pad_r - more_ml - more_w,
+            };
             let row_top = pad_t;
 
-            // 单行紧凑形态不显示拼音串：候选直接从左侧排起。
+            // 单行紧凑/折行形态不显示拼音串：候选直接从左侧排起。
             l.py_draw = false;
             let x = pad_l;
 
@@ -1625,7 +1637,7 @@ fn paint(h: HWND, dc: HDC) {
         let pt = page_text(st.page, st.is_last);
         draw_gdi(dc, &pt, l.page_rect, mono(l.font_page), t.ink3, DT_RIGHT);
     }
-    if l.kind == Kind::Single && l.div.right > l.div.left {
+    if matches!(l.kind, Kind::Single | Kind::SingleWrap) && l.div.right > l.div.left {
         // 纯色直角细线：GDI FillRect 与 GDI+ radius=0 填充视觉一致，省一次 GDI+ 调用（约 0.3ms/帧）
         unsafe {
             let br = CreateSolidBrush(rgb(t.line));
@@ -1748,7 +1760,7 @@ fn paint(h: HWND, dc: HDC) {
     }
 
     match l.kind {
-        Kind::Double | Kind::Single => {
+        Kind::Double | Kind::Single | Kind::SingleWrap => {
             // 更多按钮：向下折角（已在最后一页时禁用灰化，无悬停/按下态）
             let r = l.more;
             if r.right > r.left {
@@ -2779,5 +2791,47 @@ mod tests {
         // 布局与当前 items 数量不再对应（过期）时不命中
         st.items.push("x".into());
         assert_eq!(hit_test(&st, 10, 10), Hit::None);
+    }
+
+    /// 单行紧凑（single）不折行：候选再多也排一行，窗口宽度随内容变宽（可超过 MAX_W）；
+    /// 单行折行（single_wrap）沿用 MAX_W 上限，放不下时折到第二行。
+    #[test]
+    fn single_compact_widens_without_wrap_and_single_wrap_wraps() {
+        // 两页双字候选共 11 项，总宽必然超过 MAX_W（452）
+        let items: Vec<String> = [
+            "唯一", "为宜", "位移", "卫衣", "尾翼", "偎依", "委以", "唯以", "维以", "藩篱", "唯意",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let one_row_h = sc(T::S_PAD_T) + sc(T::S_ROW_H) + sc(T::S_PAD_B);
+        unsafe {
+            let dc = GetDC(None);
+            assert!(!dc.0.is_null(), "取屏幕 DC 失败");
+            theme::set_cand_style("single");
+            let compact = compute_layout(dc, &items, "weiyi", 0, false, 100, 100);
+            theme::set_cand_style("single_wrap");
+            let wrap = compute_layout(dc, &items, "weiyi", 0, false, 100, 100);
+            theme::set_cand_style("double");
+            ReleaseDC(None, dc);
+            // 紧凑：一整行（高 44），宽度随候选内容变宽并超过旧上限 MAX_W
+            assert_eq!(compact.h, one_row_h, "单行紧凑不应折行");
+            assert_eq!(compact.rects.len(), items.len(), "紧凑模式应显示全部候选");
+            assert!(
+                compact.w > sc(T::MAX_W),
+                "单行紧凑宽度应随候选变宽：w={} 旧上限={}",
+                compact.w,
+                sc(T::MAX_W)
+            );
+            // 折行：拆成多行，宽度不超过 MAX_W
+            assert!(wrap.h > one_row_h, "单行折行应折到第二行：h={} 单行={}", wrap.h, one_row_h);
+            assert_eq!(wrap.rects.len(), items.len(), "折行模式应显示全部候选");
+            assert!(
+                wrap.w <= sc(T::MAX_W),
+                "单行折行宽度不应超过 MAX_W：w={} 上限={}",
+                wrap.w,
+                sc(T::MAX_W)
+            );
+        }
     }
 }

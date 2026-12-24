@@ -1,6 +1,17 @@
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.4.4`，每段 1~9、逢 9 进位：1.4.4 → 1.4.5），对外显示为 `V1.4.4`。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.4.5`，每段 1~9、逢 9 进位：1.4.4 → 1.4.5），对外显示为 `V1.4.5`。
+
+## [V1.4.5] — 2026-12-24
+
+版本号 `1.4.4 → 1.4.5`。本版修复单行候选窗受 452px 宽度上限限制、词稍长就折到第二行的问题：单行形态拆为「单行 · 紧凑」（候选栏宽度随候选词变宽，不折行）与「单行 · 折行」（保留原 452px 上限，放不下折到下一行），设置 → 外观 → 候选窗形态可选。验证：`cargo test --workspace --release` 94 项全过（`zime-server` 61、`zime-voice` 20、其余 13；新增布局测试 `single_compact_widens_without_wrap_and_single_wrap_wraps`）；`tools/regress.py` 全量 321/321 PASS（新增 `single_wrap` 的 `SET`/`CONF` 2 项，319 → 321；20 张界面基线对比通过）；`tools/daily_use_test.py` 85/88 + 引擎快检 13/13（3 个失败场景为既有本机词频数据：`biden→壁灯`、`shangpin→上屏` 与 `da→打`、`laoshi→老是`，与本批改动无关；日志无异常关键字）；`zime-sim --e2e` 13/13；`tools/rare_words_test.py` 120/120 词、378/378 字（346 个不同单字，平均 6.3 页/字、最深第 20 页）；实测候选窗（96 DPI）：`single` 9 候选 `weiyi` 586×44（超过旧上限 452、不折行）、`single` 3 候选 288×44（最小宽 288 下限）、`single_wrap` 9 候选 406×76（折两行、宽 ≤ 452）、`double` 406×104；本机 1.4.5 服务 `HELLO → OK 5 zime-server-1.4.5`。安装包 `dist\Zime-1.4.5-setup.exe`（65544758 字节，SHA-256 `88372b47ef37a4faae8daa1719e6df4514eea81c02b02ad072934906f65ad3ac`），在线更新清单 `manifest.txt`。
+
+### 单行候选窗：单行紧凑不折行 / 单行折行
+
+1. **新配置值 `single_wrap`（`crates/zime-server/src/theme.rs`）**：`CAND_STYLES` 扩为 `double / single / single_wrap / panel`；`single` 为单行紧凑（不折行、宽度随候选内容变宽），`single_wrap` 为单行折行（沿用原 MAX_W=452 上限，一行放不下折到下一行）。`parse_cand_style` / `set_cand_style` / `cand_style` 与 `CONF` / `SET` / 配置文件往返；旧配置 `cand_style=single` 自动按单行紧凑生效。
+2. **候选窗布局（`crates/zime-server/src/window.rs`）**：`Kind` 新增 `SingleWrap`；单行紧凑形态以屏幕工作区可用宽作为折行判定上限，窗口宽度随候选内容变宽（上限为屏幕宽，最小宽 288 不变），不再受 452px 限制；单行折行形态仍按 `MAX_W` 与 `min(工作区宽)` 取小者限制宽度并折行；空态候选提示、更多按钮、分隔线与命中逻辑同步支持两种单行形态。新增单元测试 `single_compact_widens_without_wrap_and_single_wrap_wraps`。
+3. **设置 → 外观（`crates/zime-settings/src/main.rs`）**：候选窗形态下拉新增「单行 · 折行」，「单行 · 紧凑」改为不折行；形态说明随选项更新；预览 `pv_single` 按紧凑（随内容变宽）/ 折行（PV_MAX_W 上限、多行行高）分别渲染；`cand_style()` 解析放行 `single_wrap`；`describe_err` 提示补齐可选值。
+4. **回归与实测**：`tools/regress.py` 新增 `SET cand_style single_wrap` → `OK cand_style single_wrap`、`CONF cand_style=single_wrap` 2 项；`zime-sim` 点击定位对 `single_wrap` 按单行行心 22px 处理。
 
 ## [V1.4.4] — 2026-12-24
 
