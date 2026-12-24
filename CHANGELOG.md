@@ -30,6 +30,11 @@
 
 - `crates/zime-server/src/main.rs` 新增 3 条不依赖词典的纯逻辑单测：`long_pieces_rejects_non_lowercase_or_empty`、`long_extra_pages_split_and_number`（18 字 / 每页 7 个 → 7 / 7 / 4 三页、显示页号 1..3、引擎只有一页时仅补充末页为尾页、整除不多空页、`page_size = 0` 不除零）、`arrange_slots_keeps_symbols_after_words_on_later_pages`（非首页汉字词在前、emoji / 英文在后，`PSlot::Engine` 仍指向引擎原始下标）。
 - `crates/zime-voice/src/cloud.rs` 新增 2 条：`http_get_text_first_reports_each_failed_source`（空候选列表 / 全失败按源汇总）、`http_get_text_first_skips_rejected_source_and_picks_valid`（本地回环 HTTP 服务：坏源被 `accept` 拒绝后改取合法源并返回其下标），不访问外网。
+- 新增随机生僻词逐字输入测试脚本 `tools/rare_words_test.py`（纯标准库）：
+  - 从 `8105.dict.yaml` 取字频最低 N 字（`--pool`，默认 2000）为生僻字池，按 2/3/4/5/6 字 = 38% / 30% / 17% / 8% / 7% 比例随机组词（词内不重复用字，`--seed` 可复现、`--count` 默认 120，`--words-file` 可载入已有词表），词表落 `E:\test\workbuddy\rare_words_<seed>.txt`（`词 / 拼式 / 逐字拼音`）。
+  - 测评方法：先用整词拼式查首页有无整词候选；再逐字按该字主读音 `CAND <py>` 在单字候选中找，未命中则 `FLIP 1` 翻页（上限 `--max-pages`，默认 60），找到即 `COMMIT <py> <idx>` 并断言回包 `TEXT` 等于该字；主读音翻完仍无则改试字典里该字的其它读音。整词无候选时验证的就是「没有词也能逐字敲上去」。
+  - 无副作用：单字提交会追加 `%LOCALAPPDATA%\Zime\userfreq.tsv`，脚本跑前备份到 `E:\test\workbuddy\userfreq_before_rare_<时间>.tsv`，`finally` 中原样恢复（原先不存在则删除），再重启 `zime-server`（`--autostart`）清空内存词频。
+  - 实测（2026-12-24，部署的 1.4.2 服务、每页 9）：6 轮合计 3767 词 / 11865 字次（2 字 1453、3 字 1119、4 字 634、5 字 300、6 字 261）全过、0 失败——12 词 seed 42（41 字）、120 词 seed 500734（378 字）、600 词 seed 20261224（1896 字）、1500 词 seed 20261225（池 2000，4740 字，覆盖 1814 字 = 90.7%）、1500 词 seed 20261226（池 4000，4740 字，覆盖 2789 字 = 69.7%）、35 词定点补测（把 2000 字池三轮未抽中的剩余 70 字两两配成 2 字词，70 字全过，词表 `E:\test\workbuddy\rare_words_uncovered_2000.txt`）；合计 2000 字池 2000/2000 字、两池并集 3383 个不同单字全部经逐字提交正确上屏；平均 4.3~5.1 页/字，最深第 16 页（「枍」），整词首页命中 0（全部靠逐字）；每轮 `userfreq.tsv` 均恢复为 186573 字节，服务重启 0.2~0.5 s 就绪。
 
 ## [V1.4.2] — 2026-12-24
 
