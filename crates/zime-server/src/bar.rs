@@ -9,9 +9,12 @@
 //! 文字开关三态：悬停 = 墨 5% 底 + 墨色字；按下 = 墨 9% 底；激活 = 朱砂字（不铺色块）。
 //! 关闭态 = 中性次级墨（ink2）。汉字用 DirectWrite 居中抗锯齿绘制（失败退回 GDI），图标为 GDI+ 矢量。
 //!
-//! 交互：常驻浮条，不跟候选窗走——固定在自己记住的位置（默认屏幕右下、任务栏上方），
-//! 始终置顶；按住拖动可移动，松手后位置落盘，下次启动回到原处；
+//! 交互：位置记在自己上次拖到的地方（默认屏幕右下、任务栏上方），始终置顶；
+//! 按住拖动可移动，松手后位置落盘，下次启动回到原处；
 //! 左键点按钮切开关，右键弹菜单（快捷设置 + 关于 + 最底部「设置…」）。
+//! 显隐跟着「输入」走：任意输入活动（CAND / FLIP / COMMIT / SEL 等）调用 `note_input`
+//! 立即显示（手动热键隐藏的除外）；停止输入达到等待时长（默认 60 秒，可在设置-常用改）
+//! 后自动隐藏，下一次输入再出现。不再随 IME 激活态切换而闪显 / 闪隐。
 //! 悬停：鼠标停在 7 个按钮上约 0.4 秒后，在状态栏下方、鼠标右侧弹出系统 tooltip
 //! 显示动作名（热键已启用则附「· Ctrl+Alt+A」），移出按钮/离开状态栏/点击即收起。
 //! tooltip 走系统 tooltips_class32（track 模式，位置自定），依赖进程清单激活
@@ -20,8 +23,9 @@
 #![allow(non_snake_case)]
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::Instant;
 
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -60,12 +64,22 @@ use crate::theme;
 /// 鼠标离开窗口（windows-rs 把它放在 UI::Controls 下，直接写字面量免得为它开 feature）。
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const WM_APP_REFRESH: u32 = WM_APP + 11;
+/// 投递给窗口线程：有输入活动（刷新最后输入时刻、确保显示、重挂自动隐藏计时）。
+const WM_APP_INPUT: u32 = WM_APP + 12;
+/// 投递给窗口线程：自动隐藏设置（开关 / 等待秒数）变了，重算计时。
+const WM_APP_AUTOHIDE: u32 = WM_APP + 13;
 /// 拖动判定的阈值（像素）：位移没超过它就算一次普通点击。
 const DRAG_SLOP: i32 = 3;
 /// 悬停多久后弹出按钮提示（毫秒）：首次进入按钮要停一下才弹，扫过状态栏时不连闪。
 const TIP_DELAY_MS: u32 = 380;
 /// 状态栏窗口上用于悬停提示的定时器 ID（WM_TIMER 的 wparam）。
 const TIP_TIMER: usize = 1;
+/// 状态栏窗口上用于自动隐藏的一次性定时器 ID（WM_TIMER 的 wparam）。
+const HIDE_TIMER: usize = 2;
+/// 自动隐藏等待时长的默认值（秒）与允许范围（设置界面 zime-settings 同步这份范围）。
+pub const HIDE_SECS_DEFAULT: u32 = 60;
+pub const HIDE_SECS_MIN: u32 = 1;
+pub const HIDE_SECS_MAX: u32 = 3600;
 
 struct T;
 impl T {
@@ -215,9 +229,16 @@ static HWND_VAL: AtomicIsize = AtomicIsize::new(0);
 /// 语音会话是否进行中（决定麦克风按钮是否高亮）；由 `set_voice` 更新。
 static VOICE_ON: AtomicBool = AtomicBool::new(false);
 /// Zime 当前是否处于激活态（前台窗口所在线程正在用本输入法）；由 `set_ime_active` 更新。
+/// 仅作状态记录（供 `is_ime_active` / 日志）；状态栏显隐改由输入活动 + 自动隐藏计时驱动。
 static IME_ACTIVE: AtomicBool = AtomicBool::new(false);
-/// 用户用「显示/隐藏状态栏」热键手动隐藏后置真：切回 Zime 不自动恢复显示，直到再按一次热键。
+/// 用户用「显示/隐藏状态栏」热键手动隐藏后置真：切回 Zime / 继续输入不自动恢复显示，直到再按一次热键。
 static USER_HIDDEN: AtomicBool = AtomicBool::new(false);
+/// 停止输入后是否自动隐藏状态栏（默认开）；由 `set_auto_hide` 更新。
+static AUTO_HIDE: AtomicBool = AtomicBool::new(true);
+/// 停止输入后等待多少秒自动隐藏（默认 60）；由 `set_auto_hide` 更新。
+static HIDE_SECS: AtomicU64 = AtomicU64::new(HIDE_SECS_DEFAULT as u64);
+/// 最近一次输入活动（或手动显示状态栏）的时刻；自动隐藏从这一刻起算。
+static LAST_INPUT: Mutex<Option<Instant>> = Mutex::new(None);
 /// 启动时的初始位置（None = 用默认位置：右下角、任务栏上方）。
 static START_POS: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 /// 点击回调：由 main 注入，内部改引擎 option / 配置并落盘，返回切换后的状态。
@@ -702,8 +723,69 @@ fn show_bar(h: HWND) {
     }
 }
 
-/// 首次定位：按记住的位置（或默认位置）摆好窗口；默认不显示。
-/// 仅当状态栏当时已处于激活态（如服务重启时探针已上报过）才立即显示。
+/// 窗口线程内：记录一次输入活动——刷新最后输入时刻、确保可见（手动隐藏除外）、重挂自动隐藏定时器。
+unsafe fn touch_input(h: HWND) {
+    if let Ok(mut g) = LAST_INPUT.lock() {
+        *g = Some(Instant::now());
+    }
+    if !USER_HIDDEN.load(Ordering::SeqCst) {
+        show_bar(h);
+    }
+    arm_hide_timer(h);
+}
+
+/// 窗口线程内：按「最后输入时刻 + 等待时长」重挂一次性自动隐藏定时器。
+/// 关闭自动隐藏、被手动隐藏、或尚无输入记录时不挂；剩余时间取整到毫秒、最小 1ms。
+unsafe fn arm_hide_timer(h: HWND) {
+    let _ = KillTimer(Some(h), HIDE_TIMER);
+    // 语音会话进行中保持显示（麦克风高亮），等会话结束再按等待时长计时
+    if !AUTO_HIDE.load(Ordering::SeqCst)
+        || USER_HIDDEN.load(Ordering::SeqCst)
+        || VOICE_ON.load(Ordering::SeqCst)
+    {
+        return;
+    }
+    let Some(last) = LAST_INPUT.lock().ok().and_then(|g| *g) else {
+        return;
+    };
+    let need_ms = HIDE_SECS.load(Ordering::SeqCst).saturating_mul(1000);
+    let elapsed_ms = last.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    let remain = need_ms.saturating_sub(elapsed_ms).max(1).min(u32::MAX as u64) as u32;
+    let _ = SetTimer(Some(h), HIDE_TIMER, remain, None);
+}
+
+/// 窗口线程内：自动隐藏定时器到期。鼠标正悬停 / 按下 / 拖动状态栏时先不收起（0.8 秒后再看），
+/// 确实已超过等待时长才隐藏；期间有新输入会重挂计时，这里按最后输入时刻再确认一次。
+unsafe fn on_hide_timer(h: HWND) {
+    let _ = KillTimer(Some(h), HIDE_TIMER);
+    if !AUTO_HIDE.load(Ordering::SeqCst)
+        || USER_HIDDEN.load(Ordering::SeqCst)
+        || VOICE_ON.load(Ordering::SeqCst)
+    {
+        return;
+    }
+    let busy = GEO.with(|g| {
+        let c = g.borrow();
+        c.hover != Zone::None || c.pressed != Zone::None || c.dragging
+    });
+    if busy {
+        let _ = SetTimer(Some(h), HIDE_TIMER, 800, None);
+        return;
+    }
+    let Some(last) = LAST_INPUT.lock().ok().and_then(|g| *g) else {
+        return;
+    };
+    let need_ms = HIDE_SECS.load(Ordering::SeqCst).saturating_mul(1000);
+    if last.elapsed().as_millis().min(u64::MAX as u128) as u64 >= need_ms {
+        tip_hide(h);
+        let _ = ShowWindow(h, SW_HIDE);
+    } else {
+        arm_hide_timer(h);
+    }
+}
+
+/// 首次定位：按记住的位置（或默认位置）摆好窗口；初始不显示——
+/// 状态栏只在有输入时出现（见 `note_input`），停止输入后按等待时长自动隐藏。
 fn show_initial() {
     let Some(h) = hwnd() else { return };
     let l = layout_now();
@@ -733,13 +815,10 @@ fn show_initial() {
             hgt,
             SWP_NOACTIVATE,
         );
-        let active = IME_ACTIVE.load(Ordering::SeqCst) && !USER_HIDDEN.load(Ordering::SeqCst);
-        if active {
-            show_bar(h);
-        }
+        // 初始不显示：状态栏只在有输入时出现（note_input），停止输入后自动隐藏
         GEO.with(|g| {
             let mut c = g.borrow_mut();
-            c.shown = active;
+            c.shown = false;
             c.x = bx;
             c.y = by;
             c.w = w;
@@ -780,6 +859,23 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         WM_APP_REFRESH => {
             sync_dpi(h);
             let _ = InvalidateRect(Some(h), None, false);
+            LRESULT(0)
+        }
+        // 有输入活动：刷新最后输入时刻、确保显示（手动隐藏除外）、重挂自动隐藏定时器
+        WM_APP_INPUT => {
+            touch_input(h);
+            LRESULT(0)
+        }
+        // 自动隐藏设置变了：开着就按新等待时长重算，关掉就撤掉定时器
+        WM_APP_AUTOHIDE => {
+            if AUTO_HIDE.load(Ordering::SeqCst)
+                && IsWindowVisible(h).as_bool()
+                && !USER_HIDDEN.load(Ordering::SeqCst)
+            {
+                arm_hide_timer(h);
+            } else {
+                let _ = KillTimer(Some(h), HIDE_TIMER);
+            }
             LRESULT(0)
         }
         // WS_THICKFRAME 只为拿 DWM 圆角与投影；客户区铺满整窗、不响应改大小
@@ -857,6 +953,8 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             });
             tip_hide(h);
             let _ = InvalidateRect(Some(h), None, false);
+            // 鼠标悬停期间到期的自动隐藏被推迟了：离开后按剩余时间（或立即）收起
+            arm_hide_timer(h);
             LRESULT(0)
         }
         WM_TIMER => {
@@ -870,11 +968,15 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                         tip_show(h, idx, tx, ty);
                     }
                 }
+            } else if wparam.0 == HIDE_TIMER {
+                on_hide_timer(h);
             }
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
             tip_hide(h);
+            // 正在操作状态栏本身：算一次输入活动，不因到点被收起
+            touch_input(h);
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             // 按在任何地方都先记为潜在拖动；松手时没位移才算点击
             let mut pt = POINT::default();
@@ -978,38 +1080,50 @@ pub fn set_hook(f: fn(Cmd) -> Option<Status>) {
     }
 }
 
-/// 当前记录的 Zime 激活态（供前台为自己窗口时保持显隐不变）。
+/// 当前记录的 Zime 激活态。
 pub fn is_ime_active() -> bool {
     IME_ACTIVE.load(Ordering::SeqCst)
 }
 
-/// 按 Zime 输入法激活态自动显示 / 隐藏状态栏（激活且未被手动隐藏才显示），返回设置后是否可见。
-/// 激活态来自前台窗口所在线程：切到其他输入法或非输入窗口时自动隐藏，切回 Zime 自动显示。
+/// 状态栏当前是否可见。
+pub fn is_visible() -> bool {
+    match hwnd() {
+        Some(h) => unsafe { IsWindowVisible(h).as_bool() },
+        None => false,
+    }
+}
+
+/// 记录 Zime 激活态并返回状态栏当前是否可见。
+/// 显隐不再跟激活态走（避免切窗口 / 切焦点时闪显闪隐）：输入时由 `note_input` 显示，
+/// 停止输入达到等待时长后由自动隐藏计时收起。
 pub fn set_ime_active(active: bool) -> bool {
-    let prev = IME_ACTIVE.swap(active, Ordering::SeqCst);
-    let Some(h) = hwnd() else { return false };
-    unsafe {
-        let visible = IsWindowVisible(h).as_bool();
-        if prev == active {
-            return visible;
-        }
-        if active {
-            if USER_HIDDEN.load(Ordering::SeqCst) {
-                false
-            } else {
-                show_bar(h);
-                true
-            }
-        } else {
-            tip_hide(h);
-            let _ = ShowWindow(h, SW_HIDE);
-            false
+    IME_ACTIVE.store(active, Ordering::SeqCst);
+    is_visible()
+}
+
+/// 记录一次输入活动：状态栏立即显示（手动热键隐藏的除外），并把自动隐藏计时重置为等待时长。
+/// 任意线程可调用；窗口操作投递到状态栏窗口线程执行。
+pub fn note_input() {
+    if let Some(h) = hwnd() {
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_APP_INPUT, WPARAM(0), LPARAM(0));
         }
     }
 }
 
-/// 「显示/隐藏状态栏」热键：手动切换显隐；隐藏后切回 Zime 不自动恢复，直到再按一次热键。
-/// 返回切换后是否可见。
+/// 更新「不输入时自动隐藏」设置（on 开关，secs 等待秒数）。任意线程可调用。
+pub fn set_auto_hide(on: bool, secs: u32) {
+    AUTO_HIDE.store(on, Ordering::SeqCst);
+    HIDE_SECS.store(secs.clamp(HIDE_SECS_MIN, HIDE_SECS_MAX) as u64, Ordering::SeqCst);
+    if let Some(h) = hwnd() {
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_APP_AUTOHIDE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// 「显示/隐藏状态栏」热键：手动切换显隐；隐藏后继续输入也不自动恢复，直到再按一次热键。
+/// 显示时重新按等待时长计时。返回切换后是否可见。
 pub fn toggle_visible() -> bool {
     let Some(h) = hwnd() else { return false };
     unsafe {
@@ -1017,10 +1131,11 @@ pub fn toggle_visible() -> bool {
             tip_hide(h);
             let _ = ShowWindow(h, SW_HIDE);
             USER_HIDDEN.store(true, Ordering::SeqCst);
+            let _ = KillTimer(Some(h), HIDE_TIMER);
             false
         } else {
-            show_bar(h);
             USER_HIDDEN.store(false, Ordering::SeqCst);
+            touch_input(h);
             true
         }
     }
@@ -1050,6 +1165,9 @@ pub fn set_voice(on: bool) {
             let _ = PostMessageW(Some(h), WM_APP_REFRESH, WPARAM(0), LPARAM(0));
         }
     }
+    // 语音会话开始：状态栏立即出现（麦克风高亮），会话期间不自动隐藏；
+    // 会话结束：算一次输入活动，刷新计时（刚输入完，等待时长从头算）。
+    note_input();
 }
 
 /// 右键菜单项 ID（与 MSDN 建议一致：从 1 开始）。

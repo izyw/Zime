@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use iced::keyboard::{key::Named, Key, Modifiers};
 use iced::widget::{
     button, canvas, checkbox, column, container, pick_list, row, scrollable, text, text_input,
-    Space,
+    toggler, Space,
 };
 use iced::{
     mouse, Background, Border, Color, Element, Length, Point, Rectangle, Size, Subscription, Task,
@@ -304,7 +304,7 @@ fn main() -> iced::Result {
             cfg.get(&format!("hot_{}_key", act.id), act.default_key)
         };
         println!(
-            "配置：{} schema={} emoji={} layout={} page={} fuzzy={} hot_shot_key={} hot_trad_key={} hot_ascii_key={} hot_full_key={} hot_punct_key={} hot_bar_key={} hot_settings_key={} hot_voice_key={} theme={} fontsize={} fontweight={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} ascii={} full={} punct={} trad={} welcome={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={} update_url={}",
+            "配置：{} schema={} emoji={} layout={} page={} fuzzy={} hot_shot_key={} hot_trad_key={} hot_ascii_key={} hot_full_key={} hot_punct_key={} hot_bar_key={} hot_settings_key={} hot_voice_key={} theme={} fontsize={} fontweight={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} bar_auto_hide={} bar_hide_secs={} ascii={} full={} punct={} trad={} welcome={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={} update_url={}",
             config_path().display(),
             cfg.schema(),
             cfg.emoji() as u8,
@@ -329,6 +329,8 @@ fn main() -> iced::Result {
             cfg.single_py() as u8,
             cfg.sel_fill() as u8,
             cfg.flag("sym_mid", true) as u8,
+            cfg.bar_auto_hide() as u8,
+            cfg.bar_hide_secs(),
             cfg.flag("ascii", false) as u8,
             cfg.flag("full", false) as u8,
             cfg.flag("punct", false) as u8,
@@ -431,6 +433,9 @@ struct Draft {
     font_py: String,
     /// 输入成对符号（括号、引号等）后是否把光标移到两个符号中间（默认开）
     sym_mid: bool,
+    /// 状态栏：停止输入后是否自动隐藏（默认开）与等待时长（秒，1–3600，默认 60）
+    bar_auto_hide: bool,
+    bar_hide_secs: String,
     /// [voice] 云端自备识别：provider（none/openai）、接口地址、模型名
     voice_provider: String,
     voice_base_url: String,
@@ -674,6 +679,9 @@ enum Message {
     /// 字体下拉的筛选关键字
     FontFilter(String),
     SymMid(bool),
+    /// 状态栏：停止输入后自动隐藏开关 / 隐藏等待时长输入（秒）
+    BarAutoHide(bool),
+    BarHideSecs(String),
     /// 导出诊断包（zip）并打开所在目录
     ExportDiag,
     /// 打开本机目录：config / logs / crashes / models
@@ -829,6 +837,8 @@ impl Draft {
             font_cn: c.font_cn(),
             font_py: c.font_py(),
             sym_mid: c.flag("sym_mid", true),
+            bar_auto_hide: c.bar_auto_hide(),
+            bar_hide_secs: c.bar_hide_secs().to_string(),
             voice_provider: match c.get("voice_provider", "none").as_str() {
                 "openai" => "openai",
                 _ => "none",
@@ -873,6 +883,8 @@ impl Draft {
             font_cn: String::new(),
             font_py: String::new(),
             sym_mid: true,
+            bar_auto_hide: true,
+            bar_hide_secs: "60".to_string(),
             voice_provider: "none".to_string(),
             voice_base_url: String::new(),
             voice_model: String::new(),
@@ -1149,6 +1161,20 @@ impl App {
         if d.sym_mid != s.sym_mid {
             changes.push(("sym_mid".into(), (d.sym_mid as u8).to_string()));
         }
+        if d.bar_auto_hide != s.bar_auto_hide {
+            changes.push(("bar_auto_hide".into(), (d.bar_auto_hide as u8).to_string()));
+        }
+        // 等待时长先在本地校验范围（1–3600 秒）；非法输入不进 SET 队列，只报错
+        if d.bar_hide_secs.trim() != s.bar_hide_secs.trim() {
+            match d.bar_hide_secs.trim().parse::<u32>() {
+                Ok(n) if (1..=3600).contains(&n) => {
+                    changes.push(("bar_hide_secs".into(), n.to_string()))
+                }
+                _ => errors.push(
+                    "状态栏隐藏等待时长：请输入 1–3600 之间的整数（秒）".to_string(),
+                ),
+            }
+        }
         // 云端识别（[voice]）：provider / base_url（hex）/ model（hex）/ key（hex 明文，服务端 DPAPI 加密存盘）/ cloud_agree
         if d.voice_provider != s.voice_provider {
             changes.push(("voice_provider".into(), d.voice_provider.clone()));
@@ -1270,7 +1296,15 @@ impl App {
         self.probe();
         if errors.is_empty() {
             let _ = save_config(&cfg);
+            let secs_canon = d
+                .bar_hide_secs
+                .trim()
+                .parse::<u32>()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|_| s.bar_hide_secs.clone());
             self.saved = self.draft.clone();
+            // 应用成功后把时长文本规范化（如「060」→「60」），避免界面一直显示未保存
+            self.saved.bar_hide_secs = secs_canon;
             // 已应用的草稿：Key 输入清空、按磁盘实际值刷新「已保存」标记
             self.saved.voice_key_input.clear();
             self.saved.voice_key_set = !cfg.get("voice_key", "").trim().is_empty();
@@ -1445,6 +1479,13 @@ impl App {
             Message::FontPy(v) => self.draft.font_py = v,
             Message::FontFilter(v) => self.font_filter = v,
             Message::SymMid(on) => self.draft.sym_mid = on,
+            Message::BarAutoHide(on) => self.draft.bar_auto_hide = on,
+            Message::BarHideSecs(v) => {
+                // 只收数字（最多 4 位，覆盖 1–3600）；空串允许（应用时再校验范围）
+                if v.len() <= 4 && v.chars().all(|c| c.is_ascii_digit()) {
+                    self.draft.bar_hide_secs = v;
+                }
+            }
             Message::ExportDiag => match export_diag() {
                 Ok(p) => {
                     if let Some(dir) = p.parent() {
@@ -2422,6 +2463,7 @@ impl App {
                 if self.show_welcome {
                     items.push(self.view_welcome(u));
                 }
+                items.push(self.view_status_bar(u));
                 items.push(self.view_schema(u));
                 items.push(self.view_fuzzy(u));
                 items.push(self.view_symbols(u));
@@ -2460,7 +2502,7 @@ impl App {
     fn view_welcome(&self, u: Ui) -> Element<'_, Message> {
         let tips = [
             "按 Shift 切换中 / 英文；空格或回车选第一候选，数字键选候选，↑↓ / 滚轮 / - = 翻页，Esc 取消。",
-            "右下角状态栏常驻置顶、可拖动；左键点按钮切状态，右键有快捷菜单与「设置…」。",
+            "右下角状态栏在输入时显示，停止输入一段时间后自动隐藏；可拖动，左键点按钮切状态，右键有快捷菜单与「设置…」。",
             "右下角状态栏的齿轮按钮可随时打开本设置；截图、简繁等全局快捷键在「快捷键」标签页里勾选与改键。",
             "改动先暂存，底部「取消 / 应用 / 确定」三键收口；应用即时生效，不必重启。",
         ];
@@ -3197,6 +3239,49 @@ impl App {
                 .color(u.muted),
         ]
         .spacing(8);
+        card(col.into(), u)
+    }
+
+    /// 状态栏：输入时显示、停止输入后自动隐藏的开关（胶囊滑块）与等待时长（秒）。
+    fn view_status_bar(&self, u: Ui) -> Element<'_, Message> {
+        let secs_in = text_input("60", &self.draft.bar_hide_secs)
+            .on_input(Message::BarHideSecs)
+            .padding([7, 10])
+            .size(13)
+            .style(text_input_style)
+            .width(Length::Fixed(96.0));
+        let head = row![
+            column![
+                text("停止输入后自动隐藏状态栏").size(14).color(u.txt),
+                text("输入时立即显示；停止输入满等待时长后收起，下一次输入再出现。")
+                    .size(12)
+                    .color(u.muted),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            toggler(self.draft.bar_auto_hide)
+                .size(22.0)
+                .on_toggle(Message::BarAutoHide)
+                .style(toggler_style),
+        ]
+        .spacing(12)
+        .align_y(iced::Alignment::Center);
+        let secs = row![
+            secs_in,
+            text("秒").size(13).color(u.txt),
+            text("（1–3600，默认 60）").size(12).color(u.muted),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
+        let col = column![
+            section_title("状态栏", u),
+            head,
+            input_field("隐藏等待时长", secs.into(), u),
+            text("自动隐藏只按「是否正在输入」判断：打字时状态栏必定显示，停手到点才收起；切换窗口或切换输入法不再让它立刻闪现或闪退。鼠标停在状态栏上时不会收起。关闭自动隐藏后，状态栏在输入后一直显示，可用状态栏热键（默认 Ctrl+Alt+B）手动收起或呼出。")
+                .size(12)
+                .color(u.muted),
+        ]
+        .spacing(10);
         card(col.into(), u)
     }
 
@@ -4074,6 +4159,8 @@ fn label_of(key: &str) -> &'static str {
         "font_cn" => "中文字体",
         "font_py" => "拼音字体",
         "sym_mid" => "对称符号后光标居中",
+        "bar_auto_hide" => "状态栏自动隐藏",
+        "bar_hide_secs" => "状态栏隐藏等待时长",
         "ascii" => "英文输入",
         "full" => "全角字符",
         "punct" => "英文标点",
@@ -4117,6 +4204,10 @@ fn describe_err(key: &str, resp: &str) -> String {
         format!("{}：字体名无效（不能为空、不超过 64 字符且不含控制字符）", label_of(key))
     } else if resp.starts_with("ERR sym_mid") {
         format!("{}：取值无效（可选 0 / 1）", label_of(key))
+    } else if resp.starts_with("ERR bar_auto_hide") {
+        format!("{}：取值无效（可选 0 / 1）", label_of(key))
+    } else if resp.starts_with("ERR bar_hide_secs") {
+        format!("{}：请输入 1–3600 之间的整数（秒）", label_of(key))
     } else if resp.starts_with("ERR cand_") {
         format!("{}：颜色写法无效（需 #RRGGBB）", label_of(key))
     } else if resp.starts_with("ERR voice_url") {
@@ -6003,6 +6094,48 @@ fn checkbox_style(t: &Theme, status: checkbox::Status) -> checkbox::Style {
     }
 }
 
+/// 胶囊滑块开关样式：开启＝朱砂轨道 + 纸白圆钮，关闭＝暖灰轨道 + 纸白圆钮；
+/// 悬停轨道微亮 / 加深，禁用置灰；圆角交给 toggler 按高度自算（标准胶囊）。
+fn toggler_style(t: &Theme, status: toggler::Status) -> toggler::Style {
+    let u = Ui::of_theme(t);
+    let dark = *t == Theme::Dark;
+    let (on, hovered, disabled) = match status {
+        toggler::Status::Active { is_toggled } => (is_toggled, false, false),
+        toggler::Status::Hovered { is_toggled } => (is_toggled, true, false),
+        toggler::Status::Disabled { is_toggled } => (is_toggled, false, true),
+    };
+    let knob = if dark { Color::from_rgb8(0xF7, 0xF5, 0xF0) } else { Color::WHITE };
+    let off_base = mixc(u.card, u.txt, 0.26);
+    let (track, knob) = if disabled {
+        (
+            if on { mixc(u.accent, u.bg, 0.5) } else { mixc(off_base, u.bg, 0.5) },
+            mixc(knob, u.bg, 0.45),
+        )
+    } else if on {
+        let a = if hovered {
+            mixc(u.accent, Color::WHITE, if dark { 0.10 } else { 0.08 })
+        } else {
+            u.accent
+        };
+        (a, knob)
+    } else if hovered {
+        (mixc(off_base, u.txt, 0.18), knob)
+    } else {
+        (off_base, knob)
+    };
+    toggler::Style {
+        background: Background::Color(track),
+        background_border_width: 0.0,
+        background_border_color: Color::TRANSPARENT,
+        foreground: Background::Color(knob),
+        foreground_border_width: 0.0,
+        foreground_border_color: Color::TRANSPARENT,
+        text_color: None,
+        border_radius: None,
+        padding_ratio: 0.14,
+    }
+}
+
 /// 滚动条样式：细圆角滑块、轨道透明；浅色暖灰、深色暖炭，悬停 / 拖动加深。
 fn scrollable_style(t: &Theme, status: scrollable::Status) -> scrollable::Style {
     let u = Ui::of_theme(t);
@@ -6140,6 +6273,19 @@ impl Config {
     }
     fn sel_fill(&self) -> bool {
         self.flag("sel_fill", true)
+    }
+    /// 停止输入后是否自动隐藏状态栏（默认开；缺键按旧行为不用管，这里给新默认）
+    fn bar_auto_hide(&self) -> bool {
+        self.flag("bar_auto_hide", true)
+    }
+    /// 停止输入多久后自动隐藏状态栏（秒，1–3600，默认 60）
+    fn bar_hide_secs(&self) -> u32 {
+        self.get("bar_hide_secs", "60")
+            .trim()
+            .parse()
+            .ok()
+            .filter(|n| (1..=3600).contains(n))
+            .unwrap_or(60)
     }
     fn cand_style(&self) -> String {
         match self.get("cand_style", "double").trim().to_ascii_lowercase().as_str() {

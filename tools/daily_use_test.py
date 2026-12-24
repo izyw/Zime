@@ -1432,11 +1432,43 @@ def t_cand_empty(c):
     return (vis and c.text() == "vv"), "候选窗可见=%s，回车后=%r" % (vis, c.text())
 
 
-@case("cand", "状态栏在记事本激活时可见（ZimeStatusBar）")
+@case("cand", "状态栏在有输入时可见（ZimeStatusBar）")
 def t_cand_bar(c):
+    # 状态栏由输入活动驱动：发一次候选请求触发输入再查可见性（HIDE 不再收起状态栏）
+    c.cand("ni")
+    time.sleep(0.15)
     h = USER32.FindWindowW("ZimeStatusBar", None)
     vis = bool(h) and bool(USER32.IsWindowVisible(h))
+    c.srv.hide()
     return vis, "ZimeStatusBar hwnd=%r 可见=%s" % (h, vis)
+
+
+@case("cand", "状态栏自动隐藏：停止输入 1 秒后收起、再输入重现（再还原）")
+def t_cand_bar_autohide(c):
+    old = wintypes.POINT()
+    USER32.GetCursorPos(ctypes.byref(old))
+    USER32.SetCursorPos(200, 12)  # 避开状态栏，避免鼠标悬停阻止自动收起
+    try:
+        c.set_conf("bar_auto_hide", "1")
+        c.set_conf("bar_hide_secs", "1")
+        c.cand("ni")
+        time.sleep(0.25)
+        h = USER32.FindWindowW("ZimeStatusBar", None)
+        v1 = bool(h) and bool(USER32.IsWindowVisible(h))
+        c.srv.hide()
+        time.sleep(1.6)
+        v2 = bool(h) and bool(USER32.IsWindowVisible(h))
+        c.cand("hao")
+        time.sleep(0.25)
+        v3 = bool(h) and bool(USER32.IsWindowVisible(h))
+        c.srv.hide()
+        time.sleep(1.6)
+        v4 = bool(h) and bool(USER32.IsWindowVisible(h))
+        ok = v1 and (not v2) and v3 and (not v4)
+        return ok, "输入后可见=%s，停手1.6s后可见=%s，再输入后可见=%s，再停手1.6s后可见=%s" % (v1, v2, v3, v4)
+    finally:
+        c.restore()
+        USER32.SetCursorPos(old.x, old.y)
 
 
 # ------------------------------ 候选附加：Emoji / 符号 / 模糊音 ------------------------------

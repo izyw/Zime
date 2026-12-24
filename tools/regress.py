@@ -5,7 +5,7 @@
   python tools/regress.py                 # 全部段（需要服务在跑：python tools/start_srv.py）
   python tools/regress.py --no-ui         # 跳过 UI 截图段（无桌面会话时用）
   python tools/regress.py --update-baseline  # 用当前画面重建 tools/baseline/*.bmp
-  python tools/regress.py --only proto,fuzzy # 只跑指定段（proto,set,fuzzy,hotkey,check,voice,dict,ui）
+  python tools/regress.py --only proto,barhide,fuzzy # 只跑指定段（proto,barhide,set,fuzzy,hotkey,check,voice,dict,ui）
 
 退出码：0 全过；1 有 FAIL；2 环境问题（连不上服务等）。
 
@@ -78,6 +78,7 @@ KEY_ON_DEFAULT = {"shot": 1, "trad": 1, "ascii": 0, "full": 0, "punct": 0, "bar"
 CHECK_FIELDS = (
     ["schema=", "emoji=", "layout=", "page=", "fuzzy=", "theme=", "fontsize=", "fontweight=",
      "cand_bg=", "cand_text=", "cand_hl=", "cand_style=", "single_py=", "sel_fill=", "sym_mid=",
+     "bar_auto_hide=", "bar_hide_secs=",
      "ascii=", "full=", "punct=", "trad=", "welcome=",
      "autostart=", "voice_provider=", "voice_base_url=", "voice_model=", "voice_key_set=",
      "cloud_agree=", "voice_mode=", "learn=", "syncdir=", "update_url="]
@@ -199,18 +200,19 @@ class Runner:
 
 def sec_proto(r, srv):
     print("\n[proto] 协议基础")
-    r.eq("HELLO 5", srv.rq("HELLO 5"), "OK 5 zime-server-%s" % os.environ.get("ZIME_VER", "1.4.3"))
+    r.eq("HELLO 5", srv.rq("HELLO 5"), "OK 5 zime-server-%s" % os.environ.get("ZIME_VER", "1.4.4"))
     r.eq("HELLO 4 拒绝", srv.rq("HELLO 4"), "ERR version expect 5")
     r.eq("PING", srv.rq("PING"), "PONG")
 
     kv = conf(srv)
     need = ["schema", "emoji", "layout", "page", "fuzzy", "theme", "fontsize", "fontweight",
-            "cand_bg", "cand_text", "cand_hl", "cand_style", "single_py", "sel_fill", "sym_mid", "autostart",
+            "cand_bg", "cand_text", "cand_hl", "cand_style", "single_py", "sel_fill", "sym_mid",
+            "bar_auto_hide", "bar_hide_secs", "autostart",
             "voice_provider", "voice_base_url", "voice_model", "voice_key_set", "cloud_agree",
             "voice_mode", "learn", "syncdir", "update_url"] + \
         ["hot_%s" % i for i in IDS] + ["hot_%s_key" % i for i in IDS]
     miss = [k for k in need if k not in kv]
-    r.check("CONF 字段齐全（含 8 组热键开关/键位 + 5 个语音云端字段 + voice_mode + learn/syncdir + update_url）", not miss, "缺 %s" % miss)
+    r.check("CONF 字段齐全（含 8 组热键开关/键位 + 5 个语音云端字段 + voice_mode + learn/syncdir + update_url + 状态栏自动隐藏）", not miss, "缺 %s" % miss)
     r.check("UPDATEURL 已配置默认更新源", srv.rq("UPDATEURL").startswith("OK updateurl "))
     r.eq("SET update_url 非 http(s) 拒绝", srv.rq("SET update_url " + hx("ftp://x")), "ERR update_url")
 
@@ -314,6 +316,86 @@ def sec_proto(r, srv):
 
 
 # ---------------------------------------------------------------------------
+# 1b. 状态栏显隐：输入时显示、停止输入满等待时长自动隐藏
+# ---------------------------------------------------------------------------
+
+
+def bar_visible():
+    return bool(find_window(cls="ZimeStatusBar"))
+
+
+def sec_barhide(r, srv):
+    print("\n[barhide] 状态栏输入显示 / 停止输入自动隐藏")
+    snap = conf(srv)
+    old_auto = snap.get("bar_auto_hide", "1")
+    old_secs = snap.get("bar_hide_secs", "60")
+    # 鼠标停在状态栏上时不会收起：先把光标挪到屏幕顶部中央，结束后还原
+    old_cur = wt.POINT()
+    u.GetCursorPos(ctypes.byref(old_cur))
+    sw = u.GetSystemMetrics(0)
+    u.SetCursorPos(max(10, sw // 2), 12)
+    try:
+        # 1) 关闭自动隐藏：输入后显示，停止输入也不收起；HIDE 只收候选窗、不隐藏状态栏
+        srv.rq("SET bar_auto_hide 0")
+        srv.rq("SET bar_hide_secs 1")
+        srv.rq("CAND %s 0 0 0" % hx("ni"))
+        time.sleep(0.25)
+        r.check("输入后状态栏显示", bar_visible(), "")
+        srv.rq("HIDE")
+        time.sleep(1.5)
+        r.check("关闭自动隐藏：停手 1.5s 仍显示（HIDE 不再收起状态栏）", bar_visible(), "")
+
+        # 2) 开启自动隐藏（等待 1 秒）：输入后显示，停手满 1 秒自动隐藏
+        srv.rq("SET bar_auto_hide 1")
+        srv.rq("CAND %s 0 0 0" % hx("ni"))
+        time.sleep(0.3)
+        r.check("开启自动隐藏：输入后立即显示", bar_visible(), "")
+        time.sleep(1.5)
+        r.check("停止输入满等待时长后自动隐藏", not bar_visible(), "")
+
+        # 3) 切换输入法 / 激活态变化不再直接控制显隐
+        srv.rq("IMEACTIVE 1 424242 424242 act")
+        time.sleep(0.35)
+        r.check("IMEACTIVE 1 不会让隐藏的状态栏闪现", not bar_visible(), "")
+        srv.rq("CAND %s 0 0 0" % hx("hao"))
+        time.sleep(0.3)
+        r.check("隐藏后再次输入立即重新显示", bar_visible(), "")
+        srv.rq("IMEACTIVE 0 424242 424242 off")
+        time.sleep(0.25)
+        r.check("IMEACTIVE 0 不立即隐藏（仍显示）", bar_visible(), "")
+
+        # 4) 持续输入会续期：每 0.6 秒输入一次，总时长远超 1 秒仍保持显示
+        for _ in range(4):
+            srv.rq("CAND %s 0 0 0" % hx("ni"))
+            time.sleep(0.6)
+        r.check("持续输入不断续期（超过等待时长仍显示）", bar_visible(), "")
+        time.sleep(1.5)
+        r.check("停手满等待时长后再次隐藏", not bar_visible(), "")
+
+        # 5) 等待时长生效：2 秒 → 1.2 秒仍显示、2.5 秒已隐藏
+        srv.rq("SET bar_hide_secs 2")
+        srv.rq("CAND %s 0 0 0" % hx("ni"))
+        time.sleep(1.2)
+        r.check("等待 2 秒：1.2 秒时仍显示", bar_visible(), "")
+        time.sleep(1.3)
+        r.check("等待 2 秒：2.5 秒时已隐藏", not bar_visible(), "")
+
+        # 6) 关闭→开启自动隐藏：已显示的状态栏按当前等待时长续计时并到点收起
+        srv.rq("SET bar_auto_hide 0")
+        srv.rq("SET bar_hide_secs 1")
+        srv.rq("CAND %s 0 0 0" % hx("ni"))
+        time.sleep(0.25)
+        srv.rq("SET bar_auto_hide 1")
+        time.sleep(1.5)
+        r.check("关闭转开启自动隐藏后，到点自动收起", not bar_visible(), "")
+    finally:
+        srv.rq("HIDE")
+        srv.rq("SET bar_auto_hide %s" % old_auto)
+        srv.rq("SET bar_hide_secs %s" % old_secs)
+        u.SetCursorPos(old_cur.x, old_cur.y)
+
+
+# ---------------------------------------------------------------------------
 # 2. SET 配置项
 # ---------------------------------------------------------------------------
 
@@ -387,6 +469,25 @@ def sec_set(r, srv):
     r.eq("CONF sel_fill=0", conf(srv).get("sel_fill"), "0")
     r.eq("SET sel_fill 1", srv.rq("SET sel_fill 1"), "OK sel_fill 1")
     r.eq("CONF sel_fill=1", conf(srv).get("sel_fill"), "1")
+
+    # 状态栏自动隐藏：开关（只收 0 / 1）与等待时长（1–3600 秒）
+    r.eq("SET bar_auto_hide 0", srv.rq("SET bar_auto_hide 0"), "OK bar_auto_hide 0")
+    r.eq("CONF bar_auto_hide=0", conf(srv).get("bar_auto_hide"), "0")
+    r.eq("SET bar_auto_hide 1", srv.rq("SET bar_auto_hide 1"), "OK bar_auto_hide 1")
+    r.eq("CONF bar_auto_hide=1", conf(srv).get("bar_auto_hide"), "1")
+    r.eq("SET bar_auto_hide true 拒绝", srv.rq("SET bar_auto_hide true"), "ERR bar_auto_hide")
+    r.eq("非法自动隐藏开关不改配置", conf(srv).get("bar_auto_hide"), "1")
+    r.eq("SET bar_hide_secs 5", srv.rq("SET bar_hide_secs 5"), "OK bar_hide_secs 5")
+    r.eq("CONF bar_hide_secs=5", conf(srv).get("bar_hide_secs"), "5")
+    for bad in ("0", "3601", "abc", "-1"):
+        r.eq("SET bar_hide_secs %s 拒绝" % bad, srv.rq("SET bar_hide_secs %s" % bad), "ERR bar_hide_secs")
+    r.eq("非法等待时长不改配置", conf(srv).get("bar_hide_secs"), "5")
+    r.eq("SET bar_hide_secs 1 下限", srv.rq("SET bar_hide_secs 1"), "OK bar_hide_secs 1")
+    r.eq("CONF bar_hide_secs=1", conf(srv).get("bar_hide_secs"), "1")
+    r.eq("SET bar_hide_secs 3600 上限", srv.rq("SET bar_hide_secs 3600"), "OK bar_hide_secs 3600")
+    r.eq("CONF bar_hide_secs=3600", conf(srv).get("bar_hide_secs"), "3600")
+    r.eq("SET bar_hide_secs 60", srv.rq("SET bar_hide_secs 60"), "OK bar_hide_secs 60")
+    r.eq("CONF bar_hide_secs=60", conf(srv).get("bar_hide_secs"), "60")
 
     # 输入方案
     r.eq("SET schema 不存在拒绝", srv.rq("SET schema nope_schema"), "ERR schema nope_schema")
@@ -627,6 +728,7 @@ def sec_check(r, srv):
     for f in ("schema=", "emoji=", "page=", "fuzzy=", "theme=", "autostart=",
               "fontsize=", "fontweight=", "cand_bg=", "cand_text=", "cand_hl=",
               "cand_style=", "single_py=", "sel_fill=", "sym_mid=",
+              "bar_auto_hide=", "bar_hide_secs=",
               "voice_provider=", "voice_key_set=", "cloud_agree=", "voice_mode=", "learn="):
         token = f + kv.get(f[:-1], "")
         r.check("--check %s 与 CONF 一致" % f[:-1], token in out, "期望包含 %r" % token)
@@ -1076,9 +1178,13 @@ def sec_ui(r, srv, update):
     srv.rq("SET cand_style double")
     srv.rq("SET single_py 1")
     srv.rq("SET sel_fill 1")
+    # 截图固定为「自动隐藏开、等待 60 秒」：常用页基线呈现默认开启态（胶囊开关亮起、时长 60）；
+    # 候选窗/状态栏只在前两轮拍（约 2 秒内完成，远小于 60 秒不会中途收起），原值由 restore 还原
+    srv.rq("SET bar_auto_hide 1")
+    srv.rq("SET bar_hide_secs 60")
 
-    # 状态栏现在只在 Zime 激活（前台窗口进程在用本输入法）时显示：截图前按当前前台进程/线程上报激活，
-    # 结束撤回；否则状态栏窗口隐藏、find_window 找不到。
+    # 状态栏现在只在有输入活动时显示（下方循环里的 CAND 已触发并保持显示），
+    # IMEACTIVE 上报保留：只刷新激活态记录，不再控制状态栏显隐。
     fg_ident = []
     try:
         fg = u.GetForegroundWindow()
@@ -1167,7 +1273,8 @@ def restore(srv, snap):
         steps.append("SET schema %s" % snap["schema"])
         steps.append("SET emoji %s" % snap.get("emoji", "0"))
     for k in ("emoji", "layout", "page", "theme", "fontsize", "fontweight", "cand_bg", "cand_text",
-              "cand_hl", "cand_style", "single_py", "sel_fill", "sym_mid", "autostart", "fuzzy", "voice_mode"):
+              "cand_hl", "cand_style", "single_py", "sel_fill", "sym_mid", "bar_auto_hide", "bar_hide_secs",
+              "autostart", "fuzzy", "voice_mode"):
         if cur.get(k) != snap.get(k):
             steps.append("SET %s %s" % (k, snap.get(k, "")))
     # 词库：学习开关（CONF 里是 0/1）与同步目录（CONF 里是 hex 或 `-`，可直接回填）
@@ -1226,6 +1333,8 @@ def main():
     try:
         if do("proto"):
             sec_proto(r, srv)
+        if do("barhide"):
+            sec_barhide(r, srv)
         if do("set"):
             sec_set(r, srv)
         if do("fuzzy"):

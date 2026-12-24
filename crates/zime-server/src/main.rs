@@ -100,6 +100,9 @@ struct Config {
     /// 状态栏上次被拖到的屏幕坐标；负数表示还没拖过（用默认位置）
     bar_x: i32,
     bar_y: i32,
+    /// 状态栏：停止输入后是否自动隐藏（默认开）与等待时长（秒，1..=3600，默认 60）
+    bar_auto_hide: bool,
+    bar_hide_secs: u32,
     /// 模糊音规则代码（逗号分隔，细粒度：zh-z,ch-c,...；兼容旧档位 zcs,nl,fh,ng）
     fuzzy: String,
     /// 全局快捷键：每项一个开关 + 一个键位（规范写法，见 hotkey::parse）；
@@ -172,6 +175,8 @@ impl Default for Config {
             page: 7,
             bar_x: -1,
             bar_y: -1,
+            bar_auto_hide: true,
+            bar_hide_secs: bar::HIDE_SECS_DEFAULT,
             fuzzy: String::new(),
             hot_on: std::array::from_fn(|i| hotkey::ACTS[i].default_on),
             hot_key: std::array::from_fn(|i| hotkey::ACTS[i].default_key.to_string()),
@@ -264,6 +269,12 @@ fn load_config() -> Config {
             } else if let Some(v) = line.strip_prefix("bary=") {
                 if let Ok(n) = v.trim().parse::<i32>() {
                     c.bar_y = n;
+                }
+            } else if let Some(v) = line.strip_prefix("bar_auto_hide=") {
+                c.bar_auto_hide = truthy(v);
+            } else if let Some(v) = line.strip_prefix("bar_hide_secs=") {
+                if let Ok(n) = v.trim().parse::<u32>() {
+                    c.bar_hide_secs = n.clamp(bar::HIDE_SECS_MIN, bar::HIDE_SECS_MAX);
                 }
             } else if let Some(v) = line.strip_prefix("fuzzy=") {
                 c.fuzzy = v.trim().to_string();
@@ -423,6 +434,8 @@ fn apply_style(c: &Config) {
     theme::set_cand_style(&c.cand_style);
     theme::set_single_py(c.single_py);
     theme::set_sel_fill(c.sel_fill);
+    // 状态栏自动隐藏：窗口还没建时只落静态量，第一次输入活动挂计时即可生效
+    bar::set_auto_hide(c.bar_auto_hide, c.bar_hide_secs);
 }
 
 fn save_config(c: &Config) -> std::io::Result<()> {
@@ -441,7 +454,7 @@ fn save_config(c: &Config) -> std::io::Result<()> {
     std::fs::write(
         &p,
         format!(
-            "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nfuzzy={}\n{}theme={}\nfontsize={}\nfontweight={}\nfont_cn={}\nfont_py={}\ncand_bg={}\ncand_text={}\ncand_hl={}\ncand_style={}\nsingle_py={}\nsel_fill={}\nsym_mid={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\nim_hot={}\n",
+            "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nbar_auto_hide={}\nbar_hide_secs={}\nfuzzy={}\n{}theme={}\nfontsize={}\nfontweight={}\nfont_cn={}\nfont_py={}\ncand_bg={}\ncand_text={}\ncand_hl={}\ncand_style={}\nsingle_py={}\nsel_fill={}\nsym_mid={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\nim_hot={}\n",
             c.schema,
             c.emoji as u8,
             0u8, // ascii 是会话态，不落盘（始终写 0）
@@ -452,6 +465,8 @@ fn save_config(c: &Config) -> std::io::Result<()> {
             c.page,
             c.bar_x,
             c.bar_y,
+            c.bar_auto_hide as u8,
+            c.bar_hide_secs,
             c.fuzzy,
             hots,
             c.theme,
@@ -4592,7 +4607,8 @@ fn thread_alive(tid: u32) -> bool {
     }
 }
 
-/// 按「前台窗口所在进程是否在用 Zime」同步状态栏显隐，返回是否显示。
+/// 记录「前台进程是否在用 Zime」，返回状态栏当前是否可见（`OK imeactive <0|1>` 用）。
+/// 只记激活态，不改变状态栏显隐：显隐由输入活动与自动隐藏计时驱动。
 /// 前台是我们自己的窗口（状态栏、候选窗、右键菜单、关于框）时不动状态。
 fn ime_sync_bar() -> bool {
     unsafe {
@@ -4617,8 +4633,8 @@ fn ime_sync_bar() -> bool {
     bar::set_ime_active(false)
 }
 
-/// 状态栏显隐监视：切到别的应用（其输入法不是 Zime、不会给探针发事件）时靠这里兜底隐藏。
-/// 探针 Activate / Deactivate 事件会即时触发一次同步；本线程按前台线程号变化补漏、顺带清理退出线程。
+/// 前台窗口变化监视：刷新前台进程的 Zime 激活态记录、清理已退出的宿主线程。
+/// 不参与状态栏显隐（状态栏由输入活动驱动显示、停止输入后自动隐藏）。
 fn ime_watcher() {
     let mut last = u32::MAX;
     let mut tick = 0u32;
@@ -4696,6 +4712,7 @@ fn handle_line(line: &str) -> (String, bool) {
                     resp.push('\n');
                     window::show(sp, list, x, y, page, is_last, sink);
                     bar_set(cached_status());
+                    bar::note_input();
                     (resp, false)
                 }
                 None => ("ERR badarg\n".to_string(), false),
@@ -4713,6 +4730,7 @@ fn handle_line(line: &str) -> (String, bool) {
                         dir, r.page, r.is_last, r.items.len(), r.items
                     ));
                     window::update_items(sp, r.items.clone(), r.page, r.is_last);
+                    bar::note_input();
                     let mut resp = format!("LIST {}", r.items.len());
                     for x in &r.items {
                         resp.push(' ');
@@ -4724,6 +4742,7 @@ fn handle_line(line: &str) -> (String, bool) {
                 None => ("OK\n".to_string(), false),
             }
         }
+        // HIDE：只收候选窗并清空组合痕迹；不隐藏状态栏（状态栏显隐由输入活动 + 自动隐藏计时驱动）
         "HIDE" => {
             with_engine(|r| r.clear());
             window::hide();
@@ -4758,6 +4777,7 @@ fn handle_line(line: &str) -> (String, bool) {
         "SEL" => {
             let idx: usize = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
             window::set_selected(idx);
+            bar::note_input();
             ("OK\n".to_string(), false)
         }
         // SINK <hwnd>：探针激活/获焦时上报隐藏窗口句柄（语音组合通道的投递目标）→ OK sink <hwnd>
@@ -4768,7 +4788,9 @@ fn handle_line(line: &str) -> (String, bool) {
         }
         // IMEACTIVE <0|1> <pid> <tid> [act|foc|off]：探针上报 Zime 在某宿主进程/线程的激活态
         // （Activate=1/act、OnSetFocus=1/foc、Deactivate=0/off；旧探针不带事件类型）
-        // → 更新激活宿主集合并按前台进程同步状态栏显隐；重新激活时把会话态「英」归零 → OK imeactive <0|1 当前是否显示>
+        // → 更新激活宿主集合并记录前台进程是否在用 Zime（不再由激活态切换状态栏显隐，
+        //   状态栏只在有输入活动时显示、停止输入满等待时长后自动隐藏）；重新激活时把会话态「英」归零
+        // → OK imeactive <0|1 状态栏当前是否可见>
         "IMEACTIVE" => {
             let on = it.next().unwrap_or("1") != "0";
             let pid: u32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -5114,7 +5136,7 @@ fn handle_line(line: &str) -> (String, bool) {
             }
             (
                 format!(
-                    "CONF schema={} emoji={} layout={} page={} fuzzy={} theme={} fontsize={} fontweight={} font_cn={} font_py={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={}{} update_url={}\n",
+                    "CONF schema={} emoji={} layout={} page={} fuzzy={} theme={} fontsize={} fontweight={} font_cn={} font_py={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} bar_auto_hide={} bar_hide_secs={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={}{} update_url={}\n",
                     c.schema,
                     c.emoji as u8,
                     if c.vertical { "vertical" } else { "horizontal" },
@@ -5132,6 +5154,8 @@ fn handle_line(line: &str) -> (String, bool) {
                     c.single_py as u8,
                     c.sel_fill as u8,
                     c.sym_mid as u8,
+                    c.bar_auto_hide as u8,
+                    c.bar_hide_secs,
                     c.autostart as u8,
                     c.voice_provider,
                     hex_or_dash(&c.voice_base_url),
@@ -5569,6 +5593,32 @@ fn handle_line(line: &str) -> (String, bool) {
                     log(&format!("SET sym_mid={}", on as u8));
                     (format!("OK sym_mid {}\n", on as u8), false)
                 }
+                // SET bar_auto_hide <0|1>：停止输入后是否自动隐藏状态栏 → 立即重算计时 + 落盘
+                "bar_auto_hide" => {
+                    if val != "0" && val != "1" {
+                        return ("ERR bar_auto_hide\n".to_string(), false);
+                    }
+                    let on = val == "1";
+                    let mut c = load_config();
+                    c.bar_auto_hide = on;
+                    let _ = save_config(&c);
+                    bar::set_auto_hide(c.bar_auto_hide, c.bar_hide_secs);
+                    log(&format!("SET bar_auto_hide={}", on as u8));
+                    (format!("OK bar_auto_hide {}\n", on as u8), false)
+                }
+                // SET bar_hide_secs <1..=3600>：停止输入多久后自动隐藏状态栏（秒）→ 立即重算计时 + 落盘
+                "bar_hide_secs" => {
+                    let secs = match val.parse::<u32>() {
+                        Ok(n) if (bar::HIDE_SECS_MIN..=bar::HIDE_SECS_MAX).contains(&n) => n,
+                        _ => return ("ERR bar_hide_secs\n".to_string(), false),
+                    };
+                    let mut c = load_config();
+                    c.bar_hide_secs = secs;
+                    let _ = save_config(&c);
+                    bar::set_auto_hide(c.bar_auto_hide, c.bar_hide_secs);
+                    log(&format!("SET bar_hide_secs={}", secs));
+                    (format!("OK bar_hide_secs {}\n", secs), false)
+                }
                 _ => ("ERR badarg\n".to_string(), false),
             }
         }
@@ -5592,6 +5642,7 @@ fn handle_line(line: &str) -> (String, bool) {
             match hex_decode(hex) {
                 Some(spelling) => {
                     window::hide();
+                    bar::note_input();
                     // 自动纠错：复用最近一次 CAND 得到的（原拼写 → 实际引擎拼写）映射
                     let eff = LAST_EFF
                         .lock()
@@ -5840,6 +5891,7 @@ fn handle_line(line: &str) -> (String, bool) {
             match keysym_char(ks) {
                 None => ("ERR badarg\n".to_string(), false),
                 Some(ch) => {
+                    bar::note_input();
                     let st = status_now();
                     let base = ch.to_string();
                     let sym_mid = load_config().sym_mid;

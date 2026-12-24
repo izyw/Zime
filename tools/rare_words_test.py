@@ -197,7 +197,7 @@ class Client:
 
     @staticmethod
     def probe(timeout=0.0):
-        """新开一条短连接发 HELLO 5，返回响应（如 OK 5 zime-server-1.4.3）或 None。"""
+        """新开一条短连接发 HELLO 5，返回响应（如 OK 5 zime-server-1.4.4）或 None。"""
         t0 = time.time()
         while True:
             try:
