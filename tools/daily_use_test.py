@@ -1387,10 +1387,20 @@ def t_cand_click(c):
         return False, "候选窗不可见"
     old = wintypes.POINT()
     USER32.GetCursorPos(ctypes.byref(old))
-    x = rc[0] + 28
-    # 候选窗一行放不下会换行：第 1 项永远在第一行，点第一行的纵向中心
-    # （单行样式 S_PAD_T=6 + S_ROW_H/2=16）；整窗中心在两行时会落到第二行，误点成别的候选。
-    y = rc[1] + 22
+    # 候选项命中点按 96 DPI 设计度量乘 DPI 缩放：第 1 项永远在第一行，点第一行的纵向中心。
+    # 单行紧凑 S_PAD_T 6 + S_ROW_H/2 16 = 22；双行 D_PAD_T 8 + D_TOP_H 20 + D_GAP 2 + D_ROW_H/2 17
+    # = 47。用窗口高度区分形态（单行 44 设计像素，双行至少 70，换行更高）：一律写 22 在双行时
+    # 落到拼音行点不中；整窗中心在两行时会落到第二行，误点成别的候选。
+    h = USER32.FindWindowW("ZimeCandidateWindow", None)
+    try:
+        scale = (USER32.GetDpiForWindow(h) or 96) / 96.0
+    except Exception:
+        scale = 1.0
+    x = rc[0] + int(round(28 * scale))
+    if (rc[3] - rc[1]) >= 56 * scale:
+        y = rc[1] + int(round(47 * scale))
+    else:
+        y = rc[1] + int(round(22 * scale))
     USER32.SetCursorPos(x, y)
     time.sleep(0.12)
     USER32.mouse_event(0x0002, 0, 0, 0, 0)

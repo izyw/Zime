@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <!--
+    zime-server 应用程序清单：
+    1) 激活 Microsoft.Windows.Common-Controls v6（SxS）。
+       实测（Win11 26100）：无清单进程用的是 comctl32 v5，状态栏悬停提示所用的
+       tooltips_class32 控件 TTM_ADDTOOLW 恒返回 FALSE（提示永远出不来）；
+       走 v6 后同一调用返回 TRUE。顺带菜单/消息框/另存为对话框也用上系统主题样式。
+    2) 声明 Windows 10/11 兼容（supportedOS），让系统 API 按真实版本行事。
+    3) asInvoker：不提权、不降权，沿用启动者权限。
+  -->
+  <assemblyIdentity type="win32" name="Zime.Server" version="1.4.2.0" processorArchitecture="*"/>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0"
+                        processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+    </dependentAssembly>
+  </dependency>
+</assembly>

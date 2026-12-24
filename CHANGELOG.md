@@ -4,7 +4,47 @@
 
 ## [未发布] — 2026-12-24
 
-> 自 `v1.4.2`（commit `4c66122`）起的工作区改动，未升版本号、未出包（下个版本候选 `1.4.3`）。验证：`cargo test --workspace --release` 92 项全过（`zime-server` 59、`zime-voice` 20、其余 13）；`tools/regress.py` 全量 281/281 PASS（16+4 张界面基线重录后对比通过）；`tools/daily_use_test.py` 84/87 + 引擎快检 13/13（3 个失败场景均为既有本机词频 / 词典数据：`biden→壁灯`、`shangpin→上屏`、`da→打`、`laoshi→老是`，与本批改动无关；日志无异常关键字）；`zime-sim --e2e` 13/13。
+> 自 `v1.4.2`（commit `4c66122`）起的工作区改动，未升版本号、未出包（下个版本候选 `1.4.3`）。验证（截至皮肤 / 界面批次结束）：`cargo test --workspace --release` 93 项全过（`zime-server` 60、`zime-voice` 20、其余 13）；`tools/regress.py` 全量 286/286 PASS（20 张界面基线重录后对比通过）；`tools/daily_use_test.py` 85/87 + 引擎快检 13/13（2 个失败场景均为既有本机词频数据：`da→打`、`laoshi→老是`，与本批改动无关；日志无异常关键字）；`zime-sim --e2e` 13/13。
+
+### 界面、皮肤与显示优化（21 项，用户确认「全部采纳」）
+
+**一、设置界面（`crates/zime-settings/src/main.rs`，11 项）**
+
+1. **深色标题栏**：`apply_titlebar_dark` 按当前界面深浅设置 DWM 标题栏属性（Win11 属性 20，旧 Win10 回退 19）；窗口创建后轮询补设，主题切换立即同步。
+2. **控件素笺化**：`primary_button`（朱砂底主按钮，压在强调色上的文字浅色取纸白、深色取深墨）、`checkbox_style`（选中朱砂底勾选框）、`scrollable_style`（细圆角滚动条）、`menu_style` / `option_style` / `pick_style`（下拉菜单同底同描边、选中项朱砂底）。
+3. **「跟随系统」实时刷新**：`App` 每秒轮询系统深浅偏好，「跟随系统」时界面与标题栏随系统切换即时换肤，无需重启。
+4. **浅色层次与字色统一**：`TXT` / `MUTED` 文字层级常量、`label_of` 字段名统一、`ghost_button` / `input_field` 式样统一；朱砂上的文字按深浅换算保证对比度。
+5. **窗口高度自适应**：`initial_window_size` 默认 700×760；1366×768 这类矮屏按「工作区高 − 100」收窄，底部「确定」不出屏。
+6. **颜色自定义**：颜色项改「色块 + 预设下拉 + 自定义…」，`color_edit_row` 支持输入 `#RRGGBB`（`default_hex` 预填、格式提示「格式应为 #RRGGBB（如 #1F2328）」、使用此颜色 / 恢复自动 / 关闭）。
+7. **选中候选浅底开关**：外观页新增「选中候选浅底」勾选框（`Draft.sel_fill`，CONF / SET / `--check` 同步），预览显示浅朱砂底（浅 4% / 深 8%）。
+8. **「恢复默认」二次确认**：首次点击变为「确认恢复默认」，再点一次才重置，旁提示「再点一次『确认恢复默认』才会重置全部设置」。
+9. **更新页状态补齐**：`UpdState` 记录上次检查时间（`now_local_hm`，`YYYY-MM-DD HH:MM`），显示当前版本 / 最新版本与「已是最新 / V{}（可更新）」。
+10. **关于页与错误提示**：品牌卡（图标、`Zime 输入法`、`{} · 全拼 / 双拼 · 纯 Rust 实现`）；`describe_err` 把协议错误转成人话（如「{}：取值无效（可选 0 / 1）」「格式应为 #RRGGBB（如 #1F2328）」）。
+11. **各页信息补齐与预览同步**：输入法页类型标签（文本服务 / 键盘布局）、词库页「展开全部（N 条）」「用过 N 次」与目录信息卡、语音页目录 / 快照与更新源、欢迎卡补充说明；`pv_*` 预览场景与真实候选窗同步（字号、列数、浅底、空态）。
+
+**二、候选窗与显示（`crates/zime-server/src/window.rs`、`theme.rs`、`main.rs`，8 项）**
+
+12. **选中候选浅朱砂底（`sel_fill`）**：`theme::sel_bg()` 按浅色 4% / 深色 8% 混出浅底；`sel_fill` 配置默认开（`Config.sel_fill`、`SET sel_fill`、`CONF`、`--check` 均支持）；高对比模式不铺；置顶钉子与 emoji 底色跟随 `under`。
+13. **组字串音节分隔与超宽渐隐**：`spelling_display` 用 `split_syllables` 切音节后以撇号连接（`huxiaowei → hu'xiao'wei`）；超宽时 `py_fade` 截断并在右端 24px 渐隐（`shapes::fade`），双行 / 单行 / 面板三形态统一，不再压页码与翻页器；长拼音把窗口加宽到 `MAX_W` 为止。
+14. **末页提示**：`page_text` 末页显示 `-N- 末页`；`hit_test` / 绘制在 `is_last` 时不认「更多」按钮（灰化禁用、无悬停 / 按下底）。
+15. **展开面板多列随字号**：`panel_cols_w` 按当前字号算一格至少容「两位序号 + 两字词 + 内边距」的宽度，先加宽（≤ `MAX_W`）再降到 4 / 3 列，29px 大字号两字词不再被截成省略号；候选与空态同。
+16. **翻页淡入 / 隐藏淡出**：翻页（`update_items` 页号变化）置 `fade_in`，`refresh_window` 消费并 `start_fade_in`（80ms、起始透明度 92）；隐藏走 `start_hide_fade`（80ms 淡出后 `SW_HIDE`）；出现动画接管前先收掉未完成的内容淡入 / 隐藏淡出（`TIMER_FADE`、`tick_fade`）。
+17. **减少动画**：`theme::reduced_motion()`（`SPI_GETCLIENTAREAANIMATION`）为真时不做出现动画、翻页淡入淡出、隐藏淡出，光标不闪常亮；`WM_SETTINGCHANGE` 时 `refresh_system()` 重读并刷新生效（候选窗与状态栏同）。
+18. **高对比主题**：`theme::high_contrast()`（`SPI_GETHIGHCONTRAST`）为真时 `hc_tokens()` 取 `GetSysColor`（`COLOR_WINDOW` / `COLOR_WINDOWTEXT` / `COLOR_HIGHLIGHT`），辅助文字不再灰化混色，不铺选中底，胶囊气泡不透明；同样在 `WM_SETTINGCHANGE` 重读。
+19. **Per-Monitor V2 高 DPI**：`main()` 在任何窗口创建前 `SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)`（失败回退 `SetProcessDPIAware`）；候选窗按光标落点屏幕 DPI（`GetDpiForMonitor` / `screen_scale` / `sync_dpi_at`）量布局，`WM_DPICHANGED` 重建；`MAX_W` 按落点屏可用工作区钳制；`layout_stale` 把缩放纳入失效条件。
+
+**三、语音胶囊与状态栏（`crates/zime-server/src/capsule.rs`、`bar.rs`、`assets/zime-server.manifest` + `.rc` + `build.rs`，2 项）**
+
+20. **语音胶囊主题化**：`capsule::palette()` 全部从 `theme::cur()` 派生——浅色主题墨色胶囊（悬停向纸白提亮 14%）、深色主题墨夜表面胶囊；波形从写死的青→蓝紫改为强调色（朱砂）提亮→原色渐变；悬停气泡由深灰底白字改为表面色 + 外描边 + 墨字；高对比下胶囊 / 气泡 100% 不透明。
+21. **状态栏按钮悬停提示 + Common Controls v6 清单**：`bar::set_tips` 由 `main::hotkey_tips` 写入 7 个按钮文案「动作名 · 当前生效热键」（热键关闭 / 被占用时只显示动作名，`hotkey_disp` 首字母大写）；`tip_sync` 首次悬停延迟 380ms（`TIP_DELAY_MS`，定时器到点且鼠标仍在该按钮才弹），已显示时相邻按钮立即切换，移出 / 点击 / 隐藏收起；系统 tooltip（`tooltips_class32` track 模式）显示在状态栏下方、鼠标右侧。修复根因：`zime-server.exe` 无内嵌清单时加载 comctl32 v5，`TTM_ADDTOOLW` 恒返回 0 → 新增 `assets/zime-server.manifest`（Common-Controls 6.0.0.0 + `supportedOS` + PerMonitorV2 感知）、`assets/zime-server.rc`（`1 24`）与 `build.rs`（`rc.exe` 编译后 `cargo:rustc-link-arg` 链接），实测 `ADDTOOL=1 cnt=1`；附带弹出菜单随 v6 变圆角主题样式（截图确认正常）。
+
+**测试与验证（本批）**
+
+- `theme.rs` 新增单测 `sel_fill_toggles_and_derives_underlay`（开关生效、代次 bump、高对比返回 None、浅底值等于 4% / 8% 混色）；`capsule.rs` 单测同步新配色（浅 / 深主题胶囊底均暗、波形两端取 `palette()` 渐变、气泡取 `tip_text` / `tip_bg`，高对比下跳过亮度断言）。`cargo test --workspace --release` 93 项全过（`zime-server` 60、`zime-voice` 20、其余 13）。
+- `tools/regress.py`：`CHECK_FIELDS` 增 `sel_fill`，`sec_set` 增 4 条 `sel_fill` 断言，`sec_ui` 录制前 `SET sel_fill 1`，`restore` 增 `sel_fill` 回填；全量 **286/286 PASS**；20 张界面基线重录并对比通过（`cand_*` 449×104、`bar_*` 249×36、`settings_*` 716×799；平均差 ≤0.08、明显差异像素 ≤0.08%）。
+- 修复 `zime-sim --e2e` 与 `tools/daily_use_test.py` 的候选点击坐标：原写死 `y=顶+22` 只适用单行紧凑，双行时落到拼音行点不中 → 按窗口高度区分单行（22 设计像素）/ 双行（47 = `D_PAD_T` 8 + `D_TOP_H` 20 + `D_GAP` 2 + `D_ROW_H/2` 17）并按窗口 DPI 缩放（`GetDpiForWindow`）。`zime-sim --e2e` **13/13**；`tools/daily_use_test.py` **85/87** + 引擎快检 13/13（2 个失败为既有本机词频：`da→打`、`laoshi→老是`；日志无异常关键字）。
+- 实机：tooltip `TIP init addtool_ret=1 cnt=1`，4 个按钮悬停分别出现 66×22 / 170×22 / 104×22 / 37×22 提示窗（含「简体/繁体切换 · Ctrl+Shift+F」「语音输入 · Alt+V」），移开消失、相邻按钮 80ms 切换；状态栏拖动正常、右键菜单正常弹出并可用 `WM_CLOSE` 关闭。
+- 文档：`README.md` 更新素笺配色（选中浅底）、候选项四态与无障碍、三种形态（音节撇号、末页、多列随字号、Per-Monitor V2）、外观可定制、状态栏悬停提示、设置界面说明、显示与缩放限制、技术表与测试数字；`docs/screenshots/*.png` 20 张全部由新基线重转；`CHANGELOG.md` 本段。
 
 ### 修复
 

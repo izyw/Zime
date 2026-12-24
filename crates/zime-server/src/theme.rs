@@ -4,7 +4,12 @@
 //! - `light`：表面 #FFFFFF、墨 #1B1A18、次级墨 #67645E、三级墨 #78746C、朱砂 #C2462C；
 //! - `dark`：表面 #1B1B19、墨 #F3F1EC、次级墨 #A6A29A、三级墨 #8E8A82、朱砂 #EC6A4C；
 //! - 朱砂只出现在四处：输入光标、组字串下划线、选中候选的序号与 2px 批注线、状态栏激活键。
-//!   选中候选不铺色块，悬停/按下只叠一层极浅的墨色（hover 5%、press 9%）。
+//!   选中候选默认铺一层极浅的朱砂底（浅色 4% / 深色 8%，`sel_fill` 可关），悬停/按下只叠一层
+//!   极浅的墨色（hover 5%、press 9%）。
+//! - 无障碍：系统关闭窗口动画（SPI_GETCLIENTAREAANIMATION）时 `reduced_motion()` 为真，
+//!   窗口跳过出现动画 / 翻页淡入 / 光标闪烁；高对比主题（SPI_GETHIGHCONTRAST）下 `cur()`
+//!   改用系统色（COLOR_WINDOW / COLOR_WINDOWTEXT / COLOR_HIGHLIGHT）。`refresh_system()`
+//!   在 WM_SETTINGCHANGE 时重读，有变化就推进代次。
 //! - 模式 `auto` 跟随系统「应用使用浅色主题」，系统切换时两扇窗收到 WM_SETTINGCHANGE
 //!   后调用 `refresh_auto()` 即时换肤。
 //!
@@ -158,6 +163,12 @@ static CAND_BG: AtomicU32 = AtomicU32::new(AUTO_COLOR);
 static CAND_TEXT: AtomicU32 = AtomicU32::new(AUTO_COLOR);
 /// 强调色（朱砂位）；AUTO_COLOR = 跟随主题。
 static CAND_HL: AtomicU32 = AtomicU32::new(AUTO_COLOR);
+/// 选中候选是否铺一层浅朱砂底（默认开）。
+static SEL_FILL: AtomicBool = AtomicBool::new(true);
+/// 系统是否关闭了窗口动画（SPI_GETCLIENTAREAANIMATION）。
+static REDUCED_MOTION: AtomicBool = AtomicBool::new(false);
+/// 系统是否处于高对比主题（SPI_GETHIGHCONTRAST）。
+static HIGH_CONTRAST: AtomicBool = AtomicBool::new(false);
 static FONT_PX: AtomicU32 = AtomicU32::new(0);
 static FONT_WEIGHT: AtomicU32 = AtomicU32::new(0);
 
@@ -296,6 +307,91 @@ pub fn cand_hl() -> Option<Rgb> {
     unpack(CAND_HL.load(Ordering::SeqCst))
 }
 
+/// 选中候选浅底开关；返回是否真的变了。
+pub fn set_sel_fill(on: bool) -> bool {
+    if SEL_FILL.swap(on, Ordering::SeqCst) != on {
+        bump();
+        true
+    } else {
+        false
+    }
+}
+
+/// 当前是否给选中候选铺浅朱砂底（默认开）。
+pub fn sel_fill() -> bool {
+    SEL_FILL.load(Ordering::SeqCst)
+}
+
+/// 选中候选的浅底色：朱砂按浅色 4% / 深色 8% 叠在表面上。
+/// 关闭浅底或系统处于高对比主题时返回 None（只靠序号、加粗与批注线标识选中项）。
+pub fn sel_bg() -> Option<Rgb> {
+    if !sel_fill() || high_contrast() {
+        return None;
+    }
+    let t = cur();
+    Some(mix(t.surface, t.accent, if is_dark() { 0.08 } else { 0.04 }))
+}
+
+/// 系统是否关闭了窗口动画（SPI_GETCLIENTAREAANIMATION）。读不到时按「不减少」处理。
+pub fn reduced_motion() -> bool {
+    REDUCED_MOTION.load(Ordering::SeqCst)
+}
+
+/// 系统是否处于高对比主题（SPI_GETHIGHCONTRAST）。
+pub fn high_contrast() -> bool {
+    HIGH_CONTRAST.load(Ordering::SeqCst)
+}
+
+fn read_reduced_motion() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+    let mut anim: i32 = 1;
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut anim as *mut i32 as *mut core::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    ok.is_ok() && anim == 0
+}
+
+fn read_high_contrast() -> bool {
+    use windows::Win32::UI::Accessibility::{HIGHCONTRASTW, HCF_HIGHCONTRASTON};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+    let mut hc = HIGHCONTRASTW {
+        cbSize: core::mem::size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            hc.cbSize,
+            Some(&mut hc as *mut HIGHCONTRASTW as *mut core::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    ok.is_ok() && (hc.dwFlags.0 & HCF_HIGHCONTRASTON.0) != 0
+}
+
+/// 重新读取系统无障碍偏好（减少动画 / 高对比）；有变化返回 true（并推进代次）。
+pub fn refresh_system() -> bool {
+    let rm = read_reduced_motion();
+    let hc = read_high_contrast();
+    let a = REDUCED_MOTION.swap(rm, Ordering::SeqCst) != rm;
+    let b = HIGH_CONTRAST.swap(hc, Ordering::SeqCst) != hc;
+    if a || b {
+        bump();
+        true
+    } else {
+        false
+    }
+}
+
 /// 设置候选窗字号（96 DPI 设计像素，15..=32）。非法返回 None 且不改状态。
 pub fn set_font_px(px: i32) -> Option<i32> {
     if !(FONT_PX_MIN..=FONT_PX_MAX).contains(&px) {
@@ -416,9 +512,36 @@ pub fn is_dark() -> bool {
     RESOLVED_DARK.load(Ordering::SeqCst)
 }
 
+/// 高对比主题下的 tokens：背景 / 文字 / 强调直接取系统色，辅助文字不做灰化混色。
+fn hc_tokens() -> Tokens {
+    use windows::Win32::Graphics::Gdi::{COLOR_HIGHLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor};
+    fn sys(idx: windows::Win32::Graphics::Gdi::SYS_COLOR_INDEX) -> Rgb {
+        let c = unsafe { GetSysColor(idx) };
+        ((c & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, ((c >> 16) & 0xFF) as u8)
+    }
+    let surface = sys(COLOR_WINDOW);
+    let ink = sys(COLOR_WINDOWTEXT);
+    let accent = sys(COLOR_HIGHLIGHT);
+    Tokens {
+        surface,
+        border: mix(surface, ink, 0.55),
+        line: mix(surface, ink, 0.55),
+        hover: mix(surface, ink, 0.14),
+        press: mix(surface, ink, 0.24),
+        ink,
+        ink2: ink,
+        ink3: ink,
+        accent,
+    }
+}
+
 /// 当前生效的 token 集合：在深/浅基础色上叠加用户自定义（背景色 / 文字色 / 强调色），
 /// 派生次级墨、三级墨、悬停、按下、分隔与描边，保证任意配色下层次都清楚。
+/// 高对比主题下改用系统色（不受自定义配色影响，保证可读）。
 pub fn cur() -> Tokens {
+    if high_contrast() {
+        return hc_tokens();
+    }
     let mut t = if is_dark() { DARK } else { LIGHT };
     let bg = cand_bg();
     let text = cand_text();
@@ -561,6 +684,29 @@ mod tests {
         assert!(!set_single_py(false));
         assert!(set_single_py(true));
         assert!(single_py());
+    }
+
+    #[test]
+    fn sel_fill_toggles_and_derives_underlay() {
+        let _ = refresh_system();
+        set_sel_fill(true);
+        assert!(sel_fill());
+        let g0 = gen();
+        assert!(set_sel_fill(false));
+        assert!(!sel_fill());
+        assert_ne!(gen(), g0);
+        assert!(!set_sel_fill(false));
+        assert_eq!(sel_bg(), None);
+        assert!(set_sel_fill(true));
+        assert!(sel_fill());
+        if !high_contrast() {
+            let t = cur();
+            let want = mix(t.surface, t.accent, if is_dark() { 0.08 } else { 0.04 });
+            assert_eq!(sel_bg(), Some(want));
+            // 浅底比表面只深一点点，不能盖过正文
+            assert_ne!(want, t.surface);
+        }
+        let _ = reduced_motion();
     }
 
     #[test]

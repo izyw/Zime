@@ -304,7 +304,7 @@ fn main() -> iced::Result {
             cfg.get(&format!("hot_{}_key", act.id), act.default_key)
         };
         println!(
-            "配置：{} schema={} emoji={} layout={} page={} fuzzy={} hot_shot_key={} hot_trad_key={} hot_ascii_key={} hot_full_key={} hot_punct_key={} hot_bar_key={} hot_settings_key={} hot_voice_key={} theme={} fontsize={} fontweight={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sym_mid={} ascii={} full={} punct={} trad={} welcome={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={} update_url={}",
+            "配置：{} schema={} emoji={} layout={} page={} fuzzy={} hot_shot_key={} hot_trad_key={} hot_ascii_key={} hot_full_key={} hot_punct_key={} hot_bar_key={} hot_settings_key={} hot_voice_key={} theme={} fontsize={} fontweight={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} ascii={} full={} punct={} trad={} welcome={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={} update_url={}",
             config_path().display(),
             cfg.schema(),
             cfg.emoji() as u8,
@@ -327,6 +327,7 @@ fn main() -> iced::Result {
             cfg.cand_hl(),
             cfg.cand_style(),
             cfg.single_py() as u8,
+            cfg.sel_fill() as u8,
             cfg.flag("sym_mid", true) as u8,
             cfg.flag("ascii", false) as u8,
             cfg.flag("full", false) as u8,
@@ -351,13 +352,15 @@ fn main() -> iced::Result {
     }
     // 窗口图标（标题栏 / 任务栏 / Alt+Tab）：与 exe 资源图标同一份图
     let icon = iced::window::icon::from_rgba(ICON_RGBA.to_vec(), ICON_SIZE, ICON_SIZE).ok();
+    let (win_w, win_h) = initial_window_size();
     iced::application(boot, App::update, App::view)
         .title("Zime 设置")
         // 显式指定界面字体族：不指定时 iced 用泛型 sans-serif 回退，某些全新安装的
         // Windows 上 Medium/加粗字重的数字会被回退到符号字体（预览候选序号显示成符号）。
         .default_font(ui_font(iced::font::Weight::Normal))
         .window(iced::window::Settings {
-            size: (700.0, 760.0).into(),
+            size: (win_w, win_h).into(),
+            min_size: Some(Size::new(620.0, 540.0)),
             icon,
             ..Default::default()
         })
@@ -365,6 +368,35 @@ fn main() -> iced::Result {
         .theme(|app: &App| if app.dark() { Theme::Dark } else { Theme::Light })
         .subscription(App::subscription)
         .run()
+}
+
+/// 设置窗口初始尺寸（逻辑像素）：默认 700×760；1366×768 这类矮屏按可用工作区高度
+/// 收窄到「工作区高 − 100」，避免底部「确定」落到屏幕外。
+fn initial_window_size() -> (f32, f32) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::HiDpi::GetDpiForSystem;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SPI_GETWORKAREA,
+    };
+    let mut rc = RECT::default();
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut rc as *mut _ as *mut core::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    if ok.is_err() || rc.right <= rc.left || rc.bottom <= rc.top {
+        return (700.0, 760.0);
+    }
+    let dpi = unsafe { GetDpiForSystem() };
+    let scale = if dpi >= 48 { dpi as f32 / 96.0 } else { 1.0 };
+    let work_w = (rc.right - rc.left) as f32 / scale;
+    let work_h = (rc.bottom - rc.top) as f32 / scale;
+    let w = 700.0_f32.min(work_w - 40.0).max(620.0);
+    let h = 760.0_f32.min(work_h - 100.0).max(540.0);
+    (w, h)
 }
 
 #[derive(Clone, PartialEq)]
@@ -388,6 +420,8 @@ struct Draft {
     cand_bg: String,
     cand_text: String,
     cand_hl: String,
+    /// 选中候选是否铺一层浅朱砂底（默认开；关闭后仅靠序号 / 加粗 / 批注线标识选中项）
+    sel_fill: bool,
     /// 候选窗形态：double（双行，默认）/ single（单行紧凑）/ panel（展开面板）
     cand_style: String,
     /// 单行形态下是否在候选前显示拼音（旧开关，保留配置兼容；单行现在固定不显示拼音串）
@@ -501,6 +535,8 @@ struct UpdState {
     checking: bool,
     /// 是否已有一次成功的检查结果
     checked: bool,
+    /// 最近一次检查的时间（本地时间 `YYYY-MM-DD HH:MM`，空 = 还没查过）
+    checked_at: String,
     /// 是否有新版本
     available: bool,
     /// 新版本号（如 1.2.6）
@@ -539,6 +575,18 @@ struct UpdState {
 struct App {
     saved: Draft,
     draft: Draft,
+    /// 最近一次读到的系统深浅色偏好（跟随系统时用；每秒轮询刷新）
+    sys_dark: bool,
+    /// 已下发给 DWM 的标题栏深浅（None = 尚未同步）
+    titlebar_dark: Option<bool>,
+    /// 「恢复默认」是否处于二次确认状态
+    confirm_reset: bool,
+    /// 正在自定义哪个颜色项（0 背景 / 1 文字 / 2 强调色；None = 没在编辑）
+    color_edit: Option<u8>,
+    /// 自定义颜色输入框内容
+    color_edit_text: String,
+    /// 自定义颜色输入格式提示
+    color_edit_err: String,
     service_ok: bool,
     /// 正在后台启动服务（点击「服务未运行 · 点击启动」后置 true，防重复点击）
     starting_service: bool,
@@ -617,6 +665,8 @@ enum Message {
     CandBg(String),
     CandText(String),
     CandHl(String),
+    /// 选中候选是否铺浅朱砂底
+    SelFill(bool),
     /// 候选窗形态（double / single / panel）与中/拼音字体
     CandStyle(String),
     FontCn(String),
@@ -701,6 +751,15 @@ enum Message {
     ReopenSettings,
     DismissWelcome,
     ResetDefaults,
+    /// 撤回「恢复默认」的二次确认
+    CancelReset,
+    /// 系统深浅色变化（跟随系统时刷新界面与标题栏）
+    SysThemeChanged,
+    /// 自定义颜色：进入 / 退出编辑（0 背景 / 1 文字 / 2 强调色）、输入、应用
+    ColorEdit(u8),
+    ColorEditInput(String),
+    ColorApply,
+    ColorEditCancel,
     HotToggle(usize, bool),
     HotRecord(usize),
     CancelRecord,
@@ -764,6 +823,7 @@ impl Draft {
             cand_bg: c.cand_bg(),
             cand_text: c.cand_text(),
             cand_hl: c.cand_hl(),
+            sel_fill: c.sel_fill(),
             cand_style: c.cand_style(),
             single_py: c.single_py(),
             font_cn: c.font_cn(),
@@ -807,6 +867,7 @@ impl Draft {
             cand_bg: "auto".to_string(),
             cand_text: "auto".to_string(),
             cand_hl: "auto".to_string(),
+            sel_fill: true,
             cand_style: "double".to_string(),
             single_py: true,
             font_cn: String::new(),
@@ -845,6 +906,12 @@ impl App {
         let app = App {
             saved: d.clone(),
             draft: d,
+            sys_dark: zime_reg::system_prefers_dark(),
+            titlebar_dark: None,
+            confirm_reset: false,
+            color_edit: None,
+            color_edit_text: String::new(),
+            color_edit_err: String::new(),
             service_ok: false,
             starting_service: false,
             note: String::new(),
@@ -964,9 +1031,9 @@ impl App {
         }
     }
 
-    /// 录制热键时监听按键；平时不订阅键盘。
+    /// 录制热键时监听按键；同时每秒检查一次系统深浅色（「跟随系统」时随系统换肤）。
     fn subscription(&self) -> Subscription<Message> {
-        if self.recording.is_some() || self.im_recording.is_some() {
+        let keys = if self.recording.is_some() || self.im_recording.is_some() {
             iced::keyboard::listen().filter_map(|ev| match ev {
                 iced::keyboard::Event::KeyPressed { key, modifiers, .. } => {
                     Some(Message::KeyCaptured(key, modifiers))
@@ -975,19 +1042,34 @@ impl App {
             })
         } else {
             Subscription::none()
-        }
+        };
+        Subscription::batch([
+            keys,
+            iced::system::theme_changes().map(|_| Message::SysThemeChanged),
+        ])
     }
 
     fn probe(&mut self) {
         self.service_ok = server_request("PING").is_some();
     }
 
-    /// 当前界面是否用深色：草稿选 dark / light 直接定；auto 看系统偏好。
+    /// 当前界面是否用深色：草稿选 dark / light 直接定；auto 看系统偏好（每秒轮询刷新）。
     fn dark(&self) -> bool {
         match self.draft.theme.as_str() {
             "dark" => true,
             "light" => false,
-            _ => zime_reg::system_prefers_dark(),
+            _ => self.sys_dark,
+        }
+    }
+
+    /// 让系统标题栏的深浅与当前界面主题一致（浅色 → 深色切换时通知 DWM）。
+    fn sync_titlebar(&mut self) {
+        let want = self.dark();
+        if self.titlebar_dark == Some(want) {
+            return;
+        }
+        if apply_titlebar_dark(want) {
+            self.titlebar_dark = Some(want);
         }
     }
 
@@ -1047,6 +1129,9 @@ impl App {
         }
         if d.cand_hl != s.cand_hl {
             changes.push(("cand_hl".into(), d.cand_hl.clone()));
+        }
+        if d.sel_fill != s.sel_fill {
+            changes.push(("sel_fill".into(), (d.sel_fill as u8).to_string()));
         }
         if d.cand_style != s.cand_style {
             changes.push(("cand_style".into(), d.cand_style.clone()));
@@ -1211,8 +1296,15 @@ impl App {
     }
 
     fn update(&mut self, msg: Message) -> Task<Message> {
+        // 任何非确认操作都会撤回「恢复默认」的二次确认，避免误触
+        if self.confirm_reset
+            && !matches!(msg, Message::ResetDefaults | Message::CancelReset | Message::SysThemeChanged)
+        {
+            self.confirm_reset = false;
+        }
         match msg {
             Message::ServiceReady => {
+                self.sync_titlebar();
                 return Task::batch([
                     Task::perform(async { fetch_voice_responses() }, Message::VoiceReady),
                     Task::perform(async { fetch_boot_responses() }, Message::Booted),
@@ -1326,12 +1418,28 @@ impl App {
                     self.draft.fuzzy = ordered;
                 }
             }
-            Message::Theme(m) => self.draft.theme = m,
+            Message::Theme(m) => {
+                self.draft.theme = m;
+                self.sync_titlebar();
+            }
             Message::FontPx(px) => self.draft.font_px = px,
             Message::FontWeight(w) => self.draft.font_weight = w,
-            Message::CandBg(v) => self.draft.cand_bg = v,
-            Message::CandText(v) => self.draft.cand_text = v,
-            Message::CandHl(v) => self.draft.cand_hl = v,
+            Message::CandBg(v) => {
+                self.draft.cand_bg = v;
+                self.color_edit = None;
+                self.color_edit_err.clear();
+            }
+            Message::CandText(v) => {
+                self.draft.cand_text = v;
+                self.color_edit = None;
+                self.color_edit_err.clear();
+            }
+            Message::CandHl(v) => {
+                self.draft.cand_hl = v;
+                self.color_edit = None;
+                self.color_edit_err.clear();
+            }
+            Message::SelFill(on) => self.draft.sel_fill = on,
             Message::CandStyle(v) => self.draft.cand_style = v,
             Message::FontCn(v) => self.draft.font_cn = v,
             Message::FontPy(v) => self.draft.font_py = v,
@@ -1704,6 +1812,7 @@ impl App {
             }
             Message::UpdateChecked(resp) => {
                 self.upd.checking = false;
+                self.upd.checked_at = now_local_hm();
                 match parse_updatecheck(&resp) {
                     Ok((avail, latest, size, notes)) => {
                         self.upd.checked = true;
@@ -1909,10 +2018,71 @@ impl App {
                 let _ = save_config(&cfg);
             }
             Message::ResetDefaults => {
-                self.recording = None;
-                self.im_recording = None;
-                self.draft = Draft::defaults();
-                self.note = "已重置为默认（点「应用」生效）。".to_string();
+                if !self.confirm_reset {
+                    // 第一次点击只进入确认态：再点一次才真正重置，做别的操作会自动撤回
+                    self.confirm_reset = true;
+                    self.note = "再点一次「确认恢复默认」才会重置全部设置。".to_string();
+                } else {
+                    self.confirm_reset = false;
+                    self.recording = None;
+                    self.im_recording = None;
+                    self.draft = Draft::defaults();
+                    self.note = "已重置为默认（点「应用」生效）。".to_string();
+                }
+            }
+            Message::CancelReset => {
+                self.confirm_reset = false;
+                self.note.clear();
+            }
+            Message::SysThemeChanged => {
+                let now = zime_reg::system_prefers_dark();
+                if now != self.sys_dark {
+                    self.sys_dark = now;
+                }
+                self.sync_titlebar();
+            }
+            Message::ColorEdit(k) => {
+                if self.color_edit == Some(k) {
+                    self.color_edit = None;
+                } else {
+                    self.color_edit = Some(k);
+                    let cur = match k {
+                        0 => &self.draft.cand_bg,
+                        1 => &self.draft.cand_text,
+                        _ => &self.draft.cand_hl,
+                    };
+                    self.color_edit_text = if cur.eq_ignore_ascii_case("auto") {
+                        default_hex(k).to_string()
+                    } else {
+                        cur.clone()
+                    };
+                    self.color_edit_err.clear();
+                }
+            }
+            Message::ColorEditInput(v) => {
+                self.color_edit_text = v;
+                self.color_edit_err.clear();
+            }
+            Message::ColorApply => {
+                if let Some(k) = self.color_edit {
+                    let raw = self.color_edit_text.trim().to_string();
+                    if parse_hex_color(&raw).is_none() {
+                        self.color_edit_err = "格式应为 #RRGGBB（如 #1F2328）".to_string();
+                    } else {
+                        let norm = format!("#{}", raw.trim_start_matches('#').to_ascii_uppercase());
+                        match k {
+                            0 => self.draft.cand_bg = norm,
+                            1 => self.draft.cand_text = norm,
+                            _ => self.draft.cand_hl = norm,
+                        }
+                        self.color_edit = None;
+                        self.color_edit_err.clear();
+                    }
+                }
+            }
+            Message::ColorEditCancel => {
+                self.color_edit = None;
+                self.color_edit_err.clear();
             }
             Message::HotToggle(idx, on) => {
                 if idx < HOT_N {
@@ -2110,7 +2280,7 @@ impl App {
                 column![
                     text("Zime 输入法").size(20).color(u.txt),
                     text(format!("{} · 全拼 / 双拼 · 纯 Rust 实现 · GPLv3", zime_reg::version_tag()))
-                        .size(11)
+                        .size(12)
                         .color(u.muted),
                 ]
                 .spacing(2),
@@ -2154,13 +2324,13 @@ impl App {
                 container(self.cand_preview(u))
                     .padding(iced::Padding { top: 0.0, right: 0.0, bottom: 12.0, left: 0.0 })
                     .width(Length::Fill),
-                scrollable(column(self.tab_body(u)).spacing(14))
+                scrollable(column(self.tab_body(u)).spacing(14)).style(scrollable_style)
                     .id(body_id)
                     .height(Length::Fill),
             ]
             .into()
         } else {
-            scrollable(column(self.tab_body(u)).spacing(14))
+            scrollable(column(self.tab_body(u)).spacing(14)).style(scrollable_style)
                 .id(body_id)
                 .height(Length::Fill)
                 .into()
@@ -2170,6 +2340,27 @@ impl App {
         // 页脚：左侧状态提示；右侧「恢复默认」为弱化的文字按钮，取消 / 应用 / 确定
         // 三键统一高度、圆角与字号——确定是品牌蓝主按钮，其余为同款描边次按钮（不可用时置灰）
         let dirty = self.dirty();
+        // 「恢复默认」两段式确认：第一次点只变成「确认恢复默认 + 算了」，再点一次才真正重置
+        let reset_ctl: Element<'_, Message> = if self.confirm_reset {
+            row![
+                button(text("确认恢复默认").size(13))
+                    .padding([7, 12])
+                    .style(danger_button)
+                    .on_press(Message::ResetDefaults),
+                button(text("算了").size(13))
+                    .padding([7, 12])
+                    .style(ghost_button)
+                    .on_press(Message::CancelReset),
+            ]
+            .spacing(2)
+            .into()
+        } else {
+            button(text("恢复默认").size(13))
+                .padding([7, 12])
+                .style(ghost_button)
+                .on_press(Message::ResetDefaults)
+                .into()
+        };
         let footer = container(
             row![
                 text(if self.note.is_empty() {
@@ -2180,10 +2371,7 @@ impl App {
                 .size(12)
                 .color(u.muted),
                 Space::new().width(Length::Fill),
-                button(text("恢复默认").size(13))
-                    .padding([7, 12])
-                    .style(ghost_button)
-                    .on_press(Message::ResetDefaults),
+                reset_ctl,
                 Space::new().width(4),
                 button(text("取消").size(13))
                     .padding([7, 18])
@@ -2273,7 +2461,7 @@ impl App {
         let tips = [
             "按 Shift 切换中 / 英文；空格或回车选第一候选，数字键选候选，↑↓ / 滚轮 / - = 翻页，Esc 取消。",
             "右下角状态栏常驻置顶、可拖动；左键点按钮切状态，右键有快捷菜单与「设置…」。",
-            "右下角状态栏灰色「Z」按钮可随时打开本设置；截图、简繁等全局快捷键在「快捷键」标签页里勾选与改键。",
+            "右下角状态栏的齿轮按钮可随时打开本设置；截图、简繁等全局快捷键在「快捷键」标签页里勾选与改键。",
             "改动先暂存，底部「取消 / 应用 / 确定」三键收口；应用即时生效，不必重启。",
         ];
         let mut col = column![text("欢迎使用 Zime 输入法").size(16).color(u.txt)].spacing(6);
@@ -2303,7 +2491,7 @@ impl App {
         let mut col = column![section_title("语音模型", u)].spacing(8);
         col = col.push(
             text("按住说话（默认 Ctrl+Alt+V，需先在「快捷键」里开启）使用本地离线识别：模型边说边出草稿，松手即定稿。模型体积较大、不随安装包分发，点「下载」即可安装（单档 X-ASR 流式高精模型，自带标点与中英混说）。")
-                .size(11)
+                .size(12)
                 .color(u.muted),
         );
         let busy = self.pack_busy.is_some();
@@ -2351,7 +2539,7 @@ impl App {
                 container(text("使用中").size(12).color(u.ok)).padding([5, 4]).into()
             };
             let line = row![
-                container(text(kind_txt).size(11).color(Color::WHITE)).padding([2, 8]).style(
+                container(text(kind_txt).size(12).color(Color::WHITE)).padding([2, 8]).style(
                     move |_: &Theme| container::Style {
                         background: Some(Background::Color(kind_col)),
                         border: Border { radius: 6.0.into(), ..Default::default() },
@@ -2360,7 +2548,7 @@ impl App {
                 ),
                 column![
                     text(t.name.clone()).size(13).color(u.txt),
-                    text(sub).size(11).color(u.muted)
+                    text(sub).size(12).color(u.muted)
                 ]
                 .spacing(2)
                 .width(Length::Fill),
@@ -2412,17 +2600,17 @@ impl App {
                 ("可用".to_string(), u.muted)
             };
             let line = row![
-                container(text(kind_txt).size(11).color(Color::WHITE)).padding([2, 8]).style(
+                container(text(kind_txt).size(12).color(Color::WHITE)).padding([2, 8]).style(
                     move |_: &Theme| container::Style {
                         background: Some(Background::Color(kind_col)),
                         border: Border { radius: 6.0.into(), ..Default::default() },
                         ..Default::default()
                     }
                 ),
-                column![text(title).size(13).color(u.txt), text(sub).size(11).color(u.muted)]
+                column![text(title).size(13).color(u.txt), text(sub).size(12).color(u.muted)]
                     .spacing(2)
                     .width(Length::Fill),
-                text(st_txt).size(11).color(st_col),
+                text(st_txt).size(12).color(st_col),
             ]
             .spacing(10)
             .align_y(iced::Alignment::Center);
@@ -2476,14 +2664,14 @@ impl App {
             self.models_dir.clone()
         };
         col = col.push(
-            text(format!("模型目录：{}", dir)).size(11).color(u.muted),
+            text(format!("模型目录：{}", dir)).size(12).color(u.muted),
         );
         col = col.push(
             text(format!(
                 "用户词典：{}（每行「识别结果 → 想要的结果」，用 Tab 分隔；改完保存即对下次识别生效）",
                 lexicon_path().display()
             ))
-            .size(11)
+            .size(12)
             .color(u.muted),
         );
         card(col.into(), u)
@@ -2533,7 +2721,7 @@ impl App {
         let col = column![
             section_title("云端识别（可选）", u),
             text("默认关闭，不会上传任何音频。可接入 OpenAI 兼容的语音转写接口（POST {接口地址}/audio/transcriptions）：松手时把整句音频发到云端识别，失败或返回空则自动回退本地精修。API Key 用 Windows DPAPI 加密后保存，界面与日志都不回显明文。")
-                .size(11)
+                .size(12)
                 .color(u.muted),
             pick_field("供应商", prov_opts, &self.draft.voice_provider, Message::Provider, u),
             input_field(
@@ -2559,9 +2747,10 @@ impl App {
             key_row,
             checkbox(self.draft.cloud_agree)
                 .label("我同意在语音松手时把整句音频发送到上述云端接口（不勾选不会发出任何请求）")
+                .style(checkbox_style)
                 .on_toggle(Message::CloudAgree),
             row![test_btn].spacing(8),
-            text(test_col).size(11).color(u.muted),
+            text(test_col).size(12).color(u.muted),
         ]
         .spacing(9);
         card(col.into(), u)
@@ -2603,19 +2792,20 @@ impl App {
         let col = column![
             section_title("词库与学习", u),
             text("Zime 用内置主词库加上你的个人词库来给出候选：上屏时选过的词会按使用次数记进个人词库，下次更靠前出现。词库全部保存在本机，不会上传。")
-                .size(11)
+                .size(12)
                 .color(u.muted),
             checkbox(self.draft.learn)
                 .label("启用用户词典学习（记住你常用的词与选词习惯）")
+                .style(checkbox_style)
                 .on_toggle(Message::Learn),
             text("关闭后不再学习新词，已有用户词仍然生效；切换学习开关需要重新编译方案，约需 5 秒。")
-                .size(11)
+                .size(12)
                 .color(u.muted),
             info_row(u, "主词库", main_txt),
             info_row(u, "用户词条", user_txt),
             info_row(u, "最近学习 / 同步", times_txt),
             row![
-                text(format!("同步目录：{}{}", shown_sync, sync_mark)).size(11).color(u.muted),
+                text(format!("同步目录：{}{}", shown_sync, sync_mark)).size(12).color(u.muted),
                 Space::new().width(Length::Fill),
                 button(text("更改目录…").size(12))
                     .padding([5, 12])
@@ -2628,8 +2818,8 @@ impl App {
             ]
             .spacing(8)
             .align_y(iced::Alignment::Center),
-            text(format!("用户目录：{}", user_dir)).size(11).color(u.muted),
-            text(format!("快照文件：{}", snap_txt)).size(11).color(u.muted),
+            text(format!("用户目录：{}", user_dir)).size(12).color(u.muted),
+            text(format!("快照文件：{}", snap_txt)).size(12).color(u.muted),
         ]
         .spacing(9);
         card(col.into(), u)
@@ -2649,7 +2839,7 @@ impl App {
         if self.dict_rows.is_empty() {
             col = col.push(
                 text("还没有可显示的用户词。平时用数字键选非首候选上屏，Zime 就会记住那个词；也可以点下面「导入 TSV…」批量导入。")
-                    .size(11)
+                    .size(12)
                     .color(u.muted),
             );
         }
@@ -2663,10 +2853,10 @@ impl App {
             let c = row.code.clone();
             let line = row![
                 text(row.word.clone()).size(13).color(u.txt),
-                text(row.code.clone()).size(11).color(u.muted),
+                text(row.code.clone()).size(12).color(u.muted),
                 Space::new().width(Length::Fill),
-                text(format!("用过 {} 次", row.commits)).size(11).color(u.muted),
-                button(text("删除").size(11))
+                text(format!("用过 {} 次", row.commits)).size(12).color(u.muted),
+                button(text("删除").size(12))
                     .padding([3, 10])
                     .style(secondary_button)
                     .on_press_maybe(if busy { None } else { Some(Message::DictDelete(w, c)) }),
@@ -2692,10 +2882,10 @@ impl App {
                     } else {
                         format!("共 {} 条，仅显示最近 {} 条。", group_thousands(self.dict_total as u64), shown)
                     })
-                    .size(11)
+                    .size(12)
                     .color(u.muted),
                     Space::new().width(Length::Fill),
-                    button(text(if self.dict_expand { "收起".to_string() } else { format!("展开全部（{} 条）", self.dict_rows.len()) }).size(11))
+                    button(text(if self.dict_expand { "收起".to_string() } else { format!("展开全部（{} 条）", self.dict_rows.len()) }).size(12))
                         .padding([3, 10])
                         .style(secondary_button)
                         .on_press(Message::ToggleDictExpand),
@@ -2711,13 +2901,13 @@ impl App {
                     group_thousands(self.dict_total as u64),
                     self.dict_rows.len()
                 ))
-                .size(11)
+                .size(12)
                 .color(u.muted),
             );
         }
         col = col.push(
             text("TSV 每行：词〈Tab〉编码〈Tab〉次数〈Tab〉权重〈Tab〉时间。导入按「词 + 编码」合并：次数大者胜，权重与时间取大，重复导入不会把次数叠起来。")
-                .size(11)
+                .size(12)
                 .color(u.muted),
         );
         col = col.push(
@@ -2785,12 +2975,45 @@ impl App {
         let mut col = column![section_title("在线更新", u)].spacing(8);
         col = col.push(
             text("检查更新会读取项目 GitHub Releases 上的更新清单并比较版本号；有新版本时下载安装包并做 SHA-256 校验，再以管理员权限静默覆盖安装并重启后台服务。配置、词库与语音包都会保留。")
-                .size(11)
+                .size(12)
                 .color(u.muted),
         );
+        let latest_txt = if up.checked {
+            if up.available {
+                format!("V{}（可更新）", up.latest)
+            } else {
+                "已是最新".to_string()
+            }
+        } else {
+            "尚未检查".to_string()
+        };
+        let checked_txt =
+            if up.checked_at.is_empty() { "—".to_string() } else { up.checked_at.clone() };
+        let ver_rows = column![
+            row![
+                text("当前版本").size(12).color(u.muted).width(Length::Fixed(72.0)),
+                text(zime_reg::version_tag()).size(13).color(u.txt),
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center),
+            row![
+                text("最新版本").size(12).color(u.muted).width(Length::Fixed(72.0)),
+                text(latest_txt)
+                    .size(13)
+                    .color(if up.checked && up.available { u.accent } else { u.txt }),
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center),
+            row![
+                text("上次检查").size(12).color(u.muted).width(Length::Fixed(72.0)),
+                text(checked_txt).size(13).color(u.txt),
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center),
+        ]
+        .spacing(4);
         let ver_line = row![
-            text("当前版本").size(12).color(u.muted),
-            text(zime_reg::version_tag()).size(13).color(u.txt),
+            ver_rows,
             Space::new().width(Length::Fill),
             button(text(if up.checking { "正在检查…" } else { "检查更新" }).size(12))
                 .padding([5, 12])
@@ -2820,7 +3043,7 @@ impl App {
                 text(format!("发现新版本 V{}", up.latest)).size(14).color(u.txt),
                 Space::new().width(Length::Fill),
                 text(format!("安装包 {} · SHA-256 校验", human_bytes(up.size)))
-                    .size(11)
+                    .size(12)
                     .color(u.muted),
             ]
             .align_y(iced::Alignment::Center)]
@@ -2892,21 +3115,43 @@ impl App {
             );
         }
         if !self.upd_url.is_empty() {
-            col = col.push(text(format!("更新源：{}", self.upd_url)).size(11).color(u.muted));
+            col = col.push(text(format!("更新源：{}", self.upd_url)).size(12).color(u.muted));
         }
         col = col.push(
             text("更新包发布在项目的 GitHub Releases（公开仓库，无需账号）；检查更新与下载会联网读取清单与安装包，也可在 config.ini 用 update_url= 改成镜像地址。")
-                .size(11)
+                .size(12)
                 .color(u.muted),
         );
         card(col.into(), u)
     }
 
-    /// 关于：版本、许可、组件与宿主位数。
+    /// 关于：品牌卡（图标、版本）+ 许可、组件与宿主位数。
     fn view_about(&self, u: Ui) -> Element<'_, Message> {
-        let col = column![
-            section_title("关于 Zime", u),
-            text(format!("Zime 输入法 {}", zime_reg::version_tag())).size(13).color(u.txt),
+        let mark = container(
+            text("Z").size(26).color(u.on_accent).font(ui_font(iced::font::Weight::Bold)),
+        )
+        .width(Length::Fixed(52.0))
+        .height(Length::Fixed(52.0))
+        .align_x(iced::alignment::Horizontal::Center)
+        .align_y(iced::alignment::Vertical::Center)
+        .style(move |_: &Theme| container::Style {
+            background: Some(Background::Color(u.accent)),
+            border: Border { radius: 12.0.into(), ..Default::default() },
+            ..Default::default()
+        });
+        let brand = row![
+            mark,
+            column![
+                text("Zime 输入法").size(18).color(u.txt),
+                text(format!("{} · 全拼 / 双拼 · 纯 Rust 实现", zime_reg::version_tag()))
+                    .size(12)
+                    .color(u.muted),
+            ]
+            .spacing(3),
+        ]
+        .spacing(14)
+        .align_y(iced::Alignment::Center);
+        let info = column![
             text("许可：GPLv3（GNU General Public License v3.0）").size(12).color(u.muted),
             text("引擎：librime 1.18 内核 + 内置词库；服务端 / 探针 / 安装器为纯 Rust，设置界面为 iced 0.14。")
                 .size(12)
@@ -2919,6 +3164,7 @@ impl App {
                 .color(u.muted),
         ]
         .spacing(6);
+        let col = column![section_title("关于 Zime", u), brand, info].spacing(12);
         card(col.into(), u)
     }
 
@@ -2947,7 +3193,7 @@ impl App {
             section_title("诊断", u),
             btns,
             text("诊断包（zip）含当前配置、服务/探针日志尾部、崩溃记录与系统信息，排查问题时发给开发者即可。")
-                .size(11)
+                .size(12)
                 .color(u.muted),
         ]
         .spacing(8);
@@ -2958,7 +3204,7 @@ impl App {
         let mut col = column![section_title("输入方案", u)].spacing(8);
         for (id, title, desc) in SCHEMAS {
             let selected = self.draft.schema == id;
-            let fg = if selected { Color::WHITE } else { u.txt };
+            let fg = if selected { u.on_accent } else { u.txt };
             let sub = if selected { u.sub_on_accent } else { u.muted };
             let label = row![
                 text(title).size(14).color(fg),
@@ -2967,7 +3213,7 @@ impl App {
             ]
             .width(Length::Fill)
             .align_y(iced::Alignment::Center);
-            let content = column![label, text(desc).size(11).color(sub)].spacing(2);
+            let content = column![label, text(desc).size(12).color(sub)].spacing(2);
             let b = button(content)
                 .width(Length::Fill)
                 .padding([8, 14])
@@ -2983,12 +3229,13 @@ impl App {
             section_title("符号输入", u),
             checkbox(self.draft.sym_mid)
                 .label("输入括号、引号等对称符号时自动补全另一半，并把光标停在两个符号中间")
+                .style(checkbox_style)
                 .on_toggle(Message::SymMid),
         ]
         .spacing(10);
         col = col.push(
             text("开启后按下「(」自动上屏「（）」、光标停在中间，再按「)」直接跳过右括号；「“”」「【】」「《》」等同理。关闭则只输入单个符号，光标自然在符号后面。另外，输入数字后按句号始终上屏英文「.」，不受此处设置影响。")
-                .size(11)
+                .size(12)
                 .color(u.muted),
         );
         card(col.into(), u)
@@ -3004,7 +3251,7 @@ impl App {
                 let mut r = row![].spacing(8);
                 for it in pair {
                     let on = self.draft.fuzzy.iter().any(|f| f == it.code);
-                    let cb = checkbox(on).label(it.label);
+                    let cb = checkbox(on).label(it.label).style(checkbox_style);
                     let el: Element<'_, Message> = if full {
                         cb.on_toggle(move |v| Message::Fuzzy(it.code, v)).into()
                     } else {
@@ -3025,7 +3272,7 @@ impl App {
             } else {
                 "模糊音目前仅支持「全拼」方案；切回全拼后可以勾选。"
             })
-            .size(11)
+            .size(12)
             .color(u.muted),
         );
         card(col.into(), u)
@@ -3060,6 +3307,7 @@ impl App {
         };
         let fw = self.draft.font_weight;
         let sel_fw = fw.saturating_add(250).min(700);
+        let sel_bg = mixc(bg, accent, if self.dark() { 0.08 } else { 0.04 });
         Pv {
             bg,
             ink,
@@ -3068,6 +3316,8 @@ impl App {
             line: mixc(bg, ink, 0.10),
             border: if bg_custom { mixc(bg, ink, 0.08) } else { u.preview_border },
             accent,
+            sel_fill: self.draft.sel_fill,
+            sel_bg,
             w: iced_weight(fw),
             sel_w: iced_weight(sel_fw),
             fw,
@@ -3155,13 +3405,9 @@ impl App {
             .iter()
             .map(|&(name, w)| Opt::new(w, format!("{} · {}", name, w)))
             .collect();
-        let bg_opts = color_opts(&CAND_BG_OPTS, &self.draft.cand_bg);
-        let text_opts = color_opts(&CAND_TEXT_OPTS, &self.draft.cand_text);
-        let hl_opts = color_opts(&CAND_HL_OPTS, &self.draft.cand_hl);
-
         let mut col = column![
             section_title("候选窗口", u),
-            checkbox(self.draft.emoji).label("显示 Emoji 候选").on_toggle(Message::Emoji),
+            checkbox(self.draft.emoji).label("显示 Emoji 候选").style(checkbox_style).on_toggle(Message::Emoji),
         ]
         .spacing(10);
 
@@ -3170,7 +3416,7 @@ impl App {
             col = col.push(pick_field("候选排列", layout_opts, &self.draft.vertical, Message::Vertical, u));
             col = col.push(
                 text("竖向排列固定为单列列表，不区分双行 / 单行 / 展开形态；想用这三种形态请先切回横向排列。")
-                    .size(11)
+                    .size(12)
                     .color(u.muted),
             );
         } else {
@@ -3184,7 +3430,7 @@ impl App {
             if self.draft.cand_style == "single" {
                 col = col.push(
                     text("单行紧凑形态不显示拼音串：候选直接从左侧排起，输入内容仍以组字串形式显示在光标处。")
-                        .size(11)
+                        .size(12)
                         .color(u.muted),
                 );
             }
@@ -3237,34 +3483,113 @@ impl App {
         );
         col = col.push(
             text("「中文字体」用于候选词、序号与提示；「拼音字体」用于候选窗里的组字串。默认均为 Microsoft YaHei UI。上方预览会立刻按所选字体渲染，点「应用」或「确定」后候选窗才会换字体并保存生效。")
-                .size(11)
+                .size(12)
                 .color(u.muted),
         );
         col = col.push(
-            row![
-                pick_field("候选背景色", bg_opts, &self.draft.cand_bg, Message::CandBg, u),
-                pick_field("候选文字色", text_opts, &self.draft.cand_text, Message::CandText, u),
-            ]
-            .spacing(18),
+            checkbox(self.draft.sel_fill)
+                .label("选中候选铺一层浅朱砂底（关闭后只靠序号、加粗与批注线标识选中项）")
+                .style(checkbox_style)
+                .on_toggle(Message::SelFill),
         );
         col = col.push(
-            row![
-                pick_field("强调色", hl_opts, &self.draft.cand_hl, Message::CandHl, u),
-                container(Space::new()).width(Length::FillPortion(1)),
+            column![
+                color_field(
+                    "候选背景色",
+                    0,
+                    &CAND_BG_OPTS,
+                    &self.draft.cand_bg,
+                    u.paper,
+                    Message::CandBg,
+                    self.color_edit == Some(0),
+                    u,
+                ),
+                color_field(
+                    "候选文字色",
+                    1,
+                    &CAND_TEXT_OPTS,
+                    &self.draft.cand_text,
+                    u.txt,
+                    Message::CandText,
+                    self.color_edit == Some(1),
+                    u,
+                ),
+                color_field(
+                    "强调色",
+                    2,
+                    &CAND_HL_OPTS,
+                    &self.draft.cand_hl,
+                    u.accent,
+                    Message::CandHl,
+                    self.color_edit == Some(2),
+                    u,
+                ),
             ]
-            .spacing(18),
+            .spacing(8),
         );
+        if let Some(k) = self.color_edit {
+            col = col.push(self.color_edit_row(k, u));
+        }
         col = col.push(
-            text("「自动」跟随上面的深浅主题。强调色只用在四处：输入光标、拼音下划线、选中候选的序号与词下 2px 批注线、状态栏激活键——选中候选不铺底色。改选自定义背景色后，文字保持「自动」会按背景明暗自动配墨色或纸白。上方预览会立刻反映效果，点「应用」或「确定」后才会保存并生效。")
-                .size(11)
+            text("「自动」跟随上面的深浅主题；左侧色块显示当前取色；点「自定义…」可输入任意 #RRGGBB 色值，编辑行里可随时「恢复自动」。强调色只用在四处：输入光标、拼音下划线、选中候选的序号与词下 2px 批注线、状态栏激活键；选中候选的浅底是朱砂按 4%（深色 8%）叠在背景上，关掉开关即回到无底色。改选自定义背景色后，文字保持「自动」会按背景明暗自动配墨色或纸白。上方预览会立刻反映效果，点「应用」或「确定」后才会保存并生效。")
+                .size(12)
                 .color(u.muted),
         );
         card(col.into(), u)
     }
 
+    /// 自定义颜色编辑行：输入 #RRGGBB、色块预览、使用 / 恢复自动 / 关闭。
+    fn color_edit_row(&self, k: u8, u: Ui) -> Element<'_, Message> {
+        let name = match k {
+            0 => "候选背景色",
+            1 => "候选文字色",
+            _ => "强调色",
+        };
+        let preview = parse_hex_color(&self.color_edit_text).unwrap_or(Color::TRANSPARENT);
+        let sw = container(Space::new().width(Length::Fixed(20.0)).height(Length::Fixed(20.0)))
+            .style(move |_: &Theme| container::Style {
+                background: Some(Background::Color(preview)),
+                border: Border { color: u.border, width: 1.0, radius: 4.0.into() },
+                ..Default::default()
+            });
+        let auto_msg = match k {
+            0 => Message::CandBg("auto".into()),
+            1 => Message::CandText("auto".into()),
+            _ => Message::CandHl("auto".into()),
+        };
+        let mut r = row![
+            text(format!("自定义{}", name)).size(13).color(u.txt),
+            text_input("#RRGGBB", &self.color_edit_text)
+                .on_input(Message::ColorEditInput)
+                .padding([7, 10])
+                .size(13)
+                .width(Length::Fixed(130.0))
+                .style(text_input_style),
+            sw,
+            button(text("使用此颜色").size(12))
+                .padding([5, 12])
+                .style(primary_button)
+                .on_press(Message::ColorApply),
+            button(text("恢复自动").size(12))
+                .padding([5, 12])
+                .style(secondary_button)
+                .on_press(auto_msg),
+            button(text("关闭").size(12))
+                .padding([5, 12])
+                .style(ghost_button)
+                .on_press(Message::ColorEditCancel),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
+        if !self.color_edit_err.is_empty() {
+            r = r.push(text(self.color_edit_err.clone()).size(12).color(u.warn));
+        }
+        container(r).width(Length::Fill).into()
+    }
+
     /// 外观主题：跟随系统 / 浅色 / 深色（下拉选择，选中即预览，应用后才落盘）。
     fn view_appearance(&self, u: Ui) -> Element<'_, Message> {
-        let sys_dark = zime_reg::system_prefers_dark();
+        let sys_dark = self.sys_dark;
         let theme_opts: Vec<Opt<String>> = THEMES
             .iter()
             .map(|&(id, title, _)| Opt::new(id.to_string(), title.to_string()))
@@ -3283,7 +3608,7 @@ impl App {
                 desc,
                 if sys_dark { "深色" } else { "浅色" }
             ))
-            .size(11)
+            .size(12)
             .color(u.muted),
         ]
         .spacing(10);
@@ -3299,7 +3624,7 @@ impl App {
         let enabled = self.draft.hot_on[idx];
         column![
             row![
-                checkbox(enabled).label(act.title).on_toggle(move |v| Message::HotToggle(idx, v)),
+                checkbox(enabled).label(act.title).style(checkbox_style).on_toggle(move |v| Message::HotToggle(idx, v)),
                 Space::new().width(Length::Fill),
                 text(key_txt).size(13).color(if recording { u.accent } else { u.txt }),
                 button(text(if recording { "取消录制" } else { "改键" }).size(12))
@@ -3309,7 +3634,7 @@ impl App {
             ]
             .spacing(8)
             .align_y(iced::Alignment::Center),
-            text(act.desc).size(11).color(u.muted),
+            text(act.desc).size(12).color(u.muted),
         ]
         .spacing(2)
         .into()
@@ -3319,7 +3644,7 @@ impl App {
         let mut col = column![
             section_title("全局快捷键", u),
             text("勾选即启用，点「改键」后按下新的组合即可；未勾选的热键不占用任何按键。")
-                .size(11)
+                .size(12)
                 .color(u.muted),
         ]
         .spacing(10);
@@ -3343,19 +3668,19 @@ impl App {
         if self.recording.is_some() {
             col = col.push(
                 text("请按下新的快捷键组合（需含 Ctrl / Alt / Shift / Win 之一，可加字母、数字、方向键、F1–F24 等），Esc 取消。")
-                    .size(11)
+                    .size(12)
                     .color(u.accent),
             );
         } else if !self.service_ok {
             col = col.push(
                 text("后台服务未运行：点击右上角「服务未运行 · 点击启动」即可启动（第一次输入时也会自动拉起）。")
-                    .size(11)
+                    .size(12)
                     .color(u.warn),
             );
         } else {
             col = col.push(
                 text("若提示被占用，说明别的程序先注册了这组键，换一组即可；失败时会保留原键位。")
-                    .size(11)
+                    .size(12)
                     .color(u.muted),
             );
         }
@@ -3417,7 +3742,7 @@ impl App {
         if r.active {
             top = top.push(im_tag("使用中", u.accent));
         }
-        top = top.push(text(if r.tip { "文本服务" } else { "键盘布局" }).size(11).color(u.muted));
+        top = top.push(text(if r.tip { "文本服务" } else { "键盘布局" }).size(12).color(u.muted));
         top = top
             .push(Space::new().width(Length::Fill))
             .push(
@@ -3472,7 +3797,7 @@ impl App {
             "设置快捷键"
         };
         let mut bottom = row![
-            text("切换快捷键".to_string()).size(11).color(u.muted),
+            text("切换快捷键".to_string()).size(12).color(u.muted),
             text(key_txt).size(12).color(key_col),
             button(text(rec_label).size(12))
                 .padding([4, 10])
@@ -3525,7 +3850,7 @@ impl App {
                         "确定从系统移除「{}」？移除后需重新安装或在 Windows 设置里重新添加才能恢复。",
                         r.name
                     ))
-                    .size(11)
+                    .size(12)
                     .color(u.warn),
                     Space::new().width(Length::Fill),
                     button(text("确认删除").size(12))
@@ -3557,7 +3882,7 @@ impl App {
         let mut col = column![
             section_title("输入法管理器", u),
             text("下面是本机系统已安装的输入法，顺序就是 Win + 空格 的切换顺序。用「上移 / 下移」调整顺序、点「设为默认」指定系统默认输入法、点「设置快捷键」为每款输入法录制全局切换键（在任意窗口按下即可切过去）、点「删除」把不用的输入法从系统输入法列表里移除。顺序、默认、删除与快捷键都在点「应用」或「确定」后写入系统并生效；「立即切换」马上切到该输入法。")
-                .size(11)
+                .size(12)
                 .color(u.muted),
         ]
         .spacing(10);
@@ -3579,12 +3904,12 @@ impl App {
         if self.im_recording.is_some() {
             col = col.push(
                 text("请按下新的快捷键组合（需含 Ctrl / Alt / Shift / Win 之一，可加字母、数字、方向键、F1–F24 等），Esc 取消。")
-                    .size(11)
+                    .size(12)
                     .color(u.accent),
             );
         }
         if !self.im_note.is_empty() {
-            col = col.push(text(self.im_note.clone()).size(11).color(u.warn));
+            col = col.push(text(self.im_note.clone()).size(12).color(u.warn));
         }
         col = col.push(
             row![button(text("刷新列表").size(12))
@@ -3595,7 +3920,7 @@ impl App {
         );
         col = col.push(
             text("快捷键由 Zime 后台服务注册、全局生效，不需要时会释放按键；若提示被占用，说明别的程序先用这组键，换一组即可。切换只影响当前登录会话，不改系统的默认输入法。「删除」只把输入法从当前用户的系统输入法列表里移除（不卸载程序本身），删除 Zime 自身或最后一项会被禁止；误删后需重新安装或在 Windows 设置 → 时间和语言 → 语言和区域里重新添加。")
-                .size(11)
+                .size(12)
                 .color(u.muted),
         );
         card(col.into(), u)
@@ -3745,6 +4070,7 @@ fn label_of(key: &str) -> &'static str {
         "cand_hl" => "强调色",
         "cand_style" => "候选窗形态",
         "single_py" => "单行显示拼音",
+        "sel_fill" => "选中候选浅底",
         "font_cn" => "中文字体",
         "font_py" => "拼音字体",
         "sym_mid" => "对称符号后光标居中",
@@ -3785,6 +4111,8 @@ fn describe_err(key: &str, resp: &str) -> String {
         format!("{}：取值无效（可选 double / single / panel）", label_of(key))
     } else if resp.starts_with("ERR single_py") {
         format!("{}：取值无效（可选 0 / 1）", label_of(key))
+    } else if resp.starts_with("ERR sel_fill") {
+        format!("{}：取值无效（可选 0 / 1）", label_of(key))
     } else if resp.starts_with("ERR font_family") {
         format!("{}：字体名无效（不能为空、不超过 64 字符且不含控制字符）", label_of(key))
     } else if resp.starts_with("ERR sym_mid") {
@@ -3808,6 +4136,56 @@ fn describe_err(key: &str, resp: &str) -> String {
         format!("{}：需要填写完整路径（例如 D:\\ZimeSync）", label_of(key))
     } else {
         format!("{}：{}", label_of(key), resp)
+    }
+}
+
+/// 给「Zime 设置」窗口的标题栏设置深浅（DWM 属性 20；旧版 Win10 回退属性 19）。
+/// 找不到窗口（尚未创建）时返回 false，下次轮询再试。
+fn apply_titlebar_dark(dark: bool) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+    let Ok(hwnd) = (unsafe { FindWindowW(PCWSTR::null(), windows::core::w!("Zime 设置")) }) else {
+        return false;
+    };
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let val: i32 = if dark { 1 } else { 0 };
+    let r = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(20),
+            &val as *const _ as *const core::ffi::c_void,
+            4,
+        )
+    };
+    if r.is_ok() {
+        return true;
+    }
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(19),
+            &val as *const _ as *const core::ffi::c_void,
+            4,
+        )
+    }
+    .is_ok()
+}
+
+/// 当前本地时间 `YYYY-MM-DD HH:MM`（更新页「上次检查」用）。
+fn now_local_hm() -> String {
+    let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute)
+}
+
+/// 自定义颜色编辑框的初始示例值（当前为「自动」时预填）。
+fn default_hex(kind: u8) -> &'static str {
+    match kind {
+        0 => "#FFFFFF",
+        1 => "#1F2328",
+        _ => "#C2462C",
     }
 }
 
@@ -3985,6 +4363,9 @@ struct Pv {
     line: Color,
     border: Color,
     accent: Color,
+    /// 选中候选项的浅底开关与色值（朱砂按 4% / 深色 8% 叠在候选窗背景上，与服务端一致）
+    sel_fill: bool,
+    sel_bg: Color,
     w: iced::font::Weight,
     sel_w: iced::font::Weight,
     /// 数值字重：常规 = 草稿所选字重，选中加粗 = min(字重 + 250, 700)（与真实窗一致）。
@@ -4278,12 +4659,17 @@ fn pv_item(
     top: f32,
     row_h: f32,
     max_w: f32,
+    cell: (f32, f32),
     idx_px: f32,
     word_px: f32,
 ) {
     let pv = sc.pv;
     let sel = i == 0;
     let cy = top + row_h / 2.0;
+    if sel && pv.sel_fill {
+        // 选中项浅底：圆角 8、铺满整格（与真实窗一致；关掉开关则不铺）
+        sc.rect(cell.0, top, cell.1, row_h, pv.sel_bg, 8.0);
+    }
     sc.label(
         (i + 1).to_string(),
         num_left,
@@ -4353,7 +4739,7 @@ fn pv_flow(
         let num_left = x + pad_l;
         let word_left = num_left + nw + PV_WORD_GAP;
         let max_w = (x + total - PV_ITEM_PAD_X - word_left).max(0.0);
-        pv_item(sc, i, word, num_left, word_left, item_top, PV_ITEM_H, max_w, idx_px, word_px);
+        pv_item(sc, i, word, num_left, word_left, item_top, PV_ITEM_H, max_w, (x, total), idx_px, word_px);
         x += total;
     }
     (x, trunc)
@@ -4463,7 +4849,7 @@ fn pv_panel(
         let num_left = left + cp;
         let word_left = num_left + nw + PV_WORD_GAP;
         let max_w = (right - cp - word_left).max(0.0);
-        pv_item(sc, i, word, num_left, word_left, top, cell_h, max_w, idx_px, word_px);
+        pv_item(sc, i, word, num_left, word_left, top, cell_h, max_w, (left, right - left), idx_px, word_px);
     }
     let grid_bottom = pad_t + rows as f32 * cell_h + (rows as f32 - 1.0) * ggap;
     let foot_top = grid_bottom + PV_P_FOOT_MT;
@@ -4518,7 +4904,7 @@ fn pv_vertical(sc: &mut PvScene, items: &[&'static str], base: f32) {
         let num_left = pad_x + ipad;
         let word_left = num_left + nw + PV_WORD_GAP;
         let max_w = pv.w_word(word, word_px);
-        pv_item(sc, i, word, num_left, word_left, top, row_h, max_w, idx_px, word_px);
+        pv_item(sc, i, word, num_left, word_left, top, row_h, max_w, (pad_x, col_w), idx_px, word_px);
     }
     // 翻页器：prev 区 cx-28..cx-4、next 区 cx+4..cx+28 → 中心 cx∓16
     let cx = (w / 2.0).floor();
@@ -4626,6 +5012,46 @@ fn input_field<'a>(label: &str, control: Element<'a, Message>, u: Ui) -> Element
     )
     .width(Length::Fill)
     .into()
+}
+
+/// 颜色一项（整行）：左侧字段名，右侧「当前色块 + 预设下拉 + 自定义…」。
+fn color_field<'a>(
+    label: &'a str,
+    kind: u8,
+    presets: &[ColorOpt],
+    cur: &str,
+    fallback: Color,
+    on: fn(String) -> Message,
+    editing: bool,
+    u: Ui,
+) -> Element<'a, Message> {
+    let opts = color_opts(presets, cur);
+    let sel = sel_of(&opts, &cur.to_string());
+    let swatch_col = if cur.eq_ignore_ascii_case("auto") {
+        fallback
+    } else {
+        parse_hex_color(cur).unwrap_or(fallback)
+    };
+    let sw = container(Space::new().width(Length::Fixed(18.0)).height(Length::Fixed(18.0)))
+        .style(move |_: &Theme| container::Style {
+            background: Some(Background::Color(swatch_col)),
+            border: Border { color: Color::from_rgba(0.0, 0.0, 0.0, 0.22), width: 1.0, radius: 4.0.into() },
+            ..Default::default()
+        });
+    let bstyle: fn(&Theme, iced::widget::button::Status) -> iced::widget::button::Style =
+        if editing { secondary_button } else { ghost_button };
+    let ctl = row![
+        sw,
+        pick(opts, sel, on),
+        button(text(if editing { "关闭" } else { "自定义…" }).size(12))
+            .padding([5, 10])
+            .style(bstyle)
+            .on_press(Message::ColorEdit(kind)),
+    ]
+    .spacing(6)
+    .width(Length::Fill)
+    .align_y(iced::Alignment::Center);
+    input_field(label, ctl.into(), u)
 }
 
 /// 文本输入框样式：与下拉框同一套配色，聚焦时描边转品牌蓝。
@@ -5333,15 +5759,15 @@ fn pick_style(t: &Theme, status: pick_list::Status) -> pick_list::Style {
     }
 }
 
-/// 下拉菜单样式：与卡片同底同描边，选中项朱砂底白字。
+/// 下拉菜单样式：与卡片同底同描边，选中项朱砂底（文字按深浅取纸白 / 深墨）。
 fn menu_style(t: &Theme) -> iced::overlay::menu::Style {
     let u = Ui::of_theme(t);
     iced::overlay::menu::Style {
         background: Background::Color(u.card),
         border: Border { color: u.border, width: 1.0, radius: 8.0.into() },
         text_color: u.txt,
-        selected_text_color: Color::WHITE,
-        selected_background: Background::Color(ACCENT),
+        selected_text_color: u.on_accent,
+        selected_background: Background::Color(u.accent),
         shadow: iced::Shadow {
             color: Color::from_rgba(0.0, 0.0, 0.0, if u.card == Color::WHITE { 0.14 } else { 0.5 }),
             offset: iced::Vector::new(0.0, 3.0),
@@ -5354,7 +5780,7 @@ fn menu_style(t: &Theme) -> iced::overlay::menu::Style {
 const ACCENT: Color = Color::from_rgb8(0xC2, 0x46, 0x2C);
 const ACCENT_ON_DARK: Color = Color::from_rgb8(0xEC, 0x6A, 0x4C);
 const TXT: Color = Color::from_rgb8(0x1B, 0x1A, 0x18);
-const MUTED: Color = Color::from_rgb8(0x7A, 0x76, 0x6E);
+const MUTED: Color = Color::from_rgb8(0x6B, 0x66, 0x5E);
 const OK: Color = Color::from_rgb(0.13, 0.62, 0.33);
 const WARN: Color = Color::from_rgb(0.85, 0.55, 0.12);
 
@@ -5377,7 +5803,9 @@ struct Ui {
     sub_on_accent: Color,
     /// 朱砂强调色（浅色 / 深色各一档）
     accent: Color,
-    /// 素笺预览用的纸面色（与 bg 同：候选窗表面）
+    /// 压在朱砂强调色上的文字色：浅色朱砂配纸白，深色亮朱砂配深墨（保证对比度）
+    on_accent: Color,
+    /// 素笺预览用的纸面色（候选窗表面）
     paper: Color,
 }
 
@@ -5397,26 +5825,28 @@ impl Ui {
                 preview_border: Color::from_rgb8(0x30, 0x30, 0x2E),
                 ok: Color::from_rgb8(0x5C, 0xC9, 0x94),
                 warn: Color::from_rgb8(0xE3, 0xA4, 0x4F),
-                sub_on_accent: Color::from_rgb8(0xFF, 0xE9, 0xE2),
+                sub_on_accent: Color::from_rgb8(0x35, 0x1A, 0x12),
                 accent: ACCENT_ON_DARK,
+                on_accent: TXT,
                 paper: Color::from_rgb8(0x1B, 0x1B, 0x19),
             }
         } else {
             Ui {
-                bg: Color::WHITE,
+                bg: Color::from_rgb8(0xFA, 0xF9, 0xF7),
                 card: Color::WHITE,
                 border: Color::from_rgb8(0xE7, 0xE5, 0xE0),
                 txt: TXT,
                 muted: MUTED,
-                hover: Color::from_rgb8(0xF5, 0xF4, 0xF2),
-                pressed: Color::from_rgb8(0xEC, 0xEA, 0xE6),
-                footer_bg: Color::from_rgb8(0xFA, 0xF9, 0xF7),
+                hover: Color::from_rgb8(0xF1, 0xEF, 0xEA),
+                pressed: Color::from_rgb8(0xE8, 0xE5, 0xDF),
+                footer_bg: Color::from_rgb8(0xF4, 0xF2, 0xEE),
                 footer_border: Color::from_rgb8(0xE7, 0xE5, 0xE0),
                 preview_border: Color::from_rgb8(0xED, 0xED, 0xEC),
                 ok: OK,
                 warn: WARN,
                 sub_on_accent: Color::from_rgb8(0xFF, 0xE9, 0xE2),
                 accent: ACCENT,
+                on_accent: Color::WHITE,
                 paper: Color::WHITE,
             }
         }
@@ -5444,15 +5874,15 @@ fn im_tag(label: &str, color: Color) -> Element<'static, Message> {
 }
 
 fn option_style(t: &Theme, status: button::Status, selected: bool) -> button::Style {
+    let u = Ui::of_theme(t);
     if selected {
         return button::Style {
-            background: Some(Background::Color(ACCENT)),
-            text_color: Color::WHITE,
-            border: Border { color: ACCENT, width: 1.0, radius: 10.0.into() },
+            background: Some(Background::Color(u.accent)),
+            text_color: u.on_accent,
+            border: Border { color: u.accent, width: 1.0, radius: 10.0.into() },
             ..Default::default()
         };
     }
-    let u = Ui::of_theme(t);
     let bg = match status {
         button::Status::Hovered => u.hover,
         button::Status::Pressed => u.pressed,
@@ -5475,17 +5905,18 @@ fn mixc(a: Color, b: Color, t: f32) -> Color {
     )
 }
 
-/// 主按钮（确定 / 知道了 / 导出诊断包）：朱砂底白字，8px 圆角。
-fn primary_button(_: &Theme, status: button::Status) -> button::Style {
-    let bg = match status {
-        button::Status::Hovered => mixc(ACCENT, Color::BLACK, 0.12),
-        button::Status::Pressed => mixc(ACCENT, Color::BLACK, 0.24),
-        button::Status::Disabled => mixc(ACCENT, Color::WHITE, 0.55),
-        _ => ACCENT,
+/// 主按钮（确定 / 知道了 / 导出诊断包 / 检查更新）：朱砂底、按深浅取纸白或深墨字，8px 圆角。
+fn primary_button(t: &Theme, status: button::Status) -> button::Style {
+    let u = Ui::of_theme(t);
+    let (bg, fg) = match status {
+        button::Status::Hovered => (mixc(u.accent, Color::BLACK, 0.10), u.on_accent),
+        button::Status::Pressed => (mixc(u.accent, Color::BLACK, 0.22), u.on_accent),
+        button::Status::Disabled => (mixc(u.accent, u.bg, 0.55), mixc(u.on_accent, u.bg, 0.45)),
+        _ => (u.accent, u.on_accent),
     };
     button::Style {
         background: Some(Background::Color(bg)),
-        text_color: Color::WHITE,
+        text_color: fg,
         border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 8.0.into() },
         ..Default::default()
     }
@@ -5540,6 +5971,103 @@ fn ghost_button(t: &Theme, status: button::Status) -> button::Style {
         text_color: txt,
         border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 8.0.into() },
         ..Default::default()
+    }
+}
+
+/// 勾选框样式：选中朱砂底 + 纸白 / 深墨勾；未选白底描边、悬停描边转朱砂；禁用置灰。
+fn checkbox_style(t: &Theme, status: checkbox::Status) -> checkbox::Style {
+    let u = Ui::of_theme(t);
+    let (checked, hovered, disabled) = match status {
+        checkbox::Status::Active { is_checked } => (is_checked, false, false),
+        checkbox::Status::Hovered { is_checked } => (is_checked, true, false),
+        checkbox::Status::Disabled { is_checked } => (is_checked, false, true),
+    };
+    let (bg, border, icon) = if disabled {
+        if checked {
+            (mixc(u.accent, u.bg, 0.5), mixc(u.accent, u.bg, 0.5), mixc(u.on_accent, u.bg, 0.45))
+        } else {
+            (mixc(u.card, u.bg, 0.5), u.border, u.muted)
+        }
+    } else if checked {
+        (u.accent, u.accent, u.on_accent)
+    } else if hovered {
+        (u.card, u.accent, u.on_accent)
+    } else {
+        (u.card, mixc(u.border, u.txt, 0.42), u.on_accent)
+    };
+    checkbox::Style {
+        background: Background::Color(bg),
+        icon_color: icon,
+        border: Border { color: border, width: 1.0, radius: 4.0.into() },
+        text_color: Some(if disabled { u.muted } else { u.txt }),
+    }
+}
+
+/// 滚动条样式：细圆角滑块、轨道透明；浅色暖灰、深色暖炭，悬停 / 拖动加深。
+fn scrollable_style(t: &Theme, status: scrollable::Status) -> scrollable::Style {
+    let u = Ui::of_theme(t);
+    let dark = *t == Theme::Dark;
+    let base =
+        if dark { Color::from_rgb8(0x3A, 0x3A, 0x36) } else { Color::from_rgb8(0xD8, 0xD4, 0xCC) };
+    let hover =
+        if dark { Color::from_rgb8(0x4E, 0x4C, 0x46) } else { Color::from_rgb8(0xC4, 0xBF, 0xB5) };
+    let drag =
+        if dark { Color::from_rgb8(0x6A, 0x67, 0x5E) } else { Color::from_rgb8(0xAD, 0xA6, 0x9A) };
+    let rail = |c: Color| scrollable::Rail {
+        background: None,
+        border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 3.0.into() },
+        scroller: scrollable::Scroller {
+            background: Background::Color(c),
+            border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 3.0.into() },
+        },
+    };
+    let (mut v, mut h) = (rail(base), rail(base));
+    match status {
+        scrollable::Status::Active { .. } => {}
+        scrollable::Status::Hovered {
+            is_vertical_scrollbar_hovered,
+            is_horizontal_scrollbar_hovered,
+            ..
+        } => {
+            if is_vertical_scrollbar_hovered {
+                v = rail(hover);
+            }
+            if is_horizontal_scrollbar_hovered {
+                h = rail(hover);
+            }
+        }
+        scrollable::Status::Dragged {
+            is_vertical_scrollbar_dragged,
+            is_horizontal_scrollbar_dragged,
+            ..
+        } => {
+            if is_vertical_scrollbar_dragged {
+                v = rail(drag);
+            }
+            if is_horizontal_scrollbar_dragged {
+                h = rail(drag);
+            }
+        }
+    }
+    scrollable::Style {
+        container: container::Style::default(),
+        vertical_rail: v,
+        horizontal_rail: h,
+        gap: None,
+        auto_scroll: scrollable::AutoScroll {
+            background: Background::Color(if dark {
+                Color::from_rgba8(0x2C, 0x2C, 0x29, 0.92)
+            } else {
+                Color::from_rgba8(0xFF, 0xFF, 0xFF, 0.92)
+            }),
+            border: Border { color: u.border, width: 1.0, radius: 12.0.into() },
+            shadow: iced::Shadow {
+                color: Color::from_rgba8(0, 0, 0, 0.18),
+                offset: iced::Vector::new(0.0, 2.0),
+                blur_radius: 6.0,
+            },
+            icon: u.muted,
+        },
     }
 }
 
@@ -5609,6 +6137,9 @@ impl Config {
     }
     fn cand_hl(&self) -> String {
         canon_color(&self.get("cand_hl", "auto"))
+    }
+    fn sel_fill(&self) -> bool {
+        self.flag("sel_fill", true)
     }
     fn cand_style(&self) -> String {
         match self.get("cand_style", "double").trim().to_ascii_lowercase().as_str() {

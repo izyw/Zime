@@ -3,17 +3,23 @@
 //! 视觉规范「素笺 SuJian」默认皮肤（96 DPI 基准，运行时按窗口 DPI 等比缩放）：
 //! - 纸白表面 + 1px 外描边 + 圆角 12；墨色字；唯一朱砂强调色只出现在四处：
 //!   输入光标、选中候选的序号与 2px 批注线、组字串下划线（应用内）、状态栏激活键；
-//! - 选中候选**不铺色块**：序号变朱砂、正文加粗、正文下方 2px 朱砂批注线；
-//! - 候选项四态：悬停（墨 5% 底）、按下（墨 9% 底）、选中（朱砂序号+加粗+批注线）、
+//! - 选中候选：极浅朱砂底（`sel_fill` 开关，默认开；高对比模式不铺）+ 序号变朱砂 +
+//!   正文加粗 + 正文下方 2px 朱砂批注线；
+//! - 候选项四态：悬停（墨 5% 底）、按下（墨 9% 底）、选中（浅底 + 朱砂序号 + 加粗 + 批注线）、
 //!   焦点（键盘焦点落在选中项时 2px 朱砂外环，offset 3）；
-//! - 组字串行：拼音 13px 次级墨 + 1.2×12 闪烁朱砂光标；页码等宽小字靠右；
-//! - 更多按钮 28×28（向下折角，点击翻到下一页候选）。
+//! - 组字串行：拼音按音节以撇号分隔（13px 次级墨），超宽时尾部截断并渐隐，1.2×12 闪烁朱砂光标
+//!   （系统关闭动画时不闪）；页码等宽小字靠右，最后一页标「末页」；
+//! - 更多按钮 28×28（向下折角，点击翻到下一页候选；末页时灰化禁用）。
 //!
 //! 三种候选窗形态（设置界面可选，`theme::cand_style()`）：
 //! - 双行 `double`（默认）：上行组字串 + 页码，下行候选 + 更多按钮，高 70；
 //! - 单行 `single`：一行候选（高 44），不显示拼音串（紧凑整洁）；
-//! - 展开面板 `panel`：宽 392、5 列网格、底栏组字串 + 翻页器 `‹ 1 / 3 ›`。
+//! - 展开面板 `panel`：多列网格（列数随字号自适应，空态同）、底栏组字串 + 翻页器 `‹ 1 / 3 ›`。
 //! 竖向列表（`layout=vertical`）继续保留：一项一行，底部尖角翻页。
+//!
+//! 无障碍与 DPI：跟随系统「减少动画」跳过出现动画 / 翻页淡入淡出并让光标常亮；
+//! 高对比模式改用 `GetSysColor` 系统配色且不铺选中底；进程按 Per-Monitor V2 感知，
+//! 按光标所在屏幕的 DPI 缩放，`WM_DPICHANGED` 时重建布局。
 
 #![allow(non_snake_case)]
 
@@ -34,7 +40,7 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
@@ -59,6 +65,14 @@ const WM_APP_REFRESH: u32 = WM_APP + 1;
 const TIMER_CARET: usize = 1;
 /// 出现动效定时器 id
 const TIMER_SHOW: usize = 2;
+/// 翻页内容淡入 / 隐藏淡出定时器 id
+const TIMER_FADE: usize = 3;
+/// 翻页内容淡入时长（ms）：从 FADE_FROM 透明度渐亮到满不透明
+const FADE_MS: u32 = 80;
+/// 淡入起始透明度（不给到 0，避免整窗闪空一帧）
+const FADE_FROM: u8 = 92;
+/// 隐藏淡出时长（ms）
+const HIDE_MS: u32 = 80;
 /// 候选窗出现动效：120ms 上移 4px + 淡入（#appear）
 const SHOW_MS: u32 = 120;
 const SHOW_RISE: i32 = 4;
@@ -238,11 +252,15 @@ struct Layout {
     font_hint: i32,
     py_rect: RECT,
     py_caret: RECT,
+    /// 组字串超宽被截断：在 py_rect 右端叠一层渐隐蒙版
+    py_fade: bool,
     page_rect: RECT,
     div: RECT,
     py_draw: bool,
     page_draw: bool,
     pager: bool,
+    /// 生成本布局时的缩放（×1000）：缩放变化后布局需重算
+    scale_q: i32,
     font_word: i32,
     font_idx: i32,
     font_py: i32,
@@ -266,6 +284,8 @@ struct State {
     pressed: Hit,
     /// 窗口是否持有键盘焦点（焦点态：选中项外圈 2px 朱砂环）
     focused: bool,
+    /// 下一次刷新时做一次内容淡入（翻页后由 update_items 置位，refresh_window 消费）
+    fade_in: bool,
 }
 
 #[derive(Default)]
@@ -294,6 +314,10 @@ thread_local! {
     static TIMER_ON: Cell<bool> = const { Cell::new(false) };
     /// 出现动效起点（None = 未在动画中）
     static ANIM_T0: RefCell<Option<std::time::Instant>> = RefCell::new(None);
+    /// 内容淡入 / 隐藏淡出起点（None = 未在动画中）
+    static FADE_T0: RefCell<Option<std::time::Instant>> = RefCell::new(None);
+    /// 当前淡入淡出动画是否为「隐藏淡出」（false = 内容淡入）
+    static FADE_OUT: Cell<bool> = const { Cell::new(false) };
     /// (像素高, 字重, 种类, 字体名, 句柄)：字号、字重、字体名按组合缓存。
     /// 种类：0 = 中文字体（候选词/序号/提示），1 = 等宽（页码），2 = 拼音字体（组字串）。
     static FONTS: RefCell<Vec<(i32, u32, u8, String, HFONT)>> = const { RefCell::new(Vec::new()) };
@@ -444,10 +468,24 @@ fn bg_brush() -> HBRUSH {
     })
 }
 
-/// 读取窗口 DPI；比例变化时让字体与圆角区域缓存失效。
-fn sync_dpi(h: HWND) -> bool {
-    let dpi = unsafe { GetDpiForWindow(h) };
-    let s = if dpi > 0 { dpi as f64 / 96.0 } else { 1.0 };
+/// 当前缩放量化值（×1000）：用于判断已算好的布局是否属于当前缩放。
+fn scale_q() -> i32 {
+    (scale() * 1000.0).round() as i32
+}
+
+/// 布局是否已过期（候选数 / 形态 / 缩放变化，或从未算过）。
+fn layout_stale(st: &State) -> bool {
+    st.layout.items_len != st.items.len()
+        || st.layout.w == 0
+        || st.layout.kind != cur_kind()
+        || st.layout.scale_q != scale_q()
+}
+
+/// 更新缩放比例；变化时让字体与圆角区域缓存失效。
+fn set_scale(s: f64) -> bool {
+    if s <= 0.0 {
+        return false;
+    }
     let changed = (s - scale()).abs() > 0.001;
     if changed {
         SCALE.with(|c| c.set(s));
@@ -459,6 +497,69 @@ fn sync_dpi(h: HWND) -> bool {
         });
     }
     changed
+}
+
+/// 读取窗口 DPI；比例变化时让字体与圆角区域缓存失效。
+fn sync_dpi(h: HWND) -> bool {
+    let dpi = unsafe { GetDpiForWindow(h) };
+    let s = if dpi > 0 { dpi as f64 / 96.0 } else { 1.0 };
+    set_scale(s)
+}
+
+/// 点 (x, y) 所在显示器的缩放比例（有效 DPI / 96）。
+fn screen_scale(x: i32, y: i32) -> Option<f64> {
+    unsafe {
+        let mon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        if !mon.0.is_null() {
+            let (mut dx, mut dy) = (0u32, 0u32);
+            if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx > 0 {
+                return Some(dx as f64 / 96.0);
+            }
+        }
+    }
+    None
+}
+
+/// 先把缩放对齐到候选窗落点所在屏幕的 DPI：多屏不同缩放时，窗口隐藏期间
+/// GetDpiForWindow 返回的还是它上一次所在屏幕的 DPI，直接量布局会按错屏幕的缩放算。
+fn sync_dpi_at(x: i32, y: i32) -> bool {
+    match screen_scale(x, y) {
+        Some(s) => set_scale(s),
+        None => false,
+    }
+}
+
+/// 组字串显示文本：按音节插入撇号（如 huxiaowei → hu'xiao'wei）；切不动就原样显示。
+fn spelling_display(spelling: &str) -> String {
+    match crate::correct::split_syllables(spelling) {
+        Some(syls) if syls.len() > 1 => syls.join("'"),
+        _ => spelling.to_string(),
+    }
+}
+
+/// 展开面板的（列数, 宽度）：默认 5 列 392；按当前字号算「一格至少容下
+/// 两位序号 + 两字词 + 左右内边距」的宽度，不够时先加宽（上限 MAX_W），仍不够再降到 4 列，
+/// 保证 29px 大字号时两字词也不会被截成省略号。
+fn panel_cols_w() -> (usize, i32) {
+    let word = sc(font_px_word());
+    let idx = sc(font_px_idx());
+    let cp = sc(T::P_CELL_PAD);
+    let gap = sc(T::WORD_GAP);
+    let ggap = sc(T::P_GRID_GAP);
+    let inner_lr = sc(T::P_PAD_X) * 2;
+    let idx_w = (idx as f64 * 0.62 * 2.0).ceil() as i32;
+    let need = cp * 2 + idx_w + gap + word * 2;
+    let mut cols = T::P_COLS;
+    let want = need * cols as i32 + (cols as i32 - 1) * ggap + inner_lr;
+    let w = sc(T::P_W).max(want.min(sc(T::MAX_W)));
+    while cols > 3 {
+        let cell = (w - inner_lr - (cols as i32 - 1) * ggap) / cols as i32;
+        if cell >= need {
+            break;
+        }
+        cols -= 1;
+    }
+    (cols, w)
 }
 
 // ---------------------------------------------------------------- 度量
@@ -502,9 +603,14 @@ fn caret_w() -> i32 {
     ((1.2 * scale()).round() as i32).max(1)
 }
 
-/// 页码文字：始终显示成 `-当前页-`（如 `-1-`），比单独一个数字更明确是页码。
-fn page_text(page: usize, _is_last: bool) -> String {
-    format!("-{}-", page + 1)
+/// 页码文字：始终显示成 `-当前页-`（如 `-1-`），比单独一个数字更明确是页码；
+/// 已到最后一页（后面没有更多候选）时附加「末页」标记，配合灰化的「更多」按钮给出反馈。
+fn page_text(page: usize, is_last: bool) -> String {
+    if is_last {
+        format!("-{}- 末页", page + 1)
+    } else {
+        format!("-{}-", page + 1)
+    }
 }
 
 // ---------------------------------------------------------------- 布局
@@ -515,9 +621,19 @@ fn compute_layout(
     spelling: &str,
     page: usize,
     is_last: bool,
+    anchor_x: i32,
+    anchor_y: i32,
 ) -> Layout {
     let mut l = Layout::default();
     l.items_len = items.len();
+    l.scale_q = scale_q();
+    // 组字串按音节加撇号显示；下面所有量宽与绘制都用这份文本
+    let disp = spelling_display(spelling);
+    // 候选窗最大宽度受锚点（光标所在显示器）可用工作区宽钳制：小屏/分屏下不撑出屏幕
+    let max_w = {
+        let (wl, _, wr, _) = work_area(anchor_x, anchor_y);
+        sc(T::MAX_W).min((wr - wl - sc(8)).max(sc(T::MIN_W)))
+    };
     // 无候选态：仍弹出候选窗，候选区画「无候选，回车可上屏拼音」（13px ink-3），
     // 不弹错误、不报错；拼音串与光标照常显示（形态跟随当前 cand_style）。
     if items.is_empty() {
@@ -535,7 +651,7 @@ fn compute_layout(
         let item_h = sc(T::ITEM_H);
         // 单行紧凑形态不显示拼音串；双行/面板照常显示。
         l.py_draw = !spelling.is_empty() && kind != Kind::Single;
-        let py_w = if l.py_draw { tw(hdc, f_py, spelling) } else { 0 };
+        let py_w = if l.py_draw { tw(hdc, f_py, &disp) } else { 0 };
 
         match kind {
             Kind::Double => {
@@ -556,16 +672,28 @@ fn compute_layout(
                 };
                 l.w = (pad_l + sc(4) + hw + sc(8) + pad_r).max(sc(T::MIN_W));
                 l.h = row_top + row_h + pad_b;
+                // 拼音串很长时把窗口加宽到能容下（上限 max_w），仍放不下就截断、尾部渐隐
+                let want = pad_l + py_w + sc(2);
+                if l.py_draw {
+                    l.w = l.w.max((want + cw + pad_r).min(max_w));
+                }
+                let py_limit = l.w - pad_r;
+                let (py_right, caret_left) = if l.py_draw && want > py_limit {
+                    l.py_fade = true;
+                    (py_limit, (py_limit - cw).max(pad_l))
+                } else {
+                    (want, want)
+                };
                 l.py_rect = RECT {
                     left: pad_l,
                     top: pad_t,
-                    right: pad_l + py_w + sc(2),
+                    right: py_right,
                     bottom: pad_t + top_h,
                 };
                 l.py_caret = RECT {
-                    left: pad_l + py_w + sc(2),
+                    left: caret_left,
                     top: pad_t + (top_h - ch) / 2,
-                    right: pad_l + py_w + sc(2) + cw,
+                    right: caret_left + cw,
                     bottom: pad_t + (top_h - ch) / 2 + ch,
                 };
             }
@@ -614,7 +742,7 @@ fn compute_layout(
                 let pad_t = sc(T::P_PAD_T);
                 let pad_x = sc(T::P_PAD_X);
                 let cp = sc(T::P_CELL_PAD);
-                let w = sc(T::P_W);
+                let (_, w) = panel_cols_w();
                 let grid_bottom = pad_t + item_h;
                 let foot_top = grid_bottom + sc(T::P_FOOT_MT);
                 let foot_h = sc(T::P_FOOT_H);
@@ -633,16 +761,24 @@ fn compute_layout(
                 };
                 let cy = (foot_top + 1 + h) / 2;
                 let ftx = pad_x + sc(4);
+                let want = ftx + py_w + sc(2);
+                let py_limit = w - pad_x - sc(4);
+                let (py_right, caret_left) = if l.py_draw && want > py_limit {
+                    l.py_fade = true;
+                    (py_limit, (py_limit - cw).max(ftx))
+                } else {
+                    (want, want)
+                };
                 l.py_rect = RECT {
                     left: ftx,
                     top: foot_top + 1,
-                    right: ftx + py_w + sc(2),
+                    right: py_right,
                     bottom: h,
                 };
                 l.py_caret = RECT {
-                    left: ftx + py_w + sc(2),
+                    left: caret_left,
                     top: cy - ch / 2,
-                    right: ftx + py_w + sc(2) + cw,
+                    right: caret_left + cw,
                     bottom: cy - ch / 2 + ch,
                 };
                 l.w = w;
@@ -781,13 +917,21 @@ fn compute_layout(
             let more_ml = sc(T::MORE_ML);
             let row_top = pad_t + top_h + vgap;
             let item_top = row_top + (row_h - item_h) / 2;
-            let max_w = sc(T::MAX_W);
             let limit_right = max_w - pad_r - more_ml - more_w;
 
             // 一行放不下就换行：rows 行把整页候选全部排出来（不再截断隐藏）
             let (x_end, rows) = flow(&mut l, pad_l, item_top, limit_right, row_h, f_idx, f_word, f_bold);
             let mut w = x_end + more_ml + more_w + pad_r;
             w = w.max(sc(T::MIN_W));
+
+            // 组字串 / 页码：先量宽——拼音串比候选还长时把窗口加宽到能容下（上限 max_w）
+            l.py_draw = !spelling.is_empty();
+            let py_w = if l.py_draw { tw(hdc, f_py, &disp) } else { 0 };
+            let pt = page_text(page, is_last);
+            let pw = tw(hdc, f_page, &pt);
+            let py_need = pad_l + py_w + sc(2) + cw + sc(8) + pw + sc(2) + pad_r;
+            w = w.max(py_need.min(max_w));
+
             let more_left = w - pad_r - more_w;
             let more_top = row_top + (row_h - more_w) / 2;
             l.more = RECT {
@@ -797,32 +941,36 @@ fn compute_layout(
                 bottom: more_top + more_w,
             };
 
-            // 组字串行：拼音 + 朱砂光标
-            l.py_draw = !spelling.is_empty();
-            let py_w = if l.py_draw { tw(hdc, f_py, spelling) } else { 0 };
-            l.py_rect = RECT {
-                left: pad_l,
-                top: pad_t,
-                right: pad_l + py_w + sc(2),
-                bottom: pad_t + top_h,
-            };
-            l.py_caret = RECT {
-                left: pad_l + py_w + sc(2),
-                top: pad_t + (top_h - ch) / 2,
-                right: pad_l + py_w + sc(2) + cw,
-                bottom: pad_t + (top_h - ch) / 2 + ch,
-            };
-
             // 页码（等宽，靠右；仅多页时出现）
             l.page_draw = pager;
-            let pt = page_text(page, is_last);
-            let pw = tw(hdc, f_page, &pt);
             let pr = w - pad_r - sc(2);
             l.page_rect = RECT {
                 left: pr - pw,
                 top: pad_t,
                 right: pr,
                 bottom: pad_t + top_h,
+            };
+
+            // 组字串（拼音 + 朱砂光标）：放不下时截断并在尾部渐隐，避免与页码重叠
+            let py_limit = if pager { l.page_rect.left - sc(6) } else { w - pad_r };
+            let want = pad_l + py_w + sc(2);
+            let (py_right, caret_left) = if l.py_draw && want > py_limit {
+                l.py_fade = true;
+                (py_limit, (py_limit - cw).max(pad_l))
+            } else {
+                (want, want)
+            };
+            l.py_rect = RECT {
+                left: pad_l,
+                top: pad_t,
+                right: py_right,
+                bottom: pad_t + top_h,
+            };
+            l.py_caret = RECT {
+                left: caret_left,
+                top: pad_t + (top_h - ch) / 2,
+                right: caret_left + cw,
+                bottom: pad_t + (top_h - ch) / 2 + ch,
             };
 
             l.w = w;
@@ -844,7 +992,6 @@ fn compute_layout(
             let row_h = sc(T::S_ROW_H);
             let more_w = sc(T::MORE);
             let more_ml = sc(T::MORE_ML);
-            let max_w = sc(T::MAX_W);
             let limit_right = max_w - pad_r - more_ml - more_w;
             let row_top = pad_t;
 
@@ -879,8 +1026,8 @@ fn compute_layout(
             let pad_t = sc(T::P_PAD_T);
             let pad_x = sc(T::P_PAD_X);
             let ggap = sc(T::P_GRID_GAP);
-            let cols = T::P_COLS;
-            let w = sc(T::P_W);
+            // 列数与宽度随字号自适应：大字号时加宽/降列，两字词不被截断
+            let (cols, w) = panel_cols_w();
             let inner = w - pad_x * 2;
             let cell_w = (inner - ggap * (cols as i32 - 1)) / cols as i32;
             let cell_h = item_h;
@@ -944,20 +1091,8 @@ fn compute_layout(
             let cy = (foot_top + 1 + h) / 2;
             let ftx = pad_x + sc(4);
             l.py_draw = !spelling.is_empty();
-            let py_w = if l.py_draw { tw(hdc, f_py, spelling) } else { 0 };
+            let py_w = if l.py_draw { tw(hdc, f_py, &disp) } else { 0 };
             let py_top = foot_top + 1;
-            l.py_rect = RECT {
-                left: ftx,
-                top: py_top,
-                right: ftx + py_w + sc(2),
-                bottom: h,
-            };
-            l.py_caret = RECT {
-                left: ftx + py_w + sc(2),
-                top: cy - ch / 2,
-                right: ftx + py_w + sc(2) + cw,
-                bottom: cy - ch / 2 + ch,
-            };
 
             l.pager = true;
             l.page_draw = true;
@@ -969,6 +1104,28 @@ fn compute_layout(
             let total = btn + g4 + pw + g4 + btn;
             let x0 = right - total;
             let btop = cy - btn / 2;
+
+            // 组字串放不下时截断并在尾部渐隐，不压到右侧翻页器
+            let py_limit = x0 - sc(6);
+            let want = ftx + py_w + sc(2);
+            let (py_right, caret_left) = if l.py_draw && want > py_limit {
+                l.py_fade = true;
+                (py_limit, (py_limit - cw).max(ftx))
+            } else {
+                (want, want)
+            };
+            l.py_rect = RECT {
+                left: ftx,
+                top: py_top,
+                right: py_right,
+                bottom: h,
+            };
+            l.py_caret = RECT {
+                left: caret_left,
+                top: cy - ch / 2,
+                right: caret_left + cw,
+                bottom: cy - ch / 2 + ch,
+            };
             l.prev = RECT {
                 left: x0,
                 top: btop,
@@ -1080,10 +1237,11 @@ fn measure(st: &State) -> Layout {
     let Some(h) = hwnd() else {
         return Layout::default();
     };
-    sync_dpi(h);
+    // 缩放由调用方保证（refresh_window 用目标屏 DPI 对齐，其余路径窗口已在目标屏）：
+    // 这里不能调 sync_dpi(h)——窗口尚未移到目标屏时会用旧屏 DPI 覆盖刚对齐的缩放
     unsafe {
         let dc = GetDC(Some(h));
-        let l = compute_layout(dc, &st.items, &st.spelling, st.page, st.is_last);
+        let l = compute_layout(dc, &st.items, &st.spelling, st.page, st.is_last, st.x, st.y);
         ReleaseDC(Some(h), dc);
         l
     }
@@ -1122,7 +1280,8 @@ fn hit_test(st: &State, x: i32, y: i32) -> Hit {
             }
         }
         _ => {
-            if rect_contains(&l.more, x, y) {
+            // 已在最后一页：更多按钮禁用（不出现悬停底/按下态，绘制也为灰化）
+            if !st.is_last && rect_contains(&l.more, x, y) {
                 return Hit::More;
             }
         }
@@ -1411,13 +1570,10 @@ fn paint(h: HWND, dc: HDC) {
     }
     // 借用 st 中的布局（原先每帧 clone 整份 Layout＝10 个 Vec 的复制）
     let computed;
-    let l: &Layout = if st.layout.items_len == st.items.len()
-        && st.layout.w > 0
-        && st.layout.kind == cur_kind()
-    {
+    let l: &Layout = if !layout_stale(&st) {
         &st.layout
     } else {
-        computed = compute_layout(dc, &st.items, &st.spelling, st.page, st.is_last);
+        computed = compute_layout(dc, &st.items, &st.spelling, st.page, st.is_last, st.x, st.y);
         &computed
     };
     let t_layout = t0.map(|t| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
@@ -1444,7 +1600,21 @@ fn paint(h: HWND, dc: HDC) {
     // 组字串 + 光标（双行上沿 / 单行行首 / 面板底栏）
     if l.py_draw {
         CARET_RC.with(|c| c.set(l.py_caret));
-        draw_gdi(dc, &st.spelling, l.py_rect, py_font(l.font_py), t.ink2, DT_LEFT);
+        let disp = spelling_display(&st.spelling);
+        draw_gdi(dc, &disp, l.py_rect, py_font(l.font_py), t.ink2, DT_LEFT);
+        if l.py_fade {
+            // 超宽被截断：右端 24px 渐隐到表面色
+            let fw = sc(24).min(l.py_rect.right - l.py_rect.left);
+            if fw > 0 {
+                let fr = RECT {
+                    left: l.py_rect.right - fw,
+                    top: l.py_rect.top,
+                    right: l.py_rect.right,
+                    bottom: l.py_rect.bottom,
+                };
+                shapes::fade(dc, fr, t.surface, 0, 236);
+            }
+        }
         if CARET.with(|c| c.get()) {
             fill_rect_color(dc, &l.py_caret, t.accent);
         }
@@ -1476,6 +1646,11 @@ fn paint(h: HWND, dc: HDC) {
         let sel = i == st.selected;
         let is_press = st.pressed == Hit::Item(i);
         let is_hover = st.hover == Hit::Item(i);
+        // 选中项浅底（sel_fill 开关；高对比模式下 theme::sel_bg() 返回 None 不铺）
+        let sel_bg = if sel { theme::sel_bg() } else { None };
+        if let Some(c) = sel_bg {
+            round_fill(dc, r, sc(T::ITEM_RADIUS), c, t.surface);
+        }
         if is_press || is_hover {
             round_fill(
                 dc,
@@ -1485,6 +1660,14 @@ fn paint(h: HWND, dc: HDC) {
                 t.surface,
             );
         }
+        // 该项实际底色（悬停/按下 > 选中浅底 > 表面色）：置顶钉子与 emoji 位图缓存键都跟它一致
+        let under = if is_press {
+            t.press
+        } else if is_hover {
+            t.hover
+        } else {
+            sel_bg.unwrap_or(t.surface)
+        };
         // 序号（未选中 500 字重；选中变朱砂并加粗 700，与设置实时预览一致）
         if let Some(nr) = l.num_rects.get(i).copied() {
             let fg = if sel { t.accent } else { t.ink3 };
@@ -1502,13 +1685,6 @@ fn paint(h: HWND, dc: HDC) {
         if pinned && l.kind != Kind::Panel {
             let pcx = l.pin_cx.get(i).copied().unwrap_or(0);
             let pcy = (r.top + r.bottom) / 2;
-            let under = if is_press {
-                t.press
-            } else if is_hover {
-                t.hover
-            } else {
-                t.surface
-            };
             pin_bitmap(dc, pcx, pcy, if sel { t.ink2 } else { t.ink3 }, s, under);
         }
         // 正文
@@ -1519,11 +1695,7 @@ fn paint(h: HWND, dc: HDC) {
                 font(l.font_word)
             };
             let weight = if sel { bold_w } else { theme::font_weight() };
-            let item_bg = if is_press || is_hover {
-                None
-            } else {
-                Some(t.surface)
-            };
+            let item_bg = if is_press || is_hover { None } else { Some(under) };
             if timing {
                 let tw = std::time::Instant::now();
                 draw_word(dc, item, wr, f, l.font_word, weight, t.ink, item_bg);
@@ -1577,11 +1749,12 @@ fn paint(h: HWND, dc: HDC) {
 
     match l.kind {
         Kind::Double | Kind::Single => {
-            // 更多按钮：向下折角
+            // 更多按钮：向下折角（已在最后一页时禁用灰化，无悬停/按下态）
             let r = l.more;
             if r.right > r.left {
-                let hov = st.hover == Hit::More;
-                let pr = st.pressed == Hit::More;
+                let can_more = !st.is_last;
+                let hov = can_more && st.hover == Hit::More;
+                let pr = can_more && st.pressed == Hit::More;
                 let under = if pr {
                     t.press
                 } else if hov {
@@ -1592,7 +1765,14 @@ fn paint(h: HWND, dc: HDC) {
                 if hov || pr {
                     round_fill(dc, r, sc(T::MORE_RADIUS), under, t.surface);
                 }
-                let col = if hov || pr { t.ink } else { t.ink3 };
+                let col = if !can_more {
+                    // 禁用态：与面板翻页按钮的禁用淡化同一量级
+                    mixc(t.surface, t.ink2, 0.35)
+                } else if hov || pr {
+                    t.ink
+                } else {
+                    t.ink3
+                };
                 chevron_down_bitmap(
                     dc,
                     (r.left + r.right) as f32 / 2.0,
@@ -1707,6 +1887,17 @@ fn paint(h: HWND, dc: HDC) {
 // ---------------------------------------------------------------- 刷新窗口
 
 fn start_caret_timer(h: HWND) {
+    // 系统关了界面动画（或高对比）时不做光标闪烁：保持常亮，不启定时器
+    if theme::reduced_motion() {
+        if TIMER_ON.with(|c| c.get()) {
+            unsafe {
+                let _ = KillTimer(Some(h), TIMER_CARET);
+            }
+            TIMER_ON.with(|c| c.set(false));
+        }
+        CARET.with(|c| c.set(true));
+        return;
+    }
     if !TIMER_ON.with(|c| c.get()) {
         unsafe {
             SetTimer(Some(h), TIMER_CARET, 530, None);
@@ -1726,6 +1917,13 @@ fn stop_caret_timer(h: HWND) {
 
 /// 出现动效：120ms 内自下（+4px）上移到位并淡入（ease-out）。
 fn start_show_anim(h: HWND) {
+    // 出现动画接管整窗透明度：先收掉可能还在跑的内容淡入 / 隐藏淡出
+    FADE_OUT.with(|c| c.set(false));
+    if FADE_T0.with(|c| c.borrow_mut().take()).is_some() {
+        unsafe {
+            let _ = KillTimer(Some(h), TIMER_FADE);
+        }
+    }
     ANIM_T0.with(|c| *c.borrow_mut() = Some(std::time::Instant::now()));
     ANIM_DY.with(|c| c.set(-999));
     unsafe {
@@ -1778,6 +1976,67 @@ fn stop_show_anim(h: HWND) {
     }
 }
 
+/// 翻页内容淡入：80ms 内从 FADE_FROM 透明度渐亮到满不透明（受「减弱动态效果」约束）。
+fn start_fade_in(h: HWND) {
+    if theme::reduced_motion() || ANIM_T0.with(|c| c.borrow().is_some()) {
+        return;
+    }
+    FADE_OUT.with(|c| c.set(false));
+    FADE_T0.with(|c| *c.borrow_mut() = Some(std::time::Instant::now()));
+    unsafe {
+        SetTimer(Some(h), TIMER_FADE, 15, None);
+    }
+    tick_fade(h);
+}
+
+/// 隐藏淡出：80ms 内把整窗透明度压到 0，结束后才真正 ShowWindow(SW_HIDE)。
+/// 返回 false 表示系统关了动画，调用方应直接隐藏。
+fn start_hide_fade(h: HWND) -> bool {
+    if theme::reduced_motion() {
+        return false;
+    }
+    FADE_OUT.with(|c| c.set(true));
+    FADE_T0.with(|c| *c.borrow_mut() = Some(std::time::Instant::now()));
+    unsafe {
+        SetTimer(Some(h), TIMER_FADE, 15, None);
+    }
+    tick_fade(h);
+    true
+}
+
+fn tick_fade(h: HWND) {
+    let Some(t0) = FADE_T0.with(|c| *c.borrow()) else { return };
+    let out = FADE_OUT.with(|c| c.get());
+    let ms = if out { HIDE_MS } else { FADE_MS };
+    let t = (t0.elapsed().as_millis() as f32 / ms as f32).clamp(0.0, 1.0);
+    let ease = 1.0 - (1.0 - t) * (1.0 - t);
+    let alpha = if out {
+        ((1.0 - ease) * 255.0).round().clamp(0.0, 255.0) as u8
+    } else {
+        (FADE_FROM as f32 + (255.0 - FADE_FROM as f32) * ease)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    unsafe {
+        let _ = SetLayeredWindowAttributes(h, COLORREF(0), alpha, LWA_ALPHA);
+    }
+    if t >= 1.0 {
+        FADE_T0.with(|c| *c.borrow_mut() = None);
+        unsafe {
+            let _ = KillTimer(Some(h), TIMER_FADE);
+        }
+        if out {
+            // 淡出完毕：真正隐藏窗口，并复位透明度避免下次出现前残留半透明
+            FADE_OUT.with(|c| c.set(false));
+            WIN_GEO.with(|g| g.borrow_mut().shown = false);
+            unsafe {
+                let _ = ShowWindow(h, SW_HIDE);
+                let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+            }
+        }
+    }
+}
+
 fn refresh_window() {
     let Some(h) = hwnd() else { return };
     let timing = prof_on();
@@ -1786,9 +2045,15 @@ fn refresh_window() {
     let mut st = STATE.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
     if !st.visible {
         stop_caret_timer(h);
+        if FADE_OUT.with(|c| c.get()) {
+            return; // 隐藏淡出进行中：交给 TIMER_FADE 收尾
+        }
         stop_show_anim(h);
         let was_shown = WIN_GEO.with(|g| g.borrow().shown);
         if was_shown {
+            if start_hide_fade(h) {
+                return;
+            }
             WIN_GEO.with(|g| g.borrow_mut().shown = false);
             unsafe {
                 let _ = ShowWindow(h, SW_HIDE);
@@ -1796,11 +2061,34 @@ fn refresh_window() {
         }
         return;
     }
-    sync_dpi(h);
-    if st.layout.items_len != st.items.len()
-        || st.layout.w == 0
-        || st.layout.kind != cur_kind()
-    {
+    // 刚从隐藏态被重新叫出来：取消可能还在跑的隐藏淡出，恢复满不透明
+    if FADE_OUT.with(|c| c.replace(false)) {
+        FADE_T0.with(|c| *c.borrow_mut() = None);
+        unsafe {
+            let _ = KillTimer(Some(h), TIMER_FADE);
+            let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+        }
+    }
+    // 内容淡入标记（翻页后由 update_items 置位）：本帧消费掉
+    let want_fade = STATE
+        .lock()
+        .ok()
+        .and_then(|mut g| g.as_mut().map(|s| std::mem::replace(&mut s.fade_in, false)))
+        .unwrap_or(false);
+    // 多屏不同缩放：先把缩放对齐到候选窗落点所在屏幕（隐藏期间 GetDpiForWindow
+    // 还是上一块屏的 DPI），再量布局；否则量出来的尺寸按错屏幕的缩放算
+    let (mut ax, mut ay) = (st.x, st.y);
+    if ax == 0 && ay == 0 {
+        WIN_GEO.with(|cell| {
+            let c = cell.borrow();
+            if c.shown {
+                ax = c.x;
+                ay = c.y;
+            }
+        });
+    }
+    sync_dpi_at(ax, ay);
+    if layout_stale(&st) {
         let tm = std::time::Instant::now();
         let l = measure(&st);
         t_measure = tm.elapsed().as_secs_f64() * 1000.0;
@@ -1821,17 +2109,8 @@ fn refresh_window() {
     unsafe {
         // 以光标所在的显示器为准（多屏时不再只看主屏）：限定在该显示器的可用工作区
         // （扣掉任务栏），放不下就贴边 / 翻到光标上方。
-        // 双保险：若服务误传了 (0,0)，沿用窗口上一次的位置，绝不贴屏幕左上角。
-        let (mut sx, mut sy) = (st.x, st.y);
-        if sx == 0 && sy == 0 {
-            WIN_GEO.with(|cell| {
-                let c = cell.borrow();
-                if c.shown {
-                    sx = c.x;
-                    sy = c.y;
-                }
-            });
-        }
+        // 双保险：若服务误传了 (0,0)，前面已沿用窗口上一次的位置，绝不贴屏幕左上角。
+        let (sx, sy) = (ax, ay);
         let (wl, wt, wr, wb) = work_area(sx, sy);
         let mut x = sx;
         if x + w > wr {
@@ -1858,8 +2137,10 @@ fn refresh_window() {
                 c.rgn_w != w || c.rgn_h != hgt,
             )
         });
+        // 系统关了界面动画（reduced_motion）时不做出现动效：直接满不透明显示
+        let animate = !theme::reduced_motion();
         // 从隐藏到显示：先把整窗透明度归零，避免首帧以满不透明闪一下（随后由动效淡入）
-        if fresh {
+        if fresh && animate {
             let _ = SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA);
         }
         if need_pos {
@@ -1898,7 +2179,12 @@ fn refresh_window() {
             c.rgn_h = hgt;
         });
         if fresh {
-            start_show_anim(h);
+            if animate {
+                start_show_anim(h);
+            }
+        } else if want_fade {
+            // 翻页 / 内容更新：同位置淡入，不再走出现动效（不位移）
+            start_fade_in(h);
         }
     }
     if let Some(t0) = t0 {
@@ -1965,16 +2251,36 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         }
         0x0084 => LRESULT(1), // WM_NCHITTEST -> HTCLIENT
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        // WM_SETTINGCHANGE：auto 模式下系统切深浅色时立即换肤
+        // WM_SETTINGCHANGE：auto 模式下系统切深浅色时立即换肤；同时重读「减弱动态效果」
+        // 与「高对比」系统开关（变化时 bump 主题代次，底色刷与配色一起刷新）
         0x001A => {
-            if theme::refresh_auto() {
+            let mut changed = theme::refresh_auto();
+            if theme::refresh_system() {
+                changed = true;
+            }
+            if changed {
                 let _ = InvalidateRect(Some(h), None, true);
             }
+            LRESULT(0)
+        }
+        // WM_DPICHANGED：窗口被移到缩放不同的显示器（Per-Monitor V2 下系统自动发）
+        0x02E0 => {
+            sync_dpi(h);
+            if let Ok(mut g) = STATE.lock() {
+                if let Some(s) = g.as_mut() {
+                    s.layout = Layout::default();
+                }
+            }
+            // 系统已按建议矩形改过窗口位置/尺寸：清位置缓存强制 refresh_window 重新摆放
+            WIN_GEO.with(|c| c.borrow_mut().x = i32::MIN);
+            refresh_window();
             LRESULT(0)
         }
         WM_TIMER => {
             if wparam.0 == TIMER_SHOW {
                 tick_show_anim(h);
+            } else if wparam.0 == TIMER_FADE {
+                tick_fade(h);
             } else if wparam.0 == TIMER_CARET {
                 CARET.with(|c| c.set(!c.get()));
                 // 只失效光标所在的小矩形（外扩 4px 覆盖反锯齿），不再每 530ms 触发整窗重绘
@@ -2025,10 +2331,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 };
                 if s.visible && !s.items.is_empty() {
                     // 布局还没算过（刚 show，刷新消息尚未处理）：这里补算一次，命中才准
-                    if s.layout.items_len != s.items.len()
-                        || s.layout.w == 0
-                        || s.layout.kind != cur_kind()
-                    {
+                    if layout_stale(s) {
                         let l = measure(s);
                         s.layout = l;
                     }
@@ -2090,10 +2393,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 return LRESULT(0);
             }
             let mut probe = st.clone();
-            if probe.layout.items_len != probe.items.len()
-                || probe.layout.w == 0
-                || probe.layout.kind != cur_kind()
-            {
+            if layout_stale(&probe) {
                 probe.layout = measure(&probe);
             }
             let hit = hit_test(&probe, x, y);
@@ -2141,10 +2441,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 return LRESULT(0);
             }
             let mut probe = st.clone();
-            if probe.layout.items_len != probe.items.len()
-                || probe.layout.w == 0
-                || probe.layout.kind != cur_kind()
-            {
+            if layout_stale(&probe) {
                 probe.layout = measure(&probe);
             }
             match hit_test(&probe, x, y) {
@@ -2204,7 +2501,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             let st = STATE.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
             if st.visible && !st.items.is_empty() {
                 let mut probe = st.clone();
-                if probe.layout.items_len != probe.items.len() {
+                if layout_stale(&probe) {
                     probe.layout = measure(&probe);
                 }
                 if let Hit::Item(i) = hit_test(&probe, x, y) {
@@ -2351,6 +2648,7 @@ pub fn show(
             hover: Hit::None,
             pressed: Hit::None,
             focused: false,
+            fade_in: false,
         });
     }
     CARET.with(|c| c.set(true));
@@ -2366,6 +2664,10 @@ pub fn update_items(spelling: String, items: Vec<String>, page: usize, is_last: 
     let changed = if let Ok(mut g) = STATE.lock() {
         if let Some(s) = g.as_mut() {
             let c = s.items != items || s.spelling != spelling;
+            // 翻页（页号变了且窗口已在显示）：下一帧做一次内容淡入，给翻页一个可见反馈
+            if s.visible && s.page != page {
+                s.fade_in = true;
+            }
             s.spelling = spelling;
             s.items = items;
             s.selected = 0;

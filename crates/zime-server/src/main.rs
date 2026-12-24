@@ -48,7 +48,8 @@ use windows::Win32::System::Threading::{
     NORMAL_PRIORITY_CLASS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, MessageBoxW, MB_ICONINFORMATION, MB_OK,
+    GetForegroundWindow, GetWindowThreadProcessId, MessageBoxW, SetProcessDPIAware, MB_ICONINFORMATION,
+    MB_OK,
 };
 
 pub const PIPE_NAME: &str = r"\\.\pipe\zime-server";
@@ -124,6 +125,8 @@ struct Config {
     cand_style: String,
     /// 单行形态下是否在候选前显示当前拼音（默认开）
     single_py: bool,
+    /// 选中候选是否铺一层极浅的强调色底（默认开；关掉后仅靠序号、加粗与批注线区分）
+    sel_fill: bool,
     /// 输入成对符号（括号、引号等）后是否把光标移到两个符号中间（默认开）
     sym_mid: bool,
     /// 首启欢迎是否已看过（设置界面写入；服务端只负责原样保留）
@@ -182,6 +185,7 @@ impl Default for Config {
             cand_hl: "auto".to_string(),
             cand_style: "double".to_string(),
             single_py: true,
+            sel_fill: true,
             sym_mid: true,
             welcome: false,
             autostart: true,
@@ -310,6 +314,8 @@ fn load_config() -> Config {
                 }
             } else if let Some(v) = line.strip_prefix("single_py=") {
                 c.single_py = truthy(v);
+            } else if let Some(v) = line.strip_prefix("sel_fill=") {
+                c.sel_fill = truthy(v);
             } else if let Some(v) = line.strip_prefix("sym_mid=") {
                 c.sym_mid = truthy(v);
             } else if let Some(v) = line.strip_prefix("welcome=") {
@@ -416,6 +422,7 @@ fn apply_style(c: &Config) {
     theme::set_cand_hl(if c.cand_hl == "auto" { None } else { theme::parse_color(&c.cand_hl) });
     theme::set_cand_style(&c.cand_style);
     theme::set_single_py(c.single_py);
+    theme::set_sel_fill(c.sel_fill);
 }
 
 fn save_config(c: &Config) -> std::io::Result<()> {
@@ -434,7 +441,7 @@ fn save_config(c: &Config) -> std::io::Result<()> {
     std::fs::write(
         &p,
         format!(
-            "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nfuzzy={}\n{}theme={}\nfontsize={}\nfontweight={}\nfont_cn={}\nfont_py={}\ncand_bg={}\ncand_text={}\ncand_hl={}\ncand_style={}\nsingle_py={}\nsym_mid={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\nim_hot={}\n",
+            "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nfuzzy={}\n{}theme={}\nfontsize={}\nfontweight={}\nfont_cn={}\nfont_py={}\ncand_bg={}\ncand_text={}\ncand_hl={}\ncand_style={}\nsingle_py={}\nsel_fill={}\nsym_mid={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\nim_hot={}\n",
             c.schema,
             c.emoji as u8,
             0u8, // ascii 是会话态，不落盘（始终写 0）
@@ -457,6 +464,7 @@ fn save_config(c: &Config) -> std::io::Result<()> {
             c.cand_hl,
             c.cand_style,
             c.single_py as u8,
+            c.sel_fill as u8,
             c.sym_mid as u8,
             c.welcome as u8,
             c.autostart as u8,
@@ -3025,7 +3033,45 @@ fn apply_hotkeys(c: &Config) -> [bool; hotkey::N] {
     for i in 0..hotkey::N {
         out[i] = all.get(i).copied().unwrap_or(false);
     }
+    bar::set_tips(hotkey_tips(c, &out));
     out
+}
+
+/// 状态栏 7 个按钮的悬停提示（顺序同 `bar::Btn`：中/英、全/半、标点、简/繁、截图、语音、设置）：
+/// 「动作名 · 当前生效热键」；热键开关关闭 / 未配置 / 被占用时只显示动作名。
+fn hotkey_tips(c: &Config, live: &[bool; hotkey::N]) -> [String; 7] {
+    let rows: [(&str, &str); 7] = [
+        ("中/英切换", "ascii"),
+        ("全角/半角切换", "full"),
+        ("中文/英文标点切换", "punct"),
+        ("简体/繁体切换", "trad"),
+        ("截图", "shot"),
+        ("语音输入", "voice"),
+        ("设置", "settings"),
+    ];
+    std::array::from_fn(|i| {
+        let (name, id) = rows[i];
+        match hotkey::index_of(id) {
+            Some(k) if c.hot_on[k] && live[k] && !c.hot_key[k].is_empty() => {
+                format!("{} · {}", name, hotkey_disp(&c.hot_key[k]))
+            }
+            _ => name.to_string(),
+        }
+    })
+}
+
+/// "ctrl+alt+a" → "Ctrl+Alt+A"（悬停提示里的热键写法）。
+fn hotkey_disp(spec: &str) -> String {
+    spec.split('+')
+        .map(|p| {
+            let mut ch = p.chars();
+            match ch.next() {
+                Some(f) => f.to_ascii_uppercase().to_string() + ch.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
 }
 
 /// `SET im_hot <hex 或 ->`：校验并注册输入法切换热键（固定动作失败不影响），
@@ -5068,7 +5114,7 @@ fn handle_line(line: &str) -> (String, bool) {
             }
             (
                 format!(
-                    "CONF schema={} emoji={} layout={} page={} fuzzy={} theme={} fontsize={} fontweight={} font_cn={} font_py={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sym_mid={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={}{} update_url={}\n",
+                    "CONF schema={} emoji={} layout={} page={} fuzzy={} theme={} fontsize={} fontweight={} font_cn={} font_py={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={}{} update_url={}\n",
                     c.schema,
                     c.emoji as u8,
                     if c.vertical { "vertical" } else { "horizontal" },
@@ -5084,6 +5130,7 @@ fn handle_line(line: &str) -> (String, bool) {
                     c.cand_hl,
                     c.cand_style,
                     c.single_py as u8,
+                    c.sel_fill as u8,
                     c.sym_mid as u8,
                     c.autostart as u8,
                     c.voice_provider,
@@ -5501,6 +5548,17 @@ fn handle_line(line: &str) -> (String, bool) {
                     window::refresh();
                     log(&format!("SET single_py={}", on as u8));
                     (format!("OK single_py {}\n", on as u8), false)
+                }
+                // SET sel_fill <0|1>：选中候选是否铺一层极浅的强调色底（默认开）→ 立即重绘 + 落盘
+                "sel_fill" => {
+                    let on = truthy(val);
+                    theme::set_sel_fill(on);
+                    let mut c = load_config();
+                    c.sel_fill = on;
+                    let _ = save_config(&c);
+                    window::apply_theme();
+                    log(&format!("SET sel_fill={}", on as u8));
+                    (format!("OK sel_fill {}\n", on as u8), false)
                 }
                 // SET sym_mid <0|1>：输入成对符号（括号/引号等）后光标是否移到两符号中间 → 落盘
                 "sym_mid" => {
@@ -6020,6 +6078,17 @@ fn sync_only() -> i32 {
 }
 
 fn main() {
+    // DPI 感知：必须在创建任何窗口之前声明。候选窗/语音胶囊都是按物理像素自绘的 GDI 窗口，
+    // 不声明感知时在缩放 125%/150% 的屏幕上会被系统位图拉伸发虚；优先 Per-Monitor V2，
+    // 老系统回退到进程级 DPI 感知。
+    unsafe {
+        use windows::Win32::UI::HiDpi::{
+            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_err() {
+            let _ = SetProcessDPIAware();
+        }
+    }
     // 子进程继承父进程的优先级类：从脚本/低优先级外壳（如某些启动器、任务计划）拉起时
     // 会变成 BelowNormal，实测 CAND P95 从 0.29ms 恶化到 1.02ms、冷启动 172→219ms。
     // 起步时若低于 Normal 就拉回 Normal；已被设为 AboveNormal/High 的保持不动。

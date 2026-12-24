@@ -1,0 +1,3 @@
+// zime-server 的资源脚本（build.rs 用 Windows SDK rc.exe 编译成 .res 交给链接器）
+// 应用程序清单：激活 Common Controls v6 等，详见 zime-server.manifest
+1 24 "zime-server.manifest"

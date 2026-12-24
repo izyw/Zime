@@ -1,4 +1,4 @@
-//! 语音胶囊（HUD / 按钮）：语音会话进行中，在屏幕水平居中、底部上方的位置浮出一枚黑色胶囊，
+//! 语音胶囊（HUD / 按钮）：语音会话进行中，在屏幕水平居中、底部上方的位置浮出一枚胶囊，
 //! 内部一族点状竖线随采集到的实时音量起伏（类似豆包输入法的语音输入提示）。
 //! 悬停胶囊时在其上方浮出「结束对话」提示，点击胶囊即结束本次语音输入（提交当前草稿）。
 //!
@@ -15,7 +15,9 @@
 //! - 点击胶囊调用 `voice::end_from_capsule()`：运行中提交结束，启动中取消本次启动。
 //!
 //! 视觉（96 DPI 设计像素）：胶囊 128×34、全圆角；19 根竖线（静音时是 3×4.2 的圆点），
-//! 说话时按电平与多频正弦相位拉高（最高 22），左青右蓝紫线性渐变，胶囊底色近黑 94% 不透明。
+//! 说话时按电平与多频正弦相位拉高（最高 22）。配色跟随当前主题（见 `palette()`）：
+//! 波形取强调色（默认朱砂）由提亮到原色的线性渐变；胶囊底色浅色主题为墨色、深色主题为
+//! 墨夜表面色（94% 不透明，高对比为 100%）；悬停提示气泡用表面色 + 外描边 + 主文字色。
 //! 窗口总高 64 = 提示气泡 24 + 间隔 6 + 胶囊 34；气泡 76×24 居中显示在胶囊上方。
 
 #![allow(non_snake_case)]
@@ -47,6 +49,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::theme;
+
 // ---------------------------------------------------------------- 视觉常量（96 DPI 设计像素）
 
 const DESIGN_W: f32 = 128.0;
@@ -70,18 +74,58 @@ const DOT_GAP: f32 = 2.6;
 const DOT_BASE_H: f32 = 4.2;
 /// 满电平时的最大竖线高度
 const DOT_MAX_H: f32 = 22.0;
-const PILL_RGB: (f32, f32, f32) = (10.0, 10.0, 12.0);
-/// 悬停（可点击）时胶囊底色略提亮，给按钮反馈
-const PILL_RGB_HOVER: (f32, f32, f32) = (26.0, 27.0, 34.0);
-const PILL_ALPHA: f32 = 0.94;
-/// 渐变：左青 #36D8CE → 右蓝紫 #606CFF
-const GRAD_L: (f32, f32, f32) = (54.0, 216.0, 206.0);
-const GRAD_R: (f32, f32, f32) = (96.0, 108.0, 255.0);
-/// 悬停提示气泡：深灰底、1px 淡描边、近白字
-const TIP_BG: (f32, f32, f32) = (27.0, 28.0, 34.0);
-const TIP_BG_A: f32 = 0.96;
-const TIP_BORDER_A: f32 = 0.20;
-const TIP_TEXT_RGB: (f32, f32, f32) = (245.0, 247.0, 252.0);
+/// 提示气泡不透明度上限（高对比模式下改为 1.0）
+const TIP_BG_A: f32 = 0.98;
+
+/// 胶囊调色板：全部从当前主题（`theme::cur()` / `theme::is_dark()` / 高对比）派生，
+/// 不再写死近黑底与白色描边——浅色主题是墨色胶囊（纸上落墨），
+/// 深色主题是墨夜表面胶囊，波形用强调色（默认朱砂）渐变，气泡用表面色 + 描边 + 墨字。
+struct Palette {
+    /// 胶囊底色
+    pill: (f32, f32, f32),
+    /// 悬停（可点击）时的胶囊底色
+    pill_hover: (f32, f32, f32),
+    pill_alpha: f32,
+    /// 波形渐变两端：左（强调色向白提亮）/ 右（强调色原色）
+    grad_l: (f32, f32, f32),
+    grad_r: (f32, f32, f32),
+    /// 悬停提示气泡：表面底、描边、文字
+    tip_bg: (f32, f32, f32),
+    tip_bg_a: f32,
+    tip_border: (f32, f32, f32),
+    tip_text: (f32, f32, f32),
+}
+
+fn f3(c: (u8, u8, u8)) -> (f32, f32, f32) {
+    (c.0 as f32, c.1 as f32, c.2 as f32)
+}
+
+fn mix8(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
+    (m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
+}
+
+fn palette() -> Palette {
+    let t = theme::cur();
+    let hc = theme::high_contrast();
+    let (pill, pill_hover) = if theme::is_dark() {
+        (t.surface, t.hover)
+    } else {
+        // 浅色主题：墨色胶囊 + 悬停向纸白提亮 14%
+        (t.ink, mix8(t.ink, t.surface, 0.14))
+    };
+    Palette {
+        pill: f3(pill),
+        pill_hover: f3(pill_hover),
+        pill_alpha: if hc { 1.0 } else { 0.94 },
+        grad_l: f3(mix8(t.accent, (255, 255, 255), 0.18)),
+        grad_r: f3(t.accent),
+        tip_bg: f3(t.surface),
+        tip_bg_a: if hc { 1.0 } else { TIP_BG_A },
+        tip_border: f3(t.border),
+        tip_text: f3(t.ink),
+    }
+}
 
 /// 动画帧间隔（毫秒），约 60fps
 const TICK_MS: u32 = 16;
@@ -205,7 +249,7 @@ unsafe fn build_tip_mask(scale: f32) -> Option<TipMask> {
 }
 
 /// 把悬停提示（气泡 + 文字）合成到预乘 BGRA 缓冲的顶部区域。
-fn composite_tip(buf: &mut [u8], w: usize, h: usize, scale: f32, mask: &TipMask) {
+fn composite_tip(buf: &mut [u8], w: usize, h: usize, scale: f32, mask: &TipMask, pal: &Palette) {
     if buf.len() < w * h * 4 || mask.w == 0 || mask.h == 0 {
         return;
     }
@@ -225,8 +269,9 @@ fn composite_tip(buf: &mut [u8], w: usize, h: usize, scale: f32, mask: &TipMask)
         for mx in 0..mw {
             let px = mx as f32 + 0.5;
             let d = sd_round_rect(px, py, cx, cy, bw * 0.5, bh * 0.5, r);
-            let fill_cov = (0.5 - d).clamp(0.0, 1.0) * TIP_BG_A;
-            let ring = (1.0 - (d.abs() / ring_w)).clamp(0.0, 1.0) * TIP_BORDER_A;
+            let fill_cov = (0.5 - d).clamp(0.0, 1.0) * pal.tip_bg_a;
+            // 1px 描边：颜色取主题外描边色（浅色是淡灰边、深色是略亮边，高对比是系统描边）
+            let ring = (1.0 - (d.abs() / ring_w)).clamp(0.0, 1.0);
             let ta = mask.a[my * mask.w + mx] as f32 / 255.0;
             if fill_cov <= 0.0 && ring <= 0.0 && ta <= 0.0 {
                 continue;
@@ -238,9 +283,9 @@ fn composite_tip(buf: &mut [u8], w: usize, h: usize, scale: f32, mask: &TipMask)
             let mut pb = buf[off] as f32 / 255.0;
             let mut pa = buf[off + 3] as f32 / 255.0;
             let layers: [(f32, f32, f32, f32); 3] = [
-                (TIP_BG.0 / 255.0, TIP_BG.1 / 255.0, TIP_BG.2 / 255.0, fill_cov),
-                (1.0, 1.0, 1.0, ring),
-                (TIP_TEXT_RGB.0 / 255.0, TIP_TEXT_RGB.1 / 255.0, TIP_TEXT_RGB.2 / 255.0, ta),
+                (pal.tip_bg.0 / 255.0, pal.tip_bg.1 / 255.0, pal.tip_bg.2 / 255.0, fill_cov),
+                (pal.tip_border.0 / 255.0, pal.tip_border.1 / 255.0, pal.tip_border.2 / 255.0, ring),
+                (pal.tip_text.0 / 255.0, pal.tip_text.1 / 255.0, pal.tip_text.2 / 255.0, ta),
             ];
             for (lr, lg, lb, la) in layers {
                 if la <= 0.0 {
@@ -306,8 +351,21 @@ fn sd_round_rect(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -
 
 /// 画一帧到预乘 BGRA 缓冲（长度需 ≥ w*h*4）。`level` 为 0..1 显示电平，`t` 为秒，
 /// `hover` 为真时胶囊底提亮（悬停可点击态）；胶囊画在窗口底部 34 设计像素内，
-/// 上方留给提示气泡（由 `composite_tip` 叠加）。
+/// 上方留给提示气泡（由 `composite_tip` 叠加）。配色取当前主题的调色板。
 pub fn render_frame(buf: &mut [u8], w: usize, h: usize, scale: f32, level: f32, t: f32, hover: bool) {
+    render_frame_with(buf, w, h, scale, level, t, hover, &palette());
+}
+
+fn render_frame_with(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    scale: f32,
+    level: f32,
+    t: f32,
+    hover: bool,
+    pal: &Palette,
+) {
     let need = w * h * 4;
     if buf.len() < need {
         return;
@@ -325,7 +383,7 @@ pub fn render_frame(buf: &mut [u8], w: usize, h: usize, scale: f32, level: f32, 
     let pill_hw = (DESIGN_W * s) * 0.5;
     let pill_hh = pill_h * 0.5;
     let pill_r = pill_hh;
-    let pill_rgb = if hover { PILL_RGB_HOVER } else { PILL_RGB };
+    let pill_rgb = if hover { pal.pill_hover } else { pal.pill };
 
     // 预先算每根竖线的几何与颜色（19 根，极小）
     let dot_hw = DOT_W * 0.5 * s;
@@ -336,9 +394,9 @@ pub fn render_frame(buf: &mut [u8], w: usize, h: usize, scale: f32, level: f32, 
         geom[i] = (dot_cx(i, wf, s), hh, dot_hw.min(hh));
         let f = i as f32 / (DOTS as f32 - 1.0).max(1.0);
         col[i] = (
-            GRAD_L.0 + (GRAD_R.0 - GRAD_L.0) * f,
-            GRAD_L.1 + (GRAD_R.1 - GRAD_L.1) * f,
-            GRAD_L.2 + (GRAD_R.2 - GRAD_L.2) * f,
+            pal.grad_l.0 + (pal.grad_r.0 - pal.grad_l.0) * f,
+            pal.grad_l.1 + (pal.grad_r.1 - pal.grad_l.1) * f,
+            pal.grad_l.2 + (pal.grad_r.2 - pal.grad_l.2) * f,
         );
     }
 
@@ -350,7 +408,7 @@ pub fn render_frame(buf: &mut [u8], w: usize, h: usize, scale: f32, level: f32, 
             let px = x as f32 + 0.5;
             // 先画胶囊底
             let pd = sd_round_rect(px, py, cx, cy, pill_hw, pill_hh, pill_r);
-            let pcover = (0.5 - pd).clamp(0.0, 1.0) * PILL_ALPHA;
+            let pcover = (0.5 - pd).clamp(0.0, 1.0) * pal.pill_alpha;
             let mut r = pill_rgb.0 * pcover;
             let mut g = pill_rgb.1 * pcover;
             let mut b = pill_rgb.2 * pcover;
@@ -652,7 +710,7 @@ unsafe fn tick(h: HWND) {
                 c.tip = build_tip_mask(c.scale);
             }
             if let Some(ref m) = c.tip {
-                composite_tip(buf, c.w as usize, c.h as usize, c.scale, m);
+                composite_tip(buf, c.w as usize, c.h as usize, c.scale, m, &palette());
             }
         }
         present(h, c);
@@ -935,7 +993,10 @@ mod tests {
         let pill_top = h - DESIGN_H as usize;
         let (b, g, r, a) = px(&buf, w, w / 2, pill_top + 3);
         assert!(a > 200, "pill alpha={a}");
-        assert!(r < 40 && g < 40 && b < 40, "pill rgb=({r},{g},{b})");
+        if !theme::high_contrast() {
+            // 浅色主题墨色胶囊 / 深色主题墨夜胶囊：都很暗
+            assert!(r < 40 && g < 40 && b < 40, "pill rgb=({r},{g},{b})");
+        }
         // 胶囊中线一行：19 根竖线 => 19 段亮色
         let y = pill_top + DESIGN_H as usize / 2;
         let mut runs = 0;
@@ -959,15 +1020,24 @@ mod tests {
             }
         }
         assert_eq!(runs, DOTS, "runs={runs}");
+        // 波形用主题强调色渐变：左端是提亮后的强调色、右端是强调色原色
+        let pal = palette();
+        let near = |c: (u8, u8, u8), e: (f32, f32, f32)| {
+            (c.0 as f32 - e.0).abs() <= 56.0
+                && (c.1 as f32 - e.1).abs() <= 56.0
+                && (c.2 as f32 - e.2).abs() <= 56.0
+        };
         let (fr, fg, fb) = first_col.unwrap();
         let (lr, lg, lb) = last_col.unwrap();
-        // 左端偏青：G/B 高、R 低；右端偏蓝紫：B 高、G 次之、R 低
-        assert!(fg > fr + 60 && fb > fr + 60, "left color=({fr},{fg},{fb})");
-        assert!(lb > lg + 60 && lb > lr + 100, "right color=({lr},{lg},{lb})");
+        assert!(near((fr, fg, fb), pal.grad_l), "left=({fr},{fg},{fb}) expect {:?}", pal.grad_l);
+        assert!(near((lr, lg, lb), pal.grad_r), "right=({lr},{lg},{lb}) expect {:?}", pal.grad_r);
     }
 
     #[test]
     fn louder_level_makes_taller_bars() {
+        if theme::high_contrast() {
+            return; // 高对比下胶囊底为系统窗口色，亮度阈值不再适用
+        }
         let (w, h, idle) = frame(1.0, 0.0, 0.37);
         let (_, _, loud) = frame(1.0, 1.0, 0.37);
         let bright_count = |buf: &[u8]| -> usize {
@@ -1061,16 +1131,22 @@ mod tests {
         let mut a = vec![0u8; mw * mh];
         a[(mh / 2) * mw + mw / 2] = 255;
         let mask = TipMask { w: mw, h: mh, a };
-        composite_tip(&mut buf, w, h, 1.0, &mask);
+        let pal = palette();
+        composite_tip(&mut buf, w, h, 1.0, &mask, &pal);
         let bx = (w - mw) / 2;
-        // 中心：蒙版亮像素 → 文字近白、不透明
+        let near = |c: (u8, u8, u8), e: (f32, f32, f32)| {
+            (c.0 as f32 - e.0).abs() <= 24.0
+                && (c.1 as f32 - e.1).abs() <= 24.0
+                && (c.2 as f32 - e.2).abs() <= 24.0
+        };
+        // 中心：蒙版亮像素 → 文字色（浅色主题墨字 / 深色主题纸白字）
         let (b, g, r, al) = px(&buf, w, w / 2, mh / 2);
         assert!(al > 240, "text alpha={al}");
-        assert!(r > 220 && g > 220 && b > 220, "text rgb=({r},{g},{b})");
-        // 气泡内偏离文字的左侧：深灰底、96% 不透明
+        assert!(near((r, g, b), pal.tip_text), "text rgb=({r},{g},{b}) expect {:?}", pal.tip_text);
+        // 气泡内偏离文字的左侧：表面底、98% 不透明
         let (b2, g2, r2, al2) = px(&buf, w, bx + 4, mh / 2);
         assert!(al2 > 225, "bubble fill alpha={al2}");
-        assert!(r2 < 60 && g2 < 60 && b2 < 70, "bubble rgb=({r2},{g2},{b2})");
+        assert!(near((r2, g2, b2), pal.tip_bg), "bubble rgb=({r2},{g2},{b2}) expect {:?}", pal.tip_bg);
         // 圆角外（气泡左上角像素）透明
         assert_eq!(px(&buf, w, bx, 0).3, 0);
         // 胶囊区域不受影响

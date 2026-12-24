@@ -12,6 +12,10 @@
 //! 交互：常驻浮条，不跟候选窗走——固定在自己记住的位置（默认屏幕右下、任务栏上方），
 //! 始终置顶；按住拖动可移动，松手后位置落盘，下次启动回到原处；
 //! 左键点按钮切开关，右键弹菜单（快捷设置 + 关于 + 最底部「设置…」）。
+//! 悬停：鼠标停在 7 个按钮上约 0.4 秒后，在状态栏下方、鼠标右侧弹出系统 tooltip
+//! 显示动作名（热键已启用则附「· Ctrl+Alt+A」），移出按钮/离开状态栏/点击即收起。
+//! tooltip 走系统 tooltips_class32（track 模式，位置自定），依赖进程清单激活
+//! Common Controls v6（见 build.rs），v5 下 TTM_ADDTOOLW 恒失败。
 
 #![allow(non_snake_case)]
 
@@ -19,7 +23,7 @@ use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
 
-use windows::core::{w, PCWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteObject,
@@ -29,19 +33,25 @@ use windows::Win32::Graphics::Gdi::{
     HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{
+    InitCommonControlsEx, ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, TOOLTIPS_CLASSW,
+    TTM_ACTIVATE, TTM_ADDTOOLW, TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTM_UPDATETIPTEXTW,
+    TTS_ALWAYSTIP, TTS_NOPREFIX, TTF_ABSOLUTE, TTF_TRACK, TTTOOLINFOW,
+};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, IsWindowVisible, LoadCursorW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MF_CHECKED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SM_CXSCREEN, SM_CYSCREEN,
-    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NULL, WM_PAINT, WM_RBUTTONUP, WNDCLASSW, MA_NOACTIVATE,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, IsWindowVisible, KillTimer,
+    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
+    SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    HWND_TOPMOST, IDC_ARROW, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSW, MA_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::gfx::{argb, init as gfx_init, round_window, Gfx};
@@ -52,6 +62,10 @@ const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const WM_APP_REFRESH: u32 = WM_APP + 11;
 /// 拖动判定的阈值（像素）：位移没超过它就算一次普通点击。
 const DRAG_SLOP: i32 = 3;
+/// 悬停多久后弹出按钮提示（毫秒）：首次进入按钮要停一下才弹，扫过状态栏时不连闪。
+const TIP_DELAY_MS: u32 = 380;
+/// 状态栏窗口上用于悬停提示的定时器 ID（WM_TIMER 的 wparam）。
+const TIP_TIMER: usize = 1;
 
 struct T;
 impl T {
@@ -781,6 +795,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             // 拖动中：窗口跟手，超过阈值才算「真的在拖」
             let (dragging, dx, dy, moved) = GEO.with(|g| {
                 let c = g.borrow();
@@ -830,6 +845,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             if changed {
                 let _ = InvalidateRect(Some(h), None, false);
             }
+            tip_sync(h, x, y, zone);
             LRESULT(0)
         }
         WM_MOUSELEAVE_MSG => {
@@ -839,10 +855,26 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 c.hover = Zone::None;
                 c.pressed = Zone::None;
             });
+            tip_hide(h);
             let _ = InvalidateRect(Some(h), None, false);
             LRESULT(0)
         }
+        WM_TIMER => {
+            if wparam.0 == TIP_TIMER {
+                let _ = KillTimer(Some(h), TIP_TIMER);
+                if let Some((idx, tx, ty)) = TIP_PENDING.with(|c| c.replace(None)) {
+                    // 到点时鼠标仍在原按钮上且没按住才弹（移出/按下时 tip_hide 已清掉 pending）
+                    let still = zone_at(tx) == Zone::Btn(idx)
+                        && GEO.with(|g| g.borrow().pressed == Zone::None);
+                    if still {
+                        tip_show(h, idx, tx, ty);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
+            tip_hide(h);
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             // 按在任何地方都先记为潜在拖动；松手时没位移才算点击
             let mut pt = POINT::default();
@@ -915,9 +947,13 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             popup_menu(h, lparam);
             LRESULT(0)
         }
-        // WM_SETTINGCHANGE：auto 模式下系统切深浅色时立即换肤
+        // WM_SETTINGCHANGE：auto 模式下系统切深浅色时立即换肤；高对比 / 动画偏好变化也同步
         0x001A => {
-            if theme::refresh_auto() {
+            let mut changed = theme::refresh_auto();
+            if theme::refresh_system() {
+                changed = true;
+            }
+            if changed {
                 let _ = InvalidateRect(Some(h), None, true);
             }
             LRESULT(0)
@@ -965,6 +1001,7 @@ pub fn set_ime_active(active: bool) -> bool {
                 true
             }
         } else {
+            tip_hide(h);
             let _ = ShowWindow(h, SW_HIDE);
             false
         }
@@ -977,6 +1014,7 @@ pub fn toggle_visible() -> bool {
     let Some(h) = hwnd() else { return false };
     unsafe {
         if IsWindowVisible(h).as_bool() {
+            tip_hide(h);
             let _ = ShowWindow(h, SW_HIDE);
             USER_HIDDEN.store(true, Ordering::SeqCst);
             false
@@ -1129,6 +1167,196 @@ unsafe fn popup_menu(h: HWND, lparam: LPARAM) {
     }
 }
 
+// ---------------------------------------------------------------- 按钮悬停提示
+
+/// 7 个按钮的提示文案（下标同 `Btn`；空串 = 该按钮不提示），由 main 在热键配置变化时写入。
+static TIPS: Mutex<[String; 7]> = Mutex::new([
+    String::new(),
+    String::new(),
+    String::new(),
+    String::new(),
+    String::new(),
+    String::new(),
+    String::new(),
+]);
+
+/// tooltip 窗口句柄（0 = 未创建）。
+static TIP_HWND: AtomicIsize = AtomicIsize::new(0);
+
+thread_local! {
+    /// 当前正在提示的按钮（None = 没有提示）。
+    static TIP_SHOWN: Cell<Option<usize>> = const { Cell::new(None) };
+    /// 已悬停但还没到弹出时间的目标：(按钮下标, 鼠标客户区 x, y)；定时器到点后消费。
+    static TIP_PENDING: Cell<Option<(usize, i32, i32)>> = const { Cell::new(None) };
+    /// 最近一次传给 tooltip 的文本（UTF-16 常驻，控件可能只保存指针）。
+    static TIP_BUF: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
+}
+
+/// 设置 7 个按钮的悬停提示文案（下标同 `Btn`；空串表示该按钮不提示）。
+pub fn set_tips(tips: [String; 7]) {
+    if let Ok(mut g) = TIPS.lock() {
+        *g = tips;
+    }
+}
+
+fn tip_tool(h: HWND, text: *mut u16) -> TTTOOLINFOW {
+    TTTOOLINFOW {
+        cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+        uFlags: TTF_TRACK | TTF_ABSOLUTE,
+        hwnd: h,
+        uId: 1,
+        lpszText: PWSTR(text),
+        ..Default::default()
+    }
+}
+
+/// 创建 tooltip 窗口并登记一个 track 工具（文本之后用 TTM_UPDATETIPTEXTW 更新）。
+/// track 模式：何时显示、显示在哪，全由 `tip_sync` 决定（系统默认的悬停自动触发不用）。
+///
+/// 注意：进程清单必须激活 Common Controls v6（见 `build.rs` 与
+/// `assets/zime-server.manifest`）——实测 Win11 26100 上无清单进程用的是 comctl32 v5，
+/// 其 tooltip 控件 `TTM_ADDTOOLW` 恒返回 FALSE（提示永远出不来）；v6 才正常。
+unsafe fn init_tooltip(h: HWND) {
+    let icc = INITCOMMONCONTROLSEX {
+        dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+        dwICC: ICC_WIN95_CLASSES,
+    };
+    let _ = InitCommonControlsEx(&icc);
+    let Ok(t) = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        TOOLTIPS_CLASSW,
+        PCWSTR::null(),
+        WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP | TTS_NOPREFIX),
+        0,
+        0,
+        0,
+        0,
+        Some(h),
+        None,
+        None,
+        None,
+    ) else {
+        return;
+    };
+    let mut buf: Vec<u16> = vec![0];
+    let mut ti = tip_tool(h, buf.as_mut_ptr());
+    let r = SendMessageW(
+        t,
+        TTM_ADDTOOLW,
+        Some(WPARAM(1)),
+        Some(LPARAM(&mut ti as *mut _ as isize)),
+    );
+    if r.0 == 0 {
+        crate::log("bar tooltip: TTM_ADDTOOLW 失败，悬停提示不可用");
+        let _ = DestroyWindow(t);
+        return;
+    }
+    let _ = SendMessageW(t, TTM_ACTIVATE, Some(WPARAM(1)), Some(LPARAM(0)));
+    TIP_HWND.store(t.0 as isize, Ordering::Release);
+}
+
+/// 收起提示（若正在提示或排队中）：取消待弹出、隐藏已显示。
+unsafe fn tip_hide(h: HWND) {
+    if TIP_PENDING.with(|c| c.replace(None)).is_some() {
+        let _ = KillTimer(Some(h), TIP_TIMER);
+    }
+    let th = TIP_HWND.load(Ordering::Acquire);
+    if th == 0 {
+        return;
+    }
+    if TIP_SHOWN.with(|c| c.replace(None)).is_none() {
+        return;
+    }
+    let t = HWND(th as *mut core::ffi::c_void);
+    let mut ti = tip_tool(h, std::ptr::null_mut());
+    let _ = SendMessageW(
+        t,
+        TTM_TRACKACTIVATE,
+        Some(WPARAM(0)),
+        Some(LPARAM(&mut ti as *mut _ as isize)),
+    );
+}
+
+/// 立即显示第 `idx` 个按钮的提示：更新文案与位置（状态栏下方、鼠标右侧）并激活。
+unsafe fn tip_show(h: HWND, idx: usize, x: i32, y: i32) {
+    let th = TIP_HWND.load(Ordering::Acquire);
+    if th == 0 {
+        return;
+    }
+    let text = TIPS
+        .lock()
+        .ok()
+        .and_then(|g| g.get(idx).cloned())
+        .unwrap_or_default();
+    if text.is_empty() {
+        return;
+    }
+    let t = HWND(th as *mut core::ffi::c_void);
+    let mut ti = TIP_BUF.with(|b| {
+        let mut v = b.borrow_mut();
+        *v = text.encode_utf16().chain(std::iter::once(0)).collect();
+        tip_tool(h, v.as_mut_ptr())
+    });
+    let _ = SendMessageW(
+        t,
+        TTM_UPDATETIPTEXTW,
+        Some(WPARAM(0)),
+        Some(LPARAM(&mut ti as *mut _ as isize)),
+    );
+    let mut pt = POINT { x, y };
+    let _ = ClientToScreen(h, &mut pt);
+    let bottom = GEO.with(|g| g.borrow().y) + T::H + 6;
+    let sx = pt.x + 12;
+    let sy = bottom.max(pt.y + 22);
+    let lp = (((sy as u32) & 0xFFFF) << 16) | ((sx as u32) & 0xFFFF);
+    let _ = SendMessageW(
+        t,
+        TTM_TRACKPOSITION,
+        Some(WPARAM(0)),
+        Some(LPARAM(lp as isize)),
+    );
+    let _ = SendMessageW(
+        t,
+        TTM_TRACKACTIVATE,
+        Some(WPARAM(1)),
+        Some(LPARAM(&mut ti as *mut _ as isize)),
+    );
+    TIP_SHOWN.with(|c| c.set(Some(idx)));
+}
+
+/// 鼠标移到 `zone` 上：首次进入按钮先记下目标、等 `TIP_DELAY_MS` 定时器到点再弹
+/// （快速扫过不连闪）；已有提示在显示时移到相邻按钮立即换文案；离开/按住鼠标则收起。
+unsafe fn tip_sync(h: HWND, x: i32, y: i32, zone: Zone) {
+    let want = match zone {
+        Zone::Btn(i) if i < 7 => Some(i),
+        _ => None,
+    };
+    let Some(idx) = want else {
+        tip_hide(h);
+        return;
+    };
+    let pressed = GEO.with(|g| g.borrow().pressed != Zone::None);
+    if pressed || TIP_HWND.load(Ordering::Acquire) == 0 {
+        tip_hide(h);
+        return;
+    }
+    let shown = TIP_SHOWN.with(|c| c.get());
+    if shown == Some(idx) {
+        return;
+    }
+    if shown.is_some() {
+        // 相邻按钮间移动：已有提示直接换文案与位置，不再等延迟
+        tip_show(h, idx, x, y);
+        return;
+    }
+    // 还没显示：记下目标等定时器；同一按钮上移动只刷新坐标、不重置计时
+    let same = TIP_PENDING.with(|c| c.get().map(|(i, _, _)| i) == Some(idx));
+    TIP_PENDING.with(|c| c.set(Some((idx, x, y))));
+    if !same {
+        let _ = SetTimer(Some(h), TIP_TIMER, TIP_DELAY_MS, None);
+    }
+}
+
 /// 启动状态栏窗口线程（初始隐藏）。
 pub fn start() {
     let _ = std::thread::Builder::new()
@@ -1165,6 +1393,7 @@ pub fn start() {
             Err(_) => return,
         };
         HWND_VAL.store(h.0 as isize, Ordering::Release);
+        init_tooltip(h);
         DWM_ROUND.with(|c| c.set(round_window(h, None)));
         show_initial();
         let mut msg = MSG::default();

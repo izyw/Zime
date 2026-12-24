@@ -39,8 +39,8 @@ fn candidate_window_visible() -> bool {
     }
 }
 
-/// 候选窗在屏幕上的矩形 (left, top, right, bottom)。
-fn candidate_window_rect() -> Option<(i32, i32, i32, i32)> {
+/// 候选窗在屏幕上的矩形 (left, top, right, bottom) 与其所在显示器的 DPI 缩放（1.0 = 96 DPI）。
+fn candidate_window_rect() -> Option<(i32, i32, i32, i32, f64)> {
     let cls: Vec<u16> = "ZimeCandidateWindow\0".encode_utf16().collect();
     let h = unsafe { FindWindowW(windows::core::PCWSTR(cls.as_ptr()), None) }.ok()?;
     if h.is_invalid() || !unsafe { IsWindowVisible(h).as_bool() } {
@@ -48,7 +48,9 @@ fn candidate_window_rect() -> Option<(i32, i32, i32, i32)> {
     }
     let mut rc = windows::Win32::Foundation::RECT::default();
     unsafe { GetWindowRect(h, &mut rc) }.ok()?;
-    Some((rc.left, rc.top, rc.right, rc.bottom))
+    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(h) };
+    let scale = if dpi > 0 { dpi as f64 / 96.0 } else { 1.0 };
+    Some((rc.left, rc.top, rc.right, rc.bottom, scale))
 }
 
 const CLSID_TIP: GUID = GUID::from_u128(0x8e8e0c4e_3b6e_4c7e_9e2b_4d5a5f1c7a01);
@@ -574,11 +576,17 @@ fn e2e() -> i32 {
     unsafe {
         let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut old_pos);
     }
-    let click_ok = if let Some((l, t, _r, _b)) = candidate_window_rect() {
-        let x = l + 28; // 第 1 项命中的横向位置（PAD_X=12，第 1 项很宽）
-        // 候选窗一行放不下会换行：第 1 项永远在第一行，点第一行的纵向中心
-        // （S_PAD_T=6 + S_ROW_H/2=16）。不能用整窗中心：两行时它会落到第二行，误点成别的候选。
-        let y = t + 22;
+    let click_ok = if let Some((l, t, _r, b, scale)) = candidate_window_rect() {
+        // 候选项命中点按 96 DPI 设计度量乘 DPI 缩放：第 1 项永远在第一行，点第一行的纵向中心。
+        // 单行紧凑 S_PAD_T 6 + S_ROW_H/2 16 = 22；双行 D_PAD_T 8 + D_TOP_H 20 + D_GAP 2 +
+        // D_ROW_H/2 17 = 47。用窗口高度区分形态（单行 44 设计像素，双行至少 70，换行更高）：
+        // 一律写 22 在双行时会落到拼音行点不中；点整窗中心在两行时会落到第二行误点成别的候选。
+        let x = l + (28.0 * scale).round() as i32;
+        let y = if (b - t) as f64 >= 56.0 * scale {
+            t + (47.0 * scale).round() as i32
+        } else {
+            t + (22.0 * scale).round() as i32
+        };
         unsafe {
             let _ = SetCursorPos(x, y);
         }
