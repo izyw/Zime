@@ -1,6 +1,23 @@
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.4.6`，每段 1~9、逢 9 进位：1.4.5 → 1.4.6），对外显示为 `V1.4.6`。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.4.7`，每段 1~9、逢 9 进位：1.4.6 → 1.4.7），对外显示为 `V1.4.7`。
+
+## [V1.4.7] — 2026-12-25
+
+版本号 `1.4.6 → 1.4.7`。本版两处改动：任务栏与「键盘布局」浮窗里的 Zime 图标由蓝底白 Z 换成与设置 → 关于品牌块一致的红底白 Z（朱砂 `#C2462C`）；修复闲置几分钟后输入法自动从中文切到英文的问题（按 Shift 能切回）。验证：`cargo test --workspace --release` 100 项全过（`zime-server` 67，含新增 6 个 Shift 单击判定单测；`zime-voice` 20；其余 13）；`tools/regress.py` 全量 324/324 PASS（20 张界面基线差异 ≤0.22%）；`E:\test\tmp\zime_shift_verify.py` 实测 5/5；本机 1.4.7 服务 `HELLO → OK 5 zime-server-1.4.7`。安装包 `dist\Zime-1.4.7-setup.exe`（65541439 字节，SHA-256 `ff38dc8c90ed5824726fddcb926ab14e6a6ed7fc9de2bbd28a0198d966c89c09`），在线更新清单 `manifest.txt`。
+
+### 图标：任务栏 / 键盘布局改为红底白 Z
+
+1. **`tools/make_icon.py`**：底色由蓝色纵向渐变改为纯朱砂红 `#C2462C`（等于设置界面浅色主题的 `ACCENT`，与「关于」页品牌块同色）；圆角（0.235）、白 Z 多边形与 6× 超采样不变。
+2. **资源同步**：重新生成 `crates/zime-settings/assets/zime.ico`（16/20/24/32/40/48/64/128/256 九个尺寸）与 `zime-64.rgba`（设置窗口 / 任务栏按钮图标），并同步 `crates/zime-setup/assets/zime.ico`；两份 ico 哈希一致。
+3. **生效路径**：任务栏与 `Win+Space`「键盘布局」浮窗显示的是 `zime-settings.exe` 的嵌入图标（注册表 `IconFile = C:\Program Files\Zime\zime-settings.exe`、`IconIndex = 0`），替换安装目录 exe 后重启 explorer 刷新图标缓存即生效。
+
+### 修复：闲置后自动切英文（Shift 单击判定）
+
+4. **根因**（`crates/zime-server/src/hotkey.rs`）：Shift 单击判定原先对「孤立松开」——锁屏、安全桌面或睡眠恢复时只补发松开、没有配对的按下——也会进入结算，满足条件即调用 `shift_toggle_ascii()` 把 `ascii_mode` 置真；空闲几分钟后恰好出现这类事件，表现就是自动切英文。
+5. **修法**：抽出可单测的 `ShiftTap` 状态机——松开必须与本侧按下配对（`old & bit != 0`）、期间不得按其它键（`other_key_down`）、以 `KBDLLHOOKSTRUCT.time` 计按住时长 ≤ 600ms 才判定单击；孤立松开只清状态、返回否。`main.rs` 的 SHIFT 日志追加 `flags=0x{:X}`，便于日后排查。新增 6 个单测：单击触发、长按/带修饰不触发、中途按其它键中断、孤立松开忽略、双 Shift、记录注入标志。
+6. **实测**：正常单击 Shift 切英文（`ascii=1`，日志 `SHIFT tap ascii=1 flags=0x90`）、再单击切回中文；注入左/右 Shift 孤立松开不切换、无 `SHIFT tap` 日志；长按 0.8 秒与 `Shift+F24` 不触发。
+7. **注意**：安装包文件名与版本号同步更新为 `Zime-1.4.7-setup.exe`，在线更新清单 `manifest.txt` 指向本版。
 
 ## [V1.4.6] — 2026-12-25
 

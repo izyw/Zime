@@ -9,7 +9,7 @@
 //! 键位字符串统一为 `修饰键+键`（如 `ctrl+alt+a`、`ctrl+shift+f8`），
 //! 修饰键顺序固定 ctrl → alt → shift → win，键为 a-z / 0-9 / f1-f24 / 少量命名键。
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -21,20 +21,85 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
-    TranslateMessage, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
-    WM_SYSKEYDOWN, WM_SYSKEYUP,
+    TranslateMessage, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_HOTKEY, WM_KEYDOWN,
+    WM_SYSKEYDOWN,
 };
 
 /// 单击 Shift（按下到松开期间没按过其它键、持续不超过该时长）切换中/英文。
-const SHIFT_TAP_MAX_MS: u64 = 600;
-static SHIFT_MASK: AtomicU32 = AtomicU32::new(0);
-static SHIFT_USED: AtomicBool = AtomicBool::new(false);
-static SHIFT_DOWN_MS: AtomicU64 = AtomicU64::new(0);
-static SHIFT_TAP_FN: OnceLock<fn()> = OnceLock::new();
-static HOOK_CLOCK: OnceLock<Instant> = OnceLock::new();
+const SHIFT_TAP_MAX_MS: u32 = 600;
 
-fn now_ms() -> u64 {
-    HOOK_CLOCK.get_or_init(Instant::now).elapsed().as_millis() as u64
+/// 「单击 Shift」判定状态机（时间取 `KBDLLHOOKSTRUCT.time`，毫秒）。
+/// - 松开事件必须配对本侧按下事件：锁屏 / 会话切换 / 睡眠唤醒时可能只收到一个孤立的
+///   Shift 抬起（按下发生在安全桌面或休眠前被吞），此前这种孤立抬起也会进入结算，在
+///   `used == false` 时被误判成单击，闲置几分钟解锁后输入法就自动切到英文。现在孤立
+///   抬起只清状态、不触发。
+/// - 每次按下都刷新时间戳：上一次松开丢失留下的位不会沿用旧时间。
+struct ShiftTap {
+    /// bit0 = 左 Shift（或通用 VK_SHIFT 0x10），bit1 = 右 Shift
+    mask: u32,
+    /// 本轮 Shift 期间按过别的键 / 同时按着 Ctrl·Alt·Win（组合键，不算单击）
+    used: bool,
+    down_ms: u32,
+    /// 最近一次触发单击时松开事件的 flags（`KBDLLHOOKSTRUCT.flags`；0x10 = 注入事件，排查用）
+    last_flags: u32,
+}
+
+impl ShiftTap {
+    const fn new() -> Self {
+        Self { mask: 0, used: false, down_ms: 0, last_flags: 0 }
+    }
+
+    /// 处理一个 Shift 按下/松开事件，返回 true 表示「单击 Shift」成立、应切换中/英文。
+    fn shift_event(
+        &mut self,
+        right: bool,
+        down: bool,
+        time_ms: u32,
+        flags: u32,
+        mods_held: bool,
+    ) -> bool {
+        let bit: u32 = if right { 2 } else { 1 };
+        if down {
+            let old = self.mask;
+            self.mask |= bit;
+            if old == 0 {
+                self.used = mods_held;
+            }
+            self.down_ms = time_ms;
+            false
+        } else {
+            let old = self.mask;
+            self.mask &= !bit;
+            if old & !bit != 0 {
+                return false; // 另一个 Shift 还按着，等它松开再结算
+            }
+            self.mask = 0;
+            let used = self.used;
+            self.used = true;
+            let paired = old & bit != 0;
+            let dur = time_ms.wrapping_sub(self.down_ms);
+            if paired && !used && dur <= SHIFT_TAP_MAX_MS {
+                self.last_flags = flags;
+                return true;
+            }
+            false
+        }
+    }
+
+    /// 非 Shift 键按下（Shift 按着时）：本轮按组合键用，不算单击。
+    fn other_key_down(&mut self) {
+        if self.mask != 0 {
+            self.used = true;
+        }
+    }
+}
+
+static SHIFT_TAP: Mutex<ShiftTap> = Mutex::new(ShiftTap::new());
+static SHIFT_TAP_FN: OnceLock<fn()> = OnceLock::new();
+
+/// 最近一次触发 Shift 单击切换时的键盘事件 flags（`0x10` = 注入事件，`0x02` = 低完整性注入）。
+pub fn last_shift_tap_flags() -> u32 {
+    SHIFT_TAP.lock().map(|s| s.last_flags).unwrap_or(0)
 }
 
 /// 低级键盘钩子：只做极轻量的状态记录，识别「Shift 单击」后丢后台线程切换中/英文。
@@ -47,40 +112,31 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     let vk = kb.vkCode;
     let msg = wparam.0 as u32;
     let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-    let up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
     let is_shift = matches!(vk, 0xA0 | 0xA1 | 0x10);
     if is_shift {
-        let bit: u32 = if vk == 0xA1 { 2 } else { 1 };
-        if down {
-            let old = SHIFT_MASK.fetch_or(bit, Ordering::SeqCst);
-            if old == 0 {
-                let mods_held = unsafe {
-                    (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0
-                        || (GetAsyncKeyState(0x12) as u16 & 0x8000) != 0
-                        || (GetAsyncKeyState(0x5B) as u16 & 0x8000) != 0
-                        || (GetAsyncKeyState(0x5C) as u16 & 0x8000) != 0
-                };
-                SHIFT_USED.store(mods_held, Ordering::SeqCst);
-                SHIFT_DOWN_MS.store(now_ms(), Ordering::SeqCst);
-            }
-        } else if up {
-            let old = SHIFT_MASK.fetch_and(!bit, Ordering::SeqCst);
-            if old & !bit == 0 {
-                SHIFT_MASK.store(0, Ordering::SeqCst);
-                let used = SHIFT_USED.swap(true, Ordering::SeqCst);
-                let dur = now_ms().saturating_sub(SHIFT_DOWN_MS.load(Ordering::SeqCst));
-                if !used && dur <= SHIFT_TAP_MAX_MS {
-                    if let Some(f) = SHIFT_TAP_FN.get() {
-                        let f = *f;
-                        let _ = std::thread::Builder::new()
-                            .name("zime-shift-tap".into())
-                            .spawn(move || f());
-                    }
-                }
+        let mods_held = down
+            && unsafe {
+                (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0
+                    || (GetAsyncKeyState(0x12) as u16 & 0x8000) != 0
+                    || (GetAsyncKeyState(0x5B) as u16 & 0x8000) != 0
+                    || (GetAsyncKeyState(0x5C) as u16 & 0x8000) != 0
+            };
+        let tap = SHIFT_TAP
+            .lock()
+            .map(|mut s| s.shift_event(vk == 0xA1, down, kb.time, kb.flags.0, mods_held))
+            .unwrap_or(false);
+        if tap {
+            if let Some(f) = SHIFT_TAP_FN.get() {
+                let f = *f;
+                let _ = std::thread::Builder::new()
+                    .name("zime-shift-tap".into())
+                    .spawn(move || f());
             }
         }
-    } else if down && SHIFT_MASK.load(Ordering::SeqCst) != 0 {
-        SHIFT_USED.store(true, Ordering::SeqCst);
+    } else if down {
+        if let Ok(mut s) = SHIFT_TAP.lock() {
+            s.other_key_down();
+        }
     }
     CallNextHookEx(None, code, wparam, lparam)
 }
@@ -452,6 +508,71 @@ mod tests {
         assert!(parse("ctrl+f25").is_none());
         assert!(parse("ctrl+?").is_none());
         assert!(parse("").is_none());
+    }
+
+    #[test]
+    fn shift_tap_single_click_triggers() {
+        let mut s = ShiftTap::new();
+        assert!(!s.shift_event(false, true, 1000, 0, false));
+        assert!(s.shift_event(false, false, 1080, 0, false));
+        assert_eq!(s.last_flags, 0);
+        // 右 Shift 同样算单击
+        assert!(!s.shift_event(true, true, 2000, 0, false));
+        assert!(s.shift_event(true, false, 2040, 0, false));
+    }
+
+    #[test]
+    fn shift_tap_long_or_with_modifier_is_not_click() {
+        let mut s = ShiftTap::new();
+        // 按住超过 600ms
+        assert!(!s.shift_event(false, true, 1000, 0, false));
+        assert!(!s.shift_event(false, false, 1701, 0, false));
+        // 按 Shift 时同时按着 Ctrl / Alt / Win
+        assert!(!s.shift_event(false, true, 2000, 0, true));
+        assert!(!s.shift_event(false, false, 2050, 0, false));
+    }
+
+    #[test]
+    fn shift_tap_other_key_breaks_click() {
+        let mut s = ShiftTap::new();
+        assert!(!s.shift_event(false, true, 1000, 0, false));
+        s.other_key_down();
+        assert!(!s.shift_event(false, false, 1050, 0, false));
+        // 松开后再来一次干净单击仍有效
+        assert!(!s.shift_event(false, true, 3000, 0, false));
+        assert!(s.shift_event(false, false, 3030, 0, false));
+    }
+
+    #[test]
+    fn shift_tap_orphan_release_is_ignored() {
+        // 锁屏 / 睡眠唤醒时可能只有抬起没有按下（按下发生在安全桌面或丢失）：
+        // 不能误判成单击把输入法切到英文；之后正常单击仍应生效。
+        let mut s = ShiftTap::new();
+        assert!(!s.shift_event(false, false, 5000, 0, false));
+        // 连续多次孤立抬起也不触发
+        assert!(!s.shift_event(true, false, 5100, 0, false));
+        assert!(!s.shift_event(false, true, 9000, 0, false));
+        assert!(s.shift_event(false, false, 9040, 0, false));
+    }
+
+    #[test]
+    fn shift_tap_two_shifts_settle_on_last_release() {
+        let mut s = ShiftTap::new();
+        assert!(!s.shift_event(false, true, 1000, 0, false));
+        assert!(!s.shift_event(true, true, 1020, 0, false));
+        // 右 Shift 先松开，左 Shift 还按着 → 先不结算
+        assert!(!s.shift_event(true, false, 1060, 0, false));
+        // 左 Shift 松开才结算（时长按最近一次按下 1020 算起）
+        assert!(s.shift_event(false, false, 1100, 0, false));
+    }
+
+    #[test]
+    fn shift_tap_records_injected_flag() {
+        let mut s = ShiftTap::new();
+        assert!(!s.shift_event(false, true, 1000, 0, false));
+        // 注入的按下+抬起（flags=0x10）：照常识别为单击，但把 flags 记下来便于排查
+        assert!(s.shift_event(false, false, 1030, 0x10, false));
+        assert_eq!(s.last_flags, 0x10);
     }
 
     #[test]

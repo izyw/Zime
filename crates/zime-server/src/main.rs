@@ -3167,6 +3167,7 @@ fn hotkey_action(idx: usize) {
 /// 若当前有组合拼写（正在打拼音）：把拼音原文作为英文直接上屏，并切到英文模式（后续字母直通）；
 /// 没有组合拼写时就是普通的中/英切换。
 fn shift_toggle_ascii() {
+    let kb_flags = hotkey::last_shift_tap_flags();
     let raw = LAST_RAW.lock().map(|g| g.clone()).unwrap_or_default();
     let mut st = status_now();
     if !raw.is_empty() {
@@ -3197,12 +3198,12 @@ fn shift_toggle_ascii() {
         }
         st.ascii = true;
         log(&format!(
-            "SHIFT tap composing raw={:?} sink={} posted={} -> ascii=1",
-            raw, sink, posted as u8
+            "SHIFT tap composing raw={:?} sink={} posted={} -> ascii=1 flags=0x{:X}",
+            raw, sink, posted as u8, kb_flags
         ));
     } else {
         st.ascii = !st.ascii;
-        log(&format!("SHIFT tap ascii={}", st.ascii as u8));
+        log(&format!("SHIFT tap ascii={} flags=0x{:X}", st.ascii as u8, kb_flags));
     }
     apply_status(st);
     bar_set(st);

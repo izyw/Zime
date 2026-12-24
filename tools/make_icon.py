@@ -6,7 +6,8 @@
   crates/zime-settings/assets/zime-64.rgba    64×64 原始 RGBA，供设置窗口 iced 运行时图标
   crates/zime-settings/assets/zime.rc         rc.exe 资源脚本（由 build.rs 调用）
 
-图形：品牌蓝渐变圆角方块 + 白色粗体「Z」，6× 超采样抗锯齿，小尺寸（16px）依然清晰。
+图形：朱砂红圆角方块（#C2462C，与设置界面「关于」品牌图标同色）+ 白色粗体「Z」，
+6× 超采样抗锯齿，小尺寸（16px）依然清晰。
 """
 import pathlib
 import struct
@@ -16,9 +17,9 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "crates" / "zime-settings" / "assets"
 SIZES = [16, 20, 24, 32, 40, 48, 64, 128, 256]
 
-# 品牌蓝渐变：上 #3D7CF2 → 下 #2156D6（与界面主色 #2C6BEA 同族）
-TOP = (0x3D, 0x7C, 0xF2)
-BOT = (0x21, 0x56, 0xD6)
+# 朱砂红（#C2462C）：设置界面浅色主题的 accent，关于页品牌块（红底白 Z）同色
+TOP = (0xC2, 0x46, 0x2C)
+BOT = (0xC2, 0x46, 0x2C)
 
 # 白色「Z」多边形（归一化坐标，顺时针）
 Z_POLY = [
