@@ -1,6 +1,30 @@
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.4.9`，每段 1~9、逢 9 进位：1.4.8 → 1.4.9），对外显示为 `V1.4.9`。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.5.1`，每段 1~9、逢 9 进位：1.4.9 → 1.5.1），对外显示为 `V1.5.1`。
+
+## [V1.5.1] — 2026-12-26
+
+版本号 `1.4.9 → 1.5.1`（逢 9 进位）。本版对 V1.4.9 落地后的复查缺口做安全加固、未完成项补齐与性能/无障碍回收：
+
+### 安全与配置备份（T9 加固）
+
+1. **`CFGEXPORT` / `CFGIMPORT` 脱敏与全量备份**：导出恒定清空 `voice_key`（DPAPI 密文也不导出），并追加 `# ZIME_BACKUP_BEGIN` / `# FILE <name> <hex>` 数据段，携带 `pinned.tsv`、`custom_words.tsv`、`learned_words.tsv`、`userfreq.tsv`、`phrases.tsv`、`suppressed.tsv` 六份用户数据；导入整包校验白名单与 hex，严格拒绝任何非空 `voice_key`（防明文密钥落盘与跨机密文误用），保留本机原有 DPAPI 密钥；`save_config` 与配置/数据落盘统一走原子写（临时文件 + rename），写前逐一备份 `.bak`，任一步失败自动回滚；导入后清空用户词表缓存并推进 `RANK_GEN`。设置页「配置导入 / 导出」文案与结果提示同步说明范围与脱敏口径。
+2. **vendor 版本元数据**：修复 `vendor/version-info.txt` 与 `vendor/msvc/version-info.txt` 尾随空格与拆行损坏，修正 `vendor/dist/lib/pkgconfig/rime.pc` 为 `1.19.0`；核验实际随包 `rime.dll` 内嵌 `1.19.0` 字符串且含 lua / octagram / predict 三插件。
+
+### 补齐未完成项（T10 / T6）
+
+3. **语音失败提示改为柔和气泡**：`voice.rs::alert` 不再弹模态 `MessageBoxW`，改调 `capsule::show_bubble(msg, 5000)`；胶囊分层窗口复用顶部透明区渲染 360×56 多行自动换行气泡，不抢焦点、5 秒后自动消失，且会话未激活时也可单独显示，首帧不闪现胶囊本体。
+4. **自定义短语支持多行与变量**：`phrases.tsv` 正文以 `\n` 转义保存真实换行，长度上限 200 → 1000 字；候选窗只显示首行标题（超 24 字截断），上屏时按 `PSlot::Inj` 标题反查完整正文并展开 `{date}` / `{time}` / `{datetime}`（不实现 `{clipboard}`，遵守隐私红线）；短语正文不进用户词频，添加/删除/提交日志只记长度与行数，不落盘正文。
+
+### 性能与无障碍回收（T13 / T12 / T14）
+
+5. **来源微标按页一次计算**：新增 `window::set_page_tag_hook` 与 `main::window_page_tags`，一次读取 `LAST_PAGE` 与四份词表算出整页标签，消除每候选多次加锁与 `Arc` 克隆；补「糊」（模糊音命中）/「纠」（自动纠错命中）匹配解释标签，`panel` 形态在格右上角轻标，双行形态在组字串下沿加 1px 浅点线；`correct::fuzzy_hit_with_pinyin` 纯函数化便于单测。
+6. **候选窗不透明度下限 60% → 85%**：整窗 alpha 下 85% 是文字对比度底线，同步 `theme::OPACITY_MIN`、设置页选项与 `regress.py` 断言。
+7. **安装器强调色对齐**：`zime-setup` 的 `c_accent()` 由 `#D65440` 改为素笺唯一强调色 `#C2462C`（`194,70,44`），悬停/按下/禁用态同步。
+
+### 验证
+
+8. `cargo test --workspace --release --offline` 122 项全过；`tools/regress.py` 396/396 PASS（20 张界面基线差异 ≤0.05%，无需重录）；`tools/run_daily_isolated.py` 隔离 88/88 + 引擎快检 13/13；`tools/rare_words_test.py` 120/120 词、378/378 字；真实管道专项验证通过（导出脱敏、拒绝明文密钥、合法包携带数据段且保留本机密钥、多行短语标题候选与变量展开、日志脱敏、不透明度下限 85）。
 
 ## [V1.4.9] — 2026-12-26
 

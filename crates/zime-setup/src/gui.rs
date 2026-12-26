@@ -225,10 +225,11 @@ fn c_ink() -> COLORREF { c(27, 26, 24) }
 fn c_muted() -> COLORREF { c(110, 105, 97) }
 fn c_border() -> COLORREF { c(224, 219, 211) }
 fn c_line() -> COLORREF { c(236, 232, 225) }
-fn c_accent() -> COLORREF { c(214, 84, 64) }
-fn c_accent_hover() -> COLORREF { c(201, 72, 53) }
-fn c_accent_press() -> COLORREF { c(186, 64, 46) }
-fn c_accent_off() -> COLORREF { c(233, 194, 184) }
+// T14 三处渲染一致性：安装器强调色与素笺主题唯一强调色 #C2462C 对齐
+fn c_accent() -> COLORREF { c(194, 70, 44) }
+fn c_accent_hover() -> COLORREF { c(178, 64, 40) }
+fn c_accent_press() -> COLORREF { c(167, 60, 38) }
+fn c_accent_off() -> COLORREF { c(240, 214, 207) }
 fn c_ok() -> COLORREF { c(34, 140, 88) }
 fn c_red() -> COLORREF { c(196, 56, 46) }
 

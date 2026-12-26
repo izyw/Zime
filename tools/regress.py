@@ -200,7 +200,7 @@ class Runner:
 
 def sec_proto(r, srv):
     print("\n[proto] 协议基础")
-    r.eq("HELLO 5", srv.rq("HELLO 5"), "OK 5 zime-server-%s" % os.environ.get("ZIME_VER", "1.4.9"))
+    r.eq("HELLO 5", srv.rq("HELLO 5"), "OK 5 zime-server-%s" % os.environ.get("ZIME_VER", "1.5.1"))
     r.eq("HELLO 4 拒绝", srv.rq("HELLO 4"), "ERR version expect 5")
     r.eq("PING", srv.rq("PING"), "PONG")
 
@@ -707,12 +707,12 @@ def sec_set(r, srv):
     r.eq("SET theme_preset 非法值拒绝", srv.rq("SET theme_preset bogus"), "ERR theme_preset")
     r.eq("非法主题预设不改配置", conf(srv).get("theme_preset"), "blossom")
     r.eq("还原 theme_preset paper", srv.rq("SET theme_preset paper"), "OK theme_preset paper")
-    r.eq("SET cand_opacity 85", srv.rq("SET cand_opacity 85"), "OK cand_opacity 85")
-    r.eq("CONF cand_opacity=85", conf(srv).get("cand_opacity"), "85")
-    for bad in ("59", "101", "abc", "-5"):
+    r.eq("SET cand_opacity 90", srv.rq("SET cand_opacity 90"), "OK cand_opacity 90")
+    r.eq("CONF cand_opacity=90", conf(srv).get("cand_opacity"), "90")
+    for bad in ("84", "101", "abc", "-5"):
         r.eq("SET cand_opacity %s 拒绝" % bad, srv.rq("SET cand_opacity %s" % bad), "ERR cand_opacity")
-    r.eq("非法不透明度不改配置", conf(srv).get("cand_opacity"), "85")
-    r.eq("SET cand_opacity 60 下限", srv.rq("SET cand_opacity 60"), "OK cand_opacity 60")
+    r.eq("非法不透明度不改配置", conf(srv).get("cand_opacity"), "90")
+    r.eq("SET cand_opacity 85 下限", srv.rq("SET cand_opacity 85"), "OK cand_opacity 85")
     r.eq("SET cand_opacity 100 上限", srv.rq("SET cand_opacity 100"), "OK cand_opacity 100")
     r.eq("SET cand_shadow 0", srv.rq("SET cand_shadow 0"), "OK cand_shadow 0")
     r.eq("CONF cand_shadow=0", conf(srv).get("cand_shadow"), "0")

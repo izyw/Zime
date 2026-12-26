@@ -165,7 +165,7 @@ pub const PRESETS: [Preset; 4] = [
 ];
 
 /// 候选窗不透明度百分比范围（60..=100，默认 100 = 完全不透明）。
-pub const OPACITY_MIN: u32 = 60;
+pub const OPACITY_MIN: u32 = 85;
 pub const OPACITY_MAX: u32 = 100;
 pub const OPACITY_DEFAULT: u32 = 100;
 
@@ -200,7 +200,7 @@ pub fn preset_tokens() -> Tokens {
     if is_dark() { p.dark } else { p.light }
 }
 
-/// 设置候选窗不透明度（60..=100）。非法返回 None 且不改状态。
+/// 设置候选窗不透明度（85..=100）。下限 85% 保证整窗 alpha 下文字仍有足够对比度；非法返回 None 且不改状态。
 pub fn set_opacity(pct: u32) -> Option<u32> {
     if !(OPACITY_MIN..=OPACITY_MAX).contains(&pct) {
         return None;
@@ -209,7 +209,7 @@ pub fn set_opacity(pct: u32) -> Option<u32> {
     Some(pct)
 }
 
-/// 候选窗不透明度（60..=100）。
+/// 候选窗不透明度（85..=100）。
 pub fn opacity() -> u32 {
     OPACITY.load(Ordering::SeqCst)
 }

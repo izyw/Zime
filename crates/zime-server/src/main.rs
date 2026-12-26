@@ -465,11 +465,29 @@ fn apply_style(c: &Config) {
     bar::set_auto_hide(c.bar_auto_hide, c.bar_hide_secs);
 }
 
-fn save_config(c: &Config) -> std::io::Result<()> {
-    let p = config_path();
+/// 原子写文件：先写同目录临时文件，再 rename 覆盖目标；失败时清理临时文件。
+/// 用于配置与用户数据落盘，避免中途失败留下半截文件。
+fn atomic_write(p: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = p.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = p.with_extension(format!("tmp.{}.{}", std::process::id(), stamp));
+    let r = (|| -> std::io::Result<()> {
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(&tmp, p)
+    })();
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+fn save_config(c: &Config) -> std::io::Result<()> {
+    let p = config_path();
     let mut hots = String::new();
     for i in 0..hotkey::N {
         let id = hotkey::ACTS[i].id;
@@ -478,7 +496,7 @@ fn save_config(c: &Config) -> std::io::Result<()> {
             id, c.hot_on[i] as u8, id, c.hot_key[i]
         ));
     }
-    std::fs::write(
+    atomic_write(
         &p,
         format!(
             "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nbar_auto_hide={}\nbar_hide_secs={}\nbar_show={}\nfuzzy={}\n{}theme={}\ntheme_preset={}\ncand_opacity={}\ncand_shadow={}\nfontsize={}\nfontweight={}\nfont_cn={}\nfont_py={}\ncand_bg={}\ncand_text={}\ncand_hl={}\ncand_style={}\nsingle_py={}\nsel_fill={}\nsym_mid={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\nim_hot={}\n",
@@ -527,7 +545,8 @@ fn save_config(c: &Config) -> std::io::Result<()> {
             c.voice_refine,
             c.update_url,
             c.im_hot
-        ),
+        )
+        .as_bytes(),
     )?;
     if let Ok(mut g) = CFG_CACHE.lock() {
         *g = None;
@@ -1254,20 +1273,66 @@ fn custom_file() -> std::path::PathBuf {
 //
 // 用户自己维护「缩写代码 → 短语」：输入完整代码（纯 ASCII 字母/数字，大小写不敏感）时，
 // 短语注入首页候选最前（排在置顶词之后、自定义词之前），并带「短」来源微标。
-// 存储独立于自定义词库（custom_words.tsv）：`phrases.tsv`，每行 `代码<Tab>短语`。
+// 存储独立于自定义词库（custom_words.tsv）：`phrases.tsv`，每行 `代码<Tab>短语`，
+// 正文中的换行以 `\n` 两字符转义保存；候选窗只显示首行标题，上屏时展开完整正文与变量。
 static PHRASES: Mutex<Option<Arc<Vec<(String, String)>>>> = Mutex::new(None);
 const PHRASE_MAX: usize = 500;
 const PHRASE_CODE_MAX: usize = 32;
-const PHRASE_TEXT_MAX: usize = 200;
+const PHRASE_TEXT_MAX: usize = 1000;
+const PHRASE_TITLE_MAX: usize = 24;
 
 fn phrases_file() -> std::path::PathBuf {
     data_home().join("phrases.tsv")
 }
 
+/// 读取短语表：逐行 `代码<Tab>正文`，把 `\n` 转义还原为真实换行。
+fn load_phrases(path: &std::path::Path) -> Vec<(String, String)> {
+    let Ok(s) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in s.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((code, text)) = line.split_once('\t') {
+            let code = code.trim().to_ascii_lowercase();
+            let text = phrase_decode(text.trim());
+            if !code.is_empty() && !text.is_empty() {
+                out.push((code, text));
+            }
+        }
+    }
+    out
+}
+
+/// 保存短语表：真实换行编码为 `\n` 转义，保证一行一条 TSV。
+fn save_phrases(path: &std::path::Path, list: &[(String, String)]) {
+    let mut s = String::new();
+    for (code, text) in list {
+        s.push_str(&format!("{}\t{}\n", code, phrase_encode(text)));
+    }
+    if let Some(d) = path.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    if let Err(e) = std::fs::write(path, s) {
+        log(&format!("phrases save fail {:?}: {}", path, e));
+    }
+}
+
+fn phrase_encode(text: &str) -> String {
+    text.replace('\n', "\\n")
+}
+
+fn phrase_decode(text: &str) -> String {
+    text.replace("\\n", "\n")
+}
+
 fn phrases_list() -> Arc<Vec<(String, String)>> {
     let mut g = PHRASES.lock().unwrap_or_else(|e| e.into_inner());
     if g.is_none() {
-        *g = Some(Arc::new(load_pairs(&phrases_file())));
+        *g = Some(Arc::new(load_phrases(&phrases_file())));
     }
     g.as_ref().cloned().unwrap_or_else(|| Arc::new(Vec::new()))
 }
@@ -1281,13 +1346,59 @@ fn phrase_code_norm(code: &str) -> Option<String> {
     Some(c)
 }
 
-/// 校验并规范化短语正文：去首尾空白，非空、不超过 200 字符、不含制表符/换行。
+/// 校验并规范化短语正文：允许真实换行或 `\n` 转义（统一为真实换行），
+/// 去首尾空白、非空、不超过 1000 字符，不含制表符/NUL。
 fn phrase_text_norm(text: &str) -> Option<String> {
-    let t = text.trim();
-    if t.is_empty() || t.chars().count() > PHRASE_TEXT_MAX || t.chars().any(|c| c == '\t' || c == '\n' || c == '\r') {
+    let t = text
+        .trim()
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace("\\n", "\n");
+    if t.is_empty() || t.chars().count() > PHRASE_TEXT_MAX || t.contains('\t') || t.contains('\0') {
         return None;
     }
-    Some(t.to_string())
+    Some(t)
+}
+
+/// 候选窗只显示短语首行标题：超过 24 字截断，避免多行正文撑破候选窗。
+fn phrase_title(body: &str) -> String {
+    let first = body.split('\n').next().unwrap_or("").trim();
+    let chars: Vec<char> = first.chars().collect();
+    if chars.len() > PHRASE_TITLE_MAX {
+        format!("{}…", chars[..PHRASE_TITLE_MAX].iter().collect::<String>())
+    } else {
+        first.to_string()
+    }
+}
+
+/// 取本机日期 / 时间（24 小时制），供短语变量展开。
+fn local_ymd_hm() -> (String, String) {
+    let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    (
+        format!("{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay),
+        format!("{:02}:{:02}", st.wHour, st.wMinute),
+    )
+}
+
+/// 上屏时展开短语变量：`{date}`、`{time}`、`{datetime}`。
+/// 不实现 `{clipboard}`：遵守隐私红线，不静默读取剪贴板内容。
+fn phrase_expand(body: &str) -> String {
+    if !body.contains('{') {
+        return body.to_string();
+    }
+    let (date, time) = local_ymd_hm();
+    let datetime = format!("{} {}", date, time);
+    body.replace("{datetime}", &datetime)
+        .replace("{date}", &date)
+        .replace("{time}", &time)
+}
+
+/// 若候选文本是某条短语的标题，返回展开后的完整正文；否则 None。
+fn phrase_resolve(title: &str) -> Option<String> {
+    phrases_list()
+        .iter()
+        .find(|(_, body)| phrase_title(body) == title)
+        .map(|(_, body)| phrase_expand(body))
 }
 
 /// 新增自定义短语；返回 `Some(true)` 新增、`Some(false)` 已存在、`None` 参数无效。
@@ -1308,10 +1419,16 @@ fn phrase_add(code: &str, phrase: &str) -> Option<bool> {
     }
     if let Ok(g) = PHRASES.lock() {
         if let Some(list) = g.as_ref() {
-            save_pairs(&phrases_file(), list);
+            save_phrases(&phrases_file(), list);
         }
     }
-    log(&format!("PHRASE add {:?} -> {:?}", code, phrase));
+    // 隐私与日志体积：只记代码 / 长度 / 行数，不把完整短语正文写进日志
+    log(&format!(
+        "PHRASE add {:?} len={} lines={}",
+        code,
+        phrase.chars().count(),
+        phrase.split('\n').count()
+    ));
     bump_rank_gen();
     Some(true)
 }
@@ -1330,7 +1447,7 @@ fn phrase_del(phrase: &str, code: Option<&str>) -> usize {
     let list = Arc::make_mut(list);
     let before = list.len();
     list.retain(|(c, p)| {
-        !(p == &text && match &want_code {
+        !((p == &text || phrase_title(p) == text) && match &want_code {
             Some(wc) => c == wc,
             None => true,
         })
@@ -1339,9 +1456,15 @@ fn phrase_del(phrase: &str, code: Option<&str>) -> usize {
     if removed > 0 {
         let snapshot = list.clone();
         drop(g);
-        save_pairs(&phrases_file(), &snapshot);
+        save_phrases(&phrases_file(), &snapshot);
         bump_rank_gen();
-        log(&format!("PHRASE del {:?} code={:?} removed={}", text, want_code, removed));
+        log(&format!(
+            "PHRASE del len={} lines={} code={:?} removed={}",
+            text.chars().count(),
+            text.split('\n').count(),
+            want_code,
+            removed
+        ));
     }
     removed
 }
@@ -1726,8 +1849,9 @@ fn zfreq_list(filter: &str) -> String {
         }
     }
     for (sp, w) in phrases_list().iter() {
-        if hit(sp, w) {
-            rows.push((sp.clone(), w.clone(), 0, "phrase", 0));
+        let title = phrase_title(w);
+        if hit(sp, &title) || hit(sp, w) {
+            rows.push((sp.clone(), title, 0, "phrase", 0));
         }
     }
     for e in suppressed_list().iter() {
@@ -1885,7 +2009,7 @@ fn zfreq_clear(kind: &str) -> Option<usize> {
                 removed += list.len();
                 *list = Arc::new(Vec::new());
             }
-            let _ = save_pairs(&phrases_file(), &[]);
+            let _ = save_phrases(&phrases_file(), &[]);
         }
     }
     if all || kind == "suppressed" {
@@ -1939,53 +2063,196 @@ fn cfg_io_path(path: &str) -> Option<std::path::PathBuf> {
     Some(p)
 }
 
-/// 把当前生效配置（config.ini 规范文本）导出到指定绝对路径；返回写出字节数。
+/// 备份包允许携带的用户数据文件白名单（不含任何日志、输入原文或密钥密文）。
+const CFG_BACKUP_FILES: &[&str] = &[
+    "pinned.tsv",
+    "custom_words.tsv",
+    "learned_words.tsv",
+    "userfreq.tsv",
+    "phrases.tsv",
+    "suppressed.tsv",
+];
+const CFG_BACKUP_BEGIN: &str = "# ZIME_BACKUP_BEGIN";
+const CFG_BACKUP_END: &str = "# ZIME_BACKUP_END";
+
+/// 导出脱敏：清空 voice_key（DPAPI 密文也不导出，避免泄露与跨机误用）。
+fn cfg_sanitize(text: &str) -> String {
+    let mut out: String = text
+        .lines()
+        .map(|l| {
+            if l.trim_start().starts_with("voice_key=") {
+                "voice_key="
+            } else {
+                l
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    out.push('\n');
+    out
+}
+
+/// 解析备份包：返回（脱敏 config.ini 正文, [(文件名, 解码后的内容)]）。
+/// 任何非法标记、非白名单文件名、坏 hex、非空 voice_key 都整包拒绝。
+fn cfg_parse_backup(text: &str) -> Option<(String, Vec<(String, String)>)> {
+    let mut cfg_lines = Vec::new();
+    let mut data = Vec::new();
+    let mut in_data = false;
+    let mut saw_end = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t == CFG_BACKUP_BEGIN {
+            if in_data || saw_end {
+                return None;
+            }
+            in_data = true;
+            continue;
+        }
+        if t == CFG_BACKUP_END {
+            if !in_data || saw_end {
+                return None;
+            }
+            in_data = false;
+            saw_end = true;
+            continue;
+        }
+        if in_data {
+            if t.is_empty() {
+                continue;
+            }
+            let rest = t.strip_prefix("# FILE ")?;
+            let (name, hex) = rest.split_once(' ')?;
+            if !CFG_BACKUP_FILES.contains(&name) {
+                return None;
+            }
+            let content = hex_decode(hex)?;
+            if content.contains('\0') {
+                return None;
+            }
+            data.push((name.to_string(), content));
+        } else {
+            if saw_end {
+                return None;
+            }
+            // 严格拒绝含非空语音密钥的导入文件，防止明文 key 落盘或跨机错用密文
+            if let Some(v) = t.strip_prefix("voice_key=") {
+                if !v.trim().is_empty() {
+                    return None;
+                }
+            }
+            cfg_lines.push(line);
+        }
+    }
+    if in_data {
+        return None;
+    }
+    Some((cfg_lines.join("\n"), data))
+}
+
+/// 清空所有用户词表内存缓存（导入 / 大范围恢复后调用）。
+fn clear_user_data_caches() {
+    if let Ok(mut g) = USER_FREQ.lock() { *g = None; }
+    if let Ok(mut g) = LEARNED.lock() { *g = None; }
+    if let Ok(mut g) = PINNED.lock() { *g = None; }
+    if let Ok(mut g) = CUSTOM.lock() { *g = None; }
+    if let Ok(mut g) = PHRASES.lock() { *g = None; }
+    if let Ok(mut g) = SUPPRESSED.lock() { *g = None; }
+    bump_rank_gen();
+}
+
+/// 把当前生效配置与用户词表/短语打包导出到指定绝对路径；
+/// 格式 = 脱敏 config.ini 文本 + `# ZIME_BACKUP_BEGIN` / `# FILE <name> <hex>` 数据段。
+/// 返回写出字节数（与 regress.py 的 `schema=` / `page=` 文本断言兼容）。
 fn cfg_export(path: &str) -> Option<usize> {
     let dst = cfg_io_path(path)?;
     let _ = load_config();
     if !config_path().exists() {
         let c = load_config();
-        let _ = save_config(&c);
+        save_config(&c).ok()?;
     }
-    let src = std::fs::read(config_path()).ok()?;
-    if let Some(dir) = dst.parent() {
-        std::fs::create_dir_all(dir).ok()?;
+    let raw = std::fs::read_to_string(config_path()).ok()?;
+    let mut out = cfg_sanitize(&raw);
+    out.push_str(CFG_BACKUP_BEGIN);
+    out.push('\n');
+    let home = data_home();
+    for name in CFG_BACKUP_FILES {
+        if let Ok(bytes) = std::fs::read(home.join(name)) {
+            if !bytes.is_empty() {
+                let s = String::from_utf8(bytes).ok()?;
+                out.push_str(&format!("# FILE {} {}\n", name, hex_encode(&s)));
+            }
+        }
     }
-    std::fs::write(&dst, &src).ok()?;
-    log(&format!("CFGEXPORT {} bytes -> {:?}", src.len(), dst));
-    Some(src.len())
+    out.push_str(CFG_BACKUP_END);
+    out.push('\n');
+    atomic_write(&dst, out.as_bytes()).ok()?;
+    log(&format!("CFGEXPORT {} bytes -> {:?}", out.len(), dst));
+    Some(out.len())
 }
 
-/// 从指定配置文件导入：校验后覆盖 config.ini（先备份为 config.ini.bak），
-/// 逐键按既有解析规则规范化并回写，再即时应用外观 / 状态栏 / 状态等运行期设置。
-/// 返回规范化后的配置项数（方案 / 模糊音 / 学习 / 每页候选等需重启服务完全生效）。
+/// 从备份包导入：全量校验后原子写 config.ini 与携带的用户数据文件，
+/// 写前逐一备份为 `.bak`，任一步失败则回滚；本机 DPAPI voice_key 始终保留。
+/// 随后按既有规则规范化配置并即时应用外观 / 状态栏 / 状态等运行期设置。
+/// 返回规范化后的配置项数。
 fn cfg_import(path: &str) -> Option<usize> {
     let src = cfg_io_path(path)?;
     let meta = std::fs::metadata(&src).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > 256 * 1024 {
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 2 * 1024 * 1024 {
         return None;
     }
     let text = std::fs::read_to_string(&src).ok()?;
     if text.contains('\0') {
         return None;
     }
+    let (cfg_text, data) = cfg_parse_backup(&text)?;
     let cfgp = config_path();
-    if let Some(dir) = cfgp.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    let home = data_home();
+    // 本机原有密钥必须先取，导入与 save_config 都不得覆盖它
+    let old_key = load_config().voice_key;
+    let orig_cfg = std::fs::read(&cfgp).ok();
+
+    if let Some(b) = orig_cfg.as_ref() {
+        std::fs::write(cfgp.with_extension("ini.bak"), b).ok()?;
     }
-    if cfgp.exists() {
-        let _ = std::fs::copy(&cfgp, cfgp.with_extension("ini.bak"));
+    for (name, _) in &data {
+        let p = home.join(name);
+        if let Ok(b) = std::fs::read(&p) {
+            std::fs::write(p.with_extension("tsv.bak"), b).ok()?;
+        }
     }
-    std::fs::write(&cfgp, text.as_bytes()).ok()?;
+
+    let mut applied: Vec<(std::path::PathBuf, Option<Vec<u8>>)> = Vec::new();
+    let res = (|| -> std::io::Result<()> {
+        atomic_write(&cfgp, cfg_text.as_bytes())?;
+        applied.push((cfgp.clone(), orig_cfg.clone()));
+        for (name, content) in &data {
+            let p = home.join(name);
+            let old = std::fs::read(&p).ok();
+            atomic_write(&p, content.as_bytes())?;
+            applied.push((p, old));
+        }
+        Ok(())
+    })();
+    if let Err(e) = res {
+        for (p, old) in applied.into_iter().rev() {
+            match old {
+                Some(b) => { let _ = atomic_write(&p, &b); }
+                None => { let _ = std::fs::remove_file(&p); }
+            }
+        }
+        log(&format!("CFGIMPORT failed, rolled back: {}", e));
+        return None;
+    }
+
     if let Ok(mut g) = CFG_CACHE.lock() {
         *g = None;
     }
-    // 按既有配置解析规则逐键校验 / 回落，再写回规范文件（未识别的行被丢弃）
-    let c = load_config();
+    // 按既有配置解析规则逐键校验 / 回落，再写回规范文件，并保留本机 voice_key
+    let mut c = load_config();
+    c.voice_key = old_key;
     save_config(&c).ok()?;
-    if let Ok(mut g) = CFG_CACHE.lock() {
-        *g = None;
-    }
+    clear_user_data_caches();
+
     // 运行期即时生效的部分：主题 / 外观 / 方向 / 状态栏 / 状态 / 热键 / 自启
     let _ = theme::set_mode(&c.theme);
     apply_style(&c);
@@ -2005,14 +2272,67 @@ fn cfg_import(path: &str) -> Option<usize> {
     let _ = apply_autostart(c.autostart);
     window::apply_theme();
     bar::apply_theme();
-    let n = std::fs::read_to_string(&cfgp).map(|s| s.lines().filter(|l| !l.trim().is_empty()).count()).unwrap_or(0);
-    log(&format!("CFGIMPORT {} lines -> {:?}", n, src));
+    let n = cfg_text.lines().filter(|l| !l.trim().is_empty()).count();
+    log(&format!("CFGIMPORT {} lines, {} data files -> {:?}", n, data.len(), src));
     Some(n)
 }
 
-/// 候选来源微标（T13）：按页内下标返回该项来源类别（供候选窗画微标）。
-/// 依据最近一页槽位（LAST_PAGE）：注入词区分自定义词 / 自造词（置顶词已有钉子，返回 0 不重复标），
-/// 符号槽位标「符」、长句补充字标「补」；普通引擎候选不标。
+/// 纯判定：引擎候选的「匹配解释」标签（自动纠错优先于模糊音，其余 0 = 不标）。
+fn match_explain_tag(spelling: &str, word: &str, corrected: bool, fuzzy: &correct::FuzzyFold) -> u8 {
+    if corrected {
+        return window::TAG_CORRECT;
+    }
+    if correct::fuzzy_hit(word, spelling, fuzzy) {
+        return window::TAG_FUZZY;
+    }
+    window::TAG_NONE
+}
+
+/// 页级候选来源 / 匹配微标（T13 优化）：一次加锁读取 LAST_PAGE 与词表，按页算出整页标签，
+/// 消除「每候选多次加锁 + 克隆 4 份 Arc」带来的排序缓存收益回吐。
+/// 注入词区分短语 / 自定义词 / 自造词（置顶词已有钉子，不重复标），符号标「符」、
+/// 长句补充字标「补」；引擎候选在自动纠错或模糊音命中时标「纠」/「糊」。
+fn window_page_tags(spelling: &str, words: &[String]) -> Vec<u8> {
+    let slots = LAST_PAGE.lock().ok().map(|g| g.1.clone()).unwrap_or_default();
+    let pinned = pinned_list();
+    let custom = custom_list();
+    let learned = learned_list();
+    let phrases = phrases_list();
+    let cfg = load_config();
+    let fuzzy = correct::FuzzyFold::from_csv(&cfg.fuzzy);
+    let eff = LAST_EFF
+        .lock()
+        .ok()
+        .map(|g| (g.0.clone(), g.1.clone()))
+        .unwrap_or_default();
+    let corrected = !eff.0.is_empty() && eff.0 != eff.1;
+    let mut out = Vec::with_capacity(words.len());
+    for (i, word) in words.iter().enumerate() {
+        let slot = slots.get(i);
+        let mut tag = match slot {
+            Some(PSlot::Inj(w)) if w == word => {
+                classify_src_tag(
+                    slot,
+                    word,
+                    pinned.iter().any(|(_, x)| x == word),
+                    custom.iter().any(|(_, x)| x == word),
+                    learned.iter().any(|(_, x)| x == word),
+                    phrases.iter().any(|(_, x)| phrase_title(x) == word.as_str()),
+                )
+            }
+            Some(PSlot::Sym(_)) | Some(PSlot::SymCat(_)) | Some(PSlot::VStr(_)) => window::TAG_SYM,
+            Some(PSlot::Long(_)) => window::TAG_LONG,
+            _ => window::TAG_NONE,
+        };
+        if tag == window::TAG_NONE && matches!(slot, Some(PSlot::Engine(_))) {
+            tag = match_explain_tag(spelling, word, corrected, &fuzzy);
+        }
+        out.push(tag);
+    }
+    out
+}
+
+/// 单条来源微标（兼容单测与逐项 hook 回退）。
 fn window_src_tag(_spelling: &str, word: &str, i: usize) -> u8 {
     let slots = LAST_PAGE.lock().ok().map(|g| g.1.clone()).unwrap_or_default();
     let slot = slots.get(i);
@@ -2022,7 +2342,7 @@ fn window_src_tag(_spelling: &str, word: &str, i: usize) -> u8 {
             pinned_list().iter().any(|(_, x)| x == word),
             custom_list().iter().any(|(_, x)| x == word),
             learned_list().iter().any(|(_, x)| x == word),
-            phrases_list().iter().any(|(_, x)| x == word),
+            phrases_list().iter().any(|(_, x)| phrase_title(x) == word),
         )
     } else {
         (false, false, false, false)
@@ -2087,7 +2407,7 @@ fn inject_words(spelling: &str, items: &[String]) -> Vec<String> {
     };
     for (sp, w) in phrases_list().iter() {
         if !spelling.is_empty() && sp.eq_ignore_ascii_case(spelling) {
-            add(w, &mut out);
+            add(&phrase_title(w), &mut out);
         }
     }
     for (sp, w) in pinned_list().iter() {
@@ -7044,8 +7364,25 @@ fn handle_line(line: &str) -> (String, bool) {
                         rest = None;
                     }
                     let mut text = text.unwrap_or_else(|| eff.clone());
-                    // 动态词频：整词上屏成功记一次（部分提交只选了一个字、符号、演示词表、长句补充字都不计）
-                    if rest.is_none() && src != "symbol" && src != "vsym" && src != "demo" && src != "long" {
+                    // 自定义短语（T6）：候选显示首行标题，上屏时展开为完整多行正文并替换日期/时间变量
+                    let phrase_expanded = if src == "inject" {
+                        if let Some(body) = phrase_resolve(&text) {
+                            text = body;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    // 动态词频：整词上屏成功记一次（部分提交、符号、演示词表、长句补充字、短语正文都不计）
+                    if rest.is_none()
+                        && !phrase_expanded
+                        && src != "symbol"
+                        && src != "vsym"
+                        && src != "demo"
+                        && src != "long"
+                    {
                         bump_freq(&text);
                     }
                     // 学习门槛记账：只对完整上屏的引擎词生效（部分提交/符号/注入/演示不算）
@@ -7063,13 +7400,19 @@ fn handle_line(line: &str) -> (String, bool) {
                     if status_now().full {
                         text = to_fullwidth(&text);
                     }
+                    // 短语正文可能很长且含个人信息，日志只记长度，不落盘正文
+                    let text_for_log = if phrase_expanded {
+                        format!("<phrase {} chars>", text.chars().count())
+                    } else {
+                        format!("{:?}", text)
+                    };
                     log(&format!(
-                        "COMMIT {:?} (eff={:?}) #{} src={} -> {:?}{}",
+                        "COMMIT {:?} (eff={:?}) #{} src={} -> {}{}",
                         spelling,
                         eff,
                         idx,
                         src,
-                        text,
+                        text_for_log,
                         match &rest {
                             Some(r) => format!(" rest={:?}", r),
                             None => String::new(),
@@ -7405,6 +7748,7 @@ fn main() {
     window::set_flip_hook(window_flip);
     window::set_pin_hook(is_pinned_item);
     window::set_tag_hook(window_src_tag);
+    window::set_page_tag_hook(window_page_tags);
     window::set_menu_hook(cand_menu);
     {
         let c = load_config();
@@ -7494,6 +7838,50 @@ mod tests {
         }
         assert!(hex_decode("zz").is_none());
         assert!(hex_decode("abc").is_none());
+    }
+
+    #[test]
+    fn cfg_sanitize_removes_voice_key() {
+        let src = "schema=luna_pinyin\nvoice_key=sk-plaintext-secret\npage=5\n";
+        let out = cfg_sanitize(src);
+        assert!(out.contains("schema=luna_pinyin"));
+        assert!(out.contains("page=5"));
+        assert!(out.contains("voice_key=\n"));
+        assert!(!out.contains("sk-plaintext-secret"));
+    }
+
+    #[test]
+    fn cfg_parse_backup_accepts_and_rejects() {
+        let good = format!(
+            "schema=luna_pinyin\nvoice_key=\npage=5\n{}\n# FILE pinned.tsv {}\n{}\n",
+            CFG_BACKUP_BEGIN,
+            hex_encode("nihao\t你好\n"),
+            CFG_BACKUP_END
+        );
+        let (cfg, data) = cfg_parse_backup(&good).expect("合法备份包应通过");
+        assert!(cfg.contains("page=5"));
+        assert_eq!(data.len(), 1);
+        assert_eq!(data[0].0, "pinned.tsv");
+        assert_eq!(data[0].1, "nihao\t你好\n");
+
+        // 明文密钥、非白名单文件、坏 hex、未闭合标记、END 后追加内容都必须拒绝
+        assert!(cfg_parse_backup(&good.replace("voice_key=", "voice_key=sk-secret")).is_none());
+        assert!(cfg_parse_backup(&good.replace("pinned.tsv", "voice_key.txt")).is_none());
+        assert!(cfg_parse_backup(&good.replace("# FILE pinned.tsv ", "# FILE pinned.tsv zz")).is_none());
+        assert!(cfg_parse_backup(&good.replace(CFG_BACKUP_END, "")).is_none());
+        assert!(cfg_parse_backup(&format!("{}\npage=6\n", good)).is_none());
+        assert!(cfg_parse_backup("schema=luna_pinyin\n").is_some(), "旧格式 config.ini 仍可导入");
+    }
+
+    #[test]
+    fn atomic_write_replaces_existing() {
+        let dir = std::env::temp_dir().join(format!("zime_atomic_test_{}", std::process::id()));
+        let p = dir.join("sample.ini");
+        atomic_write(&p, b"first\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "first\n");
+        atomic_write(&p, b"second\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "second\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -7813,9 +8201,40 @@ mod tests {
         assert_eq!(phrase_text_norm(""), None);
         assert_eq!(phrase_text_norm("   "), None);
         assert_eq!(phrase_text_norm("a\tb"), None);
-        assert_eq!(phrase_text_norm("a\nb"), None);
-        assert_eq!(phrase_text_norm(&"字".repeat(201)), None);
-        assert_eq!(phrase_text_norm(&"字".repeat(200)).map(|x| x.chars().count()), Some(200));
+        assert_eq!(phrase_text_norm("a\0b"), None);
+        assert_eq!(phrase_text_norm("a\nb").as_deref(), Some("a\nb"));
+        assert_eq!(phrase_text_norm("a\\nb").as_deref(), Some("a\nb"));
+        assert_eq!(phrase_text_norm("a\r\nb").as_deref(), Some("a\nb"));
+        assert_eq!(phrase_text_norm(&"字".repeat(1001)), None);
+        assert_eq!(phrase_text_norm(&"字".repeat(1000)).map(|x| x.chars().count()), Some(1000));
+    }
+
+    #[test]
+    fn phrase_multiline_title_expand_and_roundtrip() {
+        let body = "北京市海淀区\\n中关村大街 1 号\\n日期：{date} {time}";
+        let norm = phrase_text_norm(body).unwrap();
+        assert_eq!(norm, "北京市海淀区\n中关村大街 1 号\n日期：{date} {time}");
+        assert_eq!(phrase_title(&norm), "北京市海淀区");
+        assert_eq!(phrase_title(&"字".repeat(30)), format!("{}…", "字".repeat(24)));
+        let expanded = phrase_expand(&norm);
+        assert!(expanded.contains("北京市海淀区\n中关村大街 1 号"));
+        assert!(!expanded.contains("{date}"));
+        assert!(!expanded.contains("{time}"));
+        assert_eq!(phrase_decode(&phrase_encode(&norm)), norm);
+        assert!(!phrase_encode(&norm).contains('\n'));
+        // 变量展开不触碰剪贴板，不支持 {clipboard}
+        assert_eq!(phrase_expand("剪贴板={clipboard}"), "剪贴板={clipboard}");
+    }
+
+    #[test]
+    fn match_explain_tag_covers_correction() {
+        let inert = correct::FuzzyFold::from_csv("");
+        assert_eq!(match_explain_tag("x", "测试", true, &inert), window::TAG_CORRECT);
+        assert_eq!(match_explain_tag("x", "测试", false, &inert), window::TAG_NONE);
+        let fuzzy = correct::FuzzyFold::from_csv("zh=z");
+        assert_eq!(match_explain_tag("zi", "知", true, &fuzzy), window::TAG_CORRECT);
+        // 模糊音命中判定由 correct::fuzzy_hit_with_pinyin 独立单测覆盖（不依赖词典初始化）
+        assert_eq!(match_explain_tag("zhi", "知", false, &fuzzy), window::TAG_NONE);
     }
 
     #[test]

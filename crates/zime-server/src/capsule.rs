@@ -24,7 +24,7 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -34,7 +34,7 @@ use windows::Win32::Graphics::Gdi::{
     SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY,
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
     DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
-    DT_SINGLELINE, DT_VCENTER, HBITMAP, HDC, HGDIOBJ,
+    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HBITMAP, HDC, HGDIOBJ,
     MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -73,6 +73,11 @@ const PREV_H: f32 = 30.0;
 const PREV_GAP: f32 = 6.0;
 const PREV_RADIUS: f32 = 15.0;
 const PREV_FONT: f32 = 13.0;
+/// 语音失败柔和提示气泡（T10 补齐）：独立显示，不依赖会话胶囊是否可见，数秒后自动消失
+const BUBBLE_W: f32 = 360.0;
+const BUBBLE_H: f32 = 56.0;
+const BUBBLE_RADIUS: f32 = 10.0;
+const BUBBLE_FONT: f32 = 12.5;
 /// 窗口总设计高度：提示气泡 + 间隔 + 预览气泡 + 间隔 + 胶囊（胶囊贴窗口底边，底边位置与旧版一致）
 const TOTAL_H: f32 = TIP_H + TIP_GAP + PREV_H + PREV_GAP + DESIGN_H;
 /// 胶囊底边到工作区底边的间距（扣掉任务栏后的可用区域底部）
@@ -153,6 +158,7 @@ const TICK_MS: u32 = 16;
 const TIMER_TICK: usize = 1;
 const WM_CAP_SHOW: u32 = WM_APP + 31;
 const WM_CAP_HIDE: u32 = WM_APP + 32;
+const WM_CAP_BUBBLE: u32 = WM_APP + 33;
 
 // ---------------------------------------------------------------- 共享状态
 
@@ -161,6 +167,8 @@ static HWND_VAL: AtomicIsize = AtomicIsize::new(0);
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// 语音实时预览草稿文本（T10）：由 voice.rs 节流更新，窗口线程据此绘制预览气泡
 static DRAFT_TEXT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// 语音失败柔和提示气泡：(文本, 到期时刻)；与 SHOWN 会话态独立，胶囊隐藏时也可单独显示。
+static BUBBLE: std::sync::Mutex<Option<(String, Instant)>> = std::sync::Mutex::new(None);
 /// 最近一帧采集音频的 RMS（f32 bits，0 表示静音）
 static LEVEL_RMS: AtomicU32 = AtomicU32::new(0);
 
@@ -348,6 +356,74 @@ unsafe fn build_preview_mask(text: &str, scale: f32) -> Option<TipMask> {
         &mut rc,
         DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
+    let mut a = vec![0u8; (bw as usize) * (bh as usize)];
+    let src = std::slice::from_raw_parts(bits as *const u8, a.len() * 4);
+    for (i, px) in src.chunks_exact(4).enumerate() {
+        a[i] = px[0].max(px[1]).max(px[2]);
+    }
+    SelectObject(mem, old_f);
+    let _ = DeleteObject(HGDIOBJ(font.0));
+    SelectObject(mem, old);
+    let _ = DeleteObject(HGDIOBJ(bmp.0));
+    let _ = DeleteDC(mem);
+    Some(TipMask { w: bw as usize, h: bh as usize, a })
+}
+
+/// 语音失败柔和提示气泡蒙版（T10 补齐）：固定宽 360 × 高 56 设计像素，
+/// 自动换行最多容纳 160 字，超长截断；与 `TipMask` 同构的灰阶 alpha 蒙版。
+unsafe fn build_bubble_mask(text: &str, scale: f32) -> Option<TipMask> {
+    let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let clean: String = text.chars().filter(|&c| c != '\r').take(160).collect();
+    if clean.trim().is_empty() {
+        return None;
+    }
+    let bw = (BUBBLE_W * s).round().max(1.0) as i32;
+    let bh = (BUBBLE_H * s).round().max(1.0) as i32;
+    let screen = GetDC(None);
+    let mem = CreateCompatibleDC(Some(screen));
+    ReleaseDC(None, screen);
+    let face = wide_nul("Microsoft YaHei UI");
+    let fpx = ((BUBBLE_FONT * s).round() as i32).max(9);
+    let font = CreateFontW(
+        -fpx, 0, 0, 0, 500, 0, 0, 0,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        ANTIALIASED_QUALITY, DEFAULT_PITCH.0 as u32, PCWSTR(face.as_ptr()),
+    );
+    let old_f = SelectObject(mem, HGDIOBJ(font.0));
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: bw,
+            biHeight: -bh,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    let Ok(bmp) = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+        SelectObject(mem, old_f);
+        let _ = DeleteObject(HGDIOBJ(font.0));
+        let _ = DeleteDC(mem);
+        return None;
+    };
+    if bits.is_null() {
+        SelectObject(mem, old_f);
+        let _ = DeleteObject(HGDIOBJ(font.0));
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
+        let _ = DeleteDC(mem);
+        return None;
+    }
+    let old = SelectObject(mem, HGDIOBJ(bmp.0));
+    std::ptr::write_bytes(bits as *mut u8, 0, (bw as usize) * (bh as usize) * 4);
+    SetBkMode(mem, TRANSPARENT);
+    SetTextColor(mem, COLORREF(0x00FF_FFFF));
+    let mut wv: Vec<u16> = clean.encode_utf16().collect();
+    let pad = (12.0 * s).round() as i32;
+    let mut rc = RECT { left: pad, top: 0, right: bw - pad, bottom: bh };
+    DrawTextW(mem, &mut wv[..], &mut rc, DT_WORDBREAK | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
     let mut a = vec![0u8; (bw as usize) * (bh as usize)];
     let src = std::slice::from_raw_parts(bits as *const u8, a.len() * 4);
     for (i, px) in src.chunks_exact(4).enumerate() {
@@ -618,6 +694,10 @@ struct Win {
     draft_mask: Option<TipMask>,
     draft_text: String,
     draft_scale: f32,
+    /// 语音失败柔和提示气泡蒙版与文本（T10 补齐）
+    bubble_mask: Option<TipMask>,
+    bubble_text: String,
+    bubble_scale: f32,
 }
 
 impl Win {
@@ -640,6 +720,9 @@ impl Win {
             draft_mask: None,
             draft_text: String::new(),
             draft_scale: 0.0,
+            bubble_mask: None,
+            bubble_text: String::new(),
+            bubble_scale: 0.0,
         }
     }
 
@@ -828,6 +911,21 @@ unsafe fn cursor_in_pill() -> bool {
 /// （胶囊上方是 alpha=0 的透明区，指针移到那里后本窗口收不到 WM_MOUSEMOVE，
 /// 所以悬停不能只靠鼠标消息维护）。
 unsafe fn tick(h: HWND) {
+    let now = Instant::now();
+    let (bubble_text, bubble_active) = match BUBBLE.lock().map(|g| g.clone()).unwrap_or_default() {
+        Some((text, until)) if now < until => (text, true),
+        _ => {
+            if let Ok(mut g) = BUBBLE.lock() {
+                *g = None;
+            }
+            (String::new(), false)
+        }
+    };
+    let session = SHOWN.load(Ordering::SeqCst);
+    if !session && !bubble_active {
+        hide_now(h);
+        return;
+    }
     let mut cp = POINT::default();
     let has_cp = GetCursorPos(&mut cp).is_ok();
     WIN.with(|cell| {
@@ -836,7 +934,7 @@ unsafe fn tick(h: HWND) {
         if c.w <= 0 || c.h <= 0 || c.bits.is_null() {
             return;
         }
-        if has_cp {
+        if has_cp && session {
             let lx = (cp.x - c.x) as f32;
             let ly = (cp.y - c.y) as f32;
             let wf = c.w as f32;
@@ -851,7 +949,6 @@ unsafe fn tick(h: HWND) {
                 && ((in_window && ly < pill_top) || point_in_tip(lx, ly, wf, hf, sc));
             c.hovered = in_pill || keep;
         }
-        let now = Instant::now();
         let dt = now.duration_since(c.last_tick).as_secs_f32().clamp(0.0, 0.1);
         c.last_tick = now;
         let raw = f32::from_bits(LEVEL_RMS.load(Ordering::Relaxed));
@@ -875,17 +972,47 @@ unsafe fn tick(h: HWND) {
         let n = (c.w as usize) * (c.h as usize) * 4;
         let buf = std::slice::from_raw_parts_mut(c.bits, n);
         let pal = palette();
-        render_frame(buf, c.w as usize, c.h as usize, c.scale, c.lvl, t, c.hovered);
-        if c.hovered {
-            if c.tip.is_none() {
-                c.tip = build_tip_mask(c.scale);
+        if session {
+            render_frame(buf, c.w as usize, c.h as usize, c.scale, c.lvl, t, c.hovered);
+            if c.hovered {
+                if c.tip.is_none() {
+                    c.tip = build_tip_mask(c.scale);
+                }
+                if let Some(ref m) = c.tip {
+                    composite_tip(buf, c.w as usize, c.h as usize, c.scale, m, &pal);
+                }
             }
-            if let Some(ref m) = c.tip {
-                composite_tip(buf, c.w as usize, c.h as usize, c.scale, m, &pal);
+            if let Some(ref m) = c.draft_mask {
+                composite_preview(buf, c.w as usize, c.h as usize, c.scale, m, &pal);
             }
+        } else {
+            // 会话未激活时只有失败提示气泡，其余区域全透明
+            c.hovered = false;
+            buf.fill(0);
         }
-        if let Some(ref m) = c.draft_mask {
-            composite_preview(buf, c.w as usize, c.h as usize, c.scale, m, &pal);
+        if bubble_active {
+            if bubble_text != c.bubble_text || (c.bubble_scale - c.scale).abs() > 0.01 {
+                c.bubble_text = bubble_text;
+                c.bubble_scale = c.scale;
+                c.bubble_mask = build_bubble_mask(&c.bubble_text, c.scale);
+            }
+            if let Some(ref m) = c.bubble_mask {
+                composite_bubble(
+                    buf,
+                    c.w as usize,
+                    c.h as usize,
+                    c.scale,
+                    m,
+                    &pal,
+                    0.0,
+                    BUBBLE_RADIUS,
+                    pal.tip_bg_a,
+                    pal.ring_a,
+                );
+            }
+        } else {
+            c.bubble_mask = None;
+            c.bubble_text.clear();
         }
         present(h, c);
     });
@@ -923,11 +1050,20 @@ unsafe fn show_now(h: HWND) {
         c.draft_mask = None;
         c.draft_text.clear();
         c.draft_scale = 0.0;
+        c.bubble_mask = None;
+        c.bubble_text.clear();
+        c.bubble_scale = 0.0;
         c.bits = std::ptr::null_mut(); // 尺寸可能变了
+        let session = SHOWN.load(Ordering::SeqCst);
         if ensure_buffer(c) {
             let n = (w as usize) * (hgt as usize) * 4;
             let buf = std::slice::from_raw_parts_mut(c.bits, n);
-            render_frame(buf, w as usize, hgt as usize, scale, 0.0, 0.0, false);
+            if session {
+                render_frame(buf, w as usize, hgt as usize, scale, 0.0, 0.0, false);
+            } else {
+                // 仅显示失败气泡时首帧不画胶囊本体，避免闪现
+                buf.fill(0);
+            }
             c.t0 = Instant::now();
             c.last_tick = c.t0;
             present(h, c);
@@ -957,11 +1093,29 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             LRESULT(0)
         }
         WM_CAP_HIDE => {
-            hide_now(h);
+            let bubble_alive = BUBBLE
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|(_, until)| Instant::now() < *until))
+                .unwrap_or(false);
+            if !bubble_alive {
+                hide_now(h);
+            }
+            LRESULT(0)
+        }
+        WM_CAP_BUBBLE => {
+            if !SHOWN.load(Ordering::SeqCst) {
+                show_now(h);
+            }
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_TICK => {
-            if SHOWN.load(Ordering::SeqCst) {
+            let bubble_alive = BUBBLE
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|(_, until)| Instant::now() < *until))
+                .unwrap_or(false);
+            if SHOWN.load(Ordering::SeqCst) || bubble_alive {
                 tick(h);
             }
             LRESULT(0)
@@ -1114,6 +1268,24 @@ pub fn set_draft(text: &str) {
     if let Ok(mut g) = DRAFT_TEXT.lock() {
         if g.as_str() != text {
             *g = text.to_string();
+        }
+    }
+}
+
+/// 显示语音失败/提示柔和气泡：复用胶囊分层窗口的顶部透明区，不抢焦点，
+/// `duration_ms` 后自动消失；即使胶囊会话未激活也可单独显示，用于替代模态 MessageBoxW。
+pub fn show_bubble(msg: &str, duration_ms: u64) {
+    let clean: String = msg.chars().filter(|&c| c != '\r').take(160).collect();
+    if clean.trim().is_empty() {
+        return;
+    }
+    let until = Instant::now() + Duration::from_millis(duration_ms.clamp(1000, 15000));
+    if let Ok(mut g) = BUBBLE.lock() {
+        *g = Some((clean, until));
+    }
+    if let Some(h) = hwnd() {
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_CAP_BUBBLE, WPARAM(0), LPARAM(0));
         }
     }
 }
@@ -1442,6 +1614,32 @@ mod tests {
             assert_eq!(c.bits, p);
             c.free();
             assert!(c.bits.is_null());
+        }
+    }
+
+    /// T10 补齐：语音失败柔和气泡可在胶囊隐藏时单独显示，文字可见、胶囊区域透明、限时自动消失。
+    #[test]
+    fn soft_failure_bubble_renders_without_pill() {
+        unsafe {
+            let (w, h) = (FRAME_W as usize, TOTAL_H as usize);
+            let mut buf = vec![0u8; w * h * 4];
+            let pal = palette();
+            let mask = build_bubble_mask("还没有安装离线语音包。\n请打开 设置 → 语音 → 下载语音包。", 1.0)
+                .expect("多行气泡蒙版应生成成功");
+            assert_eq!((mask.w, mask.h), (BUBBLE_W as usize, BUBBLE_H as usize));
+            assert!(mask.a.iter().any(|&a| a > 64), "气泡文字应可见");
+            composite_bubble(&mut buf, w, h, 1.0, &mask, &pal, 0.0, BUBBLE_RADIUS, pal.tip_bg_a, pal.ring_a);
+            let bx = (w - mask.w) / 2;
+            assert!(px(&buf, w, bx + 14, 18).3 > 200, "气泡应有柔和底色");
+            assert_eq!(px(&buf, w, w / 2, h - 20).3, 0, "胶囊未激活时下半部应全透明");
+            assert!(build_bubble_mask("   ", 1.0).is_none());
+        }
+        show_bubble("没有检测到麦克风声音。", 5000);
+        let (msg, until) = BUBBLE.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("气泡状态应写入");
+        assert_eq!(msg, "没有检测到麦克风声音。");
+        assert!(until > Instant::now());
+        if let Ok(mut g) = BUBBLE.lock() {
+            *g = None;
         }
     }
 }

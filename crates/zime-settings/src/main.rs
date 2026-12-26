@@ -1837,7 +1837,7 @@ impl App {
                 self.draft.bar_show = canon.split(',').map(|x| x.to_string()).collect();
             }
             Message::ThemePreset(v) => self.draft.theme_preset = v,
-            Message::CandOpacity(n) => self.draft.cand_opacity = n.clamp(60, 100),
+            Message::CandOpacity(n) => self.draft.cand_opacity = n.clamp(85, 100),
             Message::CandShadow(on) => self.draft.cand_shadow = on,
             Message::ExportDiag => match export_diag() {
                 Ok(p) => {
@@ -3147,7 +3147,7 @@ impl App {
         let path = self.cfg_io_path.trim().to_string();
         let mut col = column![
             section_title("配置导入 / 导出", u),
-            text("把当前配置（config.ini）导出到一个绝对路径的 .ini 文件，或从导出的文件导入并覆盖当前配置。导入前会自动把旧配置备份为 config.ini.bak；只认已支持的配置键，非法值按默认值回落。外观、主题、状态栏等导入后立即生效；输入方案、模糊音、学习开关、每页候选与同步目录在重启服务后完全生效。")
+            text("导出当前配置、置顶与自定义词、学习词频和自定义短语到绝对路径 .ini 文件（不含语音密钥与输入原文）；导入会校验并备份旧文件为 .bak，失败自动回滚，且保留本机语音密钥。外观、主题、状态栏等导入后立即生效；输入方案、模糊音、学习开关与同步目录在重启服务后完全生效。")
                 .size(12)
                 .color(u.muted),
         ]
@@ -3762,7 +3762,7 @@ impl App {
         col = col.push(
             column![
                 text("自定义短语（缩写代码 → 短语）").size(13).color(u.txt),
-                text("输入完整的缩写代码（英文字母 / 数字，大小写不敏感，最长 32 位）后，短语会出现在该拼写的候选最前，并带「短」来源微标。短语最长 200 字，不含制表符 / 换行。")
+                text("输入完整的缩写代码（英文字母 / 数字，大小写不敏感，最长 32 位）后，短语会出现在该拼写的候选最前，并带「短」来源微标。正文最长 1000 字，用 \\n 表示换行（候选窗只显示首行标题，上屏展开全文）；支持 {date} / {time} / {datetime} 变量。")
                     .size(12)
                     .color(u.muted),
                 row![
@@ -3773,7 +3773,7 @@ impl App {
                         .size(13)
                         .width(Length::Fixed(200.0))
                         .style(text_input_style),
-                    text_input("短语内容（如 感谢您的来信，我们会尽快处理。）", &self.phrase_text)
+                    text_input("短语内容（如 地址\\n邮编；支持 {date}）", &self.phrase_text)
                         .on_input(Message::PhraseText)
                         .on_submit(Message::PhraseAdd)
                         .padding([7, 10])
@@ -4674,11 +4674,11 @@ impl App {
                 .on_press(Message::ThemePreset(p.id.to_string()));
             swatches = swatches.push(b);
         }
-        let opacity_opts: Vec<Opt<u32>> = (60..=100)
+        let opacity_opts: Vec<Opt<u32>> = (85..=100)
             .step_by(5)
             .map(|n| Opt::new(n, format!("{}%", n)))
             .collect();
-        let cur_op = self.draft.cand_opacity.clamp(60, 100);
+        let cur_op = self.draft.cand_opacity.clamp(85, 100);
         let col = column![
             section_title("外观", u),
             field("外观主题", pick(theme_opts, theme_sel, Message::Theme), u),
@@ -6404,7 +6404,7 @@ fn tab_title(tab: Tab) -> &'static str {
 fn format_cfgexport_result(path: &str, resp: &str) -> String {
     if let Some(rest) = resp.trim().strip_prefix("OK cfgexport ") {
         let n: u64 = rest.trim().parse().unwrap_or(0);
-        format!("已导出配置到 {}（{} 字节）。", path, n)
+        format!("已导出配置与用户词表/短语到 {}（{} 字节，已剔除语音密钥）。", path, n)
     } else {
         dict_fail("导出配置", "cfgexport", resp)
     }
@@ -6414,7 +6414,7 @@ fn format_cfgexport_result(path: &str, resp: &str) -> String {
 fn format_cfgimport_result(resp: &str) -> String {
     if let Some(rest) = resp.trim().strip_prefix("OK cfgimport ") {
         let n: u64 = rest.trim().parse().unwrap_or(0);
-        format!("已导入配置（共 {} 项）。外观、主题、状态栏等已即时生效；输入方案、模糊音、学习开关、每页候选与同步目录将在重启服务后完全生效。旧配置已备份为 config.ini.bak。", n)
+        format!("已导入配置（共 {} 项）与用户词表/短语。外观、主题、状态栏等已即时生效；输入方案、模糊音、学习开关与同步目录将在重启服务后完全生效。旧文件已备份为 .bak，本机语音密钥保持不变。", n)
     } else {
         dict_fail("导入配置", "cfgimport", resp)
     }

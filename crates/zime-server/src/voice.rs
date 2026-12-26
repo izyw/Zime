@@ -614,21 +614,10 @@ pub fn stop(cancel: bool) -> Result<(), String> {
 /// 「按一下开始、再按一下结束」的触发入口：热键 toggle 模式与状态栏麦克风按钮共用。
 /// 非阻塞——会话收尾要等精修与提交（一两百毫秒），不能卡住热键线程或状态栏窗口线程；
 /// 开始后由后台线程监听 Esc（按下即取消并清掉草稿，与 hold 模式一致）。
-/// 模态提示框（语音按钮/热键启动失败时用；独立语音线程调用，不阻塞主循环）。
+/// 柔和胶囊气泡提示（T10 补齐；独立语音线程调用，不阻塞主循环、不抢焦点）。
+/// 取代原模态 MessageBoxW：失败提示在屏幕下方以胶囊同款气泡短暂出现并自动消失。
 fn alert(msg: &str) {
-    let t: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
-    let c: Vec<u16> = "Zime 语音输入".encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
-            None,
-            windows::core::PCWSTR(t.as_ptr()),
-            windows::core::PCWSTR(c.as_ptr()),
-            windows::Win32::UI::WindowsAndMessaging::MB_OK
-                | windows::Win32::UI::WindowsAndMessaging::MB_ICONINFORMATION
-                | windows::Win32::UI::WindowsAndMessaging::MB_TOPMOST
-                | windows::Win32::UI::WindowsAndMessaging::MB_SETFOREGROUND,
-        );
-    }
+    crate::capsule::show_bubble(msg, 5000);
 }
 
 /// 开始/取消启动时的可见反馈：胶囊与状态栏麦克风高亮立即出现，不等引擎与麦克风就绪。

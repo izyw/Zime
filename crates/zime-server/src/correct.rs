@@ -260,6 +260,29 @@ impl FuzzyFold {
     }
 }
 
+/// 纯判定：给定候选词读音串（逗号分隔多读音）与输入拼写，是否属于模糊音命中
+/// （精确读音与拼写不一致，但按模糊规则折叠后一致）。不依赖词典，便于单测。
+pub fn fuzzy_hit_with_pinyin(pinyin: &str, spelling: &str, fuzzy: &FuzzyFold) -> bool {
+    if fuzzy.is_inert() || pinyin.is_empty() || spelling.is_empty() {
+        return false;
+    }
+    let folded_want = fuzzy.fold_spelling(spelling);
+    pinyin
+        .split(',')
+        .any(|p| p != spelling && fuzzy.fold_pinyin(p) == folded_want)
+}
+
+/// 候选词是否由模糊音规则命中（供候选「糊」微标解释来源）。
+pub fn fuzzy_hit(word: &str, spelling: &str, fuzzy: &FuzzyFold) -> bool {
+    if fuzzy.is_inert() {
+        return false;
+    }
+    match info_map().get(word) {
+        Some(info) => fuzzy_hit_with_pinyin(&info.pinyin, spelling, fuzzy),
+        None => false,
+    }
+}
+
 /// 把无空格拼写切成最少个数的合法音节（DP 回溯）；切不动返回 None。
 pub fn split_syllables(s: &str) -> Option<Vec<&str>> {
     let b = s.as_bytes();
@@ -594,6 +617,19 @@ mod tests {
                 .as_deref(),
             Some("zhuangtai")
         );
+    }
+
+    #[test]
+    fn fuzzy_hit_with_pinyin_marks_only_real_fuzzy_matches() {
+        let zh_z = FuzzyFold::from_csv("zh=z");
+        assert!(fuzzy_hit_with_pinyin("zhi", "zi", &zh_z));
+        assert!(!fuzzy_hit_with_pinyin("zhi", "zhi", &zh_z));
+        assert!(!fuzzy_hit_with_pinyin("zhi", "zi", &FuzzyFold::from_csv("")));
+        assert!(!fuzzy_hit_with_pinyin("", "zi", &zh_z));
+        assert!(!fuzzy_hit_with_pinyin("zhi", "", &zh_z));
+        let all = FuzzyFold::from_csv("zh=z,ch=c,sh=s,n=l,f=h,an=ang,en=eng,in=ing");
+        assert!(fuzzy_hit_with_pinyin("zhongguo", "zongguo", &all));
+        assert!(!fuzzy_hit_with_pinyin("zhongguo", "zhongguo", &all));
     }
 
     #[test]

@@ -210,6 +210,8 @@ static PIN_HOOK: Mutex<Option<fn(&str, &str) -> bool>> = Mutex::new(None);
 static MENU_HOOK: Mutex<Option<fn(usize)>> = Mutex::new(None);
 /// 候选来源微标（T13）：由 main 注入；参数（显示拼写、候选词、页内下标）→ 来源类别（0 = 引擎不标）。
 static TAG_HOOK: Mutex<Option<fn(&str, &str, usize) -> u8>> = Mutex::new(None);
+/// 页级来源微标：一次算出整页所有候选的标签，避免每候选重复加锁查词表。
+static PAGE_TAG_HOOK: Mutex<Option<fn(&str, &[String]) -> Vec<u8>>> = Mutex::new(None);
 
 /// 候选项来源类别（与 main 的 `window_src_tag` 对应；0 = 普通引擎候选，不画徽标）。
 pub const TAG_NONE: u8 = 0;
@@ -225,6 +227,10 @@ pub const TAG_LONG: u8 = 4;
 pub const TAG_PIN: u8 = 5;
 /// 自定义短语（T6：缩写代码 → 短语）
 pub const TAG_PHRASE: u8 = 6;
+/// 模糊音命中（T13 补齐：解释「为什么是这个候选」）
+pub const TAG_FUZZY: u8 = 7;
+/// 自动纠错命中（T13 补齐）
+pub const TAG_CORRECT: u8 = 8;
 
 /// 来源微标的单字标签。
 pub fn tag_label(t: u8) -> &'static str {
@@ -235,8 +241,15 @@ pub fn tag_label(t: u8) -> &'static str {
         TAG_SYM => "符",
         TAG_LONG => "补",
         TAG_PIN => "顶",
+        TAG_FUZZY => "糊",
+        TAG_CORRECT => "纠",
         _ => "",
     }
+}
+
+/// 是否属于「匹配解释」类微标（决定拼音下是否加浅点线）。
+pub fn is_match_tag(t: u8) -> bool {
+    matches!(t, TAG_FUZZY | TAG_CORRECT)
 }
 
 fn tag_of(spelling: &str, word: &str, i: usize) -> u8 {
@@ -244,8 +257,24 @@ fn tag_of(spelling: &str, word: &str, i: usize) -> u8 {
     hook.map(|f| f(spelling, word, i)).unwrap_or(TAG_NONE)
 }
 
+/// 整页一次计算来源 / 匹配微标；未注册页级 hook 时回退逐项 hook。
+fn page_tags(spelling: &str, items: &[String]) -> Vec<u8> {
+    if let Some(f) = PAGE_TAG_HOOK.lock().ok().and_then(|g| *g) {
+        let mut tags = f(spelling, items);
+        tags.resize(items.len(), TAG_NONE);
+        return tags;
+    }
+    (0..items.len()).map(|i| tag_of(spelling, &items[i], i)).collect()
+}
+
 pub fn set_tag_hook(f: fn(&str, &str, usize) -> u8) {
     if let Ok(mut g) = TAG_HOOK.lock() {
+        *g = Some(f);
+    }
+}
+
+pub fn set_page_tag_hook(f: fn(&str, &[String]) -> Vec<u8>) {
+    if let Ok(mut g) = PAGE_TAG_HOOK.lock() {
         *g = Some(f);
     }
 }
@@ -939,9 +968,10 @@ fn compute_layout(
     l.kind = kind;
     let pins: Vec<bool> = items.iter().map(|it| pinned_item(spelling, it)).collect();
     l.pinned = pins.clone();
-    // 来源微标（T13）：只在横向形态（双行 / 单行 / 单行折行）绘制，面板与竖向不占位
-    let tags: Vec<u8> = if matches!(kind, Kind::Double | Kind::Single | Kind::SingleWrap) {
-        (0..items.len()).map(|i| tag_of(spelling, &items[i], i)).collect()
+    // 来源 / 匹配微标（T13）：每页一次计算，避免每候选重复加锁查词表；
+    // 横向形态在词后留格绘制，panel 形态在格右上角轻标，竖向形态不画。
+    let tags: Vec<u8> = if matches!(kind, Kind::Double | Kind::Single | Kind::SingleWrap | Kind::Panel) {
+        page_tags(spelling, items)
     } else {
         vec![TAG_NONE; items.len()]
     };
@@ -1797,6 +1827,25 @@ fn paint(h: HWND, dc: HDC) {
         let ascii = ascii_on();
         let py_fg = if ascii { t.ink3 } else { t.ink2 };
         draw_gdi(dc, &disp, l.py_rect, py_font(l.font_py), py_fg, DT_LEFT);
+        // 匹配解释（T13 补齐）：仅双行形态、纠错或模糊音命中时，在组字串下沿加 1px 浅点线
+        if l.kind == Kind::Double
+            && !ascii
+            && l.tags.iter().any(|&t| is_match_tag(t))
+        {
+            let y = l.py_rect.bottom - sc(2).max(1);
+            let dot = sc(2).max(1);
+            let step = sc(6).max(2);
+            let line_col = mixc(t.surface, t.accent, 0.35);
+            let mut x = l.py_rect.left;
+            while x + dot <= l.py_rect.right {
+                fill_rect_color(
+                    dc,
+                    &RECT { left: x, top: y, right: x + dot, bottom: y + 1 },
+                    line_col,
+                );
+                x += step;
+            }
+        }
         if l.en_rect.right > l.en_rect.left {
             draw_gdi(dc, "EN", l.en_rect, mono(sc(11)), t.ink3, DT_LEFT);
         }
@@ -1936,20 +1985,31 @@ fn paint(h: HWND, dc: HDC) {
                 round_stroke(dc, rr, sc(T::ITEM_RADIUS) + o, pen_q, t.accent, t.surface);
             }
         }
-        // 候选来源微标（T13）：非引擎来源在词后画一枚小徽标（短 / 造 / 符 / 补）
-        if matches!(l.kind, Kind::Double | Kind::Single | Kind::SingleWrap) {
-            let tag = l.tags.get(i).copied().unwrap_or(TAG_NONE);
-            if tag != TAG_NONE {
-                if let Some(tr) = l.tag_rects.get(i).copied() {
-                    if tr.right > tr.left {
-                        let lab = tag_label(tag);
-                        let emph = tag == TAG_CUSTOM;
-                        let fgc = if emph { t.accent } else { t.ink2 };
-                        let bgc = mixc(under, if emph { t.accent } else { t.ink3 }, 0.13);
-                        round_fill(dc, tr, sc(3), bgc, under);
-                        draw_gdi(dc, lab, tr, font(sc(9)), fgc, DT_CENTER);
-                    }
+        // 候选来源 / 匹配微标（T13）：横向形态在词后画小徽标（短 / 造 / 符 / 补 / 糊 / 纠），
+        // panel 形态在格右上角轻标；竖向形态不画，避免挤压窄行。
+        let tag = l.tags.get(i).copied().unwrap_or(TAG_NONE);
+        if tag != TAG_NONE {
+            let tr = if matches!(l.kind, Kind::Double | Kind::Single | Kind::SingleWrap) {
+                l.tag_rects.get(i).copied().unwrap_or(RECT::default())
+            } else if l.kind == Kind::Panel {
+                let b = sc(14);
+                let g = sc(2);
+                RECT {
+                    left: r.right - b - g,
+                    top: r.top + g,
+                    right: r.right - g,
+                    bottom: r.top + b + g,
                 }
+            } else {
+                RECT::default()
+            };
+            if tr.right > tr.left {
+                let lab = tag_label(tag);
+                let emph = tag == TAG_CUSTOM || is_match_tag(tag);
+                let fgc = if emph { t.accent } else { t.ink2 };
+                let bgc = mixc(under, if emph { t.accent } else { t.ink3 }, 0.13);
+                round_fill(dc, tr, sc(3), bgc, under);
+                draw_gdi(dc, lab, tr, font(sc(9)), fgc, DT_CENTER);
             }
         }
     }
@@ -3085,9 +3145,20 @@ mod tests {
                 "带徽标应比无徽标占位更宽: 末项右缘 {} vs {}，窗宽 {} vs {}",
                 tagged.rects[3].right, plain.rects[3].right, tagged.w, plain.w
             );
-            // 面板/竖向形态走独立布局分支，不生成徽标（不占位、不画徽标）
-            assert!(panel.tag_rects.is_empty(), "面板形态不应生成徽标矩形");
-            assert!(panel.tags.iter().all(|&t| t == TAG_NONE), "面板形态不应查询来源微标");
+            // 面板形态不占用词后徽标矩形，但保留 tags 供格右上角轻标（T13 补齐）
+            assert!(panel.tag_rects.is_empty(), "面板形态不应生成词后徽标矩形");
+            assert_eq!(panel.tags, vec![TAG_NONE, TAG_LEARNED, TAG_NONE, TAG_NONE]);
+            // 页级 hook：整页一次算出标签，优先于逐项 hook
+            *PAGE_TAG_HOOK.lock().unwrap() = Some(|sp, words| {
+                words.iter().map(|w| if sp == "t13page" && w == "测试" { TAG_FUZZY } else { TAG_NONE }).collect()
+            });
+            let page_tagged = compute_layout(dc, &items, "t13page", 0, false, 100, 100);
+            *PAGE_TAG_HOOK.lock().unwrap() = None;
+            assert_eq!(page_tagged.tags, vec![TAG_NONE, TAG_NONE, TAG_FUZZY, TAG_NONE]);
+            assert_eq!(tag_label(TAG_FUZZY), "糊");
+            assert_eq!(tag_label(TAG_CORRECT), "纠");
+            assert!(is_match_tag(TAG_FUZZY) && is_match_tag(TAG_CORRECT));
+            assert!(!is_match_tag(TAG_CUSTOM));
         }
     }
 }
