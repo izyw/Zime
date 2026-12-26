@@ -727,6 +727,48 @@ def sec_set(r, srv):
 
 
 # ---------------------------------------------------------------------------
+# 2b. 自定义短语（V1.4.9 T6）
+# ---------------------------------------------------------------------------
+
+
+def sec_phrase(r, srv):
+    print("\n[phrase] 自定义短语：添加 / 注入 / 去重 / 校验 / 删除")
+    code = "zzphrt6"
+    phrase = "测试短语T6"
+    srv.rq("ZPHRASE DEL %s %s" % (hx(phrase), hx(code)))
+    r.eq("ZPHRASE ADD 非法代码拒绝", srv.rq("ZPHRASE ADD %s %s" % (hx("bad-code"), hx(phrase))), "ERR zphrase")
+    r.eq("ZPHRASE ADD 空短语拒绝", srv.rq("ZPHRASE ADD %s %s" % (hx(code), hx("   "))), "ERR zphrase")
+    r.eq("ZPHRASE ADD 新短语", srv.rq("ZPHRASE ADD %s %s" % (hx(code), hx(phrase))), "OK zphraseadd 1")
+    r.eq("ZPHRASE ADD 重复不新增", srv.rq("ZPHRASE ADD %s %s" % (hx(code), hx(phrase))), "OK zphraseadd 0")
+    lst = srv.rq("ZPHRASE LIST %s" % hx(code))
+    parts = lst.split()
+    ok_lst = len(parts) == 4 and parts[:3] == ["OK", "zphrase", "1"]
+    if ok_lst:
+        ok_lst = unhx(parts[3]).split("\t") == [code, phrase]
+    r.check("ZPHRASE LIST 含新短语（代码与正文）", ok_lst, lst)
+    # 注入：代码完整输入时短语排候选最前
+    c = cands(srv, code)
+    r.check("输入短语代码 → 短语排首页最前", bool(c) and c[0] == phrase, c[:3])
+    srv.rq("HIDE")
+    # 大小写不敏感
+    c2 = cands(srv, code.upper())
+    r.check("短语代码大小写不敏感", bool(c2) and c2[0] == phrase, c2[:3])
+    srv.rq("HIDE")
+    # ZFREQ LIST 同步列出短语来源
+    zl = srv.rq("ZFREQ LIST %s" % hx(phrase))
+    zp = zl.split()
+    zrows = [unhx(x) for x in zp[3:]] if zp[:2] == ["OK", "zfreq"] else []
+    ok_zl = any(row.split("\t")[:4] == [code, phrase, "0", "phrase"] for row in zrows)
+    r.check("ZFREQ LIST 含自定义短语来源（phrase）", ok_zl, zl[:160])
+    # 删除
+    r.eq("ZPHRASE DEL 删除短语", srv.rq("ZPHRASE DEL %s %s" % (hx(phrase), hx(code))), "OK zphrasedel 1")
+    r.eq("ZPHRASE DEL 再删为 0", srv.rq("ZPHRASE DEL %s %s" % (hx(phrase), hx(code))), "OK zphrasedel 0")
+    c3 = cands(srv, code)
+    r.check("删除后不再注入短语", phrase not in c3, c3[:3])
+    srv.rq("HIDE")
+
+
+# ---------------------------------------------------------------------------
 # 3. 细粒度模糊音
 # ---------------------------------------------------------------------------
 
@@ -1485,7 +1527,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--no-ui", action="store_true", help="跳过 UI 截图段")
     ap.add_argument("--update-baseline", action="store_true", help="重建 tools/baseline/*.bmp")
-    ap.add_argument("--only", default="", help="逗号分隔：proto,set,fuzzy,hotkey,check,voice,dict,ui")
+    ap.add_argument("--only", default="", help="逗号分隔：proto,set,phrase,fuzzy,hotkey,check,voice,dict,ui")
     args = ap.parse_args()
 
     try:
@@ -1510,6 +1552,8 @@ def main():
             sec_barhide(r, srv)
         if do("set"):
             sec_set(r, srv)
+        if do("phrase"):
+            sec_phrase(r, srv)
         if do("fuzzy"):
             sec_fuzzy(r, srv)
         if do("hotkey"):

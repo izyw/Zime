@@ -631,6 +631,7 @@ impl ZfReqRow {
             "learned" => "自造词",
             "pinned" => "置顶",
             "custom" => "自定义",
+            "phrase" => "自定义短语",
             "suppressed" => "已降权",
             _ => "其他",
         }
@@ -804,6 +805,9 @@ struct App {
     zfreq_note: String,
     zfreq_busy: Option<String>,
     zfreq_confirm: Option<String>,
+    /// 自定义短语添加表单（T6）
+    phrase_code: String,
+    phrase_text: String,
 }
 
 #[derive(Debug, Clone)]
@@ -958,6 +962,11 @@ enum Message {
     ZfreqClearCancel,
     ZfreqClear(String),
     ZfreqDone(String),
+    /// 自定义短语（T6）：缩写代码 / 短语正文输入、添加、完成提示
+    PhraseCode(String),
+    PhraseText(String),
+    PhraseAdd,
+    PhraseDone(String),
     Apply,
     Ok,
     Cancel,
@@ -1145,6 +1154,8 @@ impl App {
             zfreq_note: String::new(),
             zfreq_busy: None,
             zfreq_confirm: None,
+            phrase_code: String::new(),
+            phrase_text: String::new(),
             upd: UpdState::default(),
             upd_url: String::new(),
         };
@@ -2138,6 +2149,40 @@ impl App {
                 self.zfreq_busy = None;
                 self.zfreq_note = text;
                 self.reload_zfreq();
+            }
+            Message::PhraseCode(v) => {
+                self.phrase_code = v;
+            }
+            Message::PhraseText(v) => {
+                self.phrase_text = v;
+            }
+            Message::PhraseAdd => {
+                if self.zfreq_busy.is_some() {
+                    return Task::none();
+                }
+                let code = self.phrase_code.trim().to_string();
+                let phrase = self.phrase_text.trim().to_string();
+                if code.is_empty() || phrase.is_empty() {
+                    self.zfreq_note = "请先填写缩写代码与短语内容。".to_string();
+                    return Task::none();
+                }
+                self.zfreq_busy = Some(format!("正在添加自定义短语「{}」…", code));
+                self.zfreq_note.clear();
+                let line = format!("ZPHRASE ADD {} {}", hex_or_dash(&code), hex_or_dash(&phrase));
+                return Task::perform(
+                    async move { server_request(&line).unwrap_or_default() },
+                    move |r| Message::PhraseDone(format_zphraseadd_result(&code, &phrase, &r)),
+                );
+            }
+            Message::PhraseDone(text) => {
+                self.zfreq_busy = None;
+                self.zfreq_note = text;
+                self.reload_zfreq();
+                // 添加成功时清空表单，便于连续录入；失败保留内容方便修改
+                if self.zfreq_note.starts_with("已添加") {
+                    self.phrase_code.clear();
+                    self.phrase_text.clear();
+                }
             }
             Message::CheckUpdate => {
                 if self.upd.checking || self.upd.installing {
@@ -3358,6 +3403,7 @@ impl App {
         let mut n_learned = 0usize;
         let mut n_pinned = 0usize;
         let mut n_custom = 0usize;
+        let mut n_phrase = 0usize;
         let mut n_supp = 0usize;
         for r in &self.zfreq_rows {
             match r.source.as_str() {
@@ -3365,6 +3411,7 @@ impl App {
                 "learned" => n_learned += 1,
                 "pinned" => n_pinned += 1,
                 "custom" => n_custom += 1,
+                "phrase" => n_phrase += 1,
                 "suppressed" => n_supp += 1,
                 _ => {}
             }
@@ -3374,19 +3421,54 @@ impl App {
                 section_title("Zime 学习与词频", u),
                 Space::new().width(Length::Fill),
                 text(format!(
-                    "词频 {} · 自造词 {} · 置顶 {} · 自定义 {} · 降权 {}",
-                    n_freq, n_learned, n_pinned, n_custom, n_supp
+                    "词频 {} · 自造词 {} · 置顶 {} · 自定义 {} · 短语 {} · 降权 {}",
+                    n_freq, n_learned, n_pinned, n_custom, n_phrase, n_supp
                 ))
                 .size(12)
                 .color(u.muted),
             ]
             .align_y(iced::Alignment::Center)
             .width(Length::Fill),
-            text("这里集中管理 Zime 自己积累的学习数据：词频（userfreq.tsv）、自造词（learned_words.tsv）、置顶词（pinned.tsv）、自定义词（custom.tsv）与「不再提示」降权记录（suppressed.tsv）。降权后的词会靠后出现且不再被自动注入；删除会同时从词频与各词表里移除该词。")
+            text("这里集中管理 Zime 自己积累的学习数据：词频（userfreq.tsv）、自造词（learned_words.tsv）、置顶词（pinned.tsv）、自定义词（custom.tsv）、自定义短语（phrases.tsv）与「不再提示」降权记录（suppressed.tsv）。降权后的词会靠后出现且不再被自动注入；删除会同时从词频与各词表里移除该词。")
                 .size(12)
                 .color(u.muted),
         ]
         .spacing(8);
+        // 自定义短语（T6）：缩写代码 → 短语；输入完整代码时短语出现在候选最前并带「短」微标
+        let can_add = !busy
+            && !self.phrase_code.trim().is_empty()
+            && !self.phrase_text.trim().is_empty();
+        col = col.push(
+            column![
+                text("自定义短语（缩写代码 → 短语）").size(13).color(u.txt),
+                text("输入完整的缩写代码（英文字母 / 数字，大小写不敏感，最长 32 位）后，短语会出现在该拼写的候选最前，并带「短」来源微标。短语最长 200 字，不含制表符 / 换行。")
+                    .size(12)
+                    .color(u.muted),
+                row![
+                    text_input("缩写代码（如 dz）", &self.phrase_code)
+                        .on_input(Message::PhraseCode)
+                        .on_submit(Message::PhraseAdd)
+                        .padding([7, 10])
+                        .size(13)
+                        .width(Length::Fixed(200.0))
+                        .style(text_input_style),
+                    text_input("短语内容（如 感谢您的来信，我们会尽快处理。）", &self.phrase_text)
+                        .on_input(Message::PhraseText)
+                        .on_submit(Message::PhraseAdd)
+                        .padding([7, 10])
+                        .size(13)
+                        .width(Length::Fill)
+                        .style(text_input_style),
+                    button(text(if busy { "处理中…" } else { "添加短语" }).size(12))
+                        .padding([6, 14])
+                        .style(primary_button)
+                        .on_press_maybe(if can_add { Some(Message::PhraseAdd) } else { None }),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+            ]
+            .spacing(6),
+        );
         if self.zfreq_rows.is_empty() {
             col = col.push(
                 text("还没有学习记录。平时选词上屏、使用自造词或置顶/自定义词后，这里会出现对应条目。")
@@ -3421,7 +3503,7 @@ impl App {
                     );
                 }
                 line = line.push(text(row.source_label()).size(12).color(u.muted));
-                if row.source != "suppressed" {
+                if row.source != "suppressed" && row.source != "phrase" {
                     line = line.push(
                         button(text("降权").size(12))
                             .padding([3, 10])
@@ -3502,6 +3584,10 @@ impl App {
                     .padding([5, 12])
                     .style(secondary_button)
                     .on_press_maybe(if busy { None } else { Some(Message::ZfreqClearAsk("custom".into())) }),
+                button(text("清空短语").size(12))
+                    .padding([5, 12])
+                    .style(secondary_button)
+                    .on_press_maybe(if busy { None } else { Some(Message::ZfreqClearAsk("phrase".into())) }),
                 button(text("清空降权").size(12))
                     .padding([5, 12])
                     .style(secondary_button)
@@ -6110,9 +6196,26 @@ fn zfreq_kind_label(kind: &str) -> &'static str {
         "learned" => "自造词",
         "pinned" => "置顶词",
         "custom" => "自定义词",
+        "phrase" => "自定义短语",
         "suppressed" => "降权/不再提示记录",
         "all" => "全部学习与词频数据",
         _ => "所选数据",
+    }
+}
+
+/// ZPHRASE ADD 应答 → 中文提示。
+fn format_zphraseadd_result(code: &str, phrase: &str, resp: &str) -> String {
+    let t = resp.trim();
+    if let Some(rest) = t.strip_prefix("OK zphraseadd ") {
+        if rest.trim() == "1" {
+            format!("已添加自定义短语「{} → {}」。", code.trim().to_ascii_lowercase(), phrase)
+        } else {
+            format!("自定义短语「{} → {}」已存在，无需重复添加。", code.trim().to_ascii_lowercase(), phrase)
+        }
+    } else if t.starts_with("ERR zphrase") {
+        "添加失败：缩写代码需为 1–32 位英文字母或数字，短语需为 1–200 字且不含制表符 / 换行。".to_string()
+    } else {
+        dict_fail("添加自定义短语", "zphraseadd", resp)
     }
 }
 

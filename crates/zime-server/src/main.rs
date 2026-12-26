@@ -1250,6 +1250,102 @@ fn custom_file() -> std::path::PathBuf {
     data_home().join("custom_words.tsv")
 }
 
+// ---------------------------------------------------------------- 自定义短语（T6）
+//
+// 用户自己维护「缩写代码 → 短语」：输入完整代码（纯 ASCII 字母/数字，大小写不敏感）时，
+// 短语注入首页候选最前（排在置顶词之后、自定义词之前），并带「短」来源微标。
+// 存储独立于自定义词库（custom_words.tsv）：`phrases.tsv`，每行 `代码<Tab>短语`。
+static PHRASES: Mutex<Option<Arc<Vec<(String, String)>>>> = Mutex::new(None);
+const PHRASE_MAX: usize = 500;
+const PHRASE_CODE_MAX: usize = 32;
+const PHRASE_TEXT_MAX: usize = 200;
+
+fn phrases_file() -> std::path::PathBuf {
+    data_home().join("phrases.tsv")
+}
+
+fn phrases_list() -> Arc<Vec<(String, String)>> {
+    let mut g = PHRASES.lock().unwrap_or_else(|e| e.into_inner());
+    if g.is_none() {
+        *g = Some(Arc::new(load_pairs(&phrases_file())));
+    }
+    g.as_ref().cloned().unwrap_or_else(|| Arc::new(Vec::new()))
+}
+
+/// 规范化自定义短语代码：去空白后转小写，只允许 ASCII 字母/数字，长度 1..=32。
+fn phrase_code_norm(code: &str) -> Option<String> {
+    let c = code.trim().to_ascii_lowercase();
+    if c.is_empty() || c.len() > PHRASE_CODE_MAX || !c.chars().all(|ch| ch.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(c)
+}
+
+/// 校验并规范化短语正文：去首尾空白，非空、不超过 200 字符、不含制表符/换行。
+fn phrase_text_norm(text: &str) -> Option<String> {
+    let t = text.trim();
+    if t.is_empty() || t.chars().count() > PHRASE_TEXT_MAX || t.chars().any(|c| c == '\t' || c == '\n' || c == '\r') {
+        return None;
+    }
+    Some(t.to_string())
+}
+
+/// 新增自定义短语；返回 `Some(true)` 新增、`Some(false)` 已存在、`None` 参数无效。
+fn phrase_add(code: &str, phrase: &str) -> Option<bool> {
+    let code = phrase_code_norm(code)?;
+    let phrase = phrase_text_norm(phrase)?;
+    {
+        let mut g = PHRASES.lock().unwrap_or_else(|e| e.into_inner());
+        let list = Arc::make_mut(g.get_or_insert_with(|| Arc::new(Vec::new())));
+        if list.iter().any(|(c, p)| *c == code && *p == phrase) {
+            return Some(false);
+        }
+        if list.len() >= PHRASE_MAX {
+            let drop = list.len() + 1 - PHRASE_MAX;
+            list.drain(0..drop);
+        }
+        list.push((code.clone(), phrase.clone()));
+    }
+    if let Ok(g) = PHRASES.lock() {
+        if let Some(list) = g.as_ref() {
+            save_pairs(&phrases_file(), list);
+        }
+    }
+    log(&format!("PHRASE add {:?} -> {:?}", code, phrase));
+    bump_rank_gen();
+    Some(true)
+}
+
+/// 删除自定义短语（按短语正文，可选限定代码）；返回删除条数。
+fn phrase_del(phrase: &str, code: Option<&str>) -> usize {
+    let Some(text) = phrase_text_norm(phrase) else {
+        return 0;
+    };
+    let want_code = code.and_then(phrase_code_norm);
+    let _ = phrases_list();
+    let mut g = PHRASES.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(list) = g.as_mut() else {
+        return 0;
+    };
+    let list = Arc::make_mut(list);
+    let before = list.len();
+    list.retain(|(c, p)| {
+        !(p == &text && match &want_code {
+            Some(wc) => c == wc,
+            None => true,
+        })
+    });
+    let removed = before - list.len();
+    if removed > 0 {
+        let snapshot = list.clone();
+        drop(g);
+        save_pairs(&phrases_file(), &snapshot);
+        bump_rank_gen();
+        log(&format!("PHRASE del {:?} code={:?} removed={}", text, want_code, removed));
+    }
+    removed
+}
+
 fn load_pairs(path: &std::path::Path) -> Vec<(String, String)> {
     let Ok(s) = std::fs::read_to_string(path) else {
         return Vec::new();
@@ -1629,6 +1725,11 @@ fn zfreq_list(filter: &str) -> String {
             rows.push((sp.clone(), w.clone(), 0, "custom", 0));
         }
     }
+    for (sp, w) in phrases_list().iter() {
+        if hit(sp, w) {
+            rows.push((sp.clone(), w.clone(), 0, "phrase", 0));
+        }
+    }
     for e in suppressed_list().iter() {
         if hit(&e.spelling, &e.word) {
             rows.push((e.spelling.clone(), e.word.clone(), 0, "suppressed", e.ts));
@@ -1687,9 +1788,11 @@ fn zfreq_del(word: &str, spelling: Option<&str>) -> usize {
     let _ = pinned_list();
     let _ = custom_list();
     let _ = suppressed_list();
+    let _ = phrases_list();
     removed += delete_pairs_where(&LEARNED, &learned_file(), word, spelling);
     removed += delete_pairs_where(&PINNED, &pinned_file(), word, spelling);
     removed += delete_pairs_where(&CUSTOM, &custom_file(), word, spelling);
+    removed += phrase_del(word, spelling);
     // 抑制表结构不同，单独删
     {
         let mut g = SUPPRESSED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1775,6 +1878,16 @@ fn zfreq_clear(kind: &str) -> Option<usize> {
             let _ = save_pairs(&custom_file(), &[]);
         }
     }
+    if all || kind == "phrase" {
+        let _ = phrases_list();
+        if let Ok(mut g) = PHRASES.lock() {
+            if let Some(list) = g.as_mut() {
+                removed += list.len();
+                *list = Arc::new(Vec::new());
+            }
+            let _ = save_pairs(&phrases_file(), &[]);
+        }
+    }
     if all || kind == "suppressed" {
         let _ = suppressed_list();
         if let Ok(mut g) = SUPPRESSED.lock() {
@@ -1785,7 +1898,7 @@ fn zfreq_clear(kind: &str) -> Option<usize> {
             let _ = save_suppressed(&[]);
         }
     }
-    if !(all || matches!(kind, "freq" | "learned" | "pinned" | "custom" | "suppressed")) {
+    if !(all || matches!(kind, "freq" | "learned" | "pinned" | "custom" | "phrase" | "suppressed")) {
         return None;
     }
     if removed > 0 {
@@ -1818,25 +1931,35 @@ fn window_src_tag(_spelling: &str, word: &str, i: usize) -> u8 {
     let slots = LAST_PAGE.lock().ok().map(|g| g.1.clone()).unwrap_or_default();
     let slot = slots.get(i);
     let inj = matches!(slot, Some(PSlot::Inj(w)) if w == word);
-    let (pinned, custom, learned) = if inj {
+    let (pinned, custom, learned, phrase) = if inj {
         (
             pinned_list().iter().any(|(_, x)| x == word),
             custom_list().iter().any(|(_, x)| x == word),
             learned_list().iter().any(|(_, x)| x == word),
+            phrases_list().iter().any(|(_, x)| x == word),
         )
     } else {
-        (false, false, false)
+        (false, false, false, false)
     };
-    classify_src_tag(slot, word, pinned, custom, learned)
+    classify_src_tag(slot, word, pinned, custom, learned, phrase)
 }
 
 /// 纯映射：给定槽位与词表归属，判断该候选项的来源微标类别（便于单测）。
-fn classify_src_tag(slot: Option<&PSlot>, word: &str, pinned: bool, custom: bool, learned: bool) -> u8 {
+fn classify_src_tag(
+    slot: Option<&PSlot>,
+    word: &str,
+    pinned: bool,
+    custom: bool,
+    learned: bool,
+    phrase: bool,
+) -> u8 {
     match slot {
         Some(PSlot::Inj(w)) if w == word => {
             if pinned {
                 // 置顶词由钉子标识，不重复画微标
                 window::TAG_NONE
+            } else if phrase {
+                window::TAG_PHRASE
             } else if custom {
                 window::TAG_CUSTOM
             } else if learned {
@@ -1876,6 +1999,11 @@ fn inject_words(spelling: &str, items: &[String]) -> Vec<String> {
             out.push(w.to_string());
         }
     };
+    for (sp, w) in phrases_list().iter() {
+        if !spelling.is_empty() && sp.eq_ignore_ascii_case(spelling) {
+            add(w, &mut out);
+        }
+    }
     for (sp, w) in pinned_list().iter() {
         if pair_matches(sp, spelling) {
             add(w, &mut out);
@@ -5407,11 +5535,74 @@ fn handle_line(line: &str) -> (String, bool) {
             log(&format!("CMENU idx={} op={} done={}", idx, op, done as u8));
             (format!("OK cmenu {}\n", done as u8), false)
         }
+        // ZPHRASE：自定义短语管理（设置「词库」页与测试用，V1.4.9 T6）
+        //   ZPHRASE LIST [<hex 过滤词>]           → OK zphrase <n> <hex(code\tphrase)...>
+        //   ZPHRASE ADD  <hex code> <hex phrase>  → OK zphraseadd <1 新增|0 已存在> / ERR zphrase
+        //   ZPHRASE DEL  <hex phrase> [<hex code|->] → OK zphrasedel <n>
+        "ZPHRASE" => {
+            let sub = it.next().unwrap_or("");
+            match sub {
+                "LIST" => {
+                    let filter = match it.next() {
+                        Some(h) => match hex_decode(h) {
+                            Some(v) => v,
+                            None => return ("ERR badarg\n".to_string(), false),
+                        },
+                        None => String::new(),
+                    };
+                    let f_low = filter.to_lowercase();
+                    let hit = |c: &str, p: &str| {
+                        filter.is_empty()
+                            || c.to_lowercase().contains(&f_low)
+                            || p.to_lowercase().contains(&f_low)
+                    };
+                    let rows: Vec<String> = phrases_list()
+                        .iter()
+                        .filter(|(c, p)| hit(c, p))
+                        .map(|(c, p)| hex_encode(&format!("{}\t{}", c, p)))
+                        .collect();
+                    let mut out = format!("OK zphrase {}", rows.len());
+                    for r in rows {
+                        out.push(' ');
+                        out.push_str(&r);
+                    }
+                    out.push('\n');
+                    (out, false)
+                }
+                "ADD" => {
+                    let Some(code) = it.next().and_then(hex_decode) else {
+                        return ("ERR badarg\n".to_string(), false);
+                    };
+                    let Some(phrase) = it.next().and_then(hex_decode) else {
+                        return ("ERR badarg\n".to_string(), false);
+                    };
+                    match phrase_add(&code, &phrase) {
+                        Some(added) => (format!("OK zphraseadd {}\n", added as u8), false),
+                        None => ("ERR zphrase\n".to_string(), false),
+                    }
+                }
+                "DEL" => {
+                    let Some(phrase) = it.next().and_then(hex_decode) else {
+                        return ("ERR badarg\n".to_string(), false);
+                    };
+                    let code = match it.next() {
+                        Some("-") | None => None,
+                        Some(h) => match hex_decode(h) {
+                            Some(v) => Some(v),
+                            None => return ("ERR badarg\n".to_string(), false),
+                        },
+                    };
+                    let n = phrase_del(&phrase, code.as_deref());
+                    (format!("OK zphrasedel {}\n", n), false)
+                }
+                _ => ("ERR badarg\n".to_string(), false),
+            }
+        }
         // ZFREQ：自造词 / 词频 / 降权管理（设置「词库」页与测试用）
         //   ZFREQ LIST [<hex 过滤词>]        → OK zfreq <n> <hex 行...>（行=sp\tword\tcount\tsource\tts）
         //   ZFREQ DEL  <hex 词> [<hex 拼写|->] → OK zfreqdel <n>
         //   ZFREQ DOWN <hex 词> [<hex 拼写|->] → OK zfreqdown <0|1>
-        //   ZFREQ CLEAR <freq|learned|pinned|custom|suppressed|all> → OK zfreqclear <n>
+        //   ZFREQ CLEAR <freq|learned|pinned|custom|phrase|suppressed|all> → OK zfreqclear <n>
         //   ZFREQ DECAY                      → OK zfreqdecay <n>（词频一次性减半，归零丢弃）
         "ZFREQ" => {
             let sub = it.next().unwrap_or("");
@@ -7503,21 +7694,41 @@ mod tests {
     }
 
     #[test]
+    fn phrase_norm_validation() {
+        assert_eq!(phrase_code_norm(" DZ ").as_deref(), Some("dz"));
+        assert_eq!(phrase_code_norm("a1b2").as_deref(), Some("a1b2"));
+        assert_eq!(phrase_code_norm(""), None);
+        assert_eq!(phrase_code_norm("   "), None);
+        assert_eq!(phrase_code_norm("a-b"), None);
+        assert_eq!(phrase_code_norm("中文"), None);
+        assert_eq!(phrase_code_norm(&"a".repeat(33)), None);
+        assert_eq!(phrase_code_norm(&"a".repeat(32)).map(|x| x.len()), Some(32));
+        assert_eq!(phrase_text_norm(" 你好 ").as_deref(), Some("你好"));
+        assert_eq!(phrase_text_norm(""), None);
+        assert_eq!(phrase_text_norm("   "), None);
+        assert_eq!(phrase_text_norm("a\tb"), None);
+        assert_eq!(phrase_text_norm("a\nb"), None);
+        assert_eq!(phrase_text_norm(&"字".repeat(201)), None);
+        assert_eq!(phrase_text_norm(&"字".repeat(200)).map(|x| x.chars().count()), Some(200));
+    }
+
+    #[test]
     fn candidate_source_tag_mapping() {
         let inj = PSlot::Inj("测试词".to_string());
-        // 注入词：按词表归属区分自定义词 / 自造词，置顶词不重复标，普通注入不标
-        assert_eq!(classify_src_tag(Some(&inj), "测试词", false, true, true), window::TAG_CUSTOM);
-        assert_eq!(classify_src_tag(Some(&inj), "测试词", false, false, true), window::TAG_LEARNED);
-        assert_eq!(classify_src_tag(Some(&inj), "测试词", true, true, true), window::TAG_NONE);
-        assert_eq!(classify_src_tag(Some(&inj), "测试词", false, false, false), window::TAG_NONE);
+        // 注入词：按词表归属区分自定义短语 / 自定义词 / 自造词，置顶词不重复标，普通注入不标
+        assert_eq!(classify_src_tag(Some(&inj), "测试词", false, true, true, true), window::TAG_PHRASE);
+        assert_eq!(classify_src_tag(Some(&inj), "测试词", false, true, true, false), window::TAG_CUSTOM);
+        assert_eq!(classify_src_tag(Some(&inj), "测试词", false, false, true, false), window::TAG_LEARNED);
+        assert_eq!(classify_src_tag(Some(&inj), "测试词", true, true, true, true), window::TAG_NONE);
+        assert_eq!(classify_src_tag(Some(&inj), "测试词", false, false, false, false), window::TAG_NONE);
         // 词不相同时不按注入词处理
-        assert_eq!(classify_src_tag(Some(&inj), "别的词", false, true, false), window::TAG_NONE);
+        assert_eq!(classify_src_tag(Some(&inj), "别的词", false, true, false, false), window::TAG_NONE);
         // 符号 / 长句补充字 / 普通引擎候选
-        assert_eq!(classify_src_tag(Some(&PSlot::Sym(0)), "，", false, false, false), window::TAG_SYM);
-        assert_eq!(classify_src_tag(Some(&PSlot::SymCat("vfh".into())), "符号", false, false, false), window::TAG_SYM);
-        assert_eq!(classify_src_tag(Some(&PSlot::VStr("❤".into())), "❤", false, false, false), window::TAG_SYM);
-        assert_eq!(classify_src_tag(Some(&PSlot::Long(2)), "的", false, false, false), window::TAG_LONG);
-        assert_eq!(classify_src_tag(Some(&PSlot::Engine(0)), "你好", false, true, true), window::TAG_NONE);
-        assert_eq!(classify_src_tag(None, "你好", false, true, true), window::TAG_NONE);
+        assert_eq!(classify_src_tag(Some(&PSlot::Sym(0)), "，", false, false, false, false), window::TAG_SYM);
+        assert_eq!(classify_src_tag(Some(&PSlot::SymCat("vfh".into())), "符号", false, false, false, false), window::TAG_SYM);
+        assert_eq!(classify_src_tag(Some(&PSlot::VStr("❤".into())), "❤", false, false, false, false), window::TAG_SYM);
+        assert_eq!(classify_src_tag(Some(&PSlot::Long(2)), "的", false, false, false, false), window::TAG_LONG);
+        assert_eq!(classify_src_tag(Some(&PSlot::Engine(0)), "你好", false, true, true, true), window::TAG_NONE);
+        assert_eq!(classify_src_tag(None, "你好", false, true, true, true), window::TAG_NONE);
     }
 }

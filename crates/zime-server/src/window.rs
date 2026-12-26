@@ -223,10 +223,13 @@ pub const TAG_SYM: u8 = 3;
 pub const TAG_LONG: u8 = 4;
 /// 置顶词（另有钉子图标，不用微标）
 pub const TAG_PIN: u8 = 5;
+/// 自定义短语（T6：缩写代码 → 短语）
+pub const TAG_PHRASE: u8 = 6;
 
 /// 来源微标的单字标签。
 pub fn tag_label(t: u8) -> &'static str {
     match t {
+        TAG_PHRASE => "短",
         TAG_CUSTOM => "词",
         TAG_LEARNED => "造",
         TAG_SYM => "符",
