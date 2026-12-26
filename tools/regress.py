@@ -200,7 +200,7 @@ class Runner:
 
 def sec_proto(r, srv):
     print("\n[proto] 协议基础")
-    r.eq("HELLO 5", srv.rq("HELLO 5"), "OK 5 zime-server-%s" % os.environ.get("ZIME_VER", "1.4.8"))
+    r.eq("HELLO 5", srv.rq("HELLO 5"), "OK 5 zime-server-%s" % os.environ.get("ZIME_VER", "1.4.9"))
     r.eq("HELLO 4 拒绝", srv.rq("HELLO 4"), "ERR version expect 5")
     r.eq("PING", srv.rq("PING"), "PONG")
 

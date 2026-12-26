@@ -9,7 +9,7 @@
     2) 声明 Windows 10/11 兼容（supportedOS），让系统 API 按真实版本行事。
     3) asInvoker：不提权、不降权，沿用启动者权限。
   -->
-  <assemblyIdentity type="win32" name="Zime.Server" version="1.4.8.0" processorArchitecture="*"/>
+  <assemblyIdentity type="win32" name="Zime.Server" version="1.4.9.0" processorArchitecture="*"/>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>

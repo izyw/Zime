@@ -1,6 +1,49 @@
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.4.8`，每段 1~9、逢 9 进位：1.4.7 → 1.4.8），对外显示为 `V1.4.8`。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.4.9`，每段 1~9、逢 9 进位：1.4.8 → 1.4.9），对外显示为 `V1.4.9`。
+
+## [V1.4.9] — 2026-12-26
+
+版本号 `1.4.8 → 1.4.9`。本版完成改进方案 T3 / T6 / T8 / T9 / T10 / T12 / T13 / T14 八项：Rime 内核升级至 librime 1.19.0；候选窗新增 4 套主题预设（素笺 / 护眼 / 靛青 / 绯樱）、不透明度 60–100% 与投影开关；状态栏按钮可逐项显示 / 隐藏，状态栏与候选窗按所在显示器工作区钳制；新增自定义短语（`phrases.tsv` / `ZPHRASE`）与候选来源微标（词 / 造 / 符 / 补 / 短）；设置界面新增搜索直达与配置导入 / 导出（`CFGEXPORT` / `CFGIMPORT`）；语音胶囊重做为 420 宽柔和气泡并新增实时预览草稿气泡；候选窗、状态栏、语音胶囊与设置预览完成调色板同源审计。验证：`cargo test --workspace --release` 115 项全过（`zime-server` 78、`zime-settings` 9、`zime-voice` 20、`zime-setup` 4、`zime-bench` 2、`zime-reg` 2）；`tools/regress.py` 全量 396/396 PASS（20 张界面基线重录后对比，差异 0.00%–0.01%）；`tools/run_daily_isolated.py --fresh` 88/88 + 引擎快检 13/13；`zime-sim --e2e` 13/13；`tools/rare_words_test.py` 120/120 词、378/378 字。安装包 `dist\Zime-1.4.9-setup.exe`（65623414 字节，SHA-256 `f5af15f02eb7ef103e2b9a1f99cf0b8a47289b2201af4451d84584cfdd301ad1`），在线更新清单 `manifest.txt`。
+
+### Rime 内核
+
+1. **librime 1.19.0**（`crates/zime-server/src/rime.rs`、随包运行库）：Rime 运行时由 1.18.0 升级至 1.19.0，`crates/zime-server/assets/zime-server.manifest` 与 README 依赖表同步为 1.19.0 / 1.19。
+
+### 主题预设与候选窗外观（T12）
+
+2. **四套主题预设**（`crates/zime-server/src/theme.rs`、`main.rs`、`crates/zime-settings`）：新增 `paper` 素笺（默认）/ `eyecare` 护眼 / `indigo` 靛青 / `blossom` 绯樱，每套各含浅 / 深色完整 token（`surface / border / line / hover / press / ink / ink2 / ink3 / accent`），一次切换整组覆盖候选窗、状态栏、语音胶囊与设置界面。配置项 `theme_preset`，协议 `SET theme_preset <id>` 立即换肤并落盘；设置「外观 → 主题预设」四色卡（表面 + 墨字示例 + 强调色点）选中即更新预览，自定义颜色仍叠加在预设之上并走 `theme::cur()` 同一推导。
+3. **候选窗不透明度与投影**（`theme.rs`、`window.rs`、`main.rs`、`zime-settings`）：`cand_opacity` 60–100（默认 100），仅作用于候选窗整窗底色与混色（状态栏 / 设置不透明）；`cand_shadow` 默认开，关闭后窗口边缘不画阴影。协议 `SET cand_opacity` / `SET cand_shadow` 即时生效，设置「外观 → 候选窗口」区新增不透明度输入与「候选窗投影」开关，顶部实时预览同步。
+
+### 状态栏按钮与多屏钳制（T8）
+
+4. **状态栏按钮可选显示**（`crates/zime-server/src/bar.rs`、`main.rs`、`zime-settings`）：配置 `bar_show`（逗号分隔按钮 id：`ascii, full, punct, trad, shot, voice, settings`），`canon_show` 规范化（空 / `all` → 全部；未知 id 忽略；至少保留一项），状态栏按可见按钮重算宽度、分隔线与点击命中区；协议 `SET bar_show`。设置「常用」页新增「状态栏按钮」勾选清单（与 `bar::SHOW_ITEMS` 同序，已勾选的最后一项不可取消）。
+5. **按所在显示器工作区钳制**（`bar.rs`、`window.rs`）：状态栏拖动 / 还原与候选窗定位改为 `MonitorFromPoint` + `GetMonitorInfoW` 取落点显示器工作区（而非整屏或主屏），多显示器、混合 DPI 或任务栏在侧边时都不越界出屏。
+
+### 自定义短语（T6）与候选来源微标（T13）
+
+6. **自定义短语**（`main.rs`、`window.rs`、`zime-settings`）：新增 `phrases.tsv`（每行 `代码<Tab>短语`，独立于 `custom_words.tsv`，最多 500 条、代码 ≤32 位英文字母 / 数字不区分大小写、短语 ≤200 字）；协议 `ZPHRASE LIST [<hex 过滤>]` → `OK zphrase <n> <hex(code\tphrase)…>`、`ZPHRASE ADD <hex code> <hex phrase>` → `OK zphraseadd <1 新增|0 已存在>`、`ZPHRASE DEL <hex phrase> [<hex code|->]` → `OK zphrasedel <n>`；非法参数 `ERR zphrase` / `ERR badarg`。输入完整代码时短语注入到该拼写候选最前并带「短」微标；`ZFREQ CLEAR` 新增 `phrase` 来源，`ZFREQ LIST` 合并短语来源，删除 / 清空同步。设置「词库 → 自定义短语」支持添加 / 清空并给出明确错误提示。
+7. **候选来源微标**（`window.rs`、`main.rs`）：非引擎直接来源的候选词后绘制一枚小徽标：`词` 自定义词、`造` 自造词、`符` 符号 / 表情注入、`补` 长句按音节补充的常用字、`短` 自定义短语；布局计算为徽标预留宽度，正文省略号与「更多」按钮不被挤压；新增 `tag_label` 单测覆盖。
+
+### 设置搜索与配置导入导出（T9）
+
+8. **设置搜索**（`zime-settings`）：顶部「搜索设置项（如 候选字号 / 语音 / 热键）」输入关键词后切换为结果列表，按设置项标题、关键词、所属标签页名匹配；点击结果或右侧按钮跳到对应标签页并高亮定位目标设置项；无匹配时提示可尝试的关键词。
+9. **配置导入 / 导出**（`main.rs`、`zime-settings`）：协议 `CFGEXPORT <hex 绝对路径>` 把当前 `config.ini` 写到指定文件（`OK cfgexport <字节数>` / `ERR cfgexport` 拒绝相对路径或写入失败）；`CFGIMPORT <hex 绝对路径>` 校验导入文件（必须是合法配置键值行）后自动将旧配置备份为 `config.ini.bak` 再回写并即时应用（`OK cfgimport <配置项数>` / `ERR cfgimport`）。设置「常用 → 配置导入 / 导出」填绝对路径导出，导入需二次确认。
+
+### 语音胶囊与实时预览（T10）
+
+10. **柔和胶囊与草稿预览气泡**（`crates/zime-server/src/capsule.rs`、`voice.rs`）：胶囊窗口加高为 420 宽 × 100（设计像素）分层布局：上方预览气泡（宽 112–360 按文本量自适应、高 30、圆角 15、浅底 94% 不透明 + 淡边环）+ 下方胶囊主体（高 34、圆角 10、底色 94% 不透明）；流式识别每出文本即 `capsule::set_draft()` 写入 `DRAFT_TEXT`，`tick()` 检测变化重建 GDI 蒙版（`DT_END_ELLIPSIS` 单行省略）并重绘合成，隐藏 / 取消 / 提交时清空。新增 `preview_bubble_shows_draft_text_and_stays_soft` 等单测（capsule 共 12 项）。
+
+### 三处渲染一致性审计（T14）
+
+11. **设置预览调色板同源**（`zime-settings`）：`preview_palette()` 改为委托纯函数 `pv_palette_of()`，逐项对齐服务端 `theme::cur()` 与 `sel_bg()`——预设整组 token（`PresetDef` 全量等于 `theme::PRESETS`）、自定义 bg→surface、text→ink 或按背景亮度自动配 `#1B1A18` / `#F3F1EC`、hl→accent，并重算 `ink2 = mix(surface, ink, .68)`、`ink3 = mix(.60)`、`line = mix(.10)`、border 仅 bg 自定义时改为 `mix(.08)`、选中底浅色 4% / 深色 8%；`PV_ITEM_RADIUS` 常量化并删除废弃的 `Ui.preview_border`。
+12. **胶囊调色板纯函数化**（`capsule.rs`）：`palette()` 改为 `palette_from(theme::Tokens, dark, hc)`，确保胶囊底色 / 预览气泡 / 描边 / 渐变全部取自当前主题 token（高对比时底色与边环全不透明）。
+13. **一致性测试**：`theme.rs` 新增 `all_presets_tokens_consistent`（4 预设 × 浅深：表面亮度、墨 / 墨 2 / 墨 3 对比递减、强调色 / 悬停 / 按下对比下限、hover < press 等）；`zime-settings` 新增 `preview_palette_matches_theme_tokens` 与 `preview_constants_match_window_design`（`PV_*` 与服务端 `T` 设计常量逐项相等）；`capsule.rs` 新增 `palette_derives_from_theme_tokens_for_all_presets`。
+
+### 验证与发布
+
+14. **回归与基线**（`tools/regress.py`）：新增 T12（主题预设 / 不透明度 / 投影 `SET` 与非法值）、T8（`bar_show` 规范化与未知项）、T6（`ZPHRASE LIST/ADD/DEL`）、T9（`CFGEXPORT` / `CFGIMPORT` 正常与错误路径）断言，共 396 项；`ZIME_VER` 默认值更新为 `1.4.9`；20 张界面基线按新版本号与新设置页重录，`tools/baseline/*.bmp` 与 `docs/screenshots/*.png` 同步。
+15. **版本与文档**：`Cargo.toml` / `Cargo.lock` / `zime-server.manifest` / README 同步至 `1.4.9`（`V1.4.9`），README 新增自定义短语、来源微标、主题预设、不透明度 / 投影、状态栏按钮、设置搜索、配置导入导出与语音预览气泡说明，并修正「版本号管理」示例为 `1.4.9 → 1.5.1`、librime 引用为 1.19.0。
 
 ## [V1.4.8] — 2026-12-26
 
