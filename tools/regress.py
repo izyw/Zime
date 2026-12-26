@@ -700,6 +700,31 @@ def sec_set(r, srv):
     r.eq("SET voice_mode 非法值拒绝", srv.rq("SET voice_mode press"), "ERR voice_mode")
     r.eq("CONF voice_mode 仍为 hold", conf(srv).get("voice_mode"), "hold")
 
+    # 主题预设 / 候选窗不透明度 / 投影 / 状态栏按钮显示（V1.4.9 T12 + T8）
+    for p in ("paper", "eyecare", "indigo", "blossom"):
+        r.eq("SET theme_preset %s" % p, srv.rq("SET theme_preset %s" % p), "OK theme_preset %s" % p)
+        r.eq("CONF theme_preset=%s" % p, conf(srv).get("theme_preset"), p)
+    r.eq("SET theme_preset 非法值拒绝", srv.rq("SET theme_preset bogus"), "ERR theme_preset")
+    r.eq("非法主题预设不改配置", conf(srv).get("theme_preset"), "blossom")
+    r.eq("还原 theme_preset paper", srv.rq("SET theme_preset paper"), "OK theme_preset paper")
+    r.eq("SET cand_opacity 85", srv.rq("SET cand_opacity 85"), "OK cand_opacity 85")
+    r.eq("CONF cand_opacity=85", conf(srv).get("cand_opacity"), "85")
+    for bad in ("59", "101", "abc", "-5"):
+        r.eq("SET cand_opacity %s 拒绝" % bad, srv.rq("SET cand_opacity %s" % bad), "ERR cand_opacity")
+    r.eq("非法不透明度不改配置", conf(srv).get("cand_opacity"), "85")
+    r.eq("SET cand_opacity 60 下限", srv.rq("SET cand_opacity 60"), "OK cand_opacity 60")
+    r.eq("SET cand_opacity 100 上限", srv.rq("SET cand_opacity 100"), "OK cand_opacity 100")
+    r.eq("SET cand_shadow 0", srv.rq("SET cand_shadow 0"), "OK cand_shadow 0")
+    r.eq("CONF cand_shadow=0", conf(srv).get("cand_shadow"), "0")
+    r.eq("SET cand_shadow 1", srv.rq("SET cand_shadow 1"), "OK cand_shadow 1")
+    r.eq("CONF cand_shadow=1", conf(srv).get("cand_shadow"), "1")
+    r.eq("SET bar_show 子集规范化", srv.rq("SET bar_show settings,ascii,shot"),
+         "OK bar_show ascii,shot,settings")
+    r.eq("CONF bar_show 规范值", conf(srv).get("bar_show"), "ascii,shot,settings")
+    r.eq("SET bar_show 空/all 恢复全部", srv.rq("SET bar_show all"),
+         "OK bar_show ascii,full,punct,trad,shot,voice,settings")
+    r.eq("CONF bar_show=全部", conf(srv).get("bar_show"), "ascii,full,punct,trad,shot,voice,settings")
+
 
 # ---------------------------------------------------------------------------
 # 3. 细粒度模糊音

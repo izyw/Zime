@@ -1811,6 +1811,46 @@ fn zfreq_decay() -> usize {
     kept.len()
 }
 
+/// 候选来源微标（T13）：按页内下标返回该项来源类别（供候选窗画微标）。
+/// 依据最近一页槽位（LAST_PAGE）：注入词区分自定义词 / 自造词（置顶词已有钉子，返回 0 不重复标），
+/// 符号槽位标「符」、长句补充字标「补」；普通引擎候选不标。
+fn window_src_tag(_spelling: &str, word: &str, i: usize) -> u8 {
+    let slots = LAST_PAGE.lock().ok().map(|g| g.1.clone()).unwrap_or_default();
+    let slot = slots.get(i);
+    let inj = matches!(slot, Some(PSlot::Inj(w)) if w == word);
+    let (pinned, custom, learned) = if inj {
+        (
+            pinned_list().iter().any(|(_, x)| x == word),
+            custom_list().iter().any(|(_, x)| x == word),
+            learned_list().iter().any(|(_, x)| x == word),
+        )
+    } else {
+        (false, false, false)
+    };
+    classify_src_tag(slot, word, pinned, custom, learned)
+}
+
+/// 纯映射：给定槽位与词表归属，判断该候选项的来源微标类别（便于单测）。
+fn classify_src_tag(slot: Option<&PSlot>, word: &str, pinned: bool, custom: bool, learned: bool) -> u8 {
+    match slot {
+        Some(PSlot::Inj(w)) if w == word => {
+            if pinned {
+                // 置顶词由钉子标识，不重复画微标
+                window::TAG_NONE
+            } else if custom {
+                window::TAG_CUSTOM
+            } else if learned {
+                window::TAG_LEARNED
+            } else {
+                window::TAG_NONE
+            }
+        }
+        Some(PSlot::Sym(_)) | Some(PSlot::SymCat(_)) | Some(PSlot::VStr(_)) => window::TAG_SYM,
+        Some(PSlot::Long(_)) => window::TAG_LONG,
+        Some(PSlot::Inj(_)) | Some(PSlot::Engine(_)) | None => window::TAG_NONE,
+    }
+}
+
 /// 右键菜单操作后重算并刷新候选窗（按最近一次查询的原始拼写）。
 pub(crate) fn menu_refresh() {
     let raw = LAST_RAW.lock().map(|g| g.clone()).unwrap_or_default();
@@ -7067,6 +7107,7 @@ fn main() {
     ));
     window::set_flip_hook(window_flip);
     window::set_pin_hook(is_pinned_item);
+    window::set_tag_hook(window_src_tag);
     window::set_menu_hook(cand_menu);
     {
         let c = load_config();
@@ -7459,5 +7500,24 @@ mod tests {
         let g0 = RANK_GEN.load(Ordering::SeqCst);
         bump_rank_gen();
         assert!(RANK_GEN.load(Ordering::SeqCst) > g0);
+    }
+
+    #[test]
+    fn candidate_source_tag_mapping() {
+        let inj = PSlot::Inj("测试词".to_string());
+        // 注入词：按词表归属区分自定义词 / 自造词，置顶词不重复标，普通注入不标
+        assert_eq!(classify_src_tag(Some(&inj), "测试词", false, true, true), window::TAG_CUSTOM);
+        assert_eq!(classify_src_tag(Some(&inj), "测试词", false, false, true), window::TAG_LEARNED);
+        assert_eq!(classify_src_tag(Some(&inj), "测试词", true, true, true), window::TAG_NONE);
+        assert_eq!(classify_src_tag(Some(&inj), "测试词", false, false, false), window::TAG_NONE);
+        // 词不相同时不按注入词处理
+        assert_eq!(classify_src_tag(Some(&inj), "别的词", false, true, false), window::TAG_NONE);
+        // 符号 / 长句补充字 / 普通引擎候选
+        assert_eq!(classify_src_tag(Some(&PSlot::Sym(0)), "，", false, false, false), window::TAG_SYM);
+        assert_eq!(classify_src_tag(Some(&PSlot::SymCat("vfh".into())), "符号", false, false, false), window::TAG_SYM);
+        assert_eq!(classify_src_tag(Some(&PSlot::VStr("❤".into())), "❤", false, false, false), window::TAG_SYM);
+        assert_eq!(classify_src_tag(Some(&PSlot::Long(2)), "的", false, false, false), window::TAG_LONG);
+        assert_eq!(classify_src_tag(Some(&PSlot::Engine(0)), "你好", false, true, true), window::TAG_NONE);
+        assert_eq!(classify_src_tag(None, "你好", false, true, true), window::TAG_NONE);
     }
 }
