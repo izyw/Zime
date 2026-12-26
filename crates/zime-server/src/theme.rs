@@ -781,6 +781,34 @@ mod tests {
         assert!(contrast(LIGHT.press, LIGHT.surface) < 0.12);
     }
 
+    /// T14 三处渲染一致性：四套预设的浅 / 深 token 都满足同一套层次与对比约束
+    /// （表面明暗、主 / 次 / 三级墨对比递减、强调色可见、悬停 / 按下 / 线 / 描边不过重）。
+    #[test]
+    fn all_presets_tokens_consistent() {
+        for p in PRESETS.iter() {
+            for (dark, tk) in [(false, p.light), (true, p.dark)] {
+                let c = |a: Rgb, b: Rgb| (lum(a) - lum(b)).abs();
+                let label = format!("{} dark={} ", p.id, dark);
+                if dark {
+                    assert!(lum(tk.surface) < 0.20, "{}surface too light", label);
+                    assert!(lum(tk.ink) > 0.80, "{}ink too dark", label);
+                } else {
+                    assert!(lum(tk.surface) > 0.80, "{}surface too dark", label);
+                    assert!(lum(tk.ink) < 0.25, "{}ink too light", label);
+                }
+                assert!(c(tk.ink, tk.surface) > 0.55, "{}ink contrast", label);
+                assert!(c(tk.ink, tk.surface) > c(tk.ink2, tk.surface), "{}ink>ink2", label);
+                assert!(c(tk.ink2, tk.surface) > c(tk.ink3, tk.surface), "{}ink2>ink3", label);
+                assert!(c(tk.accent, tk.surface) > 0.15, "{}accent contrast", label);
+                assert!(c(tk.hover, tk.surface) < 0.08, "{}hover", label);
+                assert!(c(tk.press, tk.surface) < 0.15, "{}press", label);
+                assert!(c(tk.line, tk.surface) < 0.12, "{}line", label);
+                assert!(c(tk.border, tk.surface) < 0.12, "{}border", label);
+                assert!(c(tk.hover, tk.surface) < c(tk.press, tk.surface), "{}hover<press", label);
+            }
+        }
+    }
+
     #[test]
     fn parse_hex_colors() {
         assert_eq!(parse_color("#C2462C"), Some((194, 70, 44)));

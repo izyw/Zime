@@ -117,10 +117,13 @@ fn mix8(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
     (m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
 }
 
-fn palette() -> Palette {
-    let t = theme::cur();
-    let hc = theme::high_contrast();
-    let (pill, pill_hover) = if theme::is_dark() {
+/// 由主题 token 推导胶囊调色板（纯函数，可单测任意预设 / 深浅 / 高对比组合）。
+/// 胶囊画在独立分层窗口上，不直接读全局主题，保证与候选窗 / 状态栏同一套 `theme::cur()` 值：
+/// - 提示与预览气泡：表面底（非高对比 94% 柔和半透明）+ 向表面提亮一半的描边 + 墨字；
+/// - 波形：强调色原色 → 向白提亮 18% 的渐变；
+/// - 胶囊底：浅色主题落墨（`ink`），深色主题用表面（`surface`），悬停都向表面 / hover 提亮。
+fn palette_from(t: theme::Tokens, dark: bool, hc: bool) -> Palette {
+    let (pill, pill_hover) = if dark {
         (t.surface, t.hover)
     } else {
         // 浅色主题：墨色胶囊 + 悬停向纸白提亮 14%
@@ -139,6 +142,10 @@ fn palette() -> Palette {
         tip_border: f3(mix8(t.border, t.surface, 0.5)),
         tip_text: f3(t.ink),
     }
+}
+
+fn palette() -> Palette {
+    palette_from(theme::cur(), theme::is_dark(), theme::high_contrast())
 }
 
 /// 动画帧间隔（毫秒），约 60fps
@@ -1382,6 +1389,39 @@ mod tests {
             set_draft("");
             assert!(DRAFT_TEXT.lock().map(|g| g.is_empty()).unwrap_or(false));
         }
+    }
+
+    /// T14 三处渲染一致性：胶囊全部颜色来自当前主题 token（四套预设 × 浅 / 深），
+    /// 柔和气泡参数固定（非高对比 94% 底、60% 描边；高对比回到不透明）。
+    #[test]
+    fn palette_derives_from_theme_tokens_for_all_presets() {
+        for p in theme::PRESETS.iter() {
+            for (dark, tok) in [(false, p.light), (true, p.dark)] {
+                let pal = palette_from(tok, dark, false);
+                assert_eq!(pal.tip_bg, f3(tok.surface), "{} dark={dark} tip_bg", p.id);
+                assert_eq!(pal.tip_text, f3(tok.ink), "{} dark={dark} tip_text", p.id);
+                assert_eq!(pal.grad_r, f3(tok.accent), "{} dark={dark} grad_r", p.id);
+                assert_eq!(pal.grad_l, f3(mix8(tok.accent, (255, 255, 255), 0.18)));
+                assert_eq!(pal.pill, f3(if dark { tok.surface } else { tok.ink }));
+                assert_eq!(
+                    pal.pill_hover,
+                    f3(if dark { tok.hover } else { mix8(tok.ink, tok.surface, 0.14) })
+                );
+                assert_eq!(pal.tip_border, f3(mix8(tok.border, tok.surface, 0.5)));
+                assert_eq!(pal.tip_bg_a, TIP_BG_A);
+                assert_eq!(pal.pill_alpha, 0.94);
+                assert_eq!(pal.ring_a, 0.6);
+                let hc = palette_from(tok, dark, true);
+                assert_eq!(hc.tip_bg_a, 1.0);
+                assert_eq!(hc.ring_a, 1.0);
+                assert_eq!(hc.pill_alpha, 1.0);
+            }
+        }
+        // 柔和气泡参数：半透明上限 0.94；提示气泡圆角 10、预览气泡半高 15（胶囊形）
+        assert_eq!(TIP_BG_A, 0.94);
+        assert_eq!((TIP_RADIUS, PREV_RADIUS), (10.0, 15.0));
+        assert_eq!((TIP_H, TIP_GAP, PREV_H, PREV_GAP, DESIGN_H), (24.0, 6.0, 30.0, 6.0, 34.0));
+        assert_eq!(TOTAL_H, 100.0);
     }
 
     #[test]

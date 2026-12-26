@@ -154,69 +154,125 @@ const BAR_SHOW_ITEMS: [(&str, &str); 7] = [
     ("voice", "语音"),
     ("settings", "设置"),
 ];
-/// 主题预设（与服务端 theme::PRESETS 同 id / 顺序）：
-/// id、名称、描述、浅色(表面, 墨, 强调)、深色(表面, 墨, 强调)。
-const PRESETS: [(&str, &str, &str, [u8; 3], [u8; 3], [u8; 3], [u8; 3], [u8; 3], [u8; 3]); 4] = [
-    (
-        "paper",
-        "素笺",
-        "纸白表面配朱砂强调色（默认皮肤）",
-        [255, 255, 255],
-        [27, 26, 24],
-        [194, 70, 44],
-        [27, 27, 25],
-        [243, 241, 236],
-        [236, 106, 76],
-    ),
-    (
-        "eyecare",
-        "护眼",
-        "暖米色表面配赤陶强调色，长时间阅读更柔和",
-        [245, 241, 230],
-        [58, 53, 44],
-        [180, 85, 45],
-        [32, 31, 27],
-        [238, 234, 222],
-        [232, 128, 92],
-    ),
-    (
-        "indigo",
-        "靛青",
-        "冷白表面配靛蓝强调色，清爽素净",
-        [247, 248, 252],
-        [30, 34, 48],
-        [63, 92, 168],
-        [22, 24, 32],
-        [235, 237, 245],
-        [120, 152, 232],
-    ),
-    (
-        "blossom",
-        "绯樱",
-        "淡粉表面配樱红强调色",
-        [252, 247, 247],
-        [45, 32, 36],
-        [176, 62, 92],
-        [30, 23, 26],
-        [245, 236, 238],
-        [230, 120, 148],
-    ),
+/// 一套主题预设的浅 / 深 token 表：与服务端 `theme::PRESETS` 的 `Tokens`
+/// 逐值一致（surface / border / line / ink / ink2 / ink3 / accent）。
+#[derive(Clone, Copy)]
+struct PvTokens {
+    surface: [u8; 3],
+    border: [u8; 3],
+    line: [u8; 3],
+    ink: [u8; 3],
+    ink2: [u8; 3],
+    ink3: [u8; 3],
+    accent: [u8; 3],
+}
+
+/// 主题预设（与服务端 theme::PRESETS 同 id / 顺序 / 名称 / 色值）。
+struct PresetDef {
+    id: &'static str,
+    name: &'static str,
+    desc: &'static str,
+    light: PvTokens,
+    dark: PvTokens,
+}
+
+const PRESETS: [PresetDef; 4] = [
+    PresetDef {
+        id: "paper",
+        name: "素笺",
+        desc: "纸白表面配朱砂强调色（默认皮肤）",
+        light: PvTokens {
+            surface: [255, 255, 255],
+            border: [237, 237, 236],
+            line: [234, 234, 234],
+            ink: [27, 26, 24],
+            ink2: [103, 100, 94],
+            ink3: [120, 116, 108],
+            accent: [194, 70, 44],
+        },
+        dark: PvTokens {
+            surface: [27, 27, 25],
+            border: [48, 48, 46],
+            line: [50, 50, 48],
+            ink: [243, 241, 236],
+            ink2: [166, 162, 154],
+            ink3: [142, 138, 130],
+            accent: [236, 106, 76],
+        },
+    },
+    PresetDef {
+        id: "eyecare",
+        name: "护眼",
+        desc: "暖米色表面配赤陶强调色，长时间阅读更柔和",
+        light: PvTokens {
+            surface: [245, 241, 230],
+            border: [226, 220, 204],
+            line: [228, 222, 207],
+            ink: [58, 53, 44],
+            ink2: [110, 102, 88],
+            ink3: [126, 118, 102],
+            accent: [180, 85, 45],
+        },
+        dark: PvTokens {
+            surface: [32, 31, 27],
+            border: [56, 54, 46],
+            line: [58, 56, 48],
+            ink: [238, 234, 222],
+            ink2: [172, 166, 150],
+            ink3: [146, 140, 126],
+            accent: [232, 128, 92],
+        },
+    },
+    PresetDef {
+        id: "indigo",
+        name: "靛青",
+        desc: "冷白表面配靛蓝强调色，清爽素净",
+        light: PvTokens {
+            surface: [247, 248, 252],
+            border: [224, 228, 240],
+            line: [227, 231, 241],
+            ink: [30, 34, 48],
+            ink2: [96, 102, 122],
+            ink3: [116, 122, 140],
+            accent: [63, 92, 168],
+        },
+        dark: PvTokens {
+            surface: [22, 24, 32],
+            border: [44, 48, 62],
+            line: [46, 50, 64],
+            ink: [235, 237, 245],
+            ink2: [160, 166, 184],
+            ink3: [136, 142, 160],
+            accent: [120, 152, 232],
+        },
+    },
+    PresetDef {
+        id: "blossom",
+        name: "绯樱",
+        desc: "淡粉表面配樱红强调色",
+        light: PvTokens {
+            surface: [252, 247, 247],
+            border: [238, 226, 229],
+            line: [239, 229, 231],
+            ink: [45, 32, 36],
+            ink2: [112, 94, 100],
+            ink3: [130, 112, 118],
+            accent: [176, 62, 92],
+        },
+        dark: PvTokens {
+            surface: [30, 23, 26],
+            border: [56, 45, 50],
+            line: [58, 47, 52],
+            ink: [245, 236, 238],
+            ink2: [180, 162, 168],
+            ink3: [150, 134, 140],
+            accent: [230, 120, 148],
+        },
+    },
 ];
 
-fn preset_info(
-    id: &str,
-) -> &'static (
-    &'static str,
-    &'static str,
-    &'static str,
-    [u8; 3],
-    [u8; 3],
-    [u8; 3],
-    [u8; 3],
-    [u8; 3],
-    [u8; 3],
-) {
-    PRESETS.iter().find(|p| p.0 == id).unwrap_or(&PRESETS[0])
+fn preset_def(id: &str) -> &'static PresetDef {
+    PRESETS.iter().find(|p| p.id == id).unwrap_or(&PRESETS[0])
 }
 
 /// 状态栏按钮显示清单规范化：空 / `all` → 全部按钮；未知项忽略；结果为空 → 全部；按固定顺序逗号拼接。
@@ -4269,71 +4325,29 @@ impl App {
         card(col.into(), u)
     }
 
-    /// 草稿下候选窗的实际配色（与服务端 theme::cur() 同一套推导规则）：
-    /// 表面色 → 墨色、次级墨、悬停底、分隔线、描边、强调色。
-    fn preview_palette(&self, u: Ui) -> Pv {
-        // 主题预设：未自定义颜色时按预设的浅 / 深色表面、墨色、强调色取（与服务端 theme::cur() 一致）
-        let is_paper = self.draft.theme_preset == "paper";
-        let pi = preset_info(&self.draft.theme_preset);
-        let (ps, pin, pa) = if self.dark() { (pi.6, pi.7, pi.8) } else { (pi.3, pi.4, pi.5) };
-        let p_surface = Color::from_rgb8(ps[0], ps[1], ps[2]);
-        let p_ink = Color::from_rgb8(pin[0], pin[1], pin[2]);
-        let p_accent = Color::from_rgb8(pa[0], pa[1], pa[2]);
-        let bg_custom = self.draft.cand_bg != "auto";
-        let bg = if bg_custom {
-            parse_hex_color(&self.draft.cand_bg).unwrap_or(p_surface)
-        } else if is_paper {
-            u.paper
-        } else {
-            p_surface
-        };
-        let ink = if self.draft.cand_text != "auto" {
-            parse_hex_color(&self.draft.cand_text).unwrap_or(p_ink)
-        } else if !bg_custom {
-            if is_paper { u.txt } else { p_ink }
-        } else {
-            // 背景自定义、文字自动：按背景明暗配墨色或纸白（与服务端一致）
-            let l = 0.299 * bg.r + 0.587 * bg.g + 0.114 * bg.b;
-            if l > 0.6 {
-                Color::from_rgb8(0x1B, 0x1A, 0x18)
-            } else {
-                Color::from_rgb8(0xF3, 0xF1, 0xEC)
-            }
-        };
-        let accent = if self.draft.cand_hl == "auto" {
-            if is_paper { u.accent } else { p_accent }
-        } else {
-            parse_hex_color(&self.draft.cand_hl).unwrap_or(p_accent)
-        };
-        let fw = self.draft.font_weight;
-        let sel_fw = fw.saturating_add(250).min(700);
-        let sel_bg = mixc(bg, accent, if self.dark() { 0.08 } else { 0.04 });
-        // 不透明度：整窗底色的 alpha 按百分比缩放（预览里透出面板底色，近似真实半透明叠加）
-        let op = (self.draft.cand_opacity.clamp(60, 100) as f32) / 100.0;
-        Pv {
-            bg: Color { a: bg.a * op, ..bg },
-            ink,
-            ink2: mixc(bg, ink, 0.68),
-            ink3: mixc(bg, ink, 0.60),
-            line: mixc(bg, ink, 0.10),
-            border: if bg_custom { mixc(bg, ink, 0.08) } else if is_paper { u.preview_border } else { mixc(bg, ink, 0.09) },
-            accent,
-            sel_fill: self.draft.sel_fill,
-            sel_bg,
-            w: iced_weight(fw),
-            sel_w: iced_weight(sel_fw),
-            fw,
-            sel_fw,
-            f_cn: static_font_name(&self.draft.font_cn),
-            f_py: static_font_name(&self.draft.font_py),
-        }
+    /// 草稿下候选窗的实际配色：直接委托纯函数 `pv_palette_of`，
+    /// 推导规则与服务端 `theme::cur()` / `theme::sel_bg()` 逐步一致。
+    fn preview_palette(&self) -> Pv {
+        let custom = |v: &str| if v.trim() == "auto" { None } else { parse_hex_color(v) };
+        pv_palette_of(
+            self.dark(),
+            &self.draft.theme_preset,
+            custom(&self.draft.cand_bg),
+            custom(&self.draft.cand_text),
+            custom(&self.draft.cand_hl),
+            self.draft.cand_opacity,
+            self.draft.sel_fill,
+            self.draft.font_weight,
+            &self.draft.font_cn,
+            &self.draft.font_py,
+        )
     }
 
     /// 素笺实时预览：与真实候选窗所见即所得——在画布上按 `window.rs` 的同一套设计像素
     /// （圆角、内边距、行高、项间距、更多按钮、页码、面板底栏、翻页器、字号取整与字重）
     /// 绘制当前草稿的候选窗，随形态（双行 / 单行 / 展开 / 竖向）、每页数、字号、字重、字体与配色实时变化。
     fn cand_preview(&self, u: Ui) -> Element<'_, Message> {
-        let sc = self.pv_scene(u);
+        let sc = self.pv_scene();
         let w = sc.w;
         let h = sc.h;
         let cv: Element<'_, Message> = canvas::Canvas::new(sc)
@@ -4347,8 +4361,8 @@ impl App {
 
     /// 把草稿换算成一张预览场景：字号按 `window.rs` 的同一公式（取整 + 下限），
     /// 候选取 `DEMO` 前「每页候选数」项，形态按「竖向 > 单行/面板/双行」判定。
-    fn pv_scene(&self, u: Ui) -> PvScene {
-        let pv = self.preview_palette(u);
+    fn pv_scene(&self) -> PvScene {
+        let pv = self.preview_palette();
         let base = self.draft.font_px as f32;
         // 字号：与 window.rs 的 font_px_word / idx / py / page 同公式（取整 + 下限）
         let word_px = (base * 15.0 / 21.0).round().max(11.0);
@@ -4612,16 +4626,16 @@ impl App {
         let theme_sel = sel_of(&theme_opts, &self.draft.theme);
         let preset_opts: Vec<Opt<String>> = PRESETS
             .iter()
-            .map(|p| Opt::new(p.0.to_string(), format!("{} · {}", p.1, p.2)))
+            .map(|p| Opt::new(p.id.to_string(), format!("{} · {}", p.name, p.desc)))
             .collect();
-        let cur_preset = preset_info(&self.draft.theme_preset);
+        let cur_preset = preset_def(&self.draft.theme_preset);
         // 预设色卡：四块小色板（浅色表面 + 墨字示例 + 强调色点），点选即换预设预览
         let mut swatches = row![].spacing(8).align_y(iced::Alignment::Center);
         for p in PRESETS.iter() {
-            let selected = p.0 == self.draft.theme_preset;
-            let surf = Color::from_rgb8(p.3[0], p.3[1], p.3[2]);
-            let ink = Color::from_rgb8(p.4[0], p.4[1], p.4[2]);
-            let acc = Color::from_rgb8(p.5[0], p.5[1], p.5[2]);
+            let selected = p.id == self.draft.theme_preset;
+            let surf = Color::from_rgb8(p.light.surface[0], p.light.surface[1], p.light.surface[2]);
+            let ink = Color::from_rgb8(p.light.ink[0], p.light.ink[1], p.light.ink[2]);
+            let acc = Color::from_rgb8(p.light.accent[0], p.light.accent[1], p.light.accent[2]);
             let dot = container(
                 Space::new()
                     .width(Length::Fixed(10.0))
@@ -4639,7 +4653,7 @@ impl App {
                     dot,
                 ]
                 .align_y(iced::Alignment::Center),
-                text(p.1).size(12).color(if selected { acc } else { ink }),
+                text(p.name).size(12).color(if selected { acc } else { ink }),
             ]
             .spacing(3);
             let chip = container(inner)
@@ -4657,7 +4671,7 @@ impl App {
             let b = button(chip)
                 .padding(0)
                 .style(|_, _| button::Style::default())
-                .on_press(Message::ThemePreset(p.0.to_string()));
+                .on_press(Message::ThemePreset(p.id.to_string()));
             swatches = swatches.push(b);
         }
         let opacity_opts: Vec<Opt<u32>> = (60..=100)
@@ -4685,7 +4699,7 @@ impl App {
             swatches,
             text(format!(
                 "当前预设「{}」：{}。预设整组替换候选窗、状态栏与面板的纸面、墨色和强调色；在下方「候选窗口」里单独改过的自定义色 / 字号 / 字重 / 形态仍优先叠加在预设之上。",
-                cur_preset.1, cur_preset.2
+                cur_preset.name, cur_preset.desc
             ))
             .size(12)
             .color(u.muted),
@@ -5405,6 +5419,8 @@ const PV_MAX_W: f32 = 452.0;
 const PV_FADE_W: f32 = 24.0;
 /// 候选项高度、项间距（非首项左内边距 / 末尾右内边距）、序号与词条间距
 const PV_ITEM_H: f32 = 32.0;
+/// 候选项圆角（与服务端 window.rs T::ITEM_RADIUS 一致）
+const PV_ITEM_RADIUS: f32 = 8.0;
 const PV_ITEM_PAD_X: f32 = 8.0;
 const PV_WORD_GAP: f32 = 4.0;
 /// 「更多」按钮：命中区 28×28，与内容最小间距 4
@@ -5542,6 +5558,81 @@ mod gdi_tw {
             c.widths.insert(key, cx);
             cx as f32
         })
+    }
+}
+
+/// 按与服务端 `theme::cur()` / `sel_bg()` 完全相同的公式推导预览调色板：
+/// - 预设 / 深浅 → 该预设的一整套 token（surface / border / line / ink / ink2 / ink3 / accent）；
+/// - 无任何自定义色时原样使用预设 token；有自定义时按 `cur()` 的顺序覆盖并重算派生色：
+///   背景替换 surface、文字替换 ink（仅改背景时按背景亮度自动选墨/纸白）、强调色替换 accent，
+///   再重算 ink2 = mix(surface, ink, .68)、ink3 = mix(surface, ink, .60)、line = mix(.10)，
+///   描边仅在自定义背景时改为 mix(surface, ink, .08)（否则保留预设 border）；
+/// - 选中浅底 = mix(surface, accent, 深色 8% / 浅色 4%)；整窗底色 alpha = 不透明度百分比。
+fn pv_palette_of(
+    dark: bool,
+    preset_id: &str,
+    bg_custom: Option<Color>,
+    text_custom: Option<Color>,
+    hl_custom: Option<Color>,
+    opacity: u32,
+    sel_fill: bool,
+    fw: u32,
+    font_cn: &str,
+    font_py: &str,
+) -> Pv {
+    let def = preset_def(preset_id);
+    let base = if dark { def.dark } else { def.light };
+    let rgb = |a: [u8; 3]| Color::from_rgb8(a[0], a[1], a[2]);
+    let mut surface = rgb(base.surface);
+    let mut ink = rgb(base.ink);
+    let mut ink2 = rgb(base.ink2);
+    let mut ink3 = rgb(base.ink3);
+    let mut line = rgb(base.line);
+    let mut border = rgb(base.border);
+    let accent = hl_custom.unwrap_or_else(|| rgb(base.accent));
+    if bg_custom.is_some() || text_custom.is_some() || hl_custom.is_some() {
+        if let Some(b) = bg_custom {
+            surface = b;
+        }
+        ink = match text_custom {
+            Some(c) => c,
+            // 背景自定义而文字仍自动：按背景亮度选深/浅墨色（与服务端 theme::cur() 一致）
+            None if bg_custom.is_some() => {
+                let l = 0.299 * surface.r + 0.587 * surface.g + 0.114 * surface.b;
+                if l > 0.6 {
+                    Color::from_rgb8(0x1B, 0x1A, 0x18)
+                } else {
+                    Color::from_rgb8(0xF3, 0xF1, 0xEC)
+                }
+            }
+            None => ink,
+        };
+        ink2 = mixc(surface, ink, 0.68);
+        ink3 = mixc(surface, ink, 0.60);
+        line = mixc(surface, ink, 0.10);
+        if bg_custom.is_some() {
+            border = mixc(surface, ink, 0.08);
+        }
+    }
+    let sel_bg = mixc(surface, accent, if dark { 0.08 } else { 0.04 });
+    let op = (opacity.clamp(60, 100) as f32) / 100.0;
+    let sel_fw = fw.saturating_add(250).min(700);
+    Pv {
+        bg: Color { a: surface.a * op, ..surface },
+        ink,
+        ink2,
+        ink3,
+        line,
+        border,
+        accent,
+        sel_fill,
+        sel_bg,
+        w: iced_weight(fw),
+        sel_w: iced_weight(sel_fw),
+        fw,
+        sel_fw,
+        f_cn: static_font_name(font_cn),
+        f_py: static_font_name(font_py),
     }
 }
 
@@ -5860,7 +5951,7 @@ fn pv_item(
     let cy = top + row_h / 2.0;
     if sel && pv.sel_fill {
         // 选中项浅底：圆角 8、铺满整格（与真实窗一致；关掉开关则不铺）
-        sc.rect(cell.0, top, cell.1, row_h, pv.sel_bg, 8.0);
+        sc.rect(cell.0, top, cell.1, row_h, pv.sel_bg, PV_ITEM_RADIUS);
     }
     sc.label(
         (i + 1).to_string(),
@@ -7180,7 +7271,6 @@ struct Ui {
     pressed: Color,
     footer_bg: Color,
     footer_border: Color,
-    preview_border: Color,
     ok: Color,
     warn: Color,
     sub_on_accent: Color,
@@ -7205,7 +7295,6 @@ impl Ui {
                 pressed: Color::from_rgb8(0x38, 0x38, 0x35),
                 footer_bg: Color::from_rgb8(0x1F, 0x1F, 0x1D),
                 footer_border: Color::from_rgb8(0x33, 0x33, 0x2F),
-                preview_border: Color::from_rgb8(0x30, 0x30, 0x2E),
                 ok: Color::from_rgb8(0x5C, 0xC9, 0x94),
                 warn: Color::from_rgb8(0xE3, 0xA4, 0x4F),
                 sub_on_accent: Color::from_rgb8(0x35, 0x1A, 0x12),
@@ -7224,7 +7313,6 @@ impl Ui {
                 pressed: Color::from_rgb8(0xE8, 0xE5, 0xDF),
                 footer_bg: Color::from_rgb8(0xF4, 0xF2, 0xEE),
                 footer_border: Color::from_rgb8(0xE7, 0xE5, 0xE0),
-                preview_border: Color::from_rgb8(0xED, 0xED, 0xEC),
                 ok: OK,
                 warn: WARN,
                 sub_on_accent: Color::from_rgb8(0xFF, 0xE9, 0xE2),
@@ -7582,7 +7670,7 @@ impl Config {
     /// 主题预设 id（paper / eyecare / indigo / blossom，非法回落 paper）
     fn theme_preset(&self) -> String {
         let v = self.get("theme_preset", "paper").trim().to_ascii_lowercase();
-        if PRESETS.iter().any(|p| p.0 == v) {
+        if PRESETS.iter().any(|p| p.id == v) {
             v
         } else {
             "paper".to_string()
@@ -7963,6 +8051,82 @@ fn fetch_boot_responses() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn c3(c: Color) -> [u8; 3] {
+        [
+            (c.r * 255.0).round().clamp(0.0, 255.0) as u8,
+            (c.g * 255.0).round().clamp(0.0, 255.0) as u8,
+            (c.b * 255.0).round().clamp(0.0, 255.0) as u8,
+        ]
+    }
+
+    #[test]
+    fn preview_palette_matches_theme_tokens() {
+        // 预设默认态：预览调色板逐值等于预设 token（与服务端 theme::cur() 无自定义时一致）
+        for p in PRESETS.iter() {
+            for dark in [false, true] {
+                let tok = if dark { p.dark } else { p.light };
+                let pv = pv_palette_of(dark, p.id, None, None, None, 100, true, 400, "", "");
+                assert_eq!(c3(pv.bg), tok.surface, "{} dark={} surface", p.id, dark);
+                assert_eq!(c3(pv.border), tok.border, "{} dark={} border", p.id, dark);
+                assert_eq!(c3(pv.line), tok.line, "{} dark={} line", p.id, dark);
+                assert_eq!(c3(pv.ink), tok.ink, "{} dark={} ink", p.id, dark);
+                assert_eq!(c3(pv.ink2), tok.ink2, "{} dark={} ink2", p.id, dark);
+                assert_eq!(c3(pv.ink3), tok.ink3, "{} dark={} ink3", p.id, dark);
+                assert_eq!(c3(pv.accent), tok.accent, "{} dark={} accent", p.id, dark);
+                // 选中浅底：朱砂按深色 8% / 浅色 4% 叠在表面上
+                let exp = mixc(
+                    Color::from_rgb8(tok.surface[0], tok.surface[1], tok.surface[2]),
+                    Color::from_rgb8(tok.accent[0], tok.accent[1], tok.accent[2]),
+                    if dark { 0.08 } else { 0.04 },
+                );
+                assert_eq!(c3(pv.sel_bg), c3(exp), "{} dark={} sel_bg", p.id, dark);
+            }
+        }
+        // 自定义背景（深底）而文字自动：按亮度配纸白字，派生色 / 描边按 cur() 公式重算
+        let bg = parse_hex_color("#232529").unwrap();
+        let pv = pv_palette_of(false, "paper", Some(bg), None, None, 100, true, 400, "", "");
+        assert_eq!(c3(pv.bg), [0x23, 0x25, 0x29]);
+        assert_eq!(c3(pv.ink), [0xF3, 0xF1, 0xEC]);
+        let surf = Color::from_rgb8(0x23, 0x25, 0x29);
+        let ink = Color::from_rgb8(0xF3, 0xF1, 0xEC);
+        assert_eq!(c3(pv.ink2), c3(mixc(surf, ink, 0.68)));
+        assert_eq!(c3(pv.ink3), c3(mixc(surf, ink, 0.60)));
+        assert_eq!(c3(pv.line), c3(mixc(surf, ink, 0.10)));
+        assert_eq!(c3(pv.border), c3(mixc(surf, ink, 0.08)));
+        // 仅自定义文字：保留预设描边与预设强调色，line 重算
+        let pv = pv_palette_of(false, "eyecare", None, parse_hex_color("#112233"), None, 100, true, 400, "", "");
+        assert_eq!(c3(pv.ink), [0x11, 0x22, 0x33]);
+        assert_eq!(c3(pv.border), [226, 220, 204]);
+        assert_eq!(c3(pv.accent), [180, 85, 45]);
+        assert_eq!(c3(pv.line), c3(mixc(Color::from_rgb8(245, 241, 230), Color::from_rgb8(0x11, 0x22, 0x33), 0.10)));
+        // 自定义强调色：选中浅底跟随新强调色
+        let pv = pv_palette_of(false, "paper", None, None, parse_hex_color("#146078"), 100, true, 400, "", "");
+        assert_eq!(c3(pv.accent), [0x14, 0x60, 0x78]);
+        assert_eq!(c3(pv.sel_bg), c3(mixc(Color::WHITE, Color::from_rgb8(0x14, 0x60, 0x78), 0.04)));
+        // 不透明度：整窗底 alpha 按百分比缩放
+        let pv = pv_palette_of(false, "paper", None, None, None, 60, false, 400, "", "");
+        assert!((pv.bg.a - 0.6).abs() < 1e-4, "alpha={}", pv.bg.a);
+        assert!(!pv.sel_fill);
+        // 非法预设回落 paper
+        let pv = pv_palette_of(false, "bogus", None, None, None, 100, true, 400, "", "");
+        assert_eq!(c3(pv.bg), [255, 255, 255]);
+    }
+
+    #[test]
+    fn preview_constants_match_window_design() {
+        // 三处渲染一致性：设置实时预览几何常量 ≈ 服务端 window.rs `T` 设计值
+        assert_eq!((PV_WIN_RADIUS, PV_ITEM_RADIUS), (12.0, 8.0));
+        assert_eq!((PV_MIN_W, PV_MAX_W), (288.0, 452.0));
+        assert_eq!((PV_ITEM_H, PV_ITEM_PAD_X, PV_WORD_GAP), (32.0, 8.0, 4.0));
+        assert_eq!((PV_MORE, PV_MORE_ML, PV_FADE_W), (28.0, 4.0, 24.0));
+        assert_eq!((PV_D_PAD_T, PV_D_PAD_L, PV_D_PAD_R, PV_D_PAD_B), (8.0, 12.0, 10.0, 6.0));
+        assert_eq!((PV_D_TOP_H, PV_D_GAP, PV_D_ROW_H), (20.0, 2.0, 34.0));
+        assert_eq!((PV_S_PAD_T, PV_S_PAD_L, PV_S_PAD_R, PV_S_PAD_B, PV_S_ROW_H), (6.0, 12.0, 10.0, 6.0, 32.0));
+        assert_eq!((PV_P_W, PV_P_PAD_T, PV_P_PAD_X, PV_P_GRID_GAP), (392.0, 8.0, 8.0, 2.0));
+        assert_eq!((PV_P_COLS, PV_P_CELL_PAD, PV_P_FOOT_H, PV_P_FOOT_MT, PV_P_PGBTN), (5, 6.0, 36.0, 4.0, 24.0));
+        assert_eq!((PV_V_ROW_H, PV_V_PAD_X, PV_V_PAD_Y, PV_V_MIN_W, PV_V_PAGER_H), (34.0, 6.0, 4.0, 104.0, 26.0));
+    }
 
     #[test]
     fn group_thousands_formats() {
