@@ -1,6 +1,13 @@
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.6.2`，每段 1~9，默认末段 +1、逢 9 进位：1.6.1 → 1.6.2，1.4.9 → 1.5.1），对外显示为 `V1.6.2`。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.6.3`，每段 1~9，默认末段 +1、逢 9 进位：1.6.2 → 1.6.3，1.4.9 → 1.5.1），对外显示为 `V1.6.3`。
+
+## [V1.6.3] — 2026-12-27
+
+版本号 `1.6.2 → 1.6.3`。本版修复多音节生僻词逐字选时「词里看到的字翻不到单字」「三个字及以上第二、三字选不全」：
+
+1. **生僻字逐字选补全**（`crates/zime-server/src/main.rs`、`crates/zime-server/src/correct.rs`）：多音节拼写的补充字页（`long_pieces`）改为每音节依次列出：① 词频前 15 个常用字；② 首页候选词中出现过但不在常用字里的该音节字；③ 第二个音节起补该音节全部字表（`correct::syllable_chars(syl, usize::MAX)`，新增 `correct::syllable_has_char` / `syllable_index_ready` 用于按读音归位与核验）。修复「词里看到的字翻不到单字」「三个字及以上生僻词第二、三字选不全」：librime 后续单字页只列第一个音节的字，此前每音节只补 15 个常用字，`yuhan` 的「晗」、`jujingyi` 的「婧 / 祎」等生僻字在任何一页都无法作为单字选中。
+2. **验证**：`cargo test --workspace --release --offline` **134/134**（新增 `long_pieces_includes_chars_from_candidate_words`）；`tools/regress.py` 全量 **397/397**；`rare_words_test.py` 120/120 词、378/378 字；`E:\test\scratch\verify_longword.py` 实测 `yuhan`（御 → 晗）、`jujingyi`（鞠 → 婧 → 祎）与 `shiyan`（试 / 食 / 盐）均能选到单字并正确上屏。
 
 ## [V1.6.2] — 2026-12-26
 

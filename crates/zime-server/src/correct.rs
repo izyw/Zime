@@ -114,6 +114,20 @@ pub fn syllable_chars(syl: &str, limit: usize) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// 该单字是否读作该音节（按主词典单字读音表）。
+/// 用于把候选词里出现过的字归到对应音节的补充字表，保证刚在词里看到的字能以单字选到。
+pub fn syllable_has_char(syl: &str, ch: &str) -> bool {
+    char_index()
+        .get(syl)
+        .map(|v| v.iter().any(|c| c == ch))
+        .unwrap_or(false)
+}
+
+/// 单字读音表是否已加载（词典目录已设置且读到字表）。
+pub fn syllable_index_ready() -> bool {
+    !char_index().is_empty()
+}
+
 /// 音节 → 常用单字表（按词频降序）。首次使用时从主词典一次性建好。
 static CHAR_INDEX: OnceLock<HashMap<String, Vec<String>>> = OnceLock::new();
 

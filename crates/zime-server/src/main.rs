@@ -2748,8 +2748,13 @@ struct LongState {
 static LONG_STATE: Mutex<Option<LongState>> = Mutex::new(None);
 
 /// 长句判定与补充候选生成：纯字母、能切成不少于 LONG_MIN_SYLLABLES 个音节时，
-/// 按音节顺序生成每个音节的常用字候选（每音节 LONG_CHARS_PER_SYL 个）。
-fn long_pieces(spelling: &str) -> Option<(Vec<String>, Vec<LongPiece>)> {
+/// 按音节顺序生成每个音节的候选单字：
+/// 1) 该音节词频前 LONG_CHARS_PER_SYL 个常用字；
+/// 2) 首页候选词（`words`）中出现过的该音节字——词里刚看到的字必须能以单字选回
+///    （否则「词里有这个字、翻页却没有这个单字」，生僻词逐字选时卡死）；
+/// 3) 第二个音节起再补该音节全部字表（librime 后续单字页只列第一个音节的单字，
+///    后续音节的生僻字若不补全就永远选不到）。
+fn long_pieces(spelling: &str, words: &[String]) -> Option<(Vec<String>, Vec<LongPiece>)> {
     if spelling.is_empty() || !spelling.bytes().all(|b| b.is_ascii_lowercase()) {
         return None;
     }
@@ -2757,10 +2762,48 @@ fn long_pieces(spelling: &str) -> Option<(Vec<String>, Vec<LongPiece>)> {
     if syls.len() < LONG_MIN_SYLLABLES {
         return None;
     }
-    let mut pieces = Vec::new();
+    let mut pieces: Vec<LongPiece> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut add = |syl: usize, w: String| {
+        if !w.is_empty() && !seen.contains(&w) {
+            seen.push(w.clone());
+            pieces.push(LongPiece { syl, word: w });
+        }
+    };
     for (i, s) in syls.iter().enumerate() {
         for w in correct::syllable_chars(s, LONG_CHARS_PER_SYL) {
-            pieces.push(LongPiece { syl: i, word: w });
+            add(i, w);
+        }
+        // 候选词中出现过的字
+        for w in words {
+            let chars: Vec<char> = w
+                .chars()
+                .filter(|c| ('\u{4E00}'..='\u{9FFF}').contains(c))
+                .collect();
+            if chars.len() == syls.len() {
+                // 字数等于音节数的整词：第 k 个字对应第 k 个音节；
+                // 字典可用时再核读音，读音不属于该音节（引擎近音/纠错候选）就不算该音节的字
+                if let Some(c) = chars.get(i) {
+                    let cs = c.to_string();
+                    if !correct::syllable_index_ready() || correct::syllable_has_char(s, &cs) {
+                        add(i, cs);
+                    }
+                }
+            } else {
+                // 词长不齐（单字覆盖词、超长短语等）：按该字读音归到所在音节
+                for c in &chars {
+                    let cs = c.to_string();
+                    if correct::syllable_has_char(s, &cs) {
+                        add(i, cs);
+                    }
+                }
+            }
+        }
+        // 后续音节补全量字表（第一音节由 librime 单字页覆盖）
+        if i >= 1 {
+            for w in correct::syllable_chars(s, usize::MAX) {
+                add(i, w);
+            }
         }
     }
     if pieces.is_empty() {
@@ -3256,7 +3299,7 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
             // 首页仍按原规则排列；翻页顺序为 首页 → 溢出页(若有) → 补充字页 → librime 引擎第 2 页起（见 long_flip）。
             let mut long_on = false;
             if page_no == 0 {
-                let st = long_pieces(&eff).map(|(syls, pieces)| LongState {
+                let st = long_pieces(&eff, &c.items).map(|(syls, pieces)| LongState {
                     spelling: eff.clone(),
                     syls,
                     pieces,
@@ -8120,11 +8163,34 @@ mod tests {
     fn long_pieces_rejects_non_lowercase_or_empty() {
         // 只有纯小写字母串才进入多音节补充：空串、大写、空格、数字、汉字一律拒绝
         // （不依赖词典数据，避免单测环境字典未初始化时误判）
-        assert!(long_pieces("").is_none());
-        assert!(long_pieces("Huxiaowei").is_none());
-        assert!(long_pieces("hu xiao").is_none());
-        assert!(long_pieces("hu2").is_none());
-        assert!(long_pieces("胡小伟").is_none());
+        assert!(long_pieces("", &[]).is_none());
+        assert!(long_pieces("Huxiaowei", &[]).is_none());
+        assert!(long_pieces("hu xiao", &[]).is_none());
+        assert!(long_pieces("hu2", &[]).is_none());
+        assert!(long_pieces("胡小伟", &[]).is_none());
+    }
+
+    #[test]
+    fn long_pieces_includes_chars_from_candidate_words() {
+        // 候选词里出现过的字（「遇晗」的「晗」）必须作为单字进对应音节的补充字表，
+        // 否则词里有、翻页却没有这个单字（生僻词逐字选的典型卡点）。
+        let words = vec!["遇晗".to_string(), "御寒".to_string()];
+        let (syls, pieces) = long_pieces("yuhan", &words).expect("yuhan 应可拆音节");
+        assert_eq!(syls, vec!["yu".to_string(), "han".to_string()]);
+        let han = pieces.iter().find(|p| p.word == "晗").expect("晗应进入补充字表");
+        assert_eq!(han.syl, 1, "晗属于第二音节 han");
+        let yu = pieces.iter().find(|p| p.word == "遇").expect("遇应进入补充字表");
+        assert_eq!(yu.syl, 0, "遇属于第一音节 yu");
+        assert_eq!(pieces.iter().filter(|p| p.word == "遇").count(), 1, "重复字只留一次");
+        // 三音节：字数等于音节数的整词按位置归音节
+        let words3 = vec!["鞠婧祎".to_string()];
+        let (syls3, pieces3) = long_pieces("jujingyi", &words3).expect("jujingyi 应可拆音节");
+        assert_eq!(syls3.len(), 3);
+        let jing = pieces3.iter().find(|p| p.word == "婧").expect("婧应进入补充字表");
+        assert_eq!(jing.syl, 1, "婧属于第二音节 jing");
+        assert!(pieces3.iter().all(|p| p.syl < 3));
+        // 词典未加载且候选词里没有可归位的汉字时返回 None（不产生空补充表）
+        assert!(long_pieces("yuhan", &["与".to_string(), "遇han".to_string()]).is_none());
     }
 
     #[test]
