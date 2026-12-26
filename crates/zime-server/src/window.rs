@@ -50,7 +50,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes,
     SetTimer, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST,
     IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED,
     WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_TIMER, WNDCLASSW,
 };
@@ -359,6 +359,33 @@ fn hwnd() -> Option<HWND> {
         None
     } else {
         Some(HWND(v as *mut core::ffi::c_void))
+    }
+}
+
+/// 把可见的候选窗重新压回置顶层最上面。
+/// 候选窗与状态栏同为置顶窗，后调用 `SetWindowPos(HWND_TOPMOST)` 者会跑到另一个上面；
+/// 状态栏每次显示/拖动都会置顶自己（见 `bar::show_bar` / `bar::move_window`），
+/// 所以在这些操作之后调用本函数，保证候选窗始终压在状态栏之上、不被状态栏遮住候选字。
+pub fn raise_topmost() {
+    let visible = STATE
+        .lock()
+        .map(|g| g.as_ref().map(|s| s.visible).unwrap_or(false))
+        .unwrap_or(false);
+    if !visible {
+        return;
+    }
+    if let Some(h) = hwnd() {
+        unsafe {
+            let _ = SetWindowPos(
+                h,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+        }
     }
 }
 

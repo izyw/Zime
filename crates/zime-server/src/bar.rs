@@ -12,9 +12,13 @@
 //! 交互：位置记在自己上次拖到的地方（默认屏幕右下、任务栏上方），始终置顶；
 //! 按住拖动可移动，松手后位置落盘，下次启动回到原处；
 //! 左键点按钮切开关，右键弹菜单（快捷设置 + 关于 + 最底部「设置…」）。
-//! 显隐跟着「输入」走：任意输入活动（CAND / FLIP / COMMIT / SEL 等）调用 `note_input`
-//! 立即显示（手动热键隐藏的除外）；停止输入达到等待时长（默认 60 秒，可在设置-常用改）
-//! 后自动隐藏，下一次输入再出现。不再随 IME 激活态切换而闪显 / 闪隐。
+//! 显隐跟着「输入」走：任意输入活动（CAND / FLIP / COMMIT / SEL、点击 Zime 宿主窗口的输入处、
+//! 光标进入输入框等）调用 `note_input` 立即显示（手动热键隐藏的除外）；停止输入后**仍按等待时长**
+//! （默认 60 秒，可在设置-常用改）保留，到点才自动隐藏，下一次输入再出现。失焦 / 切走窗口不会
+//! 立即收起；只有切到别的输入法（探针 `Deactivate`）才在 200ms 后收起（`hide_soon`，期间若又有
+//! 输入活动会撤销）。
+//! 层级：状态栏与候选窗都是置顶窗，后置顶者在上；状态栏每次显示/拖动后都调用
+//! `window::raise_topmost()` 把候选窗重新压回最上面，保证候选字不被状态栏遮住。
 //! 悬停：鼠标停在 7 个按钮上约 0.4 秒后，在状态栏下方、鼠标右侧弹出系统 tooltip
 //! 显示动作名（热键已启用则附「· Ctrl+Alt+A」），移出按钮/离开状态栏/点击即收起。
 //! tooltip 走系统 tooltips_class32（track 模式，位置自定），依赖进程清单激活
@@ -68,6 +72,10 @@ const WM_APP_REFRESH: u32 = WM_APP + 11;
 const WM_APP_INPUT: u32 = WM_APP + 12;
 /// 投递给窗口线程：自动隐藏设置（开关 / 等待秒数）变了，重算计时。
 const WM_APP_AUTOHIDE: u32 = WM_APP + 13;
+/// 投递给窗口线程：短延迟收起（探针报告切走输入法；期间若又有输入活动 / 重新激活则取消）。
+const WM_APP_HIDE_SOON: u32 = WM_APP + 14;
+/// 切走输入法后延迟收起的毫秒数：给「失活 → 立刻又激活 / 焦点落入另一输入框」的瞬间抖动留撤销窗口。
+pub const HIDE_SOON_MS: u32 = 200;
 /// 拖动判定的阈值（像素）：位移没超过它就算一次普通点击。
 const DRAG_SLOP: i32 = 3;
 /// 悬停多久后弹出按钮提示（毫秒）：首次进入按钮要停一下才弹，扫过状态栏时不连闪。
@@ -76,6 +84,8 @@ const TIP_DELAY_MS: u32 = 380;
 const TIP_TIMER: usize = 1;
 /// 状态栏窗口上用于自动隐藏的一次性定时器 ID（WM_TIMER 的 wparam）。
 const HIDE_TIMER: usize = 2;
+/// 状态栏窗口上用于「切走输入法后短延迟收起」的一次性定时器 ID。
+const HIDE_SOON_TIMER: usize = 3;
 /// 自动隐藏等待时长的默认值（秒）与允许范围（设置界面 zime-settings 同步这份范围）。
 pub const HIDE_SECS_DEFAULT: u32 = 60;
 pub const HIDE_SECS_MIN: u32 = 1;
@@ -229,7 +239,8 @@ static HWND_VAL: AtomicIsize = AtomicIsize::new(0);
 /// 语音会话是否进行中（决定麦克风按钮是否高亮）；由 `set_voice` 更新。
 static VOICE_ON: AtomicBool = AtomicBool::new(false);
 /// Zime 当前是否处于激活态（前台应用正在用本输入法的输入上下文）；由 `set_ime_active` 更新。
-/// 显隐跟它走：非激活→激活显示状态栏并重置计时（光标在输入处即出现），激活→非激活立即收起（切走输入法）。
+/// 只用于判断「前台是否在用 Zime」：非激活→激活显示状态栏并重置计时（光标在输入处即出现）；
+/// 激活→非激活不收起状态栏（仍按等待时长到点隐藏，切走输入法由 `hide_soon` 单独处理）。
 static IME_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// 用户用「显示/隐藏状态栏」热键手动隐藏后置真：切回 Zime / 继续输入不自动恢复显示，直到再按一次热键。
 static USER_HIDDEN: AtomicBool = AtomicBool::new(false);
@@ -708,6 +719,8 @@ fn default_pos(w: i32, hgt: i32) -> (i32, i32) {
 }
 
 /// 把状态栏窗口显示出来（不抢焦点、重新压回置顶层）。
+/// 状态栏每次置顶都会跑到候选窗之上（同为置顶窗，后置顶者在上），所以置顶完立即把候选窗
+/// 重新提到最上面（候选窗不可见时该调用为空操作）。
 fn show_bar(h: HWND) {
     unsafe {
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
@@ -721,10 +734,13 @@ fn show_bar(h: HWND) {
             SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
         );
     }
+    crate::window::raise_topmost();
 }
 
 /// 窗口线程内：记录一次输入活动——刷新最后输入时刻、确保可见（手动隐藏除外）、重挂自动隐藏定时器。
+/// 任何新的输入活动都撤销挂起的「切走输入法短延迟收起」。
 unsafe fn touch_input(h: HWND) {
+    let _ = KillTimer(Some(h), HIDE_SOON_TIMER);
     if let Ok(mut g) = LAST_INPUT.lock() {
         *g = Some(Instant::now());
     }
@@ -848,6 +864,7 @@ fn move_window(nx: i32, ny: i32) -> (i32, i32) {
             c.x = nx;
             c.y = ny;
         });
+        crate::window::raise_topmost();
         (nx, ny)
     }
 }
@@ -875,6 +892,14 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 arm_hide_timer(h);
             } else {
                 let _ = KillTimer(Some(h), HIDE_TIMER);
+            }
+            LRESULT(0)
+        }
+        // 切走输入法：短延迟后收起；期间若收到新的输入活动（touch_input）会撤销
+        WM_APP_HIDE_SOON => {
+            let _ = KillTimer(Some(h), HIDE_SOON_TIMER);
+            if !USER_HIDDEN.load(Ordering::SeqCst) && IsWindowVisible(h).as_bool() {
+                let _ = SetTimer(Some(h), HIDE_SOON_TIMER, HIDE_SOON_MS, None);
             }
             LRESULT(0)
         }
@@ -970,6 +995,12 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 }
             } else if wparam.0 == HIDE_TIMER {
                 on_hide_timer(h);
+            } else if wparam.0 == HIDE_SOON_TIMER {
+                let _ = KillTimer(Some(h), HIDE_SOON_TIMER);
+                // 延迟期间没有新输入活动 / 重新激活：确实切走了输入法，收起状态栏
+                let _ = KillTimer(Some(h), HIDE_TIMER);
+                tip_hide(h);
+                let _ = ShowWindow(h, SW_HIDE);
             }
             LRESULT(0)
         }
@@ -1094,27 +1125,27 @@ pub fn is_visible() -> bool {
 }
 
 /// 记录 Zime 激活态并返回状态栏当前是否可见。
-/// - 非激活 → 激活：光标进入输入处（应用获焦 / 切回本输入法 / 点击输入框），立即显示状态栏并重置计时；
-/// - 激活 → 非激活：切到别的输入法 / 离开 Zime 输入上下文，立即收起状态栏（不等自动隐藏计时）。
+/// - 非激活 → 激活：光标进入了用 Zime 的输入处（应用获焦 / 切回本输入法 / 切到 Zime 宿主窗口），
+///   立即显示状态栏并把自动隐藏计时从头算；
+/// - 激活 → 非激活：**不立即收起**——离开输入状态后状态栏仍按等待时长保留，到点才隐藏
+///   （真正切走输入法由探针 `Deactivate` → `hide_soon()` 单独收起）。
 /// 状态没变时（如 `ime_watcher` 周期轮询）不动显隐与计时，避免拖延自动隐藏。
 pub fn set_ime_active(active: bool) -> bool {
     let was = IME_ACTIVE.swap(active, Ordering::SeqCst);
     if active && !was {
         note_input();
-    } else if !active && was {
-        hide_now();
     }
     is_visible()
 }
 
-/// 立即收起状态栏（切走输入法 / 离开 Zime 输入上下文）。不算用户手动收起（不置 `USER_HIDDEN`），
-/// 下次光标进入输入处或输入活动照常显示。任意线程可调用。
-pub fn hide_now() {
-    let Some(h) = hwnd() else { return };
-    unsafe {
-        let _ = KillTimer(Some(h), HIDE_TIMER);
-        tip_hide(h);
-        let _ = ShowWindow(h, SW_HIDE);
+/// 短延迟收起状态栏（切到别的输入法 / 探针 `Deactivate` 时调用）：200ms 内若又收到输入活动或
+/// 重新激活（`note_input` → `touch_input`）则取消，避免「失活 → 立刻聚焦」瞬间状态栏闪退。
+/// 任意线程可调用；窗口操作投递到状态栏窗口线程执行。
+pub fn hide_soon() {
+    if let Some(h) = hwnd() {
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_APP_HIDE_SOON, WPARAM(0), LPARAM(0));
+        }
     }
 }
 

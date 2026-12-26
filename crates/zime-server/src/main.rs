@@ -47,6 +47,7 @@ use windows::Win32::System::Threading::{
     SetPriorityClass, WaitForSingleObject, BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
     NORMAL_PRIORITY_CLASS,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowThreadProcessId, MessageBoxW, SetProcessDPIAware, MB_ICONINFORMATION,
     MB_OK,
@@ -4585,7 +4586,8 @@ fn thread_alive(tid: u32) -> bool {
 }
 
 /// 记录「前台进程是否在用 Zime」，返回状态栏当前是否可见（`OK imeactive <0|1>` 用）。
-/// 激活态变化同时驱动状态栏显隐：进入输入处显示、切走输入法 / 离开宿主立即收起（见 `bar::set_ime_active`）。
+/// 激活态 false→true（切到 Zime 宿主窗口）显示状态栏并重置计时；true→false 不立即收起状态栏
+/// （仍按等待时长到点隐藏；切走输入法由 `IMEACTIVE off` → `bar::hide_soon` 处理）。
 /// 前台是我们自己的窗口（状态栏、候选窗、右键菜单、关于框）时不动状态。
 fn ime_sync_bar() -> bool {
     unsafe {
@@ -4610,27 +4612,53 @@ fn ime_sync_bar() -> bool {
     bar::set_ime_active(false)
 }
 
-/// 前台窗口变化监视：刷新前台进程的 Zime 激活态记录、清理已退出的宿主线程。
-/// 切换窗口到别的应用（非 Zime 宿主）→ 激活态变 false → 状态栏立即收起；切到 Zime 宿主 → 显示。
+/// 前台窗口变化监视：刷新前台进程的 Zime 激活态记录、清理已退出的宿主线程，并监测鼠标左键按下。
+/// - 切到别的应用：激活态只做记录，状态栏不立即收起（仍按等待时长到点隐藏）；
+/// - 切到 Zime 宿主：激活态 false→true，显示状态栏并重置计时；
+/// - 鼠标左键按下且前台是 Zime 宿主（点击输入处、光标进入输入框）：算一次输入活动——
+///   TSF 的 OnSetFocus(doc) 只在文档焦点真正切换时上报，同一输入框内移动光标不会触发它，
+///   所以用左键按下沿补齐「点击输入处即显示状态栏」。
 fn ime_watcher() {
     let mut last = u32::MAX;
     let mut tick = 0u32;
+    let mut lbtn_down = false;
+    let me = unsafe { GetCurrentProcessId() };
     loop {
         if SHUTDOWN.load(Ordering::SeqCst) {
             return;
         }
         let h = unsafe { GetForegroundWindow() };
+        let mut fg_pid = 0u32;
         let tid = if h.0.is_null() {
             0
         } else {
-            unsafe { GetWindowThreadProcessId(h, None) }
+            unsafe { GetWindowThreadProcessId(h, Some(&mut fg_pid)) }
         };
+        // 鼠标左键按下沿（25ms 轮询，普通点击的按下时长足够被捕捉）
+        let down = unsafe { (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0 };
+        if down && !lbtn_down && !h.0.is_null() && fg_pid != 0 && fg_pid != me {
+            let host = match IME_THREADS.lock() {
+                Ok(mut g) => {
+                    g.retain(|&(t, _)| t == tid || thread_alive(t));
+                    g.iter().any(|&(_, p)| p == fg_pid)
+                }
+                Err(p) => {
+                    let mut g = p.into_inner();
+                    g.retain(|&(t, _)| t == tid || thread_alive(t));
+                    g.iter().any(|&(_, p)| p == fg_pid)
+                }
+            };
+            if host {
+                bar::note_input();
+            }
+        }
+        lbtn_down = down;
         tick += 1;
-        if tid != last || tick % 20 == 0 {
+        if tid != last || tick % 40 == 0 {
             last = tid;
             ime_sync_bar();
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::thread::sleep(std::time::Duration::from_millis(25));
     }
 }
 
@@ -4792,7 +4820,9 @@ fn handle_line(line: &str) -> (String, bool) {
         // IMEACTIVE <0|1> <pid> <tid> [act|doc|foc|off]：探针上报 Zime 在某宿主进程/线程的激活态
         // （Activate=1/act、文档焦点变化=1/doc、OnSetFocus=1/foc、Deactivate=0/off；旧探针不带事件类型）
         // → 更新激活宿主集合并记录前台进程是否在用 Zime；激活时状态栏出现并重置计时（点击输入框光标闪烁即出现），
-        //   切到别的输入法 / 离开宿主时立即收起；重新激活时把会话态「英」归零
+        //   激活时状态栏出现并重置计时（点击输入框光标闪烁即出现），切走输入法 / 离开宿主时不立即收起
+        //   （仍按等待时长到点隐藏；真正切到别的输入法由 off → bar::hide_soon 200ms 后收起）；
+        //   重新激活时把会话态「英」归零
         // → OK imeactive <0|1 状态栏当前是否可见>
         "IMEACTIVE" => {
             let on = it.next().unwrap_or("1") != "0";
@@ -4836,10 +4866,29 @@ fn handle_line(line: &str) -> (String, bool) {
                     ));
                 }
             }
+            // 上报的宿主是不是当前前台窗口：后台应用（浏览器窗口失活、桌面壳的焦点刷新等）
+            // 的激活 / 失活上报不能动前台的状态栏显隐与计时。
+            let fg_now_pid = unsafe {
+                let h = GetForegroundWindow();
+                if h.0.is_null() {
+                    0
+                } else {
+                    let mut p = 0u32;
+                    GetWindowThreadProcessId(h, Some(&mut p));
+                    p
+                }
+            };
+            let from_fg = pid == fg_now_pid;
             let vis = ime_sync_bar();
-            // 光标进入输入处（应用获焦 OnSetFocus / 文档焦点变化 / 切回 Zime）即算输入活动：
-            // 确认前台正在用 Zime 时立即显示状态栏并重置自动隐藏计时——只点击输入框、光标闪烁也出现。
-            if on && bar::is_ime_active() {
+            if !on && (ev == "off" || ev.is_empty()) {
+                // 切到别的输入法（探针 Deactivate，且失活的就是前台宿主）：稍后收起状态栏；
+                // 短延迟内若又收到输入活动会撤销，避免「失活 → 立刻重新聚焦」的瞬间抖动让状态栏闪退。
+                if from_fg {
+                    bar::hide_soon();
+                }
+            } else if on && bar::is_ime_active() && from_fg {
+                // 光标进入输入处（应用获焦 OnSetFocus / 文档焦点变化 / 切回 Zime）即算输入活动：
+                // 确认前台正在用 Zime 时立即显示状态栏并重置自动隐藏计时——只点击输入框、光标闪烁也出现。
                 bar::note_input();
             }
             log(&format!(

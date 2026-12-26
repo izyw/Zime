@@ -324,6 +324,32 @@ def bar_visible():
     return bool(find_window(cls="ZimeStatusBar"))
 
 
+def wait_bar(vis, timeout):
+    """轮询直到状态栏可见性等于 vis；返回是否在超时内达到。"""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if bar_visible() == vis:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def zime_classes():
+    """按桌面 z-order 自上而下返回可见的 Zime 顶层窗口类名（EnumWindows 顺序即从上到下）。"""
+    out = []
+    proc_t = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+    def cb(h, l):
+        b = ctypes.create_unicode_buffer(128)
+        u.GetClassNameW(h, b, 128)
+        if b.value.startswith("Zime") and u.IsWindowVisible(h):
+            out.append(b.value)
+        return True
+
+    u.EnumWindows(proc_t(cb), 0)
+    return out
+
+
 def sec_barhide(r, srv):
     print("\n[barhide] 状态栏输入显示 / 停止输入自动隐藏")
     snap = conf(srv)
@@ -353,10 +379,16 @@ def sec_barhide(r, srv):
         time.sleep(1.5)
         r.check("停止输入满等待时长后自动隐藏", not bar_visible(), "")
 
-        # 3) 光标在输入处（无按键）即显示 / 切到别的输入法立即隐藏
+        # 3) 光标在输入处（无按键）即显示；失活不秒收起、按等待时长到点才藏；切走输入法约 0.2 秒收起
         srv.rq("IMEACTIVE 1 424242 424242 act")
         time.sleep(0.35)
-        r.check("与前台无关的 IMEACTIVE 1 不会让隐藏的状态栏闪现", not bar_visible(), "")
+        if bar_visible():
+            # 前台本身是活跃的 Zime 宿主（如桌面 / 任务栏 explorer，自动化测试时前台常是它）时，
+            # 状态栏出现属正常；这里确认与前台无关的 424242 不会被当常驻宿主钉住状态栏——
+            # 它不刷新计时，状态栏仍按等待时长（当前 1 秒）回到隐藏
+            r.check("与前台无关的 IMEACTIVE 1 不会让状态栏常驻（按等待时长回到隐藏）", wait_bar(False, 3.0), "")
+        else:
+            r.check("与前台无关的 IMEACTIVE 1 不会让隐藏的状态栏闪现", True, "")
         fg = u.GetForegroundWindow()
         fpid, ftid = 0, 0
         if fg:
@@ -365,25 +397,42 @@ def sec_barhide(r, srv):
             fpid = _p.value
         if fpid:
             # 点击输入框（文档焦点变化 doc，没有任何按键）→ 状态栏出现
+            srv.rq("SET bar_hide_secs 2")
             srv.rq("IMEACTIVE 1 %d %d doc" % (fpid, ftid))
-            time.sleep(0.35)
-            r.check("点击输入处（IMEACTIVE 1 doc，无按键）状态栏出现", bar_visible(), "")
-            # 切到别的输入法（Deactivate off）→ 立即隐藏
-            srv.rq("IMEACTIVE 0 %d %d off" % (fpid, ftid))
-            time.sleep(0.25)
-            r.check("切到别的输入法（IMEACTIVE 0 off）立即隐藏状态栏", not bar_visible(), "")
-            # 切回 Zime（Activate act）→ 再次出现
-            srv.rq("IMEACTIVE 1 %d %d act" % (fpid, ftid))
-            time.sleep(0.35)
-            r.check("切回 Zime（IMEACTIVE 1 act）状态栏再次出现", bar_visible(), "")
-            srv.rq("IMEACTIVE 0 %d %d off" % (fpid, ftid))
             time.sleep(0.3)
-            r.check("再次切走后状态栏隐藏", not bar_visible(), "")
+            r.check("点击输入处（IMEACTIVE 1 doc，无按键）状态栏出现", bar_visible(), "")
+            # 失活但未切走输入法（文档焦点变化 doc，不是 off）：不立即收起，仍按等待时长（2 秒）到点才藏
+            srv.rq("IMEACTIVE 0 %d %d doc" % (fpid, ftid))
+            time.sleep(0.5)
+            r.check("失活但不切走输入法（IMEACTIVE 0 doc）不立即收起", bar_visible(), "")
+            time.sleep(1.6)
+            r.check("失活后仍按等待时长（2 秒）到点才收起", not bar_visible(), "")
+            # 切回 Zime（Activate act）→ 再次出现；等待时长设 5 秒，避免到点隐藏干扰下面的撤销用例
+            srv.rq("SET bar_hide_secs 5")
+            srv.rq("IMEACTIVE 1 %d %d act" % (fpid, ftid))
+            time.sleep(0.3)
+            r.check("切回 Zime（IMEACTIVE 1 act）状态栏再次出现", bar_visible(), "")
+            # 切到别的输入法（Deactivate off）→ 约 0.2 秒后收起（不是硬切）
+            srv.rq("IMEACTIVE 0 %d %d off" % (fpid, ftid))
+            time.sleep(0.55)
+            r.check("切到别的输入法（IMEACTIVE 0 off）约 0.2 秒后收起", not bar_visible(), "")
+            # 切走又立刻切回（0.2 秒撤销窗口内）：短延迟收起被撤销，状态栏不闪退
+            srv.rq("IMEACTIVE 1 %d %d act" % (fpid, ftid))
+            time.sleep(0.3)
+            r.check("切回 Zime 后状态栏再次出现（撤销用例前置）", bar_visible(), "")
+            srv.rq("IMEACTIVE 0 %d %d off" % (fpid, ftid))
+            srv.rq("IMEACTIVE 1 %d %d act" % (fpid, ftid))
+            time.sleep(0.6)
+            r.check("切走又立刻切回：状态栏不闪退（撤销 0.2 秒短延迟收起）", bar_visible(), "")
+            srv.rq("IMEACTIVE 0 %d %d off" % (fpid, ftid))
+            time.sleep(0.55)
+            r.check("再次切走后状态栏收起", not bar_visible(), "")
+            srv.rq("SET bar_hide_secs 1")
             srv.rq("CAND %s 0 0 0" % hx("hao"))
             time.sleep(0.3)
             r.check("隐藏后再次输入重新显示", bar_visible(), "")
             srv.rq("IMEACTIVE 0 %d %d off" % (fpid, ftid))
-            time.sleep(0.25)
+            time.sleep(0.55)
         else:
             srv.rq("CAND %s 0 0 0" % hx("hao"))
             time.sleep(0.3)
@@ -415,6 +464,26 @@ def sec_barhide(r, srv):
         srv.rq("SET bar_auto_hide 1")
         time.sleep(1.5)
         r.check("关闭转开启自动隐藏后，到点自动收起", not bar_visible(), "")
+
+        # 7) 层级：候选窗必须压在状态栏之上（两者同为置顶窗；状态栏显示/拖动会置顶自己，
+        #    服务端随后把候选窗重新压回最上）
+        srv.rq("SET bar_auto_hide 1")
+        srv.rq("SET bar_hide_secs 5")
+        srv.rq("CAND %s 300 300 0" % hx("nihao"))
+        time.sleep(0.5)
+        zs = zime_classes()
+        r.check("候选窗与状态栏同时可见", "ZimeCandidateWindow" in zs and "ZimeStatusBar" in zs, str(zs))
+        if "ZimeCandidateWindow" in zs and "ZimeStatusBar" in zs:
+            r.check("候选窗在状态栏之上（z-order）", zs.index("ZimeCandidateWindow") < zs.index("ZimeStatusBar"), str(zs))
+        # 再次输入（状态栏重新置顶）后候选窗仍在最上
+        srv.rq("CAND %s 320 300 0" % hx("nihao"))
+        time.sleep(0.35)
+        zs = zime_classes()
+        r.check("再次输入后候选窗与状态栏同时可见", "ZimeCandidateWindow" in zs and "ZimeStatusBar" in zs, str(zs))
+        if "ZimeCandidateWindow" in zs and "ZimeStatusBar" in zs:
+            r.check("再次输入后候选窗仍在状态栏之上", zs.index("ZimeCandidateWindow") < zs.index("ZimeStatusBar"), str(zs))
+        srv.rq("HIDE")
+        time.sleep(0.2)
     finally:
         srv.rq("HIDE")
         srv.rq("SET bar_auto_hide %s" % old_auto)
