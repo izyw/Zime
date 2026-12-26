@@ -14,11 +14,11 @@
 不要设 ZIME_VOICE_MODELS_DIR 指到空目录，否则设置页「语音」标签会变成「下载模型」界面，
 settings_{dark,light}_voice 两张必然对比失败（其余不受影响）。设置页标题含当前版本号。
 
-词库标签页（settings_{dark,light}_dict）会显示当前用户词条数与词条列表、最近学习/同步时间、
-用户目录/同步目录/快照路径；候选窗截图（cand_{light,dark}）的候选排序也随用户词库学习漂移
-（例如「不好」学过后排名上升会换掉 4/7 号候选）。用户学了新词/同步合并/换方案或同步目录，
-或日期跨了较久，重跑 `python tools/regress.py --update-baseline` 重录全部 16 张，录完再跑一次
-全量确认 279/279。
+词库标签页（settings_{dark,light}_dict）会显示当前用户词条数与词条列表、最近学习时间；
+候选窗截图（cand_{light,dark}）的候选排序也随用户词库学习漂移
+（例如「不好」学过后排名上升会换掉 4/7 号候选）。用户学了新词/换方案，
+或界面文案与布局改过，重跑 `python tools/regress.py --update-baseline` 重录全部 20 张，
+录完再跑一次全量确认 396/396。
 """
 import argparse
 import ctypes

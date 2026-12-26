@@ -962,15 +962,10 @@ enum Message {
     PickImport,
     /// 弹出保存对话框导出词库 TSV
     PickExport,
-    /// 选择同步目录 / 恢复默认同步目录（走草稿，点「应用」生效）
-    PickSyncDir,
-    ResetSyncDir,
     /// 清空用户词库：先二次确认再执行
     ConfirmClearDict,
     CancelClearDict,
     ClearDict,
-    /// 立即同步
-    SyncNow,
     /// 打开用户词库数据目录
     OpenDictDir,
     /// 词库操作完成（提示文本）
@@ -2115,16 +2110,6 @@ impl App {
                     None => self.dict_note = "未选择导出位置（已取消）。".to_string(),
                 }
             }
-            Message::PickSyncDir => {
-                if let Some(dir) = pick_folder("选择用户词库同步目录") {
-                    self.draft.syncdir = dir;
-                    self.note = "已选择同步目录（点「应用」生效）。".to_string();
-                }
-            }
-            Message::ResetSyncDir => {
-                self.draft.syncdir.clear();
-                self.note = "已恢复默认同步目录（点「应用」生效）。".to_string();
-            }
             Message::ConfirmClearDict => self.confirm_clear = true,
             Message::CancelClearDict => self.confirm_clear = false,
             Message::ClearDict => {
@@ -2137,17 +2122,6 @@ impl App {
                 return Task::perform(
                     async move { server_request("DICTCLEAR").unwrap_or_default() },
                     |r| Message::DictDone(format_dictclear_result(&r)),
-                );
-            }
-            Message::SyncNow => {
-                if self.dict_busy.is_some() {
-                    return Task::none();
-                }
-                self.dict_busy = Some("正在同步用户词库…".to_string());
-                self.dict_note.clear();
-                return Task::perform(
-                    async move { server_request("DICTSYNC").unwrap_or_default() },
-                    |r| Message::DictDone(format_dictsync_result(&r)),
                 );
             }
             Message::OpenDictDir => {
@@ -3065,6 +3039,7 @@ impl App {
             Tab::Dict => {
                 items.push(self.view_dict_overview(u));
                 items.push(self.view_dict_words(u));
+                items.push(self.view_dict_phrases(u));
                 items.push(self.view_dict_zfreq(u));
             }
             Tab::Update => {
@@ -3083,7 +3058,7 @@ impl App {
         let busy = self.cfg_io_busy.is_some();
         let mut col = column![
             section_title("配置导入 / 导出", u),
-            text("导出当前配置、置顶与自定义词、学习词频和自定义短语到 .ini 文件（不含语音密钥与输入原文）；导入会校验并备份旧文件为 .bak，失败自动回滚，且保留本机语音密钥。路径留空时点按钮直接弹出文件选择框，也可手填绝对路径。外观、主题、状态栏等导入后立即生效；输入方案、模糊音、学习开关与同步目录在重启服务后完全生效。")
+            text("导出当前设置与全部个人词库（不含语音密钥与输入原文），可用来备份或换机迁移；导入前自动备份旧文件为 .bak，失败回滚并保留本机语音密钥。外观、主题等立即生效；输入方案、模糊音与学习开关需重启服务后完全生效。")
                 .size(12)
                 .color(u.muted),
         ]
@@ -3450,76 +3425,36 @@ impl App {
     fn view_dict_overview(&self, u: Ui) -> Element<'_, Message> {
         let d = &self.dict;
         let main_txt = if d.main > 0 {
-            let name = if d.dict.is_empty() { "rime_ice" } else { d.dict.as_str() };
-            format!("{} 条（词典库 {}）", group_thousands(d.main), name)
+            format!("{} 条", group_thousands(d.main))
         } else {
             "读取中…".to_string()
         };
         let user_txt = format!("{} 条", group_thousands(d.user as u64));
-        let sync_txt = if d.has_snap || d.lastsync > 0 {
-            fmt_unix_local(d.lastsync)
-        } else {
-            "从未同步".to_string()
-        };
-        let times_txt = format!("学习 {}　·　同步 {}", fmt_unix_local(d.lastlearn), sync_txt);
-        // 草稿里选了新目录 / 点过恢复默认，先按草稿显示；点「应用」后才是服务端的生效值
-        let pending_sync = self.draft.syncdir.trim() != self.saved.syncdir.trim();
-        let shown_sync = if !self.draft.syncdir.trim().is_empty() {
-            self.draft.syncdir.trim().to_string()
-        } else if pending_sync || d.sync.is_empty() {
-            default_sync_dir_local()
-        } else {
-            d.sync.clone()
-        };
-        let sync_mark = if pending_sync { "（点「应用」后生效）" } else { "" };
-        let user_dir = if d.path.is_empty() { rime_user_dir_local().display().to_string() } else { d.path.clone() };
-        let snap_txt = if d.snap.is_empty() || !d.has_snap {
-            "（尚未生成，点「立即同步」即可生成）".to_string()
-        } else {
-            d.snap.clone()
-        };
-        let can_reset_sync = !self.draft.syncdir.trim().is_empty();
         let col = column![
-            section_title("词库与学习", u),
-            text("Zime 用内置主词库加上你的个人词库来给出候选：上屏时选过的词会按使用次数记进个人词库，下次更靠前出现。词库全部保存在本机，不会上传。")
+            section_title("词库概况", u),
+            text("Zime 全部词库保存在本机，不联网、不上传。选词上屏时会记住你常用的词，下次排得更靠前。")
                 .size(12)
                 .color(u.muted),
             checkbox(self.draft.learn)
-                .label("启用用户词典学习（记住你常用的词与选词习惯）")
+                .label("启用学习（记住常用词与选词习惯）")
                 .style(checkbox_style)
                 .on_toggle(Message::Learn),
-            text("关闭后不再学习新词，已有用户词仍然生效；切换学习开关需要重新编译方案，约需 5 秒。")
+            text("关闭后不再记新词，已记住的词仍然生效；切换需重新编译方案，约 5 秒。")
                 .size(12)
                 .color(u.muted),
-            info_row(u, "主词库", main_txt),
-            info_row(u, "用户词条", user_txt),
-            info_row(u, "最近学习 / 同步", times_txt),
-            row![
-                text(format!("同步目录：{}{}", shown_sync, sync_mark)).size(12).color(u.muted),
-                Space::new().width(Length::Fill),
-                button(text("更改目录…").size(12))
-                    .padding([5, 12])
-                    .style(secondary_button)
-                    .on_press(Message::PickSyncDir),
-                button(text("恢复默认").size(12))
-                    .padding([5, 12])
-                    .style(secondary_button)
-                    .on_press_maybe(if can_reset_sync { Some(Message::ResetSyncDir) } else { None }),
-            ]
-            .spacing(8)
-            .align_y(iced::Alignment::Center),
-            text(format!("用户目录：{}", user_dir)).size(12).color(u.muted),
-            text(format!("快照文件：{}", snap_txt)).size(12).color(u.muted),
+            info_row(u, "内置词库", main_txt),
+            info_row(u, "我的词条", user_txt),
+            info_row(u, "最近学习", fmt_unix_local(d.lastlearn)),
         ]
         .spacing(9);
         card(col.into(), u)
     }
 
-    /// 词库标签页 · 卡片二：用户词条列表与操作（同步 / 导入 / 导出 / 清空）。
+    /// 词库标签页 · 卡片二：我的词条列表与导入 / 导出 / 清空。
     fn view_dict_words(&self, u: Ui) -> Element<'_, Message> {
         let busy = self.dict_busy.is_some();
         let mut col = column![row![
-            section_title("用户词条", u),
+            section_title("我的词", u),
             Space::new().width(Length::Fill),
             text(format!("共 {} 条", group_thousands(self.dict_total as u64))).size(12).color(u.muted),
         ]
@@ -3528,7 +3463,7 @@ impl App {
         .spacing(8);
         if self.dict_rows.is_empty() {
             col = col.push(
-                text("还没有可显示的用户词。平时用数字键选非首候选上屏，Zime 就会记住那个词；也可以点下面「导入 TSV…」批量导入。")
+                text("还没有记住的词。平时用数字键选非首候选上屏，Zime 就会记住；也可以点「导入 TSV…」批量导入。")
                     .size(12)
                     .color(u.muted),
             );
@@ -3587,25 +3522,21 @@ impl App {
         if self.dict_total > self.dict_rows.len() {
             col = col.push(
                 text(format!(
-                    "词条总数 {} 条，列表按最近使用最多读取前 {} 条；可用「导出 TSV…」查看全部。",
-                    group_thousands(self.dict_total as u64),
-                    self.dict_rows.len()
+                    "列表展示最近使用的前 {} 条；全部 {} 条可用「导出 TSV…」查看。",
+                    self.dict_rows.len(),
+                    group_thousands(self.dict_total as u64)
                 ))
                 .size(12)
                 .color(u.muted),
             );
         }
         col = col.push(
-            text("TSV 每行：词〈Tab〉编码〈Tab〉次数〈Tab〉权重〈Tab〉时间。导入按「词 + 编码」合并：次数大者胜，权重与时间取大，重复导入不会把次数叠起来。")
+            text("导入按「词 + 编码」合并，重复导入不会叠加次数。")
                 .size(12)
                 .color(u.muted),
         );
         col = col.push(
             row![
-                button(text(if busy { "处理中…" } else { "立即同步" }).size(12))
-                    .padding([5, 12])
-                    .style(primary_button)
-                    .on_press_maybe(if busy { None } else { Some(Message::SyncNow) }),
                 button(text("导入 TSV…").size(12))
                     .padding([5, 12])
                     .style(secondary_button)
@@ -3614,7 +3545,7 @@ impl App {
                     .padding([5, 12])
                     .style(secondary_button)
                     .on_press_maybe(if busy { None } else { Some(Message::PickExport) }),
-                button(text("打开目录").size(12))
+                button(text("词库目录").size(12))
                     .padding([5, 12])
                     .style(secondary_button)
                     .on_press(Message::OpenDictDir),
@@ -3659,7 +3590,45 @@ impl App {
         card(col.into(), u)
     }
 
-    /// 词库标签页 · 卡片三：Zime 学习与词频（自造词 / 词频 / 降权管理）。
+    /// 词库标签页 · 卡片三：自定义短语（缩写代码 → 短语）。
+    fn view_dict_phrases(&self, u: Ui) -> Element<'_, Message> {
+        let busy = self.zfreq_busy.is_some();
+        let can_add = !busy
+            && !self.phrase_code.trim().is_empty()
+            && !self.phrase_text.trim().is_empty();
+        let col = column![
+            section_title("自定义短语", u),
+            text("输入缩写代码后，短语出现在该拼写候选最前。代码最长 32 位（字母 / 数字，不区分大小写）；正文最长 1000 字，用 \\n 换行，候选只显示首行、上屏展开全文；支持 {date} / {time} / {datetime}。")
+                .size(12)
+                .color(u.muted),
+            row![
+                text_input("缩写代码（如 dz）", &self.phrase_code)
+                    .on_input(Message::PhraseCode)
+                    .on_submit(Message::PhraseAdd)
+                    .padding([7, 10])
+                    .size(13)
+                    .width(Length::Fixed(200.0))
+                    .style(text_input_style),
+                text_input("短语内容（如 地址\\n邮编；支持 {date}）", &self.phrase_text)
+                    .on_input(Message::PhraseText)
+                    .on_submit(Message::PhraseAdd)
+                    .padding([7, 10])
+                    .size(13)
+                    .width(Length::Fill)
+                    .style(text_input_style),
+                button(text(if busy { "处理中…" } else { "添加短语" }).size(12))
+                    .padding([6, 14])
+                    .style(primary_button)
+                    .on_press_maybe(if can_add { Some(Message::PhraseAdd) } else { None }),
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center),
+        ]
+        .spacing(9);
+        card(col.into(), u)
+    }
+
+    /// 词库标签页 · 卡片四：学习数据维护（降权 / 删除 / 分类清空）。
     fn view_dict_zfreq(&self, u: Ui) -> Element<'_, Message> {
         let busy = self.zfreq_busy.is_some();
         let mut n_freq = 0usize;
@@ -3681,7 +3650,7 @@ impl App {
         }
         let mut col = column![
             row![
-                section_title("Zime 学习与词频", u),
+                section_title("学习数据管理", u),
                 Space::new().width(Length::Fill),
                 text(format!(
                     "词频 {} · 自造词 {} · 置顶 {} · 自定义 {} · 短语 {} · 降权 {}",
@@ -3692,46 +3661,11 @@ impl App {
             ]
             .align_y(iced::Alignment::Center)
             .width(Length::Fill),
-            text("这里集中管理 Zime 自己积累的学习数据：词频（userfreq.tsv）、自造词（learned_words.tsv）、置顶词（pinned.tsv）、自定义词（custom.tsv）、自定义短语（phrases.tsv）与「不再提示」降权记录（suppressed.tsv）。降权后的词会靠后出现且不再被自动注入；删除会同时从词频与各词表里移除该词。")
+            text("这里管理 Zime 记下的词频、自造词、置顶词、自定义词、短语与降权记录。降权后的词排得更靠后、不再自动注入；删除会从全部记录中移除，无法恢复。")
                 .size(12)
                 .color(u.muted),
         ]
         .spacing(8);
-        // 自定义短语（T6）：缩写代码 → 短语；输入完整代码时短语出现在候选最前并带「短」微标
-        let can_add = !busy
-            && !self.phrase_code.trim().is_empty()
-            && !self.phrase_text.trim().is_empty();
-        col = col.push(
-            column![
-                text("自定义短语（缩写代码 → 短语）").size(13).color(u.txt),
-                text("输入完整的缩写代码（英文字母 / 数字，大小写不敏感，最长 32 位）后，短语会出现在该拼写的候选最前，并带「短」来源微标。正文最长 1000 字，用 \\n 表示换行（候选窗只显示首行标题，上屏展开全文）；支持 {date} / {time} / {datetime} 变量。")
-                    .size(12)
-                    .color(u.muted),
-                row![
-                    text_input("缩写代码（如 dz）", &self.phrase_code)
-                        .on_input(Message::PhraseCode)
-                        .on_submit(Message::PhraseAdd)
-                        .padding([7, 10])
-                        .size(13)
-                        .width(Length::Fixed(200.0))
-                        .style(text_input_style),
-                    text_input("短语内容（如 地址\\n邮编；支持 {date}）", &self.phrase_text)
-                        .on_input(Message::PhraseText)
-                        .on_submit(Message::PhraseAdd)
-                        .padding([7, 10])
-                        .size(13)
-                        .width(Length::Fill)
-                        .style(text_input_style),
-                    button(text(if busy { "处理中…" } else { "添加短语" }).size(12))
-                        .padding([6, 14])
-                        .style(primary_button)
-                        .on_press_maybe(if can_add { Some(Message::PhraseAdd) } else { None }),
-                ]
-                .spacing(8)
-                .align_y(iced::Alignment::Center),
-            ]
-            .spacing(6),
-        );
         if self.zfreq_rows.is_empty() {
             col = col.push(
                 text("还没有学习记录。平时选词上屏、使用自造词或置顶/自定义词后，这里会出现对应条目。")
@@ -3812,10 +3746,11 @@ impl App {
             }
         }
         col = col.push(
-            text("「降权」把该词记入不再提示：候选里仍可翻到但排序靠后，也不会再被学习/自定义/置顶注入；「删除」从所有词表与词频里移除该词。")
+            text("「降权」让该词排得更靠后且不再自动注入；「删除」从全部记录中移除。")
                 .size(12)
                 .color(u.muted),
         );
+        col = col.push(text("维护").size(13).color(u.txt));
         col = col.push(
             row![
                 button(text("刷新").size(12))
@@ -3826,6 +3761,12 @@ impl App {
                     .padding([5, 12])
                     .style(secondary_button)
                     .on_press_maybe(if busy { None } else { Some(Message::ZfreqDecay) }),
+            ]
+            .spacing(8),
+        );
+        col = col.push(text("按类别清空").size(13).color(u.txt));
+        col = col.push(
+            row![
                 button(text("清空词频").size(12))
                     .padding([5, 12])
                     .style(secondary_button)
@@ -3838,15 +3779,15 @@ impl App {
                     .padding([5, 12])
                     .style(secondary_button)
                     .on_press_maybe(if busy { None } else { Some(Message::ZfreqClearAsk("pinned".into())) }),
+                button(text("清空自定义").size(12))
+                    .padding([5, 12])
+                    .style(secondary_button)
+                    .on_press_maybe(if busy { None } else { Some(Message::ZfreqClearAsk("custom".into())) }),
             ]
             .spacing(8),
         );
         col = col.push(
             row![
-                button(text("清空自定义").size(12))
-                    .padding([5, 12])
-                    .style(secondary_button)
-                    .on_press_maybe(if busy { None } else { Some(Message::ZfreqClearAsk("custom".into())) }),
                 button(text("清空短语").size(12))
                     .padding([5, 12])
                     .style(secondary_button)
@@ -4177,10 +4118,7 @@ impl App {
             input_field("隐藏等待时长", secs.into(), u),
             text("状态栏按钮").size(13).color(u.txt),
             column(btn_rows).spacing(6),
-            text("勾选要在状态栏上显示的按钮（至少保留一个；取消到最后一个时不会再隐藏）。按钮顺序固定，状态栏宽度随可见按钮自动收窄；隐藏的按钮只影响显示，对应功能仍可用快捷键或设置里的开关控制。")
-                .size(12)
-                .color(u.muted),
-            text("自动隐藏只按「是否正在输入」判断：打字时状态栏必定显示，停手到点才收起；切换窗口或切换输入法不再让它立刻闪现或闪退。鼠标停在状态栏上时不会收起。关闭自动隐藏后，状态栏在输入后一直显示，可用状态栏热键（默认 Ctrl+Alt+B）手动收起或呼出。")
+            text("勾选要显示的按钮（至少保留一个）；隐藏按钮不影响对应功能。自动隐藏只看是否在打字：输入时显示，停手到点收起，鼠标停在状态栏上不会收起；关闭后可用热键（默认 Ctrl+Alt+B）手动收起或呼出。")
                 .size(12)
                 .color(u.muted),
         ]
@@ -4222,7 +4160,7 @@ impl App {
         ]
         .spacing(10);
         col = col.push(
-            text("开启后按下「(」自动上屏「（）」、光标停在中间，再按「)」直接跳过右括号；「“”」「【】」「《》」等同理。关闭则只输入单个符号，光标自然在符号后面。另外，输入数字后按句号始终上屏英文「.」，不受此处设置影响。")
+            text("开启后按「(」自动补全「（）」并把光标停在中间，再按「)」跳过右括号；引号、书名号同理。输入数字后按句号始终上屏英文「.」。")
                 .size(12)
                 .color(u.muted),
         );
@@ -4496,7 +4434,7 @@ impl App {
             col = col.push(self.color_edit_row(k, u));
         }
         col = col.push(
-            text("「自动」跟随上面的外观主题与主题预设；左侧色块显示当前取色；点「自定义…」可输入任意 #RRGGBB 色值，编辑行里可随时「恢复自动」。强调色只用在四处：输入光标、拼音下划线、选中候选的序号与词下 2px 批注线、状态栏激活键；选中候选的浅底是强调色按 4%（深色 8%）叠在背景上，关掉开关即回到无底色。改选自定义背景色后，文字保持「自动」会按背景明暗自动配墨色或纸白。上方预览会立刻反映效果（含预设配色、窗口不透明度与投影开关），点「应用」或「确定」后才会保存并生效。")
+            text("「自动」跟随主题与预设；点「自定义…」可填任意 #RRGGBB，随时可「恢复自动」。改背景色时若文字保持「自动」，会自动匹配墨色或纸白。上方预览即时反映，点「应用」或「确定」后保存生效。")
                 .size(12)
                 .color(u.muted),
         );
@@ -4624,7 +4562,7 @@ impl App {
             section_title("外观", u),
             field("外观主题", pick(theme_opts, theme_sel, Message::Theme), u),
             text(format!(
-                "{}。当前系统：{}。深色同时作用于候选窗、状态栏与设置界面；候选窗的排列、字号、字重与配色可在下方「候选窗口」里单独定制。",
+                "{}。当前系统：{}。深色同时作用于候选窗、状态栏与设置界面；候选窗细节可在下方单独调整。",
                 desc,
                 if sys_dark { "深色" } else { "浅色" }
             ))
@@ -4639,7 +4577,7 @@ impl App {
             ),
             swatches,
             text(format!(
-                "当前预设「{}」：{}。预设整组替换候选窗、状态栏与面板的纸面、墨色和强调色；在下方「候选窗口」里单独改过的自定义色 / 字号 / 字重 / 形态仍优先叠加在预设之上。",
+                "当前预设「{}」：{}。单独调整的颜色与字号会叠加在预设之上。",
                 cur_preset.name, cur_preset.desc
             ))
             .size(12)
@@ -4662,7 +4600,7 @@ impl App {
             ]
             .spacing(18)
             .align_y(iced::Alignment::Start),
-            text("不透明度 60%–100% 只影响候选窗（出现、翻页与显示的整窗底色）；状态栏与设置界面始终不透明。上方「候选窗口」的实时预览会同步显示预设配色、透明度与投影开关的说明；实际效果点「应用」或「确定」后生效。")
+            text("不透明度仅作用于候选窗（85%–100%），状态栏与设置界面始终不透明；点「应用」或「确定」后生效。")
                 .size(12)
                 .color(u.muted),
         ]
@@ -5008,7 +4946,7 @@ impl App {
     fn view_input_methods(&self, u: Ui) -> Element<'_, Message> {
         let mut col = column![
             section_title("输入法管理器", u),
-            text("下面是本机系统已安装的输入法，顺序就是 Win + 空格 的切换顺序。用「上移 / 下移」调整顺序、点「设为默认」指定系统默认输入法、点「设置快捷键」为每款输入法录制全局切换键（在任意窗口按下即可切过去）、点「删除」把不用的输入法从系统输入法列表里移除。顺序、默认、删除与快捷键都在点「应用」或「确定」后写入系统并生效；「立即切换」马上切到该输入法。")
+            text("下面的顺序就是 Win + 空格 的切换顺序。可调整顺序、设为默认、录制全局切换键或移除不用的输入法；除「立即切换」外，均点「应用」或「确定」后生效。")
                 .size(12)
                 .color(u.muted),
         ]
@@ -5117,7 +5055,7 @@ impl App {
             .spacing(8),
         );
         col = col.push(
-            text("快捷键由 Zime 后台服务注册、全局生效，不需要时会释放按键；若提示被占用，说明别的程序先用这组键，换一组即可。切换只影响当前登录会话，不改系统的默认输入法。「删除」只把输入法从当前用户的系统输入法列表里移除（不卸载程序本身），删除 Zime 自身或最后一项会被禁止；误删后需重新安装或在 Windows 设置 → 时间和语言 → 语言和区域里重新添加。")
+            text("快捷键全局生效，被占用时换一组即可；「删除」只从系统输入法列表移除，不卸载程序，且不能删 Zime 自身或最后一项。误删可在 Windows 设置 → 时间和语言 → 语言和区域重新添加。")
                 .size(12)
                 .color(u.muted),
         );
@@ -6876,11 +6814,6 @@ fn local_zime_dir() -> PathBuf {
         .join("Zime")
 }
 
-/// 默认同步目录（服务端未给值时兜底显示）：%LOCALAPPDATA%\Zime\rime\sync
-fn default_sync_dir_local() -> String {
-    local_zime_dir().join("rime").join("sync").display().to_string()
-}
-
 /// 用户 Rime 目录（服务端未给值时兜底打开）：%LOCALAPPDATA%\Zime\rime\user
 fn rime_user_dir_local() -> PathBuf {
     local_zime_dir().join("rime").join("user")
@@ -6997,15 +6930,6 @@ fn format_dictclear_result(resp: &str) -> String {
         format!("已清空用户词库（删除 {} 个数据文件），当前剩 {} 条；主词库不受影响。", files, left)
     } else {
         dict_fail("清空", "dictclear", resp)
-    }
-}
-
-fn format_dictsync_result(resp: &str) -> String {
-    if let Some(v) = dict_ok_nums(resp, "OK dictsync ") {
-        let n = v.first().copied().unwrap_or(0);
-        format!("同步完成：用户词库快照现有 {} 条。", group_thousands(n))
-    } else {
-        dict_fail("同步", "dictsync", resp)
     }
 }
 
@@ -7208,39 +7132,6 @@ fn list_system_fonts() -> Vec<String> {
 }
 
 /// 系统目录选择框（IFileOpenDialog + FOS_PICKFOLDERS）→ 选中的目录；取消返回 None。
-fn pick_folder(title: &str) -> Option<String> {
-    use windows::core::PCWSTR;
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
-        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
-    };
-    use windows::Win32::UI::Shell::{
-        FileOpenDialog, IFileOpenDialog, FILEOPENDIALOGOPTIONS, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
-    };
-    let wtitle = zime_reg::wide0(title);
-    unsafe {
-        let inited = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
-        let r = (|| -> Option<String> {
-            let dialog: IFileOpenDialog =
-                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-            let _ = dialog.SetTitle(PCWSTR(wtitle.as_ptr()));
-            if let Ok(opts) = dialog.GetOptions() {
-                let _ = dialog.SetOptions(FILEOPENDIALOGOPTIONS(opts.0 | FOS_PICKFOLDERS.0));
-            }
-            dialog.Show(None).ok()?;
-            let item = dialog.GetResult().ok()?;
-            let pw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-            let s = pw.to_string().ok();
-            CoTaskMemFree(Some(pw.0 as *const core::ffi::c_void));
-            s.filter(|p| !p.is_empty())
-        })();
-        if inited {
-            CoUninitialize();
-        }
-        r
-    }
-}
-
 /// 一行下拉字段：自动从 opts 里按当前值选出 selected。
 fn pick_field<'a, T, F>(label: &str, opts: Vec<Opt<T>>, cur: &T, on: F, u: Ui) -> Element<'a, Message>
 where
@@ -8224,8 +8115,6 @@ mod tests {
         assert!(ex.contains("12") && ex.contains("2 KB"), "{}", ex);
         let cl = format_dictclear_result("OK dictclear 3 0");
         assert!(cl.contains("3") && cl.contains("清空"), "{}", cl);
-        let sy = format_dictsync_result(&format!("ERR dictsync {}", hex_or_dash("坏了")));
-        assert!(sy.contains("同步失败") && sy.contains("坏了"), "{}", sy);
         assert!(format_dictclear_result("").contains("服务未响应"));
     }
 
