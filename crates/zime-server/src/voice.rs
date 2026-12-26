@@ -902,6 +902,8 @@ fn run_decode(
                 updates += 1;
                 UPDATES.store(updates, Ordering::SeqCst);
                 *LAST_TEXT.lock().unwrap_or_else(|e| e.into_inner()) = t.clone();
+                // 实时草稿同步给语音胶囊：胶囊上方预览气泡即时显示当前识别文本
+                crate::capsule::set_draft(&t);
                 crate::log(&format!(
                     "VOICE update n={} stable={} chars={} text={:?}",
                     updates,
