@@ -423,6 +423,25 @@ fn canon_punct_map_ui_from(v: &[(i32, String)]) -> String {
         .join(";")
 }
 
+/// 读取配置里的 `punct_map=` 值并规范化为明文（`34=「」;39=『』`）。
+/// 正常是明文；旧版设置端曾把协议用的 hex 串写盘（如 `33343de3808ce3808d`），
+/// 兼容解码；非法内容按合法项过滤。
+fn punct_map_from_config_ui(v: &str) -> String {
+    let t = v.trim();
+    let raw = if t == "-" {
+        String::new()
+    } else if !t.is_empty()
+        && !t.contains('=')
+        && t.len() % 2 == 0
+        && t.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        unhex_or_empty(t)
+    } else {
+        t.to_string()
+    };
+    canon_punct_map_ui_from(&parse_punct_map_ui(&raw))
+}
+
 fn boot() -> (App, Task<Message>) {
     App::new()
 }
@@ -1075,7 +1094,7 @@ impl Draft {
             font_cn: c.font_cn(),
             font_py: c.font_py(),
             sym_mid: c.flag("sym_mid", true),
-            punct_map: unhex_or_empty(&c.get("punct_map", "-")),
+            punct_map: punct_map_from_config_ui(&c.get("punct_map", "-")),
             bar_auto_hide: c.bar_auto_hide(),
             bar_hide_secs: c.bar_hide_secs().to_string(),
             bar_show: c.bar_show().split(',').map(|x| x.to_string()).collect(),
@@ -1565,6 +1584,10 @@ impl App {
                         cfg.set(key, if d.font_py.trim().is_empty() { "-" } else { d.font_py.trim() });
                     } else if key == "im_hot" {
                         cfg.set(key, &im_hot_list_str(&d.im_hot));
+                    } else if key == "punct_map" {
+                        // 协议传的是 hex 串；写回设置端配置副本必须是明文，
+                        // 否则随后 save_config 会把服务端刚写的明文覆盖成 hex（服务端读成空）
+                        cfg.set(key, d.punct_map.trim());
                     } else {
                         cfg.set(key, val);
                     }
@@ -8017,6 +8040,19 @@ mod tests {
         let map = parse_punct_map_ui("39=『』;34=「」;34=【】;bad=xx");
         assert_eq!(canon_punct_map_ui_from(&map), "34=【】;39=『』");
         assert_eq!(parse_punct_map_ui(""), Vec::<(i32, String)>::new());
+    }
+
+    #[test]
+    fn punct_map_from_config_ui_reads_plain_and_hex() {
+        // 服务端落盘是明文
+        assert_eq!(punct_map_from_config_ui("34=「」;39=『』"), "34=「」;39=『』");
+        // 旧版设置端误写的 hex 串要兼容解码
+        assert_eq!(punct_map_from_config_ui(&hex_or_dash("34=「」;39=『』")), "34=「」;39=『』");
+        assert_eq!(punct_map_from_config_ui("-"), "");
+        assert_eq!(punct_map_from_config_ui(""), "");
+        assert_eq!(punct_map_from_config_ui("garbage"), "");
+        // 单条明文（偶数 ASCII 字节数）不能因按 hex 解码而 panic / 读空
+        assert_eq!(punct_map_from_config_ui("34=「」"), "34=「」");
     }
 
     #[test]

@@ -36,8 +36,9 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
     FillRect, GetDC, GetMonitorInfoW, GetTextExtentPoint32W, InvalidateRect, MonitorFromPoint,
     ReleaseDC, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, ANTIALIASED_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DRAW_TEXT_FORMAT, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FIXED_PITCH, HBRUSH, HDC, HFONT, MONITORINFO,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DRAW_TEXT_FORMAT, DT_CENTER,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FIXED_PITCH,
+    HBRUSH, HDC, HFONT, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -631,10 +632,34 @@ fn text_width(hdc: HDC, s: &str) -> i32 {
     size.cx
 }
 
+/// 从字体句柄反查 DirectWrite 绘制/量宽参数：(字号 px, 字重, 字体族名)。
+/// 等宽（kind=1）统一 Consolas + 500（与 make_font 里 GDI 的 w=500 对应 Regular）。
+fn font_dw_meta(f: HFONT) -> Option<(i32, u32, String)> {
+    FONTS.with(|cell| {
+        cell.borrow()
+            .iter()
+            .find(|(_, _, _, _, h)| h.0 == f.0)
+            .map(|(px, w, k, name, _)| {
+                if *k == 1 {
+                    (*px, 500, "Consolas".to_string())
+                } else {
+                    (*px, *w, name.clone())
+                }
+            })
+    })
+}
+
 /// 用指定字体量宽（不改调用方 DC 的当前字体）。
+/// 统一走 DirectWrite 与绘制同一套排版；DirectWrite 不可用时退回 GDI 量宽。
 fn tw(hdc: HDC, f: HFONT, s: &str) -> i32 {
     if s.is_empty() {
         return 0;
+    }
+    if let Some((px, weight, face)) = font_dw_meta(f) {
+        let w = crate::emojitext::measure_face(s, px, weight, &face);
+        if w > 0 {
+            return w;
+        }
     }
     unsafe {
         let old = SelectObject(hdc, f.into());
@@ -644,15 +669,9 @@ fn tw(hdc: HDC, f: HFONT, s: &str) -> i32 {
     }
 }
 
-/// 候选项宽度：含 emoji/复杂符号时用 DirectWrite 量宽（与彩色绘制一致），否则走 GDI。
-/// `weight` 必须与绘制时使用的字重一致（选中项加粗，拉丁字母加粗后更宽，量窄了会被省略号截断）。
+/// 候选项宽度：与 `tw` 同源（`f` 已含选中加粗字重，`tw` 按字体句柄反查字号/字重/字体族）。
 fn item_width(hdc: HDC, s: &str, px: i32, f: HFONT, weight: u32) -> i32 {
-    if crate::emojitext::needs(s) {
-        let w = crate::emojitext::measure(s, px, weight);
-        if w > 0 {
-            return w;
-        }
-    }
+    let _ = (px, weight);
     tw(hdc, f, s)
 }
 
@@ -1423,12 +1442,34 @@ fn fill_rect_color(dc: HDC, r: &RECT, c: (u8, u8, u8)) {
     }
 }
 
-fn draw_gdi(dc: HDC, s: &str, rc: RECT, f: HFONT, fg: (u8, u8, u8), align: DRAW_TEXT_FORMAT) {
-    let mut r = rc;
-    let mut w: Vec<u16> = s.encode_utf16().collect();
-    if w.is_empty() {
+/// 候选窗单行文字绘制：统一走 DirectWrite 灰度抗锯齿（与 emoji/设置界面同一套字形光栅化），
+/// `bg=Some(底色)` 时按（文本/字号/字重/字体/颜色/底色/对齐）缓存位图；DirectWrite 失败退回 GDI。
+fn draw_gdi(
+    dc: HDC,
+    s: &str,
+    rc: RECT,
+    f: HFONT,
+    fg: (u8, u8, u8),
+    align: DRAW_TEXT_FORMAT,
+    bg: Option<(u8, u8, u8)>,
+) {
+    if s.is_empty() {
         return;
     }
+    let dw_align = if align == DT_CENTER {
+        crate::emojitext::ALIGN_CENTER
+    } else if align == DT_RIGHT {
+        crate::emojitext::ALIGN_RIGHT
+    } else {
+        crate::emojitext::ALIGN_LEFT
+    };
+    if let Some((px, weight, face)) = font_dw_meta(f) {
+        if crate::emojitext::draw_text(dc, s, rc, px, weight, &face, fg, dw_align, bg) {
+            return;
+        }
+    }
+    let mut r = rc;
+    let mut w: Vec<u16> = s.encode_utf16().collect();
     unsafe {
         let old = SelectObject(dc, f.into());
         SetTextColor(dc, rgb(fg));
@@ -1442,8 +1483,8 @@ fn draw_gdi(dc: HDC, s: &str, rc: RECT, f: HFONT, fg: (u8, u8, u8), align: DRAW_
     }
 }
 
-/// 候选项正文：Emoji / 复杂符号走 DirectWrite 彩色文本，失败退回 GDI。
-/// `bg` 为该项底色（有悬停/按下底色时传 None）：同底色下 emoji 结果走位图缓存。
+/// 候选项正文：全部文字走 DirectWrite 灰度 AA（`face` 取字体句柄对应的字体族），失败退回 GDI。
+/// `bg` 为该项底色（有悬停/按下底色时传 None）：同底色下结果走位图缓存。
 fn draw_word(
     dc: HDC,
     item: &str,
@@ -1454,24 +1495,36 @@ fn draw_word(
     fg: (u8, u8, u8),
     bg: Option<(u8, u8, u8)>,
 ) {
-    let mut r = rc;
-    let mut w: Vec<u16> = item.encode_utf16().collect();
-    if w.is_empty() {
+    let _ = (px, weight);
+    if item.is_empty() {
         return;
     }
+    if let Some((fpx, fw, face)) = font_dw_meta(f) {
+        if crate::emojitext::draw_text(
+            dc,
+            item,
+            rc,
+            fpx,
+            fw,
+            &face,
+            fg,
+            crate::emojitext::ALIGN_LEFT,
+            bg,
+        ) {
+            return;
+        }
+    }
+    let mut r = rc;
+    let mut w: Vec<u16> = item.encode_utf16().collect();
     unsafe {
         let old = SelectObject(dc, f.into());
         SetTextColor(dc, rgb(fg));
-        let colored = crate::emojitext::needs(item)
-            && crate::emojitext::draw_bg(dc, item, r, px, weight, fg, bg);
-        if !colored {
-            DrawTextW(
-                dc,
-                &mut w[..],
-                &mut r,
-                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
-            );
-        }
+        DrawTextW(
+            dc,
+            &mut w[..],
+            &mut r,
+            DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
         SelectObject(dc, old);
     }
 }
@@ -1718,9 +1771,9 @@ fn paint(h: HWND, dc: HDC) {
         // 英文态：预编辑串与光标用中性墨灰（ink3），朱砂只留给中文输入与候选选中
         let ascii = ascii_on();
         let py_fg = if ascii { t.ink3 } else { t.ink2 };
-        draw_gdi(dc, &disp, l.py_rect, py_font(l.font_py), py_fg, DT_LEFT);
+        draw_gdi(dc, &disp, l.py_rect, py_font(l.font_py), py_fg, DT_LEFT, Some(t.surface));
         if l.en_rect.right > l.en_rect.left {
-            draw_gdi(dc, "EN", l.en_rect, mono(sc(11)), t.ink3, DT_LEFT);
+            draw_gdi(dc, "EN", l.en_rect, mono(sc(11)), t.ink3, DT_LEFT, Some(t.surface));
         }
         if l.py_fade {
             // 超宽被截断：右端 24px 渐隐到表面色
@@ -1743,7 +1796,7 @@ fn paint(h: HWND, dc: HDC) {
     }
     if l.page_draw {
         let pt = page_text(st.page, st.is_last);
-        draw_gdi(dc, &pt, l.page_rect, mono(l.font_page), t.ink3, DT_RIGHT);
+        draw_gdi(dc, &pt, l.page_rect, mono(l.font_page), t.ink3, DT_RIGHT, Some(t.surface));
     }
     if matches!(l.kind, Kind::Single | Kind::SingleWrap) && l.div.right > l.div.left {
         // 纯色直角细线：GDI FillRect 与 GDI+ radius=0 填充视觉一致，省一次 GDI+ 调用（约 0.3ms/帧）
@@ -1755,7 +1808,7 @@ fn paint(h: HWND, dc: HDC) {
     }
     // 无候选态：候选区一行 13px ink-3 提示（不弹错误框）
     if l.empty && l.hint_rect.right > l.hint_rect.left {
-        draw_gdi(dc, EMPTY_HINT, l.hint_rect, font(l.font_hint), t.ink3, DT_LEFT);
+        draw_gdi(dc, EMPTY_HINT, l.hint_rect, font(l.font_hint), t.ink3, DT_LEFT, Some(t.surface));
     }
 
     let t_pre = t0.map(|t| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
@@ -1798,6 +1851,7 @@ fn paint(h: HWND, dc: HDC) {
                 font_w(l.font_idx, if sel { 700 } else { 500 }),
                 fg,
                 DT_LEFT,
+                Some(under),
             );
         }
         // 置顶钉子（面板网格内不画）

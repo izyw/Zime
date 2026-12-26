@@ -357,7 +357,7 @@ fn load_config() -> Config {
             } else if let Some(v) = line.strip_prefix("sym_mid=") {
                 c.sym_mid = truthy(v);
             } else if let Some(v) = line.strip_prefix("punct_map=") {
-                c.punct_map = canon_punct_map(v);
+                c.punct_map = punct_map_from_config(v);
             } else if let Some(v) = line.strip_prefix("welcome=") {
                 c.welcome = truthy(v);
             } else if let Some(v) = line.strip_prefix("autostart=") {
@@ -4686,6 +4686,23 @@ fn canon_punct_map(s: &str) -> String {
         .join(";")
 }
 
+/// 读取配置里的 `punct_map=` 值并规范化为 `34=「」;39=『』`。
+/// 正常是明文；V1.6.2 设置端曾把协议用的 hex 串直接写盘（如 `33343de3808ce3808d`），
+/// 兼容解码后再规范化，避免已受影响的配置永久读成空。
+fn punct_map_from_config(v: &str) -> String {
+    let t = v.trim();
+    let raw = if !t.is_empty()
+        && !t.contains('=')
+        && t.len() % 2 == 0
+        && t.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        hex_decode(t).unwrap_or_else(|| t.to_string())
+    } else {
+        t.to_string()
+    };
+    canon_punct_map(&raw)
+}
+
 /// 查自定义标点映射：命中时返回（实际输出文本, 是否成对光标居中）。
 /// 填单个左半符号（如「）时按 sym_mid 自动补成「」；填两码元成对符号（如「」）时直接居中。
 fn custom_punct_text(map: &str, ks: i32, sym_mid: bool) -> Option<(String, bool)> {
@@ -8400,6 +8417,16 @@ mod tests {
         assert_ne!(k1, rank_cache_key("nihao", &items, 1, 2, true));
         assert_ne!(k1, rank_cache_key("nihao", &items, 2, 1, true));
         assert_ne!(k1, rank_cache_key("nihao", &items, 1, 1, false));
+    }
+
+    #[test]
+    fn punct_map_from_config_recovers_hex() {
+        // 明文配置（正常路径）
+        assert_eq!(punct_map_from_config("34=「」;39=『』"), "34=「」;39=『』");
+        // V1.6.2 设置端曾把协议用的 hex 串直接写盘：读回时解码恢复，不再永久失效
+        assert_eq!(punct_map_from_config(&hex_encode("34=「」")), "34=「」");
+        assert_eq!(punct_map_from_config(""), "");
+        assert_eq!(punct_map_from_config("garbage"), "");
     }
 
     #[test]

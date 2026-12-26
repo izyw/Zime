@@ -24,7 +24,8 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+    DWRITE_WORD_WRAPPING_NO_WRAP,
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -53,7 +54,7 @@ struct Ctx {
 
 thread_local! {
     static CTX: RefCell<Option<Ctx>> = const { RefCell::new(None) };
-    static FORMATS: RefCell<Vec<(i32, u32, bool, IDWriteTextFormat)>> = const { RefCell::new(Vec::new()) };
+    static FORMATS: RefCell<Vec<(i32, u32, u8, String, IDWriteTextFormat)>> = const { RefCell::new(Vec::new()) };
     static FAIL_LOGGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -79,22 +80,29 @@ fn with_ctx<R>(f: impl FnOnce(&mut Ctx) -> Option<R>) -> Option<R> {
     })
 }
 
-fn format(px: i32, weight: u32, center: bool) -> Option<IDWriteTextFormat> {
+/// 默认字体族（未指定时与系统设置默认一致）。
+pub const FACE_DEFAULT: &str = "Microsoft YaHei UI";
+/// 文本对齐：0 左 / 1 居中 / 2 右。
+pub const ALIGN_LEFT: u8 = 0;
+pub const ALIGN_CENTER: u8 = 1;
+pub const ALIGN_RIGHT: u8 = 2;
+
+fn format(px: i32, weight: u32, align: u8, face: &str) -> Option<IDWriteTextFormat> {
     let px = px.max(8);
-    if let Some((_, _, _, f)) = FORMATS.with(|c| {
+    if let Some((_, _, _, _, f)) = FORMATS.with(|c| {
         c.borrow()
             .iter()
-            .find(|(p, w, c, _)| *p == px && *w == weight && *c == center)
+            .find(|(p, w, a, fa, _)| *p == px && *w == weight && *a == align && fa == face)
             .cloned()
     }) {
         return Some(f);
     }
-    let face: Vec<u16> = "Microsoft YaHei UI".encode_utf16().chain(std::iter::once(0)).collect();
+    let face_w: Vec<u16> = face.encode_utf16().chain(std::iter::once(0)).collect();
     let locale: Vec<u16> = "zh-cn".encode_utf16().chain(std::iter::once(0)).collect();
     let f = with_ctx(|ctx| unsafe {
         ctx.dw
             .CreateTextFormat(
-                PCWSTR(face.as_ptr()),
+                PCWSTR(face_w.as_ptr()),
                 None,
                 DWRITE_FONT_WEIGHT(weight as i32),
                 DWRITE_FONT_STYLE_NORMAL,
@@ -105,16 +113,16 @@ fn format(px: i32, weight: u32, center: bool) -> Option<IDWriteTextFormat> {
             .ok()
             .map(|f| {
                 let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                let _ = f.SetTextAlignment(if center {
-                    DWRITE_TEXT_ALIGNMENT_CENTER
-                } else {
-                    DWRITE_TEXT_ALIGNMENT_LEADING
+                let _ = f.SetTextAlignment(match align {
+                    ALIGN_CENTER => DWRITE_TEXT_ALIGNMENT_CENTER,
+                    ALIGN_RIGHT => DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    _ => DWRITE_TEXT_ALIGNMENT_LEADING,
                 });
                 let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                 f
             })
     })?;
-    FORMATS.with(|c| c.borrow_mut().push((px, weight, center, f.clone())));
+    FORMATS.with(|c| c.borrow_mut().push((px, weight, align, face.to_string(), f.clone())));
     Some(f)
 }
 
@@ -124,16 +132,22 @@ fn layout(
     weight: u32,
     max_w: f32,
     max_h: f32,
-    center: bool,
+    align: u8,
+    face: &str,
 ) -> Option<IDWriteTextLayout> {
-    let fmt = format(px, weight, center)?;
+    let fmt = format(px, weight, align, face)?;
     let w: Vec<u16> = text.encode_utf16().collect();
     with_ctx(|ctx| unsafe { ctx.dw.CreateTextLayout(&w, &fmt, max_w, max_h).ok() })
 }
 
 /// 量宽（与绘制同一套 DirectWrite 排版，保证布局宽度足够）。
 pub fn measure(text: &str, px: i32, weight: u32) -> i32 {
-    let Some(l) = layout(text, px, weight, 4096.0, (px as f32) * 2.5 + 8.0, false) else {
+    measure_face(text, px, weight, FACE_DEFAULT)
+}
+
+/// 指定字体族的量宽：候选窗按「中文字体 / 拼音字体」设置量宽，与绘制同一套排版避免错位截断。
+pub fn measure_face(text: &str, px: i32, weight: u32, face: &str) -> i32 {
+    let Some(l) = layout(text, px, weight, 4096.0, (px as f32) * 2.5 + 8.0, ALIGN_LEFT, face) else {
         return 0;
     };
     let mut m = DWRITE_TEXT_METRICS::default();
@@ -164,6 +178,8 @@ struct Cached {
     text: String,
     px: i32,
     weight: u32,
+    face: String,
+    align: u8,
     color: (u8, u8, u8),
     bg: (u8, u8, u8),
     w: i32,
@@ -252,32 +268,37 @@ unsafe fn copy_rows(src: *const u32, src_stride: i32, dst: *mut u32, dst_stride:
     }
 }
 
-/// 带背景色缓存绘制（垂直居中、左对齐）；成功返回 true。
+/// 带背景色缓存绘制（垂直居中，按 `align` 对齐，字体族 `face`）；成功返回 true。
 /// `bg=Some(底色)` 时把绘制结果缓存为堆上像素（首帧用 DirectWrite + Direct2D 画到
-/// scratch DIB，之后同一 (文本/字号/字重/颜色/尺寸/底色) 直接 `BitBlt` 贴图，省掉每帧
-/// 1.3~3ms 的 `DrawTextLayout + EndDraw`）；`bg=None`（悬停/按下等不同底色）直接实时绘制。
-pub fn draw_bg(
+/// scratch DIB，之后同一 (文本/字号/字重/字体/颜色/尺寸/底色/对齐) 直接 `BitBlt` 贴图，
+/// 省掉每帧 1.3~3ms 的 `DrawTextLayout + EndDraw`）；`bg=None`（悬停/按下等圆角底）直接实时绘制。
+/// 候选窗的全部文字（候选词、序号、组字串、页码、提示）与 emoji 统一走这条 DirectWrite 灰度 AA 路径。
+pub fn draw_text(
     dc: HDC,
     text: &str,
     rc: RECT,
     px: i32,
     weight: u32,
+    face: &str,
     color: (u8, u8, u8),
+    align: u8,
     bg: Option<(u8, u8, u8)>,
 ) -> bool {
     let Some(bgc) = bg else {
-        return draw_impl(dc, text, rc, px, weight, color, false);
+        return draw_impl(dc, text, rc, px, weight, color, align, face);
     };
     let w = (rc.right - rc.left).max(1);
     let h = (rc.bottom - rc.top).max(1);
     if !ensure_scratch(w, h) {
-        return draw_impl(dc, text, rc, px, weight, color, false);
+        return draw_impl(dc, text, rc, px, weight, color, align, face);
     }
     let hit = CACHE.with(|c| {
         let v = c.borrow();
         let Some(e) = v.iter().find(|e| {
             e.px == px
                 && e.weight == weight
+                && e.align == align
+                && e.face == face
                 && e.color == color
                 && e.bg == bgc
                 && e.w == w
@@ -331,7 +352,8 @@ pub fn draw_bg(
             px,
             weight,
             color,
-            false,
+            align,
+            face,
         );
         if !ok {
             return false;
@@ -353,6 +375,8 @@ pub fn draw_bg(
                 text: text.to_string(),
                 px,
                 weight,
+                face: face.to_string(),
+                align,
                 color,
                 bg: bgc,
                 w,
@@ -363,6 +387,19 @@ pub fn draw_bg(
         true
     });
     done
+}
+
+/// 旧签名（emoji 候选项路径）：默认字体族、左对齐。
+pub fn draw_bg(
+    dc: HDC,
+    text: &str,
+    rc: RECT,
+    px: i32,
+    weight: u32,
+    color: (u8, u8, u8),
+    bg: Option<(u8, u8, u8)>,
+) -> bool {
+    draw_text(dc, text, rc, px, weight, FACE_DEFAULT, color, ALIGN_LEFT, bg)
 }
 
 /// 进程内首次 emoji 绘制的冷启动预热：提前建立 DWrite 工厂/文本格式、D2D DC 渲染目标
@@ -383,7 +420,7 @@ pub fn warmup(win_dc: Option<HDC>) {
             };
             // 候选正文常见组合：常规字重 + 选中加粗，默认字号与放大字号（面板/单行）
             for (px, weight) in [(21, 400), (21, 700), (28, 400), (28, 700)] {
-                let _ = draw_impl(d.mem, sample, rc, px, weight, (30, 30, 30), false);
+                let _ = draw_impl(d.mem, sample, rc, px, weight, (30, 30, 30), ALIGN_LEFT, FACE_DEFAULT);
             }
         });
     }
@@ -396,13 +433,13 @@ pub fn warmup(win_dc: Option<HDC>) {
             right: 420,
             bottom: 48,
         };
-        let _ = draw_impl(dc, "😀👋", rc, 21, 700, (30, 30, 30), false);
+        let _ = draw_impl(dc, "😀👋", rc, 21, 700, (30, 30, 30), ALIGN_LEFT, FACE_DEFAULT);
     }
 }
 
 /// 在 `rc` 内水平 + 垂直居中绘制文本（状态栏按钮字形用）；成功返回 true。
 pub fn draw_center(dc: HDC, text: &str, rc: RECT, px: i32, weight: u32, color: (u8, u8, u8)) -> bool {
-    draw_impl(dc, text, rc, px, weight, color, true)
+    draw_impl(dc, text, rc, px, weight, color, ALIGN_CENTER, FACE_DEFAULT)
 }
 
 fn prof_on() -> bool {
@@ -417,14 +454,15 @@ fn draw_impl(
     px: i32,
     weight: u32,
     color: (u8, u8, u8),
-    center: bool,
+    align: u8,
+    face: &str,
 ) -> bool {
     let t_all = std::time::Instant::now();
     let bw = (rc.right - rc.left).max(1) as f32;
     let bh = (rc.bottom - rc.top).max(1) as f32;
-    // 居中时排版宽就取控件宽（多 8px 会把字形带偏 4px）；左对齐时多留 8px 防裁边
-    let max_w = if center { bw } else { bw + 8.0 };
-    let Some(l) = layout(text, px, weight, max_w, bh, center) else {
+    // 居中/右对齐时排版宽就取控件宽（多 8px 会把字形带偏）；左对齐时多留 8px 防裁边
+    let max_w = if align == ALIGN_LEFT { bw + 8.0 } else { bw };
+    let Some(l) = layout(text, px, weight, max_w, bh, align, face) else {
         log_once("emojitext: CreateTextLayout FAIL");
         return false;
     };

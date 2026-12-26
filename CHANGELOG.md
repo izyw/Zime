@@ -1,6 +1,14 @@
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.6.3`，每段 1~9，默认末段 +1、逢 9 进位：1.6.2 → 1.6.3，1.4.9 → 1.5.1），对外显示为 `V1.6.3`。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.6.4`，每段 1~9，默认末段 +1、逢 9 进位：1.6.3 → 1.6.4，1.4.9 → 1.5.1），对外显示为 `V1.6.4`。
+
+## [V1.6.4] — 2026-12-27
+
+版本号 `1.6.3 → 1.6.4`。本版修复 V1.6.2 加入的设置→常用→符号输入「自定义标点键」不生效，并把候选栏文字渲染从 GDI 改为 DirectWrite 灰度抗锯齿（候选词不再发虚、楷体/仿宋不再糊）：
+
+1. **自定义标点键不生效修复**（`crates/zime-settings/src/main.rs`、`crates/zime-server/src/main.rs`）：根因是设置端 `apply_draft` 成功回调把协议用的 hex 串（如 `33343de3808ce3808d`）写回设置端配置副本，随后 `save_config` 整份覆盖 config.ini，把服务端刚写的明文 `punct_map=34=「」` 覆盖成 hex；服务端重读时 `parse_punct_map` 找不到 `=` 得到空映射，自定义标点全部失效。修复：设置端 `punct_map` 成功回调写回明文 `d.punct_map.trim()`；设置端 `Draft::load` 新增 `punct_map_from_config_ui`（明文规范化 + 旧 hex 串兼容解码，顺序先判纯 hex 再解码，避免对明文做十六进制切片）；服务端 `load_config` 新增 `punct_map_from_config` 兼容解码曾被写坏的 hex 配置。新增单测 `punct_map_from_config_recovers_hex`、`punct_map_from_config_ui_reads_plain_and_hex`。
+2. **候选窗文字渲染改 DirectWrite 灰度抗锯齿**（`crates/zime-server/src/emojitext.rs`、`crates/zime-server/src/window.rs`）：候选词、序号、组拼串、`EN` 角标、页码、无候选提示全部由 GDI `DrawTextW`（`ANTIALIASED_QUALITY`）改为 DirectWrite 排版 + D2D 灰度 AA（与 emoji 路径、设置预览同一套字形光栅化），支持任意字体族（中文字体 / 拼音字体 / 等宽 Consolas）与左 / 右 / 居中对齐；量宽 `tw` / `item_width` 同步改走 DirectWrite `measure_face`，与绘制同源。`emojitext::draw_text` 按底色缓存位图（未变项直接 BitBlt）、DirectWrite 失败回退 GDI。实测微软雅黑 / 宋体 / 楷体 / 仿宋的中文族名与对应英文族名渲染像素完全一致（DirectWrite 正确识别中文族名）；候选栏文字笔画更实更清晰，楷体 / 仿宋不再糊。
+3. **验证**：`cargo test --workspace --release --offline` **136/136**（+2）；`tools/regress.py` 全量 **397/397**（`cand_light` / `cand_dark` 基线按新渲染重录并同步 `docs/screenshots`，其余 18 张不动）；`verify_fixes.py`、`verify_polish.py`、`verify_realtime.py`、`verify_longword.py`、`tools/rare_words_test.py`（120/120 词、378/378 字）全过；本机管道实测 `SET punct_map` → 磁盘明文 → `PUNCT 34` 返回自定义符号，模拟 hex 污染配置重启后仍可恢复。
 
 ## [V1.6.3] — 2026-12-27
 
