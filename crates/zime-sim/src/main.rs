@@ -326,37 +326,39 @@ fn probe_log_text() -> String {
         .unwrap_or_default()
 }
 
-fn server_log_text() -> String {
-    let p = std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("Zime")
-        .join("logs")
-        .join("server.log");
-    std::fs::read(&p)
-        .map(|b| String::from_utf8_lossy(&b).to_string())
-        .unwrap_or_default()
-}
-
-/// 从服务日志里取最近一次「FLIP 1 page=1」返回的候选列表。
-/// 学习词频会改变候选顺序，所以 e2e 的期望值按服务实际返回的列表算，避免脆断言。
-fn last_flip_page1() -> Vec<String> {
-    let log = server_log_text();
-    let Some(line) = log.lines().rev().find(|l| l.contains("FLIP 1 page=1")) else {
+/// 经命名管道查询候选窗当前显示的一页候选（`CURITEMS`），不重算、不改状态。
+/// 服务日志默认只记摘要（完整候选表受 ZIME_LOG_VERBOSE 控制），所以期望值直接向服务要。
+fn current_page_items() -> Vec<String> {
+    use std::io::{BufRead, BufReader, Write};
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(r"\\.\pipe\zime-server")
+    else {
         return Vec::new();
     };
-    let (Some(a), Some(b)) = (line.rfind('['), line.rfind(']')) else {
-        return Vec::new();
-    };
-    if b <= a {
+    if f.write_all(b"CURITEMS\n").is_err() {
         return Vec::new();
     }
-    line[a + 1..b]
-        .split('"')
-        .skip(1)
-        .step_by(2)
-        .map(|s| s.to_string())
-        .collect()
+    let mut line = String::new();
+    if BufReader::new(f).read_line(&mut line).is_err() {
+        return Vec::new();
+    }
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.first() != Some(&"LIST") {
+        return Vec::new();
+    }
+    let decode = |h: &str| -> Option<String> {
+        if h.len() % 2 != 0 {
+            return None;
+        }
+        let mut bs = Vec::with_capacity(h.len() / 2);
+        for i in (0..h.len()).step_by(2) {
+            bs.push(u8::from_str_radix(&h[i..i + 2], 16).ok()?);
+        }
+        String::from_utf8(bs).ok()
+    };
+    parts.iter().skip(2).filter_map(|t| decode(t)).collect()
 }
 
 fn e2e_type(s: &str) {
@@ -566,7 +568,7 @@ fn e2e() -> i32 {
     check("预编辑 shi", &text(), "你好你好shi");
     send_vk(0xBB); // '=' 下一页
     sleep(Duration::from_millis(350));
-    let page2 = last_flip_page1();
+    let page2 = current_page_items();
     let picked = page2.get(1).cloned().unwrap_or_default();
     send_vk(0x32); // '2' 选第 2 页第 2 个
     sleep(Duration::from_millis(450));

@@ -259,6 +259,9 @@ struct Layout {
     font_hint: i32,
     py_rect: RECT,
     py_caret: RECT,
+    /// 英文态 + 系统高对比：左上角显示 `EN` 角标（不依赖颜色区分中英）
+    en_badge: bool,
+    en_rect: RECT,
     /// 组字串超宽被截断：在 py_rect 右端叠一层渐隐蒙版
     py_fade: bool,
     page_rect: RECT,
@@ -507,12 +510,34 @@ fn scale_q() -> i32 {
     (scale() * 1000.0).round() as i32
 }
 
-/// 布局是否已过期（候选数 / 形态 / 缩放变化，或从未算过）。
+/// 英文态标志（由主循环在状态变化时通过 `set_ascii_mode` 同步）。
+/// 英文态下候选窗的预编辑串与光标改用中性墨灰（ink3），不占用朱砂强调色；
+/// 系统高对比模式下再于组字串前加 `EN` 文字角标，避免只靠颜色区分中英。
+static ASCII_ON: AtomicU8 = AtomicU8::new(0);
+
+fn ascii_on() -> bool {
+    ASCII_ON.load(Ordering::Relaxed) != 0
+}
+
+fn en_badge_on() -> bool {
+    ascii_on() && theme::high_contrast()
+}
+
+/// 主循环状态变化时调用：英文态切换后刷新已显示的候选窗（颜色/角标/布局）。
+pub fn set_ascii_mode(on: bool) {
+    let prev = ASCII_ON.swap(on as u8, Ordering::Relaxed);
+    if (prev != 0) != on {
+        refresh();
+    }
+}
+
+/// 布局是否已过期（候选数 / 形态 / 缩放 / 英文态角标变化，或从未算过）。
 fn layout_stale(st: &State) -> bool {
     st.layout.items_len != st.items.len()
         || st.layout.w == 0
         || st.layout.kind != cur_kind()
         || st.layout.scale_q != scale_q()
+        || st.layout.en_badge != en_badge_on()
 }
 
 /// 更新缩放比例；变化时让字体与圆角区域缓存失效。
@@ -661,6 +686,7 @@ fn compute_layout(
     let mut l = Layout::default();
     l.items_len = items.len();
     l.scale_q = scale_q();
+    l.en_badge = en_badge_on();
     // 组字串按音节加撇号显示；下面所有量宽与绘制都用这份文本
     let disp = spelling_display(spelling);
     // 屏幕工作区可用宽：单行紧凑形态不受 MAX_W 限制，宽度随候选内容变宽，仅以它作物理兜底
@@ -709,19 +735,31 @@ fn compute_layout(
                 l.w = (pad_l + sc(4) + hw + sc(8) + pad_r).max(sc(T::MIN_W));
                 l.h = row_top + row_h + pad_b;
                 // 拼音串很长时把窗口加宽到能容下（上限 max_w），仍放不下就截断、尾部渐隐
-                let want = pad_l + py_w + sc(2);
+                let en = l.en_badge && l.py_draw;
+                let en_w = sc(18);
+                let en_gap = sc(8);
+                let py_left = if en { pad_l + en_w + en_gap } else { pad_l };
+                if en {
+                    l.en_rect = RECT {
+                        left: pad_l,
+                        top: pad_t,
+                        right: pad_l + en_w,
+                        bottom: pad_t + top_h,
+                    };
+                }
+                let want = py_left + py_w + sc(2);
                 if l.py_draw {
                     l.w = l.w.max((want + cw + pad_r).min(max_w));
                 }
                 let py_limit = l.w - pad_r;
                 let (py_right, caret_left) = if l.py_draw && want > py_limit {
                     l.py_fade = true;
-                    (py_limit, (py_limit - cw).max(pad_l))
+                    (py_limit, (py_limit - cw).max(py_left))
                 } else {
                     (want, want)
                 };
                 l.py_rect = RECT {
-                    left: pad_l,
+                    left: py_left,
                     top: pad_t,
                     right: py_right,
                     bottom: pad_t + top_h,
@@ -797,16 +835,28 @@ fn compute_layout(
                 };
                 let cy = (foot_top + 1 + h) / 2;
                 let ftx = pad_x + sc(4);
-                let want = ftx + py_w + sc(2);
+                let en = l.en_badge && l.py_draw;
+                let en_w = sc(18);
+                let en_gap = sc(8);
+                let py_left = if en { ftx + en_w + en_gap } else { ftx };
+                if en {
+                    l.en_rect = RECT {
+                        left: ftx,
+                        top: foot_top + 1,
+                        right: ftx + en_w,
+                        bottom: h,
+                    };
+                }
+                let want = py_left + py_w + sc(2);
                 let py_limit = w - pad_x - sc(4);
                 let (py_right, caret_left) = if l.py_draw && want > py_limit {
                     l.py_fade = true;
-                    (py_limit, (py_limit - cw).max(ftx))
+                    (py_limit, (py_limit - cw).max(py_left))
                 } else {
                     (want, want)
                 };
                 l.py_rect = RECT {
-                    left: ftx,
+                    left: py_left,
                     top: foot_top + 1,
                     right: py_right,
                     bottom: h,
@@ -965,7 +1015,19 @@ fn compute_layout(
             let py_w = if l.py_draw { tw(hdc, f_py, &disp) } else { 0 };
             let pt = page_text(page, is_last);
             let pw = tw(hdc, f_page, &pt);
-            let py_need = pad_l + py_w + sc(2) + cw + sc(8) + pw + sc(2) + pad_r;
+            let en = l.en_badge && l.py_draw;
+            let en_w = sc(18);
+            let en_gap = sc(8);
+            let py_left = if en { pad_l + en_w + en_gap } else { pad_l };
+            if en {
+                l.en_rect = RECT {
+                    left: pad_l,
+                    top: pad_t,
+                    right: pad_l + en_w,
+                    bottom: pad_t + top_h,
+                };
+            }
+            let py_need = py_left + py_w + sc(2) + cw + sc(8) + pw + sc(2) + pad_r;
             w = w.max(py_need.min(max_w));
 
             let more_left = w - pad_r - more_w;
@@ -989,15 +1051,15 @@ fn compute_layout(
 
             // 组字串（拼音 + 朱砂光标）：放不下时截断并在尾部渐隐，避免与页码重叠
             let py_limit = if pager { l.page_rect.left - sc(6) } else { w - pad_r };
-            let want = pad_l + py_w + sc(2);
+            let want = py_left + py_w + sc(2);
             let (py_right, caret_left) = if l.py_draw && want > py_limit {
                 l.py_fade = true;
-                (py_limit, (py_limit - cw).max(pad_l))
+                (py_limit, (py_limit - cw).max(py_left))
             } else {
                 (want, want)
             };
             l.py_rect = RECT {
-                left: pad_l,
+                left: py_left,
                 top: pad_t,
                 right: py_right,
                 bottom: pad_t + top_h,
@@ -1134,6 +1196,18 @@ fn compute_layout(
             l.py_draw = !spelling.is_empty();
             let py_w = if l.py_draw { tw(hdc, f_py, &disp) } else { 0 };
             let py_top = foot_top + 1;
+            let en = l.en_badge && l.py_draw;
+            let en_w = sc(18);
+            let en_gap = sc(8);
+            let py_left = if en { ftx + en_w + en_gap } else { ftx };
+            if en {
+                l.en_rect = RECT {
+                    left: ftx,
+                    top: py_top,
+                    right: ftx + en_w,
+                    bottom: h,
+                };
+            }
 
             l.pager = true;
             l.page_draw = true;
@@ -1148,15 +1222,15 @@ fn compute_layout(
 
             // 组字串放不下时截断并在尾部渐隐，不压到右侧翻页器
             let py_limit = x0 - sc(6);
-            let want = ftx + py_w + sc(2);
+            let want = py_left + py_w + sc(2);
             let (py_right, caret_left) = if l.py_draw && want > py_limit {
                 l.py_fade = true;
-                (py_limit, (py_limit - cw).max(ftx))
+                (py_limit, (py_limit - cw).max(py_left))
             } else {
                 (want, want)
             };
             l.py_rect = RECT {
-                left: ftx,
+                left: py_left,
                 top: py_top,
                 right: py_right,
                 bottom: h,
@@ -1642,7 +1716,13 @@ fn paint(h: HWND, dc: HDC) {
     if l.py_draw {
         CARET_RC.with(|c| c.set(l.py_caret));
         let disp = spelling_display(&st.spelling);
-        draw_gdi(dc, &disp, l.py_rect, py_font(l.font_py), t.ink2, DT_LEFT);
+        // 英文态：预编辑串与光标用中性墨灰（ink3），朱砂只留给中文输入与候选选中
+        let ascii = ascii_on();
+        let py_fg = if ascii { t.ink3 } else { t.ink2 };
+        draw_gdi(dc, &disp, l.py_rect, py_font(l.font_py), py_fg, DT_LEFT);
+        if l.en_rect.right > l.en_rect.left {
+            draw_gdi(dc, "EN", l.en_rect, mono(sc(11)), t.ink3, DT_LEFT);
+        }
         if l.py_fade {
             // 超宽被截断：右端 24px 渐隐到表面色
             let fw = sc(24).min(l.py_rect.right - l.py_rect.left);
@@ -1657,7 +1737,7 @@ fn paint(h: HWND, dc: HDC) {
             }
         }
         if CARET.with(|c| c.get()) {
-            fill_rect_color(dc, &l.py_caret, t.accent);
+            fill_rect_color(dc, &l.py_caret, if ascii { t.ink3 } else { t.accent });
         }
     } else {
         CARET_RC.with(|c| c.set(RECT::default()));
@@ -2605,6 +2685,15 @@ pub fn item_at(i: usize) -> Option<String> {
         .lock()
         .ok()
         .and_then(|g| g.as_ref().and_then(|s| s.items.get(i).cloned()))
+}
+
+/// 当前候选窗里正在显示的一页候选（按显示顺序；不重算、不改状态，诊断/验收用）。
+pub fn items() -> Vec<String> {
+    STATE
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.items.clone()))
+        .unwrap_or_default()
 }
 
 /// 服务器启动时调用：起窗口线程（隐藏），之后通过 `show` / `hide` 控制。

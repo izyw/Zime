@@ -524,7 +524,8 @@ unsafe extern "system" fn menu_ui_wndproc(
 /// 候选右键菜单：在宿主 UI 线程（拥有前台窗口的线程）里弹出。
 /// Windows 菜单要求弹出线程拥有前台窗口：在服务端线程弹，菜单收不到 Esc、点菜单外部也关不掉；
 /// 这里由前台宿主 UI 线程弹，菜单键盘/鼠标行为正常，且不改变前台、不抢焦点——候选窗与 TSF 组合都不受影响。
-/// 菜单选完把 `CMENU <候选下标> <操作>` 发回服务端执行（1 置顶切换 / 2 加入自定义 / 3 删除自定义）。
+/// 菜单选完把 `CMENU <候选下标> <操作>` 发回服务端执行（1 置顶切换 / 2 加入自定义 / 3 删除自定义 /
+/// 4 降低权重不再提示 / 5 删除自造词）。
 fn show_cand_menu(idx: usize, flags: usize) {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HWND, POINT};
@@ -534,10 +535,13 @@ fn show_cand_menu(idx: usize, flags: usize) {
     };
     let pinned = flags & 1 != 0;
     let custom = flags & 2 != 0;
+    let learned = flags & 4 != 0;
     let w = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
     let pin_txt = w(if pinned { "取消置顶" } else { "置顶该词" });
     let add_txt = w("加入到自定义词库");
     let del_txt = w("删除出自定义词库");
+    let down_txt = w("降低该词权重 / 不再提示");
+    let dellearn_txt = w("删除这条自造词");
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
         let _ = AppendMenuW(m, MF_STRING, 1, PCWSTR(pin_txt.as_ptr()));
@@ -554,6 +558,14 @@ fn show_cand_menu(idx: usize, flags: usize) {
             3,
             PCWSTR(del_txt.as_ptr()),
         );
+        let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(m, MF_STRING, 4, PCWSTR(down_txt.as_ptr()));
+        let _ = AppendMenuW(
+            m,
+            if learned { MF_STRING } else { MF_STRING | MF_GRAYED },
+            5,
+            PCWSTR(dellearn_txt.as_ptr()),
+        );
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let mut owner = GetForegroundWindow();
@@ -561,8 +573,8 @@ fn show_cand_menu(idx: usize, flags: usize) {
             owner = HWND(SINK_HWND.with(|c| c.get()) as *mut core::ffi::c_void);
         }
         log(&format!(
-            "  cand menu idx={} pinned={} custom={} owner=0x{:X} at=({},{})",
-            idx, pinned as u8, custom as u8, owner.0 as isize, pt.x, pt.y
+            "  cand menu idx={} pinned={} custom={} learned={} owner=0x{:X} at=({},{})",
+            idx, pinned as u8, custom as u8, learned as u8, owner.0 as isize, pt.x, pt.y
         ));
         let id = TrackPopupMenu(
             m,
@@ -576,7 +588,7 @@ fn show_cand_menu(idx: usize, flags: usize) {
         let _ = DestroyMenu(m);
         let op = id.0 as usize;
         log(&format!("  cand menu idx={} -> op={}", idx, op));
-        if op == 1 || op == 2 || op == 3 {
+        if (1..=5).contains(&op) {
             let r = Conn::open()
                 .ok()
                 .and_then(|mut c| c.request(&format!("CMENU {} {}\n", idx, op)));

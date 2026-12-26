@@ -112,11 +112,7 @@ fn model_ready(dir: &std::path::Path, kind: &str) -> bool {
 
 /// 读取 config.ini 里用户显式选定的语音模型 id（`voice_stream` / `voice_refine`，空 = 自动）。
 fn config_selection(key: &str) -> String {
-    let p = std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("Zime")
-        .join("config.ini");
+    let p = zime_reg::data_dir().join("config.ini");
     if let Ok(s) = std::fs::read_to_string(&p) {
         let prefix = format!("{}=", key);
         for line in s.lines() {
@@ -319,10 +315,7 @@ fn offline_model_dir() -> std::path::PathBuf {
 fn user_lexicon() -> Vec<(String, String)> {
     let p = match std::env::var("ZIME_VOICE_LEXICON") {
         Ok(v) => std::path::PathBuf::from(v),
-        Err(_) => std::env::var_os("LOCALAPPDATA")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from("."))
-            .join("Zime")
+        Err(_) => zime_reg::data_dir()
             .join("voice")
             .join("lexicon.tsv"),
     };

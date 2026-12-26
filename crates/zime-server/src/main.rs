@@ -9,7 +9,9 @@
 //! 不用动被 explorer/记事本占用的 TSF DLL，也不用管理员权限。
 
 // 服务是常驻后台进程（开机自启走 HKCU Run）：必须用 GUI 子系统，否则每次启动都会弹一个黑框控制台。
-// 诊断信息全部写 `%LOCALAPPDATA%\Zime\logs\server.log`，不依赖 stdout/stderr。
+// 诊断信息全部写 `%LOCALAPPDATA%\Zime\logs\server.log`，不依赖 stdout/stderr；
+// 日志带内存缓冲批量落盘（主循环每 100ms 冲刷），默认 `CAND`/`FLIP` 行只打摘要，
+// 设置环境变量 `ZIME_LOG_VERBOSE=1` 可恢复完整候选列表（`CANDFULL`/`FLIPFULL`）。
 #![windows_subsystem = "windows"]
 
 mod symbols;
@@ -213,11 +215,7 @@ impl Default for Config {
 }
 
 fn config_path() -> std::path::PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("Zime")
-        .join("config.ini")
+    data_home().join("config.ini")
 }
 
 /// 配置缓存：每次 CAND / COMMIT / PUNCT 都要读 config.ini，但文件极少变。
@@ -502,6 +500,7 @@ fn save_config(c: &Config) -> std::io::Result<()> {
     if let Ok(mut g) = CFG_CACHE.lock() {
         *g = None;
     }
+    bump_rank_gen();
     Ok(())
 }
 
@@ -515,10 +514,8 @@ fn exe_dir() -> std::path::PathBuf {
 }
 
 fn data_home() -> std::path::PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("Zime")
+    // 与 zime-reg / 设置页共用同一口径：`ZIME_DATA_DIR` 可整体隔离测试数据
+    zime_reg::data_dir()
 }
 
 /// 用户数据目录：`%LOCALAPPDATA%\Zime\rime\user`（不再用安装目录下的 `rime\user`——
@@ -710,15 +707,40 @@ fn init_engine() {
                 trad: cfg.trad,
             });
             bar_set(status_now());
-            // 每页候选数以引擎为准：default.custom.yaml 才是真源，配置文件的 page 只是显示值
-            if let Some(n) = with_engine(|r| r.page_size()) {
-                if n > 0 {
-                    let mut c = load_config();
-                    if c.page as i32 != n {
-                        c.page = n as u32;
-                        let _ = save_config(&c);
+            // 每页候选数以配置为准并同步到引擎：先读实际生效的部署产物（user\build 优先，
+            // 否则随包 shared\build）。首次安装/隔离测试时 engine 刚由 ensure_correction 建出的
+            // user\build 可能还是默认的 9，与配置里的 7 不一致，此时按配置补写一次 patch+build。
+            // 老用户两边一致（设置改页大小时已同时写 patch 与 build），不会触发重建。
+            let want = cfg.page.clamp(1, 10) as i32;
+            let deployed = with_engine(|r| r.effective_page_size(&cur)).flatten();
+            match deployed {
+                Some(ps) if ps == want => {
+                    log(&format!("rime: page_size={} (与配置一致)", ps));
+                }
+                Some(ps) => {
+                    let fuzzy = fuzzy_list(&cfg.fuzzy);
+                    let res = with_engine(|r| r.set_page_size(want, &fuzzy));
+                    let after = with_engine(|r| r.effective_page_size(&cur)).flatten();
+                    log(&format!(
+                        "rime: 部署产物 page_size={} 与配置 {} 不一致 -> set_page_size {:?}，生效={:?}",
+                        ps, want, res, after
+                    ));
+                }
+                None => {
+                    // 读不到部署产物：退回运行时 page_size；为空且尚无 user\build 时按配置补建
+                    let live = with_engine(|r| r.page_size()).unwrap_or(0);
+                    if live > 0 {
+                        let mut c = load_config();
+                        if c.page as i32 != live {
+                            c.page = live as u32;
+                            let _ = save_config(&c);
+                        }
+                        log(&format!("rime: page_size={} (运行时)", live));
+                    } else if !user.join("build").is_dir() {
+                        let fuzzy = fuzzy_list(&cfg.fuzzy);
+                        let res = with_engine(|r| r.set_page_size(want, &fuzzy));
+                        log(&format!("rime: 首次部署 page={} -> {:?}", want, res));
                     }
-                    log(&format!("rime: page_size={}", n));
                 }
             }
         }
@@ -940,6 +962,10 @@ fn bump_freq(word: &str) {
     if !is_han_word(word) {
         return;
     }
+    // 被「不再提示」降权的词不再累计词频（也不会因为未来选别处的同名词被抬回前面）
+    if suppressed_word_any(word) {
+        return;
+    }
     let _ = freq_map();
     let new_n = {
         let mut g = USER_FREQ.lock().unwrap_or_else(|e| e.into_inner());
@@ -948,6 +974,7 @@ fn bump_freq(word: &str) {
         *e = e.saturating_add(1);
         *e
     };
+    bump_rank_gen();
     let p = freq_file();
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -1168,6 +1195,7 @@ fn learned_add(spelling: &str, word: &str) -> bool {
             }
         }
         log(&format!("LEARNED add {:?} -> {:?}", spelling, word));
+        bump_rank_gen();
     }
     added
 }
@@ -1260,12 +1288,13 @@ pub(crate) fn is_pinned_item(spelling: &str, word: &str) -> bool {
     pinned_list().iter().any(|(sp, w)| w == word && pair_matches(sp, spelling))
 }
 
-/// 右键菜单状态：(已置顶, 已在自定义词库)。
-pub(crate) fn menu_state(word: &str) -> (bool, bool) {
+/// 右键菜单状态：(已置顶, 已在自定义词库, 是自造词)。
+pub(crate) fn menu_state(word: &str) -> (bool, bool, bool) {
     let sp = menu_spelling();
     let p = pinned_list().iter().any(|(s, w)| w == word && pair_matches(s, &sp));
     let c = custom_list().iter().any(|(s, w)| w == word && pair_matches(s, &sp));
-    (p, c)
+    let l = learned_list().iter().any(|(s, w)| w == word && pair_matches(s, &sp));
+    (p, c, l)
 }
 
 /// 切换置顶；返回切换后是否置顶。
@@ -1289,6 +1318,7 @@ pub(crate) fn menu_toggle_pin(word: &str) -> bool {
         }
     }
     log(&format!("PIN {:?} spelling={:?} -> {}", word, sp, now as u8));
+    bump_rank_gen();
     now
 }
 
@@ -1313,7 +1343,440 @@ pub(crate) fn menu_toggle_custom(word: &str) -> bool {
         }
     }
     log(&format!("CUSTOM {:?} spelling={:?} -> {}", word, sp, now as u8));
+    bump_rank_gen();
     now
+}
+
+// ---------------------------------------------------------------- 降权 / 不再提示（suppressed.tsv）
+
+/// 被用户降权（「不再提示」）的词条：`spelling \t word \t unix_ts`；spelling 为空表示对所有拼写生效。
+#[derive(Clone)]
+struct SuppEntry {
+    spelling: String,
+    word: String,
+    ts: u64,
+}
+
+static SUPPRESSED: Mutex<Option<Arc<Vec<SuppEntry>>>> = Mutex::new(None);
+
+fn suppressed_file() -> std::path::PathBuf {
+    data_home().join("suppressed.tsv")
+}
+
+fn load_suppressed() -> Vec<SuppEntry> {
+    let Ok(s) = std::fs::read_to_string(suppressed_file()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in s.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let mut cols = t.split('\t');
+        let (Some(sp), Some(w)) = (cols.next(), cols.next()) else { continue };
+        if w.trim().is_empty() {
+            continue;
+        }
+        let ts = cols.next().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        out.push(SuppEntry {
+            spelling: if sp.trim() == "-" { String::new() } else { sp.trim().to_string() },
+            word: w.trim().to_string(),
+            ts,
+        });
+    }
+    out
+}
+
+fn save_suppressed(list: &[SuppEntry]) -> std::io::Result<()> {
+    let path = suppressed_file();
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let mut s = String::new();
+    for e in list {
+        let sp = if e.spelling.is_empty() { "-" } else { &e.spelling };
+        s.push_str(&format!("{}\t{}\t{}\n", sp, e.word, e.ts));
+    }
+    std::fs::write(path, s)
+}
+
+fn suppressed_list() -> Arc<Vec<SuppEntry>> {
+    let mut g = SUPPRESSED.lock().unwrap_or_else(|e| e.into_inner());
+    if g.is_none() {
+        *g = Some(Arc::new(load_suppressed()));
+    }
+    g.as_ref().cloned().unwrap_or_else(|| Arc::new(Vec::new()))
+}
+
+fn suppressed_has(spelling: &str, word: &str) -> bool {
+    suppressed_list()
+        .iter()
+        .any(|e| e.word == word && (e.spelling.is_empty() || e.spelling == spelling))
+}
+
+fn suppressed_word_any(word: &str) -> bool {
+    suppressed_list().iter().any(|e| e.word == word)
+}
+
+/// 把 (spelling, word) 写入抑制表；已存在返回 false。
+fn suppressed_add(spelling: &str, word: &str) -> bool {
+    let _ = suppressed_list();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let added = {
+        let mut g = SUPPRESSED.lock().unwrap_or_else(|e| e.into_inner());
+        let list = Arc::make_mut(g.get_or_insert_with(|| Arc::new(Vec::new())));
+        if list.iter().any(|e| {
+            e.word == word && (e.spelling == spelling || e.spelling.is_empty() || spelling.is_empty())
+        }) {
+            false
+        } else {
+            list.push(SuppEntry {
+                spelling: spelling.to_string(),
+                word: word.to_string(),
+                ts: now,
+            });
+            true
+        }
+    };
+    if added {
+        if let Ok(g) = SUPPRESSED.lock() {
+            if let Some(list) = g.as_ref() {
+                let _ = save_suppressed(list);
+            }
+        }
+    }
+    added
+}
+
+/// 从 (拼写, 词) 表里移除匹配词；返回是否有变化。
+fn remove_pair_from(
+    slot: &Mutex<Option<Arc<Vec<(String, String)>>>>,
+    file: &std::path::Path,
+    word: &str,
+    spelling: &str,
+) -> bool {
+    let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(list) = g.as_mut() else { return false };
+    let list = Arc::make_mut(list);
+    let before = list.len();
+    list.retain(|(s, w)| !(w == word && pair_matches(s, spelling)));
+    if list.len() == before {
+        return false;
+    }
+    let snapshot = list.clone();
+    drop(g);
+    save_pairs(file, &snapshot);
+    true
+}
+
+/// 右键菜单「降低该词权重 / 不再提示」：写入抑制表并把该词从置顶/自定义/自造词里移除。
+fn menu_down(word: &str) -> bool {
+    let sp = menu_spelling();
+    let mut changed = suppressed_add(&sp, word);
+    let _ = pinned_list();
+    let _ = custom_list();
+    let _ = learned_list();
+    changed |= remove_pair_from(&PINNED, &pinned_file(), word, &sp);
+    changed |= remove_pair_from(&CUSTOM, &custom_file(), word, &sp);
+    changed |= remove_pair_from(&LEARNED, &learned_file(), word, &sp);
+    if changed {
+        bump_rank_gen();
+    }
+    log(&format!(
+        "SUPPRESS {:?} spelling={:?} changed={}",
+        word, sp, changed as u8
+    ));
+    changed
+}
+
+/// 右键菜单「删除这条自造词」：从 learned_words.tsv 删除该词（当前拼写）。
+fn menu_delete_learned(word: &str) -> bool {
+    let sp = menu_spelling();
+    let _ = learned_list();
+    let removed = {
+        let mut g = LEARNED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = g.as_mut() {
+            let list = Arc::make_mut(list);
+            let before = list.len();
+            list.retain(|(s, w)| !(w == word && pair_matches(s, &sp)));
+            before != list.len()
+        } else {
+            false
+        }
+    };
+    if removed {
+        if let Ok(g) = LEARNED.lock() {
+            if let Some(list) = g.as_ref() {
+                save_pairs(&learned_file(), list);
+            }
+        }
+        bump_rank_gen();
+    }
+    log(&format!(
+        "LEARNED del {:?} spelling={:?} removed={}",
+        word, sp, removed as u8
+    ));
+    removed
+}
+
+// ---------------------------------------------------------------- ZFREQ：自造词 / 词频 / 降权管理
+
+/// 解析 userfreq.tsv 为 (word → 最大次数)（不含 Rime 快照，便于删除/衰减直接改写文件）。
+fn freq_file_entries() -> Vec<(String, u32)> {
+    let mut order: Vec<String> = Vec::new();
+    let mut m: HashMap<String, u32> = HashMap::new();
+    if let Ok(s) = std::fs::read_to_string(freq_file()) {
+        for line in s.lines() {
+            let mut it = line.splitn(2, '\t');
+            let (Some(w), Some(n)) = (it.next(), it.next()) else { continue };
+            let Ok(n) = n.trim().parse::<u32>() else { continue };
+            if w.is_empty() {
+                continue;
+            }
+            if !m.contains_key(w) {
+                order.push(w.to_string());
+                m.insert(w.to_string(), n);
+            } else if n > m[w] {
+                m.insert(w.to_string(), n);
+            }
+        }
+    }
+    order.into_iter().map(|w| (w.clone(), m[&w])).collect()
+}
+
+fn write_freq_entries(entries: &[(String, u32)]) {
+    let p = freq_file();
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut s = String::new();
+    for (w, n) in entries {
+        s.push_str(&format!("{}\t{}\n", w, n));
+    }
+    if let Err(e) = std::fs::write(&p, s) {
+        log(&format!("ZFREQ write freq fail: {}", e));
+    }
+    if let Ok(mut g) = USER_FREQ.lock() {
+        *g = None;
+    }
+}
+
+fn zfreq_row_hex(sp: &str, word: &str, count: u32, source: &str, ts: u64) -> String {
+    hex_encode(&format!("{}\t{}\t{}\t{}\t{}", sp, word, count, source, ts))
+}
+
+fn zfreq_list(filter: &str) -> String {
+    let mut rows: Vec<(String, String, u32, &'static str, u64)> = Vec::new();
+    let f_low = filter.to_lowercase();
+    let hit = |sp: &str, w: &str| -> bool {
+        filter.is_empty()
+            || w.to_lowercase().contains(&f_low)
+            || sp.to_lowercase().contains(&f_low)
+    };
+    for (w, n) in freq_file_entries() {
+        if hit("", &w) {
+            rows.push((String::new(), w, n, "userfreq", 0));
+        }
+    }
+    for (sp, w) in learned_list().iter() {
+        if hit(sp, w) {
+            rows.push((sp.clone(), w.clone(), 0, "learned", 0));
+        }
+    }
+    for (sp, w) in pinned_list().iter() {
+        if hit(sp, w) {
+            rows.push((sp.clone(), w.clone(), 0, "pinned", 0));
+        }
+    }
+    for (sp, w) in custom_list().iter() {
+        if hit(sp, w) {
+            rows.push((sp.clone(), w.clone(), 0, "custom", 0));
+        }
+    }
+    for e in suppressed_list().iter() {
+        if hit(&e.spelling, &e.word) {
+            rows.push((e.spelling.clone(), e.word.clone(), 0, "suppressed", e.ts));
+        }
+    }
+    let mut out = format!("OK zfreq {}", rows.len());
+    for (sp, w, n, src, ts) in rows {
+        out.push(' ');
+        out.push_str(&zfreq_row_hex(&sp, &w, n, src, ts));
+    }
+    out.push('\n');
+    out
+}
+
+/// 从 (拼写, 词) 表里删除匹配项并写回；返回删除条数。
+fn delete_pairs_where(
+    slot: &Mutex<Option<Arc<Vec<(String, String)>>>>,
+    file: &std::path::Path,
+    word: &str,
+    spelling: Option<&str>,
+) -> usize {
+    let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(list) = g.as_mut() else { return 0 };
+    let list = Arc::make_mut(list);
+    let before = list.len();
+    list.retain(|(s, w)| {
+        let match_word = w == word;
+        let match_sp = match spelling {
+            None => true,
+            Some(sp) => pair_matches(s, sp),
+        };
+        !(match_word && match_sp)
+    });
+    let removed = before - list.len();
+    if removed > 0 {
+        let snapshot = list.clone();
+        drop(g);
+        save_pairs(file, &snapshot);
+    }
+    removed
+}
+
+fn zfreq_del(word: &str, spelling: Option<&str>) -> usize {
+    if word.is_empty() {
+        return 0;
+    }
+    let mut removed = 0usize;
+    // 词频表只有词没有拼写：按词删除全部次数
+    let before = freq_file_entries();
+    let kept: Vec<(String, u32)> = before.iter().filter(|(w, _)| w != word).cloned().collect();
+    removed += before.len() - kept.len();
+    if kept.len() != before.len() {
+        write_freq_entries(&kept);
+    }
+    let _ = learned_list();
+    let _ = pinned_list();
+    let _ = custom_list();
+    let _ = suppressed_list();
+    removed += delete_pairs_where(&LEARNED, &learned_file(), word, spelling);
+    removed += delete_pairs_where(&PINNED, &pinned_file(), word, spelling);
+    removed += delete_pairs_where(&CUSTOM, &custom_file(), word, spelling);
+    // 抑制表结构不同，单独删
+    {
+        let mut g = SUPPRESSED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = g.as_mut() {
+            let list = Arc::make_mut(list);
+            let before = list.len();
+            list.retain(|e| {
+                let match_sp = match spelling {
+                    None => true,
+                    Some(sp) => e.spelling.is_empty() || e.spelling == sp,
+                };
+                !(e.word == word && match_sp)
+            });
+            let n = before - list.len();
+            if n > 0 {
+                removed += n;
+                let snapshot = list.clone();
+                drop(g);
+                let _ = save_suppressed(&snapshot);
+            }
+        }
+    }
+    if removed > 0 {
+        bump_rank_gen();
+    }
+    log(&format!(
+        "ZFREQ del word={:?} spelling={:?} removed={}",
+        word, spelling, removed
+    ));
+    removed
+}
+
+fn zfreq_down(word: &str, spelling: Option<&str>) -> bool {
+    if word.is_empty() {
+        return false;
+    }
+    let sp = spelling.unwrap_or("");
+    let added = suppressed_add(sp, word);
+    if added {
+        bump_rank_gen();
+    }
+    added
+}
+
+fn zfreq_clear(kind: &str) -> Option<usize> {
+    let all = kind == "all";
+    let mut removed = 0usize;
+    if all || kind == "freq" {
+        let before = freq_file_entries();
+        removed += before.len();
+        let _ = std::fs::remove_file(freq_file());
+        if let Ok(mut g) = USER_FREQ.lock() {
+            *g = None;
+        }
+    }
+    if all || kind == "learned" {
+        let _ = learned_list();
+        if let Ok(mut g) = LEARNED.lock() {
+            if let Some(list) = g.as_mut() {
+                removed += list.len();
+                *list = Arc::new(Vec::new());
+            }
+            let _ = save_pairs(&learned_file(), &[]);
+        }
+    }
+    if all || kind == "pinned" {
+        let _ = pinned_list();
+        if let Ok(mut g) = PINNED.lock() {
+            if let Some(list) = g.as_mut() {
+                removed += list.len();
+                *list = Arc::new(Vec::new());
+            }
+            let _ = save_pairs(&pinned_file(), &[]);
+        }
+    }
+    if all || kind == "custom" {
+        let _ = custom_list();
+        if let Ok(mut g) = CUSTOM.lock() {
+            if let Some(list) = g.as_mut() {
+                removed += list.len();
+                *list = Arc::new(Vec::new());
+            }
+            let _ = save_pairs(&custom_file(), &[]);
+        }
+    }
+    if all || kind == "suppressed" {
+        let _ = suppressed_list();
+        if let Ok(mut g) = SUPPRESSED.lock() {
+            if let Some(list) = g.as_mut() {
+                removed += list.len();
+                *list = Arc::new(Vec::new());
+            }
+            let _ = save_suppressed(&[]);
+        }
+    }
+    if !(all || matches!(kind, "freq" | "learned" | "pinned" | "custom" | "suppressed")) {
+        return None;
+    }
+    if removed > 0 {
+        bump_rank_gen();
+    }
+    log(&format!("ZFREQ clear kind={} removed={}", kind, removed));
+    Some(removed)
+}
+
+/// 一次性词频衰减：所有次数减半（向下取整，归零的条目丢弃）。返回剩余条数。
+fn zfreq_decay() -> usize {
+    let before = freq_file_entries();
+    let mut kept: Vec<(String, u32)> = Vec::new();
+    for (w, n) in before {
+        let v = n / 2;
+        if v > 0 {
+            kept.push((w, v));
+        }
+    }
+    write_freq_entries(&kept);
+    bump_rank_gen();
+    log(&format!("ZFREQ decay left={}", kept.len()));
+    kept.len()
 }
 
 /// 右键菜单操作后重算并刷新候选窗（按最近一次查询的原始拼写）。
@@ -1336,6 +1799,7 @@ fn inject_words(spelling: &str, items: &[String]) -> Vec<String> {
             && !items.iter().any(|x| x == w)
             && !out.iter().any(|x| x == w)
             && !items.is_empty()
+            && !suppressed_has(spelling, w)
         {
             out.push(w.to_string());
         }
@@ -1358,6 +1822,39 @@ fn inject_words(spelling: &str, items: &[String]) -> Vec<String> {
     out
 }
 
+/// 候选排序缓存代号：任何影响 `rank_items` 结果的数据/配置变更都 `bump_rank_gen()`
+/// （词频、自造词、置顶/自定义词、词库导入/清理/同步、配置保存等）。
+static RANK_GEN: AtomicU64 = AtomicU64::new(1);
+fn bump_rank_gen() {
+    RANK_GEN.fetch_add(1, Ordering::SeqCst);
+}
+
+/// 排序结果缓存：只存「排序后的下标序列」不存候选文本。
+/// key = (拼写, 候选集合哈希, RANK_GEN, 模糊音配置, 纠错开关)。上限 256 条，满了整体清空。
+static RANK_CACHE: Mutex<Option<HashMap<(String, u64, u64, String, bool), Arc<Vec<usize>>>>> =
+    Mutex::new(None);
+const RANK_CACHE_MAX: usize = 256;
+
+fn rank_items_hash(items: &[String]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for w in items {
+        for b in w.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0x1f;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn apply_rank_order(items: &[String], orig: &[usize], order: &[usize]) -> (Vec<String>, Vec<usize>) {
+    (
+        order.iter().map(|&i| items[i].clone()).collect(),
+        order.iter().map(|&i| orig.get(i).copied().unwrap_or(i)).collect(),
+    )
+}
+
 /// 按人工偏好与选词次数稳定重排：置顶 > 自定义词库 > 自造词库 > 词/字层级 > 拼音精确匹配 >
 /// 使用次数降序 > 引擎原顺序。
 /// 多音节拼写（如 anniu）时，恰好一字一音的完整词（按钮，字数 = 音节数）排在单字（按）与
@@ -1365,14 +1862,32 @@ fn inject_words(spelling: &str, items: &[String]) -> Vec<String> {
 /// 全拼方案下，引擎带进来的模糊/邻键纠错候选（拼音与当前拼写不一致，如 moshi 里的「你是」）
 /// 排在精确候选之后，避免它们在别处被选过很多次后靠使用次数顶成首位。
 /// `items` 与 `orig` 同步重排返回。
+/// 结果按 (拼写, 候选集合, RANK_GEN, 模糊音, 纠错开关) 缓存排序下标，命中时不再逐词查读音。
 fn rank_items(spelling: &str, items: &[String], orig: &[usize]) -> (Vec<String>, Vec<usize>) {
     if items.len() <= 1 {
         return (items.to_vec(), orig.to_vec());
+    }
+    let gen = RANK_GEN.load(Ordering::SeqCst);
+    let cfg = load_config();
+    let cache_key = (
+        spelling.to_string(),
+        rank_items_hash(items),
+        gen,
+        cfg.fuzzy.clone(),
+        CORRECTION_ON.load(Ordering::Relaxed),
+    );
+    if let Ok(g) = RANK_CACHE.lock() {
+        if let Some(map) = g.as_ref() {
+            if let Some(order) = map.get(&cache_key) {
+                return apply_rank_order(items, orig, order);
+            }
+        }
     }
     let freq = freq_map();
     let pinned = pinned_list();
     let custom = custom_list();
     let learned = learned_list();
+    let suppressed = suppressed_list();
     let syllables = correct::syllable_count(spelling);
     let multi_syllable = syllables >= 2;
     let ascii_input = ascii_word_input(spelling);
@@ -1454,29 +1969,38 @@ fn rank_items(spelling: &str, items: &[String], orig: &[usize]) -> (Vec<String>,
         freq.get(w).copied().unwrap_or(0)
     };
     let mut order: Vec<usize> = (0..items.len()).collect();
-    let scores: Vec<(u8, u8, u8, u8, u8, u32)> = (0..items.len())
+    let scores: Vec<(u8, u8, u8, u8, u8, u8, u32)> = (0..items.len())
         .map(|i| {
             let w = &items[i];
             let p = pinned.iter().any(|(s, x)| x == w && pair_matches(s, spelling)) as u8;
             let c = custom.iter().any(|(s, x)| x == w && pair_matches(s, spelling)) as u8;
             let l = learned.iter().any(|(s, x)| x == w && pair_matches(s, spelling)) as u8;
-            (p, c, l, word_tier(w), exact_rank(w), freq_weight(w))
+            let keep = !suppressed
+                .iter()
+                .any(|e| e.word == *w && (e.spelling.is_empty() || e.spelling == spelling));
+            (keep as u8, p, c, l, word_tier(w), exact_rank(w), freq_weight(w))
         })
         .collect();
     order.sort_by(|&a, &b| {
-        let (pa, ca, la, ka, ea, fa) = scores[a];
-        let (pb, cb, lb, kb, eb, fb) = scores[b];
-        pb.cmp(&pa)
+        let (ka, pa, ca, la, ta, ea, fa) = scores[a];
+        let (kb, pb, cb, lb, tb, eb, fb) = scores[b];
+        kb.cmp(&ka)
+            .then(pb.cmp(&pa))
             .then(cb.cmp(&ca))
             .then(lb.cmp(&la))
-            .then(kb.cmp(&ka))
+            .then(tb.cmp(&ta))
             .then(eb.cmp(&ea))
             .then(fb.cmp(&fa))
     });
-    (
-        order.iter().map(|&i| items[i].clone()).collect(),
-        order.iter().map(|&i| orig.get(i).copied().unwrap_or(i)).collect(),
-    )
+    let out = apply_rank_order(items, orig, &order);
+    if let Ok(mut g) = RANK_CACHE.lock() {
+        let map = g.get_or_insert_with(HashMap::new);
+        if map.len() >= RANK_CACHE_MAX {
+            map.clear();
+        }
+        map.insert(cache_key, Arc::new(order));
+    }
+    out
 }
 
 /// 当前页每个显示位置的真实来源：注入词 / 引擎第 i 个候选（原始下标）/ 符号表第 i 个。
@@ -2387,9 +2911,10 @@ fn cand_menu(i: usize) {
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
     let Some(word) = window::item_at(i) else { return };
-    let (pinned, custom) = menu_state(&word);
+    let (pinned, custom, learned) = menu_state(&word);
     let sink = LAST_SINK.load(Ordering::SeqCst);
-    let flags = (pinned as usize) | ((custom as usize) << 1);
+    // bit0 已置顶 / bit1 已在自定义词库 / bit2 是自造词（决定「删除这条自造词」是否可用）
+    let flags = (pinned as usize) | ((custom as usize) << 1) | ((learned as usize) << 2);
     let posted = sink != 0
         && unsafe {
             PostMessageW(
@@ -2401,12 +2926,13 @@ fn cand_menu(i: usize) {
             .is_ok()
         };
     log(&format!(
-        "CMENU #{} word={:?} spelling={:?} pinned={} custom={} sink={} posted={}",
+        "CMENU #{} word={:?} spelling={:?} pinned={} custom={} learned={} sink={} posted={}",
         i,
         word,
         menu_spelling(),
         pinned as u8,
         custom as u8,
+        learned as u8,
         sink,
         posted as u8
     ));
@@ -2483,6 +3009,7 @@ fn cached_status() -> bar::Status {
 /// 更新状态栏（写缓存 + 通知状态栏重绘）。
 fn bar_set(st: bar::Status) {
     store_bar(st);
+    window::set_ascii_mode(st.ascii);
     bar::update(st);
 }
 
@@ -2496,6 +3023,7 @@ fn apply_status(st: bar::Status) {
         r.set_option(OPTIONS[3], st.trad);
     });
     store_bar(st);
+    window::set_ascii_mode(st.ascii);
     let mut c = load_config();
     c.ascii = false;
     c.full = st.full;
@@ -2890,6 +3418,10 @@ fn dict_import(path: &str) -> String {
         updated,
         total
     ));
+    if let Ok(mut g) = USER_FREQ.lock() {
+        *g = None;
+    }
+    bump_rank_gen();
     format!("OK dictimport {} {} {}\n", added, updated, total)
 }
 
@@ -2945,6 +3477,10 @@ fn dict_clear() -> String {
             let left = dict::user_entry_count(&c.snap_path);
             learn_gate_invalidate();
             log(&format!("DICTCLEAR files={} left={}", n, left));
+            if let Ok(mut g) = USER_FREQ.lock() {
+                *g = None;
+            }
+            bump_rank_gen();
             format!("OK dictclear {} {}\n", n, left)
         }
         Err(e) => format!("ERR dictclear {}\n", hex_or_dash(&e)),
@@ -3284,28 +3820,51 @@ fn focus_settings_window() -> bool {
     }
 }
 
-/// 日志句柄缓存：旧实现每写一行都要 create_dir_all + metadata + open + write + close，
-/// 一次请求多条日志时这部分系统调用开销比引擎本身还高。现在进程内保持一个追加句柄，
-/// 每行一次 write；超过 256KB 时关闭并删文件重建（阈值与旧实现一致）。
-static LOG: Mutex<Option<(std::fs::File, u64)>> = Mutex::new(None);
-
-fn logs_dir() -> std::path::PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("Zime")
-        .join("logs")
+/// 诊断日志：`ZIME_LOG_VERBOSE=1` 时打印完整候选列表等内容（默认只打长度与首候选）。
+/// 仅用于排错；任何模式下都不得写入输入原文全文以外的隐私（语音 Key、剪贴板等）。
+static LOG_VERBOSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+fn log_verbose() -> bool {
+    *LOG_VERBOSE.get_or_init(|| {
+        std::env::var_os("ZIME_LOG_VERBOSE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
 }
 
-/// librime 自己的日志目录：%LOCALAPPDATA%\Zime\logs\rime（不存在则创建）。
+/// 完整候选列表诊断：默认丢弃（只保留调用方的摘要行），`ZIME_LOG_VERBOSE=1` 才格式化并落盘。
+fn log_candidates(msg: impl FnOnce() -> String) {
+    if log_verbose() {
+        log(&msg());
+    }
+}
+
+/// 日志写入缓冲：快路径（每键的 CAND/FLIP 等）只把格式化好的行追加进内存缓冲，
+/// 由 `log_flush()` 批量落盘。主循环每 100ms 调一次 `log_flush()`，另在缓冲 ≥ 8KB、
+/// 距上次落盘 ≥ 100ms 时也会在 `log()` 内顺带冲刷，保证测试等读日志场景最多滞后 ~100ms。
+/// 超过 256KB 时关闭并删文件重建（阈值与旧实现一致）。
+const LOG_FLUSH_BYTES: usize = 8 * 1024;
+const LOG_FLUSH_MS: u128 = 100;
+struct LogState {
+    file: std::fs::File,
+    len: u64,
+    buf: String,
+    last_flush: std::time::Instant,
+}
+static LOG: Mutex<Option<LogState>> = Mutex::new(None);
+
+fn logs_dir() -> std::path::PathBuf {
+    data_home().join("logs")
+}
+
+/// librime 自己的日志目录：`<数据目录>\logs\rime`（不存在则创建）。
 fn rime_log_dir() -> std::path::PathBuf {
     let dir = logs_dir().join("rime");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
 
-pub(crate) fn log(msg: &str) {
-    let Ok(mut g) = LOG.lock() else { return };
+/// 打开/轮转日志文件（调用方须持有 `LOG` 锁）。
+fn log_open_locked(g: &mut Option<LogState>) -> bool {
     let dir = logs_dir();
     let path = dir.join("server.log");
     if g.is_none() {
@@ -3316,12 +3875,25 @@ pub(crate) fn log(msg: &str) {
             .open(&path)
         {
             let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-            *g = Some((f, len));
+            *g = Some(LogState {
+                file: f,
+                len,
+                buf: String::new(),
+                last_flush: std::time::Instant::now(),
+            });
         } else {
-            return;
+            return false;
         }
     }
-    if matches!(g.as_ref(), Some((_, len)) if *len > 256 * 1024) {
+    if matches!(g.as_ref(), Some(s) if s.len > 256 * 1024) {
+        // 先把缓冲写完再轮转，避免丢尾部诊断
+        if let Some(s) = g.as_mut() {
+            if !s.buf.is_empty() {
+                let _ = s.file.write_all(s.buf.as_bytes());
+                s.len += s.buf.len() as u64;
+                s.buf.clear();
+            }
+        }
         *g = None;
         let _ = std::fs::remove_file(&path);
         if let Ok(f) = std::fs::OpenOptions::new()
@@ -3329,24 +3901,65 @@ pub(crate) fn log(msg: &str) {
             .append(true)
             .open(&path)
         {
-            *g = Some((f, 0));
+            *g = Some(LogState {
+                file: f,
+                len: 0,
+                buf: String::new(),
+                last_flush: std::time::Instant::now(),
+            });
         } else {
-            return;
+            return false;
         }
     }
-    if let Some((f, len)) = g.as_mut() {
-        let ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() % 1_000_000)
-            .unwrap_or(0);
-        let line = format!(
-            "[{:06}][pid {}] {}\n",
-            ms,
-            unsafe { GetCurrentProcessId() },
-            msg
-        );
-        if f.write_all(line.as_bytes()).is_ok() {
-            *len += line.len() as u64;
+    true
+}
+
+/// 把内存缓冲刷到磁盘（持有 `LOG` 锁；一次 `write_all` 写完整个缓冲）。
+fn log_flush_locked(g: &mut Option<LogState>) -> bool {
+    let Some(s) = g.as_mut() else { return true };
+    if s.buf.is_empty() {
+        s.last_flush = std::time::Instant::now();
+        return true;
+    }
+    if s.file.write_all(s.buf.as_bytes()).is_ok() {
+        s.len += s.buf.len() as u64;
+        s.buf.clear();
+        s.last_flush = std::time::Instant::now();
+        true
+    } else {
+        false
+    }
+}
+
+/// 显式冲刷日志缓冲：主循环定时、处理完请求/退出前、以及测试读取日志前可调用。
+pub(crate) fn log_flush() {
+    let Ok(mut g) = LOG.lock() else { return };
+    if !log_open_locked(&mut g) {
+        return;
+    }
+    let _ = log_flush_locked(&mut g);
+}
+
+pub(crate) fn log(msg: &str) {
+    let Ok(mut g) = LOG.lock() else { return };
+    if !log_open_locked(&mut g) {
+        return;
+    }
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() % 1_000_000)
+        .unwrap_or(0);
+    let line = format!(
+        "[{:06}][pid {}] {}\n",
+        ms,
+        unsafe { GetCurrentProcessId() },
+        msg
+    );
+    if let Some(s) = g.as_mut() {
+        s.buf.push_str(&line);
+        // 缓冲满或滞留超时：顺带落盘；否则留待主循环 100ms 定时冲刷
+        if s.buf.len() >= LOG_FLUSH_BYTES || s.last_flush.elapsed().as_millis() >= LOG_FLUSH_MS {
+            let _ = log_flush_locked(&mut g);
         }
     }
 }
@@ -4687,7 +5300,8 @@ fn handle_line(line: &str) -> (String, bool) {
             )
         }
         // CMENU <候选下标> <操作>：宿主线程探针弹出的右键菜单返回的选择结果
-        // （操作：1 置顶/取消置顶切换，2 加入自定义词库，3 删除出自定义词库）
+        // （操作：1 置顶/取消置顶切换，2 加入自定义词库，3 删除出自定义词库，
+        //  4 降低该词权重/不再提示，5 删除这条自造词）
         // → 执行操作并刷新候选窗 → OK cmenu <1 已执行|0 未执行>
         "CMENU" => {
             let idx: usize = it.next().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
@@ -4703,6 +5317,15 @@ fn handle_line(line: &str) -> (String, bool) {
                         menu_toggle_custom(&word);
                         done = true;
                     }
+                    // 4 = 降低该词权重 / 不再提示；5 = 删除这条自造词
+                    4 => {
+                        menu_down(&word);
+                        done = true;
+                    }
+                    5 => {
+                        menu_delete_learned(&word);
+                        done = true;
+                    }
                     _ => {}
                 }
                 if done {
@@ -4711,6 +5334,55 @@ fn handle_line(line: &str) -> (String, bool) {
             }
             log(&format!("CMENU idx={} op={} done={}", idx, op, done as u8));
             (format!("OK cmenu {}\n", done as u8), false)
+        }
+        // ZFREQ：自造词 / 词频 / 降权管理（设置「词库」页与测试用）
+        //   ZFREQ LIST [<hex 过滤词>]        → OK zfreq <n> <hex 行...>（行=sp\tword\tcount\tsource\tts）
+        //   ZFREQ DEL  <hex 词> [<hex 拼写|->] → OK zfreqdel <n>
+        //   ZFREQ DOWN <hex 词> [<hex 拼写|->] → OK zfreqdown <0|1>
+        //   ZFREQ CLEAR <freq|learned|pinned|custom|suppressed|all> → OK zfreqclear <n>
+        //   ZFREQ DECAY                      → OK zfreqdecay <n>（词频一次性减半，归零丢弃）
+        "ZFREQ" => {
+            let sub = it.next().unwrap_or("");
+            match sub {
+                "LIST" => {
+                    let filter = match it.next() {
+                        Some(h) => match hex_decode(h) {
+                            Some(v) => v,
+                            None => return ("ERR badarg\n".to_string(), false),
+                        },
+                        None => String::new(),
+                    };
+                    (zfreq_list(&filter), false)
+                }
+                "DEL" | "DOWN" => {
+                    let Some(word) = it.next().and_then(hex_decode) else {
+                        return ("ERR badarg\n".to_string(), false);
+                    };
+                    let spelling = match it.next() {
+                        Some("-") | None => None,
+                        Some(h) => match hex_decode(h) {
+                            Some(v) => Some(v),
+                            None => return ("ERR badarg\n".to_string(), false),
+                        },
+                    };
+                    if sub == "DEL" {
+                        let n = zfreq_del(&word, spelling.as_deref());
+                        (format!("OK zfreqdel {}\n", n), false)
+                    } else {
+                        let added = zfreq_down(&word, spelling.as_deref());
+                        (format!("OK zfreqdown {}\n", added as u8), false)
+                    }
+                }
+                "CLEAR" => {
+                    let kind = it.next().unwrap_or("");
+                    match zfreq_clear(kind) {
+                        Some(n) => (format!("OK zfreqclear {} {}\n", kind, n), false),
+                        None => ("ERR badarg\n".to_string(), false),
+                    }
+                }
+                "DECAY" => (format!("OK zfreqdecay {}\n", zfreq_decay()), false),
+                _ => ("ERR badarg\n".to_string(), false),
+            }
         }
         // CAND <hex拼写> <x> <y> <sink句柄>：算候选并弹出候选窗 → LIST <n> <hex1> ...
         "CAND" => {
@@ -4725,14 +5397,15 @@ fn handle_line(line: &str) -> (String, bool) {
                 Some(spelling) => {
                     let (list, src, page, is_last) = engine_candidates(&spelling);
                     log(&format!(
-                        "CAND {:?} src={} n={} page={} last={} {:?}",
+                        "CAND {:?} src={} n={} page={} last={} first={:?}",
                         spelling,
                         src,
                         list.len(),
                         page,
                         is_last,
-                        list
+                        list.first().map(|s| s.as_str()).unwrap_or("")
                     ));
+                    log_candidates(|| format!("CANDFULL {:?} {:?}", spelling, list));
                     let (x, y) = sane_cand_pos(x, y);
                     let sp = menu_spelling();
                     let mut resp = format!("LIST {}", list.len());
@@ -4757,9 +5430,14 @@ fn handle_line(line: &str) -> (String, bool) {
             match flip_page(&sp, forward) {
                 Some(r) => {
                     log(&format!(
-                        "FLIP {} page={} last={} n={} {:?}",
-                        dir, r.page, r.is_last, r.items.len(), r.items
+                        "FLIP {} page={} last={} n={} first={:?}",
+                        dir,
+                        r.page,
+                        r.is_last,
+                        r.items.len(),
+                        r.items.first().map(|s| s.as_str()).unwrap_or("")
                     ));
+                    log_candidates(|| format!("FLIPFULL {} {:?}", dir, r.items));
                     window::update_items(sp, r.items.clone(), r.page, r.is_last);
                     bar::note_input();
                     let mut resp = format!("LIST {}", r.items.len());
@@ -4772,6 +5450,18 @@ fn handle_line(line: &str) -> (String, bool) {
                 }
                 None => ("OK\n".to_string(), false),
             }
+        }
+        // CURITEMS：诊断用——返回候选窗当前显示的一页候选（不重算、不改状态）
+        // → LIST <n> <hex1> ...
+        "CURITEMS" => {
+            let items = window::items();
+            let mut resp = format!("LIST {}", items.len());
+            for c in &items {
+                resp.push(' ');
+                resp.push_str(&hex_encode(c));
+            }
+            resp.push('\n');
+            (resp, false)
         }
         // HIDE：只收候选窗并清空组合痕迹；不隐藏状态栏（状态栏显隐由输入活动 + 自动隐藏计时驱动）
         "HIDE" => {
@@ -5048,6 +5738,38 @@ fn handle_line(line: &str) -> (String, bool) {
             },
             _ => ("ERR imswitch badarg\n".to_string(), false),
         },
+        // IMREMOVED：已从系统输入法列表移除、留有备份记录的条目（设置页「恢复已移除」用）
+        // → OK imremoved <n> <hex spec>:<hex 名称>:<原顺序1起>:<hex 移除时间> ...
+        "IMREMOVED" => {
+            let rows = im::removed();
+            let mut line = format!("OK imremoved {}", rows.len());
+            for r in &rows {
+                line.push_str(&format!(
+                    " {}:{}:{}:{}",
+                    hex_or_dash(&r.spec),
+                    hex_or_dash(&r.name),
+                    r.order,
+                    hex_or_dash(&r.utc)
+                ));
+            }
+            line.push('\n');
+            (line, false)
+        }
+        // IMRESTORE <hex spec>：把已移除的输入法按原顺序恢复到系统列表
+        // → OK imrestore <恢复后总数> / ERR imrestore <hex原因>
+        "IMRESTORE" => match dash_or_hex(it.next().unwrap_or("")) {
+            Some(s) if !s.is_empty() => match im::restore(&s) {
+                Ok(n) => {
+                    log(&format!("IMRESTORE ok spec={} total={}", s, n));
+                    (format!("OK imrestore {}\n", n), false)
+                }
+                Err(e) => {
+                    log(&format!("IMRESTORE err spec={} err={}", s, e));
+                    (format!("ERR imrestore {}\n", hex_or_dash(&e)), false)
+                }
+            },
+            _ => ("ERR imrestore badarg\n".to_string(), false),
+        },
         // VPACKLIST：已装离线语音包列表（设置页「语音」标签用）
         "VPACKLIST" => (format!("{}\n", vpack_list_line()), false),
         // VPACKTIERS：可下载语音包（单档 X-ASR 480ms 流式）的说明与下载地址
@@ -5172,6 +5894,10 @@ fn handle_line(line: &str) -> (String, bool) {
                 let c = dict_ctx();
                 let n = dict::user_entry_count(&c.snap_path);
                 learn_gate_invalidate();
+                if let Ok(mut g) = USER_FREQ.lock() {
+                    *g = None;
+                }
+                bump_rank_gen();
                 log(&format!("DICTSYNC ok user={}", n));
                 (format!("OK dictsync {}\n", n), false)
             }
@@ -6145,6 +6871,8 @@ fn worker(name: Arc<Vec<u16>>) {
         }
         if shutdown {
             log("shutdown requested, exiting");
+            // 缓冲日志：退出走进程级 exit，必须在此显式冲刷，否则最后 ~100ms 的日志会丢
+            log_flush();
             SHUTDOWN.store(true, Ordering::SeqCst);
             unsafe {
                 let _ = CloseHandle(h);
@@ -6315,10 +7043,14 @@ fn main() {
             .spawn(move || worker(n));
     }
     log(&format!("pipes ready workers={}", WORKERS));
+    log_flush();
     while !SHUTDOWN.load(Ordering::SeqCst) {
         std::thread::sleep(std::time::Duration::from_millis(100));
+        log_flush();
     }
+    log_flush();
     std::thread::sleep(std::time::Duration::from_millis(100));
+    log_flush();
 }
 
 #[cfg(test)]
@@ -6623,5 +7355,25 @@ mod tests {
         assert!(matches!(slots[3], PSlot::Engine(2)));
         assert!(matches!(slots[4], PSlot::Engine(4)));
         assert!(!flag, "非首页分支不额外标尾页，由调用方按引擎页码判定");
+    }
+
+    #[test]
+    fn apply_rank_order_keeps_items_and_orig_aligned() {
+        let items = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let orig = vec![2usize, 0, 1];
+        let (it, og) = apply_rank_order(&items, &orig, &[2, 0, 1]);
+        assert_eq!(it, vec!["c", "a", "b"]);
+        assert_eq!(og, vec![1, 2, 0]);
+    }
+
+    #[test]
+    fn rank_items_hash_is_sensitive_to_content_and_gen_moves() {
+        let a = vec!["你好".to_string(), "拟好".to_string()];
+        let b = vec!["你好".to_string(), "泥嚎".to_string()];
+        assert_ne!(rank_items_hash(&a), rank_items_hash(&b));
+        assert_eq!(rank_items_hash(&a), rank_items_hash(&a.clone()));
+        let g0 = RANK_GEN.load(Ordering::SeqCst);
+        bump_rank_gen();
+        assert!(RANK_GEN.load(Ordering::SeqCst) > g0);
     }
 }

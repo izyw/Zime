@@ -200,7 +200,7 @@ class Runner:
 
 def sec_proto(r, srv):
     print("\n[proto] 协议基础")
-    r.eq("HELLO 5", srv.rq("HELLO 5"), "OK 5 zime-server-%s" % os.environ.get("ZIME_VER", "1.4.7"))
+    r.eq("HELLO 5", srv.rq("HELLO 5"), "OK 5 zime-server-%s" % os.environ.get("ZIME_VER", "1.4.8"))
     r.eq("HELLO 4 拒绝", srv.rq("HELLO 4"), "ERR version expect 5")
     r.eq("PING", srv.rq("PING"), "PONG")
 
@@ -223,6 +223,9 @@ def sec_proto(r, srv):
     p0 = cands(srv, "nihao")
     r.check("CAND nihao → 首候选「你好」", p0 and p0[0] == "你好", p0[:3])
     r.check("CAND nihao 每页 9 项", len(p0) == 9, len(p0))
+    ci = srv.rq("CURITEMS")
+    r.eq("CURITEMS 当前页与 CAND nihao 一致",
+         [unhx(x) for x in ci.split()[2:]] if ci.startswith("LIST ") else None, p0)
     f1 = srv.rq("FLIP 1")
     r.check("FLIP 1 → LIST 翻页成功", f1.startswith("LIST "), f1)
     p1 = [unhx(x) for x in f1.split()[2:]]
@@ -296,6 +299,53 @@ def sec_proto(r, srv):
     r.eq("非法 hex COMMIT", srv.rq("COMMIT zz 0"), "ERR badarg")
     r.eq("未知命令", srv.rq("WAT"), "ERR unknown")
     r.eq("未知 SET 键", srv.rq("SET nope 1"), "ERR badarg")
+
+    # V1.4.8 词频/自造词管理：只做无副作用的读/错误路径断言（会改词库的 DOWN/DEL/CLEAR/CMENU 4,5
+    # 由隔离数据目录的专项脚本覆盖，不污染真实词库）
+    zl = srv.rq("ZFREQ LIST")
+    zp = zl.split()
+    z_ok = len(zp) >= 3 and zp[:2] == ["OK", "zfreq"] and zp[2].isdigit() and len(zp) - 3 == int(zp[2])
+    r.check("ZFREQ LIST → OK zfreq <n> 且行数与 n 一致", z_ok, zl[:60])
+    z_bad = []
+    if z_ok:
+        for tok in zp[3:]:
+            try:
+                f = unhx(tok).split("\t")
+                if len(f) != 5 or f[3] not in ("userfreq", "learned", "pinned", "custom", "suppressed"):
+                    z_bad.append(tok)
+                    continue
+                int(f[2])
+                int(f[4])
+            except Exception:  # noqa: BLE001
+                z_bad.append(tok)
+    r.check("ZFREQ LIST 每条为 sp\\tword\\tcount\\tsource\\tts（source 合法）", z_ok and not z_bad, z_bad[:2])
+    r.eq("ZFREQ LIST 过滤不存在词 → 0 行", srv.rq("ZFREQ LIST " + hx("绝不存在词xyz")), "OK zfreq 0")
+    r.eq("ZFREQ 未知子命令 → ERR badarg", srv.rq("ZFREQ NOPE"), "ERR badarg")
+    r.eq("ZFREQ DEL 缺词 → ERR badarg", srv.rq("ZFREQ DEL"), "ERR badarg")
+    r.eq("ZFREQ DEL 坏 hex → ERR badarg", srv.rq("ZFREQ DEL zz"), "ERR badarg")
+    r.eq("ZFREQ CLEAR 未知来源 → ERR badarg", srv.rq("ZFREQ CLEAR nope"), "ERR badarg")
+    r.eq("CMENU 越界下标 → OK cmenu 0", srv.rq("CMENU 999999 4"), "OK cmenu 0")
+    r.eq("CMENU 未知操作 → OK cmenu 0", srv.rq("CMENU 0 99"), "OK cmenu 0")
+    # V1.4.8 输入法管理器：已移除列表 + 恢复错误路径（不改注册表）
+    imr = srv.rq("IMREMOVED")
+    ip = imr.split()
+    i_ok = len(ip) >= 3 and ip[:2] == ["OK", "imremoved"] and ip[2].isdigit() and len(ip) - 3 == int(ip[2])
+    i_bad = []
+    if i_ok:
+        for tok in ip[3:]:
+            try:
+                f = tok.split(":")
+                if len(f) != 4 or unhx(f[0]) == "" or not f[2].isdigit():
+                    i_bad.append(tok)
+            except Exception:  # noqa: BLE001
+                i_bad.append(tok)
+    r.check("IMREMOVED → OK imremoved <n> 且每条 spec:name:order:utc 可解码", i_ok and not i_bad, i_bad[:2])
+    r.eq("IMRESTORE 缺参 → ERR imrestore badarg", srv.rq("IMRESTORE"), "ERR imrestore badarg")
+    r.eq("IMRESTORE 坏 hex → ERR imrestore badarg", srv.rq("IMRESTORE zz"), "ERR imrestore badarg")
+    r.check("IMRESTORE 非法标识 → ERR imrestore <原因>",
+            srv.rq("IMRESTORE " + hx("不是合法标识")).startswith("ERR imrestore "), "")
+    r.check("IMRESTORE 未安装/无记录 → ERR imrestore <原因>",
+            srv.rq("IMRESTORE " + hx("0804:DEADBEEF")).startswith("ERR imrestore "), "")
 
     # 对称符号：sym_mid 开启时左括号自动补全成对并带 MID 1；关闭时只输出单个符号
     r.eq("SET sym_mid 1", srv.rq("SET sym_mid 1"), "OK sym_mid 1")

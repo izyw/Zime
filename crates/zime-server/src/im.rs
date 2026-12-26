@@ -572,6 +572,165 @@ pub fn remove(spec: &str) -> Result<usize, String> {
     Ok(rest.len())
 }
 
+/// 一条「已移除输入法」备份记录（`im_removed.tsv` 一行）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct RemovedEntry {
+    /// 移除时的 UTC 时间戳字符串
+    pub utc: String,
+    /// 移除前在系统输入法列表里的顺序（从 1 起）
+    pub order: u32,
+    /// 输入法标识
+    pub spec: String,
+    /// 移除时的显示名
+    pub name: String,
+    /// 移除前是否为系统默认输入法
+    pub default: bool,
+}
+
+fn removed_file() -> std::path::PathBuf {
+    zime_reg::data_dir().join("im_removed.tsv")
+}
+
+/// 解析 `im_removed.tsv`（`UTC时间 \t 原顺序 \t 标识 \t 名称 \t default?`）。
+fn parse_removed_tsv(s: &str) -> Vec<RemovedEntry> {
+    let mut out = Vec::new();
+    for line in s.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() < 4 {
+            continue;
+        }
+        let spec = f[2].trim();
+        if spec.is_empty() {
+            continue;
+        }
+        let Ok(order) = f[1].trim().parse::<u32>() else { continue };
+        out.push(RemovedEntry {
+            utc: f[0].trim().to_string(),
+            order,
+            spec: spec.to_string(),
+            name: f[3].trim().to_string(),
+            default: f.get(4).map(|v| v.trim() == "default").unwrap_or(false),
+        });
+    }
+    out
+}
+
+/// 读取已移除输入法的备份记录（按写入先后，旧 → 新）。
+pub fn removed() -> Vec<RemovedEntry> {
+    std::fs::read_to_string(removed_file())
+        .map(|s| parse_removed_tsv(&s))
+        .unwrap_or_default()
+}
+
+/// 把 `spec` 按原来的 1 起顺序插回现有清单（越界则放到末尾）。
+fn insert_order(cur: &[String], spec: &str, order: u32) -> Vec<String> {
+    if cur.iter().any(|s| s.eq_ignore_ascii_case(spec)) {
+        return cur.to_vec();
+    }
+    let mut v: Vec<String> = cur.to_vec();
+    let pos = (order.saturating_sub(1) as usize).min(v.len());
+    v.insert(pos, spec.to_string());
+    v
+}
+
+/// 校验输入法程序是否仍安装在本机（TSF 文本服务看 CTF\TIP，键盘布局看 Keyboard Layouts）。
+fn spec_installed(spec: &str) -> bool {
+    let Some((_, kind)) = parse_spec(spec) else { return false };
+    match kind {
+        SpecKind::Tip { clsid, .. } => open(
+            HKEY_LOCAL_MACHINE,
+            &format!(r"SOFTWARE\Microsoft\CTF\TIP\{{{}}}", guid16(&clsid)),
+            false,
+        )
+        .is_some(),
+        SpecKind::Kbd { klid } => open(
+            HKEY_LOCAL_MACHINE,
+            &format!(r"SYSTEM\CurrentControlSet\Control\Keyboard Layouts\{:08X}", klid),
+            false,
+        )
+        .is_some(),
+    }
+}
+
+/// 从备份文件里删掉该标识的全部记录（恢复成功后调用）。
+fn drop_removed_record(spec: &str) {
+    let p = removed_file();
+    let Ok(s) = std::fs::read_to_string(&p) else { return };
+    let kept: Vec<&str> = s
+        .lines()
+        .filter(|line| {
+            let mut f = line.split('\t');
+            let _ = f.next();
+            let _ = f.next();
+            match f.next() {
+                Some(sp) => !sp.trim().eq_ignore_ascii_case(spec),
+                None => true,
+            }
+        })
+        .collect();
+    let mut out = kept.join("\r\n");
+    if !out.is_empty() {
+        out.push_str("\r\n");
+    }
+    let _ = std::fs::write(&p, out);
+}
+
+/// 把之前移除的输入法恢复到系统输入法列表：按备份里的原顺序插回并重排 1..n。
+///
+/// 要求：标识合法、程序仍安装、当前不在系统列表中（未重复）、存在移除备份记录。
+/// 成功后删除对应备份记录并通知系统刷新；若刷新接口失败仍返回错误提示重新登录后生效。
+pub fn restore(spec: &str) -> Result<usize, String> {
+    if parse_spec(spec).is_none() {
+        return Err(format!("无法识别的输入法标识 {}", spec));
+    }
+    let cur = entries();
+    if cur.iter().any(|e| e.spec.eq_ignore_ascii_case(spec)) {
+        return Err("该输入法已在系统输入法列表中，无需恢复".to_string());
+    }
+    if !spec_installed(spec) {
+        return Err(format!("系统里找不到输入法 {}（程序可能已卸载）", spec));
+    }
+    let rec = removed()
+        .into_iter()
+        .rev()
+        .find(|r| r.spec.eq_ignore_ascii_case(spec))
+        .ok_or_else(|| format!("没有该输入法的移除记录：{}", spec))?;
+    let base: Vec<String> = cur.iter().map(|e| e.spec.clone()).collect();
+    let new_order = insert_order(&base, &rec.spec, rec.order);
+    let lang = user_lang();
+    let sub = lang_subkey(&lang);
+    for (i, s) in new_order.iter().enumerate() {
+        zime_reg::set_dword(HKEY_CURRENT_USER, &sub, Some(s), (i + 1) as u32)
+            .map_err(|e| format!("写入顺序失败：{}", e))?;
+    }
+    // 恢复默认输入法：仅当移除前它是默认、且当前没有有效默认覆盖（系统已回落到首项）时写回
+    if rec.default {
+        let override_spec = match open(HKEY_CURRENT_USER, USER_PROFILE, false) {
+            Some(k) => query_str(k.0, Some("InputMethodOverride")),
+            None => String::new(),
+        };
+        if override_spec.is_empty() {
+            let _ = zime_reg::set_value(
+                HKEY_CURRENT_USER,
+                USER_PROFILE,
+                Some("InputMethodOverride"),
+                &rec.spec,
+            );
+            let tip = rec.spec.replace('\'', "''");
+            let _ = run_ps(&format!("Set-WinDefaultInputMethodOverride -InputTip '{}'", tip));
+        }
+    }
+    drop_removed_record(&rec.spec);
+    notify_users();
+    refresh_language_list(&lang, &new_order)
+        .map_err(|e| format!("已恢复到注册表，但通知系统即时生效失败（重新登录后生效）：{}", e))?;
+    Ok(new_order.len())
+}
+
 /// 追加记录一条被移除的输入法：`UTC时间 \t 原顺序 \t 标识 \t 名称 \t default?`。
 fn backup_removed(e: &ImEntry, order: u32) {
     use std::io::Write;
@@ -930,5 +1089,42 @@ mod tests {
         assert!(parse_spec("0804").is_none());
         assert!(parse_spec("0804:{short}").is_none());
         assert!(parse_spec("zzzz:00000409").is_none());
+    }
+
+    #[test]
+    fn parse_removed_tsv_skips_bad_lines() {
+        let s = "2026-12-26 01:02:03\t2\t0804:00000409\t英语（美国）\tdefault\r\n\
+                 bad-line-without-tabs\n\
+                 2026-12-26 01:02:04\tx\t0804:00000804\t微软拼音\t\n\
+                 2026-12-26 01:02:05\t1\t0804:{AAAA}\t自定义\t\n";
+        let v = parse_removed_tsv(s);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].order, 2);
+        assert_eq!(v[0].spec, "0804:00000409");
+        assert_eq!(v[0].name, "英语（美国）");
+        assert!(v[0].default);
+        assert_eq!(v[1].name, "自定义");
+        assert!(!v[1].default);
+    }
+
+    #[test]
+    fn insert_order_restores_original_slot() {
+        let cur = vec!["a".to_string(), "c".to_string()];
+        assert_eq!(insert_order(&cur, "b", 2), vec!["a", "b", "c"]);
+        assert_eq!(insert_order(&cur, "b", 1), vec!["b", "a", "c"]);
+        assert_eq!(insert_order(&cur, "z", 99), vec!["a", "c", "z"]);
+        assert_eq!(insert_order(&cur, "z", 0), vec!["z", "a", "c"]);
+        // 已在清单里的标识不会重复插入
+        assert_eq!(insert_order(&cur, "a", 2), vec!["a", "c"]);
+    }
+
+    #[test]
+    fn restore_rejects_bad_or_present_spec_without_side_effects() {
+        assert!(restore("not-a-spec").is_err());
+        // 已在系统列表里的输入法应被拒绝（不写注册表）
+        if let Some(first) = entries().first() {
+            let e = restore(&first.spec).unwrap_err();
+            assert!(e.contains("已在系统输入法列表中"), "unexpected: {}", e);
+        }
     }
 }

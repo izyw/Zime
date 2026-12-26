@@ -504,6 +504,41 @@ struct DictRow {
     commits: i64,
 }
 
+/// 「Zime 学习与词频」一行（来自服务端 ZFREQ LIST）。
+#[derive(Clone)]
+struct ZfReqRow {
+    spelling: String,
+    word: String,
+    count: u32,
+    /// 来源：userfreq / learned / pinned / custom / suppressed
+    source: String,
+    ts: u64,
+}
+
+impl ZfReqRow {
+    fn source_label(&self) -> &'static str {
+        match self.source.as_str() {
+            "userfreq" => "词频",
+            "learned" => "自造词",
+            "pinned" => "置顶",
+            "custom" => "自定义",
+            "suppressed" => "已降权",
+            _ => "其他",
+        }
+    }
+}
+
+/// 已从系统输入法列表移除的一条输入法（来自服务端 IMREMOVED）。
+#[derive(Clone, PartialEq)]
+struct RemovedImRow {
+    spec: String,
+    name: String,
+    /// 移除前在列表里的顺序（从 1 起）
+    order: u32,
+    /// 移除时间（UTC 文本，原样展示）
+    utc: String,
+}
+
 /// 已安装语音包的一行（来自服务端 VPACKLIST）。
 #[derive(Clone, Default)]
 struct ModelRow {
@@ -652,6 +687,14 @@ struct App {
     im_recording: Option<String>,
     /// 输入法管理器：正在等待二次确认删除的输入法标识
     im_del_confirm: Option<String>,
+    /// 输入法管理器：已移除、可恢复的输入法与待确认恢复的标识
+    removed_ims: Vec<RemovedImRow>,
+    im_restore_confirm: Option<String>,
+    /// 「Zime 学习与词频」：列表、提示、进行中的操作、待确认清空的来源
+    zfreq_rows: Vec<ZfReqRow>,
+    zfreq_note: String,
+    zfreq_busy: Option<String>,
+    zfreq_confirm: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -786,6 +829,20 @@ enum Message {
     ImDeleteAsk(String),
     ImDeleteCancel,
     ImDelete(String),
+    /// 输入法管理器：恢复已移除的输入法（二次确认 → 调服务端恢复 → 结果）
+    ImRestoreAsk(String),
+    ImRestoreCancel,
+    ImRestore(String),
+    ImRestored(String, Option<String>),
+    /// Zime 学习与词频：刷新 / 降权(不再提示) / 删除 / 衰减 / 清空(二次确认) / 完成
+    ReloadZfreq,
+    ZfreqDown(String, String),
+    ZfreqDelete(String, String),
+    ZfreqDecay,
+    ZfreqClearAsk(String),
+    ZfreqClearCancel,
+    ZfreqClear(String),
+    ZfreqDone(String),
     Apply,
     Ok,
     Cancel,
@@ -959,6 +1016,12 @@ impl App {
             im_note: String::new(),
             im_recording: None,
             im_del_confirm: None,
+            removed_ims: Vec::new(),
+            im_restore_confirm: None,
+            zfreq_rows: Vec::new(),
+            zfreq_note: String::new(),
+            zfreq_busy: None,
+            zfreq_confirm: None,
             upd: UpdState::default(),
             upd_url: String::new(),
         };
@@ -1031,7 +1094,21 @@ impl App {
         let rows = parse_imlist(&r);
         self.saved_ims = rows.clone();
         self.ims = rows;
+        self.removed_ims = server_request("IMREMOVED")
+            .map(|m| parse_imremoved(&m))
+            .unwrap_or_default();
         self.ims_loaded = true;
+    }
+
+    /// 从服务端拉取「Zime 学习与词频」列表（词频 / 自造词 / 置顶 / 自定义 / 降权）。
+    fn reload_zfreq(&mut self) {
+        if !self.service_ok {
+            return;
+        }
+        let Some(r) = server_request("ZFREQ LIST") else {
+            return;
+        };
+        self.zfreq_rows = parse_zfreqlist(&r);
     }
 
     /// 从服务端取更新清单地址（界面展示前隐去 URL 里的账号密码）。
@@ -1414,6 +1491,9 @@ impl App {
                     if self.tab == Tab::InputMethods {
                         self.reload_ims();
                     }
+                    if self.tab == Tab::Dict {
+                        self.reload_zfreq();
+                    }
                 }
             }
             Message::Tab(t) => {
@@ -1421,9 +1501,12 @@ impl App {
                 self.recording = None;
                 self.im_recording = None;
                 self.im_del_confirm = None;
+                self.im_restore_confirm = None;
                 self.confirm_clear = false;
+                self.zfreq_confirm = None;
                 if t == Tab::Dict {
                     self.reload_dict();
+                    self.reload_zfreq();
                 }
                 if t == Tab::Update {
                     self.reload_update_url();
@@ -1838,6 +1921,73 @@ impl App {
                 self.dict_busy = None;
                 self.dict_note = text;
                 self.reload_dict();
+            }
+            Message::ReloadZfreq => {
+                self.reload_zfreq();
+                self.zfreq_note = "学习与词频列表已刷新。".to_string();
+            }
+            Message::ZfreqDown(word, spelling) => {
+                if self.zfreq_busy.is_some() {
+                    return Task::none();
+                }
+                self.zfreq_busy = Some(format!("正在降权「{}」…", word));
+                self.zfreq_note.clear();
+                let line = format!("ZFREQ DOWN {} {}", hex_or_dash(&word), hex_or_dash(&spelling));
+                let w = word;
+                return Task::perform(
+                    async move { server_request(&line).unwrap_or_default() },
+                    move |r| Message::ZfreqDone(format_zfreqdown_result(&w, &r)),
+                );
+            }
+            Message::ZfreqDelete(word, spelling) => {
+                if self.zfreq_busy.is_some() {
+                    return Task::none();
+                }
+                self.zfreq_busy = Some(format!("正在删除「{}」…", word));
+                self.zfreq_note.clear();
+                let line = format!("ZFREQ DEL {} {}", hex_or_dash(&word), hex_or_dash(&spelling));
+                let w = word;
+                return Task::perform(
+                    async move { server_request(&line).unwrap_or_default() },
+                    move |r| Message::ZfreqDone(format_zfreqdel_result(&w, &r)),
+                );
+            }
+            Message::ZfreqDecay => {
+                if self.zfreq_busy.is_some() {
+                    return Task::none();
+                }
+                self.zfreq_busy = Some("正在衰减词频（次数减半）…".to_string());
+                self.zfreq_note.clear();
+                return Task::perform(
+                    async move { server_request("ZFREQ DECAY").unwrap_or_default() },
+                    |r| Message::ZfreqDone(format_zfreqdecay_result(&r)),
+                );
+            }
+            Message::ZfreqClearAsk(kind) => {
+                self.zfreq_confirm = Some(kind);
+                self.zfreq_note.clear();
+            }
+            Message::ZfreqClearCancel => {
+                self.zfreq_confirm = None;
+            }
+            Message::ZfreqClear(kind) => {
+                if self.zfreq_busy.is_some() {
+                    return Task::none();
+                }
+                self.zfreq_confirm = None;
+                self.zfreq_busy = Some(format!("正在清空{}…", zfreq_kind_label(&kind)));
+                self.zfreq_note.clear();
+                let line = format!("ZFREQ CLEAR {}", kind);
+                let k = kind.clone();
+                return Task::perform(
+                    async move { server_request(&line).unwrap_or_default() },
+                    move |r| Message::ZfreqDone(format_zfreqclear_result(&k, &r)),
+                );
+            }
+            Message::ZfreqDone(text) => {
+                self.zfreq_busy = None;
+                self.zfreq_note = text;
+                self.reload_zfreq();
             }
             Message::CheckUpdate => {
                 if self.upd.checking || self.upd.installing {
@@ -2270,9 +2420,48 @@ impl App {
                 Some(r) => self.im_note = format!("切换失败：{}", resp_reason(&r)),
                 None => self.im_note = "切换失败：服务未响应".to_string(),
             },
+            Message::ImRestoreAsk(spec) => {
+                self.im_recording = None;
+                self.recording = None;
+                self.im_del_confirm = None;
+                self.im_restore_confirm = Some(spec);
+                self.im_note.clear();
+            }
+            Message::ImRestoreCancel => {
+                self.im_restore_confirm = None;
+            }
+            Message::ImRestore(spec) => {
+                self.im_restore_confirm = None;
+                self.im_note = "正在恢复输入法…".to_string();
+                let s = spec.clone();
+                return Task::perform(
+                    async move { server_request(&format!("IMRESTORE {}", hex_or_dash(&s))) },
+                    move |r| Message::ImRestored(spec.clone(), r),
+                );
+            }
+            Message::ImRestored(spec, resp) => {
+                let name = self
+                    .removed_ims
+                    .iter()
+                    .find(|r| r.spec.eq_ignore_ascii_case(&spec))
+                    .map(|r| r.name.clone())
+                    .unwrap_or_default();
+                match resp {
+                    Some(r) if r.starts_with("OK") => {
+                        self.im_note = format!(
+                            "已恢复输入法「{}」到系统列表。",
+                            if name.is_empty() { spec.as_str() } else { name.as_str() }
+                        );
+                    }
+                    Some(r) => self.im_note = format!("恢复失败：{}", resp_reason(&r)),
+                    None => self.im_note = "恢复失败：服务未响应".to_string(),
+                }
+                self.reload_ims();
+            }
             Message::ReloadIms => {
                 self.im_note.clear();
                 self.im_del_confirm = None;
+                self.im_restore_confirm = None;
                 self.reload_ims();
             }
             Message::Apply => {
@@ -2486,6 +2675,7 @@ impl App {
             Tab::Dict => {
                 items.push(self.view_dict_overview(u));
                 items.push(self.view_dict_words(u));
+                items.push(self.view_dict_zfreq(u));
             }
             Tab::Update => {
                 items.push(self.view_update(u));
@@ -3007,6 +3197,200 @@ impl App {
         }
         if !self.dict_note.is_empty() {
             col = col.push(text(self.dict_note.clone()).size(12).color(u.txt));
+        }
+        card(col.into(), u)
+    }
+
+    /// 词库标签页 · 卡片三：Zime 学习与词频（自造词 / 词频 / 降权管理）。
+    fn view_dict_zfreq(&self, u: Ui) -> Element<'_, Message> {
+        let busy = self.zfreq_busy.is_some();
+        let mut n_freq = 0usize;
+        let mut n_learned = 0usize;
+        let mut n_pinned = 0usize;
+        let mut n_custom = 0usize;
+        let mut n_supp = 0usize;
+        for r in &self.zfreq_rows {
+            match r.source.as_str() {
+                "userfreq" => n_freq += 1,
+                "learned" => n_learned += 1,
+                "pinned" => n_pinned += 1,
+                "custom" => n_custom += 1,
+                "suppressed" => n_supp += 1,
+                _ => {}
+            }
+        }
+        let mut col = column![
+            row![
+                section_title("Zime 学习与词频", u),
+                Space::new().width(Length::Fill),
+                text(format!(
+                    "词频 {} · 自造词 {} · 置顶 {} · 自定义 {} · 降权 {}",
+                    n_freq, n_learned, n_pinned, n_custom, n_supp
+                ))
+                .size(12)
+                .color(u.muted),
+            ]
+            .align_y(iced::Alignment::Center)
+            .width(Length::Fill),
+            text("这里集中管理 Zime 自己积累的学习数据：词频（userfreq.tsv）、自造词（learned_words.tsv）、置顶词（pinned.tsv）、自定义词（custom.tsv）与「不再提示」降权记录（suppressed.tsv）。降权后的词会靠后出现且不再被自动注入；删除会同时从词频与各词表里移除该词。")
+                .size(12)
+                .color(u.muted),
+        ]
+        .spacing(8);
+        if self.zfreq_rows.is_empty() {
+            col = col.push(
+                text("还没有学习记录。平时选词上屏、使用自造词或置顶/自定义词后，这里会出现对应条目。")
+                    .size(12)
+                    .color(u.muted),
+            );
+        } else {
+            const ZFREQ_SHOWN: usize = 40;
+            let shown = ZFREQ_SHOWN.min(self.zfreq_rows.len());
+            for row in &self.zfreq_rows[..shown] {
+                let bd = u.border;
+                let bg = u.hover;
+                let w_down = row.word.clone();
+                let sp_down = row.spelling.clone();
+                let w_del = row.word.clone();
+                let sp_del = row.spelling.clone();
+                let sp_txt = if row.spelling.is_empty() { "—".to_string() } else { row.spelling.clone() };
+                let cnt_txt = if row.count > 0 { format!("{} 次", row.count) } else { "—".to_string() };
+                let mut line = row![
+                    text(row.word.clone()).size(13).color(u.txt),
+                    text(sp_txt).size(12).color(u.muted),
+                    Space::new().width(Length::Fill),
+                    text(cnt_txt).size(12).color(u.muted),
+                ]
+                .spacing(10)
+                .align_y(iced::Alignment::Center);
+                if row.source == "suppressed" && row.ts > 0 {
+                    line = line.push(
+                        text(format!("{} 降权", fmt_unix_local(row.ts)))
+                            .size(12)
+                            .color(u.muted),
+                    );
+                }
+                line = line.push(text(row.source_label()).size(12).color(u.muted));
+                if row.source != "suppressed" {
+                    line = line.push(
+                        button(text("降权").size(12))
+                            .padding([3, 10])
+                            .style(secondary_button)
+                            .on_press_maybe(if busy {
+                                None
+                            } else {
+                                Some(Message::ZfreqDown(w_down, sp_down))
+                            }),
+                    );
+                }
+                line = line.push(
+                    button(text("删除").size(12))
+                        .padding([3, 10])
+                        .style(secondary_button)
+                        .on_press_maybe(if busy {
+                            None
+                        } else {
+                            Some(Message::ZfreqDelete(w_del, sp_del))
+                        }),
+                );
+                col = col.push(
+                    container(line)
+                        .padding([6, 10])
+                        .width(Length::Fill)
+                        .style(move |_: &Theme| container::Style {
+                            background: Some(Background::Color(bg)),
+                            border: Border { color: bd, width: 1.0, radius: 8.0.into() },
+                            ..Default::default()
+                        }),
+                );
+            }
+            if self.zfreq_rows.len() > shown {
+                col = col.push(
+                    text(format!(
+                        "共 {} 条，仅显示前 {} 条；删除 / 降权后列表会刷新。",
+                        self.zfreq_rows.len(),
+                        shown
+                    ))
+                    .size(12)
+                    .color(u.muted),
+                );
+            }
+        }
+        col = col.push(
+            text("「降权」把该词记入不再提示：候选里仍可翻到但排序靠后，也不会再被学习/自定义/置顶注入；「删除」从所有词表与词频里移除该词。")
+                .size(12)
+                .color(u.muted),
+        );
+        col = col.push(
+            row![
+                button(text("刷新").size(12))
+                    .padding([5, 12])
+                    .style(secondary_button)
+                    .on_press_maybe(if busy { None } else { Some(Message::ReloadZfreq) }),
+                button(text(if busy { "处理中…" } else { "衰减词频 ×½" }).size(12))
+                    .padding([5, 12])
+                    .style(secondary_button)
+                    .on_press_maybe(if busy { None } else { Some(Message::ZfreqDecay) }),
+                button(text("清空词频").size(12))
+                    .padding([5, 12])
+                    .style(secondary_button)
+                    .on_press_maybe(if busy { None } else { Some(Message::ZfreqClearAsk("freq".into())) }),
+                button(text("清空自造词").size(12))
+                    .padding([5, 12])
+                    .style(secondary_button)
+                    .on_press_maybe(if busy { None } else { Some(Message::ZfreqClearAsk("learned".into())) }),
+                button(text("清空置顶").size(12))
+                    .padding([5, 12])
+                    .style(secondary_button)
+                    .on_press_maybe(if busy { None } else { Some(Message::ZfreqClearAsk("pinned".into())) }),
+            ]
+            .spacing(8),
+        );
+        col = col.push(
+            row![
+                button(text("清空自定义").size(12))
+                    .padding([5, 12])
+                    .style(secondary_button)
+                    .on_press_maybe(if busy { None } else { Some(Message::ZfreqClearAsk("custom".into())) }),
+                button(text("清空降权").size(12))
+                    .padding([5, 12])
+                    .style(secondary_button)
+                    .on_press_maybe(if busy { None } else { Some(Message::ZfreqClearAsk("suppressed".into())) }),
+                button(text("清空全部…").size(12))
+                    .padding([5, 12])
+                    .style(secondary_button)
+                    .on_press_maybe(if busy { None } else { Some(Message::ZfreqClearAsk("all".into())) }),
+            ]
+            .spacing(8),
+        );
+        if let Some(kind) = &self.zfreq_confirm {
+            col = col.push(
+                row![
+                    text(format!(
+                        "确定清空{}？此操作不可恢复（主词库不受影响）。",
+                        zfreq_kind_label(kind)
+                    ))
+                    .size(12)
+                    .color(u.warn),
+                    Space::new().width(Length::Fill),
+                    button(text("确认清空").size(12))
+                        .padding([5, 12])
+                        .style(primary_button)
+                        .on_press_maybe(if busy { None } else { Some(Message::ZfreqClear(kind.clone())) }),
+                    button(text("取消").size(12))
+                        .padding([5, 12])
+                        .style(secondary_button)
+                        .on_press(Message::ZfreqClearCancel),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+            );
+        }
+        if let Some(b) = &self.zfreq_busy {
+            col = col.push(text(b.clone()).size(12).color(u.warn));
+        }
+        if !self.zfreq_note.is_empty() {
+            col = col.push(text(self.zfreq_note.clone()).size(12).color(u.txt));
         }
         card(col.into(), u)
     }
@@ -3992,6 +4376,77 @@ impl App {
         } else {
             for i in 0..self.ims.len() {
                 col = col.push(self.im_row(i, u));
+            }
+        }
+        col = col.push(section_title("已移除的输入法", u));
+        if self.removed_ims.is_empty() {
+            col = col.push(
+                text("没有被移除的输入法。删除后的输入法会记在这里，可随时恢复到系统列表。")
+                    .size(12)
+                    .color(u.muted),
+            );
+        } else {
+            col = col.push(
+                text("下面这些输入法曾从系统输入法列表里移除（程序未卸载）。点「恢复」会按原来的位置插回列表并刷新系统。")
+                    .size(12)
+                    .color(u.muted),
+            );
+            for r in &self.removed_ims {
+                let bd = u.border;
+                let bg = u.hover;
+                let confirming = self
+                    .im_restore_confirm
+                    .as_ref()
+                    .map(|s| s.eq_ignore_ascii_case(&r.spec))
+                    .unwrap_or(false);
+                let utc_txt = if r.utc.is_empty() {
+                    String::new()
+                } else {
+                    format!("移除于 {}", r.utc)
+                };
+                let mut inner = column![row![
+                    text(r.name.clone()).size(13).color(u.txt),
+                    text(format!("原第 {} 位", r.order)).size(12).color(u.muted),
+                    Space::new().width(Length::Fill),
+                    text(utc_txt).size(12).color(u.muted),
+                    button(text("恢复").size(12))
+                        .padding([4, 10])
+                        .style(secondary_button)
+                        .on_press(Message::ImRestoreAsk(r.spec.clone())),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center)]
+                .spacing(6);
+                if confirming {
+                    inner = inner.push(
+                        row![
+                            text(format!("确定把「{}」恢复到系统输入法列表？", r.name))
+                                .size(12)
+                                .color(u.warn),
+                            Space::new().width(Length::Fill),
+                            button(text("确认恢复").size(12))
+                                .padding([4, 10])
+                                .style(primary_button)
+                                .on_press(Message::ImRestore(r.spec.clone())),
+                            button(text("取消").size(12))
+                                .padding([4, 10])
+                                .style(secondary_button)
+                                .on_press(Message::ImRestoreCancel),
+                        ]
+                        .spacing(8)
+                        .align_y(iced::Alignment::Center),
+                    );
+                }
+                col = col.push(
+                    container(inner)
+                        .padding([8, 10])
+                        .width(Length::Fill)
+                        .style(move |_: &Theme| container::Style {
+                            background: Some(Background::Color(bg)),
+                            border: Border { color: bd, width: 1.0, radius: 8.0.into() },
+                            ..Default::default()
+                        }),
+                );
             }
         }
         if self.im_recording.is_some() {
@@ -5298,6 +5753,125 @@ fn parse_imlist(resp: &str) -> Vec<ImRow> {
         });
     }
     rows
+}
+
+/// 解析服务端 `IMREMOVED` 回包：
+/// `OK imremoved <n> <hex spec>:<hex 名称>:<原顺序1起>:<hex 移除时间> ...`
+fn parse_imremoved(resp: &str) -> Vec<RemovedImRow> {
+    let mut rows = Vec::new();
+    let t = resp.trim();
+    let Some(rest) = t.strip_prefix("OK imremoved ") else {
+        return rows;
+    };
+    let mut it = rest.split_whitespace();
+    let _n: usize = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    for tok in it {
+        let p: Vec<&str> = tok.split(':').collect();
+        if p.len() < 4 {
+            continue;
+        }
+        let spec = unhex_or_empty(p[0]);
+        if spec.is_empty() {
+            continue;
+        }
+        let order: u32 = p[2].parse().unwrap_or(0);
+        rows.push(RemovedImRow {
+            spec,
+            name: unhex_or_empty(p[1]),
+            order,
+            utc: unhex_or_empty(p[3]),
+        });
+    }
+    rows
+}
+
+/// 解析服务端 `ZFREQ LIST` 回包：
+/// `OK zfreq <n> <hex 行...>`，行解码后为 `拼写\t词\t次数\t来源\t时间戳`。
+fn parse_zfreqlist(resp: &str) -> Vec<ZfReqRow> {
+    let mut rows = Vec::new();
+    let t = resp.trim();
+    let Some(rest) = t.strip_prefix("OK zfreq ") else {
+        return rows;
+    };
+    let mut it = rest.split_whitespace();
+    let _n: usize = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    for tok in it {
+        let s = unhex_or_empty(tok);
+        let f: Vec<&str> = s.splitn(5, '\t').collect();
+        if f.len() < 4 {
+            continue;
+        }
+        let word = f[1].to_string();
+        if word.is_empty() {
+            continue;
+        }
+        rows.push(ZfReqRow {
+            spelling: f[0].to_string(),
+            word,
+            count: f[2].parse().unwrap_or(0),
+            source: f[3].to_string(),
+            ts: f.get(4).and_then(|v| v.parse().ok()).unwrap_or(0),
+        });
+    }
+    rows
+}
+
+/// ZFREQ CLEAR 来源代号 → 中文名。
+fn zfreq_kind_label(kind: &str) -> &'static str {
+    match kind {
+        "freq" => "词频表",
+        "learned" => "自造词",
+        "pinned" => "置顶词",
+        "custom" => "自定义词",
+        "suppressed" => "降权/不再提示记录",
+        "all" => "全部学习与词频数据",
+        _ => "所选数据",
+    }
+}
+
+fn format_zfreqdown_result(word: &str, resp: &str) -> String {
+    if let Some(rest) = resp.trim().strip_prefix("OK zfreqdown ") {
+        if rest.trim() == "1" {
+            format!("已将「{}」设为不再提示并降低权重（后续候选靠后，且不再被注入）。", word)
+        } else {
+            format!("「{}」已在降权列表里，无需重复操作。", word)
+        }
+    } else {
+        dict_fail(&format!("降权「{}」", word), "zfreqdown", resp)
+    }
+}
+
+fn format_zfreqdel_result(word: &str, resp: &str) -> String {
+    if let Some(rest) = resp.trim().strip_prefix("OK zfreqdel ") {
+        let n: u64 = rest.trim().parse().unwrap_or(0);
+        if n > 0 {
+            format!("已删除「{}」（共移除 {} 条记录）。", word, n)
+        } else {
+            format!("没有找到与「{}」匹配的记录。", word)
+        }
+    } else {
+        dict_fail(&format!("删除「{}」", word), "zfreqdel", resp)
+    }
+}
+
+fn format_zfreqdecay_result(resp: &str) -> String {
+    if let Some(rest) = resp.trim().strip_prefix("OK zfreqdecay ") {
+        let left: u64 = rest.trim().parse().unwrap_or(0);
+        format!("词频已减半（次数向下取整，归零条目已丢弃），当前剩余 {} 条词频记录。", left)
+    } else {
+        dict_fail("衰减词频", "zfreqdecay", resp)
+    }
+}
+
+fn format_zfreqclear_result(kind: &str, resp: &str) -> String {
+    if let Some(rest) = resp.trim().strip_prefix("OK zfreqclear ") {
+        let mut it = rest.split_whitespace();
+        let _k = it.next();
+        let n: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        format!("已清空{}（共移除 {} 条记录）。", zfreq_kind_label(kind), n)
+    } else {
+        dict_fail(&format!("清空{}", zfreq_kind_label(kind)), "zfreqclear", resp)
+    }
 }
 
 /// 从 `ERR xxx <hex原因>` 这类应答里取可读原因；解不出 hex 时原样返回。
@@ -6754,5 +7328,43 @@ mod tests {
         let s = fmt_unix_local(1_797_389_290);
         assert_eq!(s.len(), 16, "{}", s);
         assert!(s.starts_with("2026-12-"), "{}", s);
+    }
+
+    #[test]
+    fn parse_zfreq_rows_and_results() {
+        let row1 = hex_or_dash("nihao\t你好\t12\tuserfreq\t0");
+        let row2 = hex_or_dash("zhongguo\t中国\t0\tsuppressed\t1797389290");
+        let resp = format!("OK zfreq 2 {} {}", row1, row2);
+        let rows = parse_zfreqlist(&resp);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].word, "你好");
+        assert_eq!(rows[0].count, 12);
+        assert_eq!(rows[0].source_label(), "词频");
+        assert_eq!(rows[1].spelling, "zhongguo");
+        assert_eq!(rows[1].source_label(), "已降权");
+        assert_eq!(rows[1].ts, 1_797_389_290);
+        assert!(parse_zfreqlist("ERR badarg").is_empty());
+        assert!(format_zfreqdown_result("中国", "OK zfreqdown 1").contains("不再提示"));
+        assert!(format_zfreqdown_result("中国", "OK zfreqdown 0").contains("已在降权"));
+        assert!(format_zfreqdel_result("中国", "OK zfreqdel 2").contains("2"));
+        assert!(format_zfreqdel_result("中国", "OK zfreqdel 0").contains("没有找到"));
+        assert!(format_zfreqdecay_result("OK zfreqdecay 7").contains("7"));
+        assert!(format_zfreqclear_result("learned", "OK zfreqclear learned 3").contains("自造词"));
+        assert!(format_zfreqclear_result("all", &format!("ERR zfreqclear {}", hex_or_dash("坏了")))
+            .contains("坏了"));
+    }
+
+    #[test]
+    fn parse_removed_im_rows() {
+        let tok1 = format!("{}:{}:2:{}", hex_or_dash("0804:00000409"), hex_or_dash("英语"), hex_or_dash("2026-12-26 01:02:03"));
+        let resp = format!("OK imremoved 1 {}", tok1);
+        let rows = parse_imremoved(&resp);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].spec, "0804:00000409");
+        assert_eq!(rows[0].name, "英语");
+        assert_eq!(rows[0].order, 2);
+        assert_eq!(rows[0].utc, "2026-12-26 01:02:03");
+        assert!(parse_imremoved("OK imremoved 0").is_empty());
+        assert!(parse_imremoved("ERR x").is_empty());
     }
 }

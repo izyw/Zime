@@ -512,8 +512,21 @@ class Notepad:
 # ===========================================================================
 # 输入法切换（Win+Space + 探针日志探测）
 # ===========================================================================
+# 数据目录：设置 ZIME_DATA_DIR 时与服务端一起落到隔离目录（config.ini / logs / 词频等），
+# 不再读写真实用户目录；probe.log 由宿主进程里的探针写，始终在真实 %LOCALAPPDATA%\Zime\logs。
+def _zime_data_dir():
+    return os.environ.get("ZIME_DATA_DIR") or os.path.join(
+        os.environ.get("LOCALAPPDATA", ""), "Zime")
+
+
 def log_path(name):
-    return os.path.join(os.environ.get("LOCALAPPDATA", ""), "Zime", "logs", name)
+    if name == "probe.log":
+        return os.path.join(os.environ.get("LOCALAPPDATA", ""), "Zime", "logs", name)
+    return os.path.join(_zime_data_dir(), "logs", name)
+
+
+def config_path():
+    return os.path.join(_zime_data_dir(), "config.ini")
 
 
 def file_size(p):
@@ -840,7 +853,13 @@ def t_edit_bs_after_commit(c):
 def t_sel_right(c):
     cs = c.cand("nihao")
     c.seq("nihao<right> ")
-    return c.eq(cs[1], note="CAND=%r" % cs[:7])
+    got = c.text()
+    # 「你哈」只消耗 niha、余下 o 会按部分提交继续组合（见 t_sel_right2 注释）；
+    # 文档读数带续组合文本时按 Esc 取消剩余预编辑，只核对已上屏的候选词。
+    if len(got) > len(cs[1]) and got.startswith(cs[1]):
+        c.seq("<esc>")
+        got = c.text()
+    return c.eq(cs[1], got, note="CAND=%r" % cs[:7])
 
 
 @case("select", "→→ 两次右方向键选第 3 个候选（zhongguo）")
@@ -871,14 +890,22 @@ def t_sel_left_wrap(c):
 def t_sel_tab(c):
     cs = c.cand("nihao")
     c.seq("nihao<tab> ")
-    return c.eq(cs[1], note="CAND=%r" % cs[:7])
+    got = c.text()
+    if len(got) > len(cs[1]) and got.startswith(cs[1]):
+        c.seq("<esc>")
+        got = c.text()
+    return c.eq(cs[1], got, note="CAND=%r" % cs[:7])
 
 
 @case("select", "Tab Tab 再 Shift+Tab 回到第 2 个候选（nihao）")
 def t_sel_shift_tab(c):
     cs = c.cand("nihao")
     c.seq("nihao<tab><tab><shift+tab> ")
-    return c.eq(cs[1], note="CAND=%r" % cs[:7])
+    got = c.text()
+    if len(got) > len(cs[1]) and got.startswith(cs[1]):
+        c.seq("<esc>")
+        got = c.text()
+    return c.eq(cs[1], got, note="CAND=%r" % cs[:7])
 
 
 @case("select", "= 下一页后数字 2 选该页第 2 项（shi）")
@@ -1394,8 +1421,7 @@ def t_cand_click(c):
     # 不能按窗口高度猜：单行紧凑放不下时同样折行（两行高 76 ≥ 56 设计像素），按双行取 47
     # 会落到第二行第一项（第 7 个候选）。
     try:
-        with open(os.path.join(os.environ.get("LOCALAPPDATA", ""), "Zime", "config.ini"),
-                  encoding="utf-8", errors="ignore") as f:
+        with open(config_path(), encoding="utf-8", errors="ignore") as f:
             style = "double"
             for ln in f:
                 ln = ln.strip()

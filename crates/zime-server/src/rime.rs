@@ -201,6 +201,8 @@ pub struct Rime {
     up: bool,
     /// 用户数据目录（写 default.custom.yaml 用）
     user: std::path::PathBuf,
+    /// 共享数据目录（随包预编译 build 在这里：user/build 尚未生成时引擎先读它）
+    shared: std::path::PathBuf,
     /// 与服务会话最近一次同步的拼写（小写）
     last: String,
     /// 是否开启用户词典学习：false 时受管 patch 里写 `translator/enable_user_dict: false`
@@ -281,6 +283,7 @@ impl Rime {
             own,
             up: true,
             user: user.to_path_buf(),
+            shared: shared.to_path_buf(),
             last: String::new(),
             learn,
         };
@@ -907,6 +910,25 @@ impl Rime {
 
     /// 从部署产物 `<用户目录>/build/<方案>.schema.yaml` 里读真正生效的每页候选数。
     /// 比对它而不是比对配置文件，是因为「写进去」与「部署生效」是两件事。
+    /// 当前实际生效的部署产物里的每页候选数：优先用户 build，没有时回退随包 shared\build。
+    /// 空组合时 `page_size()` 可能读到 0，启动同步以磁盘产物为准更可靠。
+    pub fn effective_page_size(&self, schema: &str) -> Option<i32> {
+        fn read(p: std::path::PathBuf) -> Option<i32> {
+            let s = std::fs::read_to_string(p).ok()?;
+            s.lines().find_map(|line| {
+                let t = line.trim();
+                let v = t.strip_prefix("page_size:")?;
+                v.trim().parse::<i32>().ok()
+            })
+        }
+        if schema.is_empty() {
+            return None;
+        }
+        let name = format!("{}.schema.yaml", schema);
+        read(self.user.join("build").join(&name))
+            .or_else(|| read(self.shared.join("build").join(&name)))
+    }
+
     fn deployed_page_size(&self, schema: &str) -> Option<i32> {
         let p = self.user.join("build").join(format!("{}.schema.yaml", schema));
         let s = std::fs::read_to_string(p).ok()?;

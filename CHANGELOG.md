@@ -1,6 +1,44 @@
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.4.7`，每段 1~9、逢 9 进位：1.4.6 → 1.4.7），对外显示为 `V1.4.7`。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.4.8`，每段 1~9、逢 9 进位：1.4.7 → 1.4.8），对外显示为 `V1.4.8`。
+
+## [V1.4.8] — 2026-12-26
+
+版本号 `1.4.7 → 1.4.8`。本版围绕热路径性能与可维护性，以及词频 / 自造词 / 输入法列表管理：日志改为批量缓冲写盘（完整候选日志由 `ZIME_LOG_VERBOSE=1` 开启）、候选排序结果按代次缓存、启动时以实际部署产物同步每页候选数；测试支持 `ZIME_DATA_DIR` 数据目录隔离；新增 `ZFREQ` 词频/自造词/降权管理协议与设置页「Zime 学习与词频」分区、候选右键降权与删除自造词；英文态改用 ink3 墨灰并在高对比下加 `EN` 角标；输入法管理器记录被移除的输入法并支持按原顺序恢复。验证：`cargo test --workspace --release` 107 项全过（`zime-server` 72、`zime-voice` 20、`zime-settings` 7、`zime-setup` 4、`zime-bench` 2、`zime-reg` 2）；`tools/regress.py` 全量 347/347 PASS（含 20 张界面基线重录后对比）；隔离数据目录专项 `zfreq_iso_test.py` 34/34 PASS、`tools/run_daily_isolated.py` 88/88 + 引擎快检 13/13；`zime-sim --e2e` 13/13；`tools/rare_words_test.py` 120/120 词、378/378 字。安装包 `dist\Zime-1.4.8-setup.exe`（65604848 字节，SHA-256 `e911794500f5386e9b35919eedea41b00d1b3469003da10fae3d3688b273b732`），在线更新清单 `manifest.txt`。
+
+### 状态栏显隐与候选窗层级
+
+0. **状态栏按等待时长收起 + 候选窗压回最上层**（`crates/zime-server/src/bar.rs`、`window.rs`、`main.rs`）：点击 Zime 宿主输入处（探针 `IMEACTIVE 1 … doc` 或鼠标左键按下）即显示并重置等待计时；失焦 / 切窗口不立即收起，只有切到别的输入法才在 200ms 后收起（期间有新输入或重新激活则撤销）；停止输入满等待时长自动隐藏。状态栏每次显示 / 拖动后调用 `window::raise_topmost()` 把候选窗重新压回最上面，避免候选字被状态栏遮挡。`tools/regress.py` 的 `barhide` 段同步覆盖该语义。
+
+### 性能与日志
+
+1. **日志批量缓冲**（`crates/zime-server/src/main.rs`）：快路径（每键 `CAND` / `FLIP` 等）只把格式化好的行追加到内存缓冲，由主循环每 100ms 或在缓冲 ≥8KB / 滞留 ≥100ms 时批量落盘；文件超过 256KB 先冲刷再轮转删除重建。`log_candidates` 默认只保留摘要行（拼写、条数、首候选），设 `ZIME_LOG_VERBOSE=1` 恢复完整候选表。退出前（`SHUTDOWN` 的进程级退出路径与主循环）显式 `log_flush()`，修掉最后 ~100ms 日志丢失。
+2. **候选排序缓存**（`crates/zime-server/src/main.rs`）：`rank_items` 结果按 `(拼写, 候选集合哈希, RANK_GEN 代次, 模糊音, 纠错开关)` 缓存（上限 256，满则清空）；词频 / 自造词 / 置顶 / 自定义 / 降权 / 词表 / 配置 / 学习状态变更处调用 `bump_rank_gen()` 使缓存失效。
+3. **每页候选数与部署产物一致**（`crates/zime-server/src/rime.rs`、`main.rs`）：新增 `effective_page_size`（优先用户 `build`，回退随包 `shared\build`）；启动时与配置 `page` 对比，不一致即调用 `set_page_size` 重写 patch + 重新部署（修复首次安装/隔离目录默认 9 与配置 7 不一致；普通启动日志改为 `rime: page_size=7 (与配置一致)`）。
+
+### 测试数据隔离
+
+4. **`ZIME_DATA_DIR` 数据目录覆盖**（`crates/zime-reg/src/lib.rs`）：设置后 `config.ini`、日志、词频、自造词、置顶、自定义词、降权、`im_removed.tsv`、`rime\user` 全部落在指定目录；新增 `tools/run_daily_isolated.py`（停普通服务 → 隔离启动 → 跑 `daily_use_test.py` → 恢复普通服务，支持 `--fresh` / `--only`）。隔离全量实测 88/88、引擎快检 13/13、日志无异常关键字。
+
+### 词频 / 自造词 / 降权管理
+
+5. **协议 `ZFREQ`**（`crates/zime-server/src/main.rs`）：`LIST [<hex 过滤>]` 返回合并行（`sp\tword\tcount\tsource\tts`，source ∈ `userfreq / learned / pinned / custom / suppressed`）；`DEL <hex 词> [<hex 拼写|->]` 同时从词频/自造词/置顶/自定义/降权移除；`DOWN <hex 词> [<hex 拼写>]` 写入 `suppressed.tsv`（`spelling \t word \t unix_ts`）；`CLEAR <freq|learned|pinned|custom|suppressed|all>`；`DECAY` 一次性词频减半（归零丢弃）。`CMENU` 新增 `op=4`（降低该词权重/不再提示并移出各类人工词表）与 `op=5`（删除当前拼写的自造词）。被降权的词不再被注入、不计词频，排序保留原位次但降权重。
+6. **设置页「Zime 学习与词频」分区**（`crates/zime-settings/src/main.rs`）：显示各来源条数，列出词条/拼写/次数/来源/降权时间，逐条提供「降权」「删除」，操作栏提供刷新、衰减词频 ×½、清空词频/自造词/置顶/自定义/降权/全部（清空带二次确认）；`ZFREQ` 失败统一提示原因。
+7. **TSF 探针右键菜单**（`crates/zime-tsf-probe/src/lib.rs`）：菜单补充 `op=4 / op=5` 两项并回发 `CMENU`；支持 `CommitKeep` 部分提交（选词后保留剩余预编辑）。
+
+### 英文态可见性
+
+8. **预编辑墨色与 EN 角标**（`crates/zime-server/src/window.rs`、`main.rs`）：英文模式下候选窗预编辑串与光标改用中性墨灰 `ink3`（不再占用朱砂强调色）；系统高对比模式下在预编辑串前加 `EN` 文字角标，并在各候选窗形态中为角标让位。服务在状态更新处调用 `window::set_ascii_mode`，切换英文态时即时刷新已显示的候选窗。
+
+### 输入法管理器：恢复已移除的输入法
+
+9. **移除记录与恢复**（`crates/zime-server/src/im.rs`、`main.rs`）：删除输入法时把 `UTC 时间 / 原顺序(1 起) / spec / 名称 / 是否默认` 追加到 `im_removed.tsv`；新增 `IMREMOVED`（列出记录）与 `IMRESTORE <hex spec>`（校验 spec、当前不在列表、程序仍已安装、存在移除记录后按原序号插回，必要时恢复默认输入法，广播 `WM_SETTINGCHANGE` 并刷新系统语言列表）。错误路径均返回 `ERR imrestore <hex 原因>`。
+10. **设置页「已移除的输入法」**（`crates/zime-settings/src/main.rs`）：输入法页底部列出已移除项（名称、原第 N 位、移除时间），逐条「恢复」需二次确认；无可恢复项时给出说明。
+
+### 诊断与测试修复
+
+11. **`CURITEMS` 只读诊断命令**（`crates/zime-server/src/window.rs`、`main.rs`）：返回候选窗当前显示的一页候选（不重算、不改状态）；`crates/zime-sim/src/main.rs` 的 `--e2e` 改用它获取翻页后的期望候选，不再依赖服务日志完整候选表，实测 13/13 通过。
+12. **回归套件**（`tools/regress.py`）：新增 `CURITEMS`、`ZFREQ LIST/坏参数`、`CMENU 越界/未知操作`、`IMREMOVED`、`IMRESTORE` 错误路径等无副作用断言（347 项）；20 张界面基线按新版本号与设置页新增分区/已移除区重录，并同步 `docs/screenshots/*.png`；`ZIME_VER` 默认值更新为 `1.4.8`。
 
 ## [V1.4.7] — 2026-12-25
 
