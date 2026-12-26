@@ -369,7 +369,7 @@ flowchart TD
 - **源码结构**：`crates/` 按职责拆分——`zime-tsf-probe`（TSF 外壳）、`zime-server`（后台服务与候选窗 / 状态栏）、`zime-voice`（语音与语音包）、`zime-settings`（设置界面）、`zime-reg`（输入法注册公共库）、`zime-setup`（安装器 / 卸载器），以及 `zime-ctl`、`zime-sim`、`zime-bench` 等开发、自动化与性能工具。
 - **环境要求**：Windows 10/11 x64、Rust（MSVC 工具链）；`.cargo/config.toml` 默认开启静态 CRT。仓库不包含第三方二进制构建输入（`.gitignore` 已排除 `vendor/` 与 `dist/`），自行构建前需按 `tools/pack.py`、`tools/optimize_rime.py` 与 `tools/make_voice_pack.py` 的说明准备 librime 运行库、rime-ice 数据及 sherpa-onnx 运行库。
 - **常用命令**：`cargo test` 运行单元测试；`python tools/regress.py` 运行集成回归套件（需要后台服务在运行）；`python tools/pack.py` 生成 `dist/Zime-<版本>-setup.exe`。
-- **版本号管理**：产品版本号唯一来源是根 `Cargo.toml` 的 `[workspace.package] version`（当前 `1.6.1`），各 crate 通过 `version.workspace = true` 继承。版本号三段每段只能取 1~9，逢 9 进位到前一段、末段回到 1：`1.6.1` 的下一版是 `1.7.1`，不出现 `1.4.10` 也不出现 `1.5.0`；每次发版同步更新 `CHANGELOG.md`，并在 GitHub 创建对应 tag 的 Release，上传安装包与 `manifest.txt`。
+- **版本号管理**：产品版本号唯一来源是根 `Cargo.toml` 的 `[workspace.package] version`（当前 `1.6.1`），各 crate 通过 `version.workspace = true` 继承。版本号三段每段只能取 1~9，默认末段 +1、只有末段到 9 才向前进位并让末段回到 1：`1.6.1` 的下一版是 `1.6.2`，`1.4.9` 的下一版是 `1.5.1`，不出现 `1.4.10` 也不出现 `1.5.0`；每次发版同步更新 `CHANGELOG.md`，并在 GitHub 创建对应 tag 的 Release，上传安装包与 `manifest.txt`。
 - **问题反馈**：欢迎通过 [GitHub Issues](https://github.com/izyw/zime/issues) 反馈问题或提交改进建议；反馈时请附上版本号、复现步骤，以及设置「关于」页导出的诊断包（如适用）。
 
 ---
