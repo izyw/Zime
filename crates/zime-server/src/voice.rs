@@ -384,14 +384,16 @@ fn ensure_engine() -> Result<Arc<Engine>, String> {
     Ok(e)
 }
 
-/// 闲置释放引擎：懒加载 + 闲置（默认 5 分钟）无语音活动且没有会话在跑时释放流式/精修模型，
-/// 回到待命时只剩内存占用，下次按住说话再懒加载（约 3s / 1s，后台线程会预热精修）。
+/// 闲置释放引擎：懒加载 + 闲置（默认 24 小时，见 `IDLE_RELEASE_DEFAULT_SECS`）无语音活动
+/// 且没有会话在跑时释放流式/精修模型；下次说话再懒加载（加载期间先采集，音频不丢）。
 /// 服务启动后在后台预热流式引擎（约 4 秒）：提前准备好后，第一次按语音热键 / 点麦克风
 /// 可以立刻开始采集与识别，不再出现「按了半天没反应」。
+/// 预热开始与成功都刷新活动时间，避免刚预热好的引擎被闲置监视当成「从未使用」释放。
 pub fn spawn_warmup() {
     std::thread::Builder::new()
         .name("zime-voice-warm".into())
         .spawn(|| {
+            touch_active();
             let dir = model_dir();
             if !model_ready(&dir, "streaming") {
                 crate::log("VOICE warmup skip: streaming model not installed");
@@ -399,15 +401,19 @@ pub fn spawn_warmup() {
             }
             let t0 = Instant::now();
             match ensure_engine() {
-                Ok(_) => crate::log(&format!(
-                    "VOICE warmup ready ms={:.0}",
-                    t0.elapsed().as_secs_f64() * 1000.0
-                )),
+                Ok(_) => {
+                    touch_active();
+                    crate::log(&format!(
+                        "VOICE warmup ready ms={:.0}",
+                        t0.elapsed().as_secs_f64() * 1000.0
+                    ))
+                }
                 Err(e) => crate::log(&format!("VOICE warmup fail: {}", e)),
             }
             if refine_enabled() {
-                if let Err(e) = ensure_offline() {
-                    crate::log(&format!("VOICE warmup offline unavailable: {}", e));
+                match ensure_offline() {
+                    Ok(_) => touch_active(),
+                    Err(e) => crate::log(&format!("VOICE warmup offline unavailable: {}", e)),
                 }
             }
         })
@@ -429,20 +435,36 @@ pub fn spawn_idle_watcher() {
         .ok();
 }
 
+/// 闲置判定（纯函数，便于单测）：记录过活动时按经过时长比较；
+/// 从未记录过活动（服务刚起、预热刚完成还没开过会话）不算闲置——
+/// 否则启动 15 秒后的第一次巡检会把刚预热好的引擎释放掉，
+/// 用户当次点麦克风就要重新加载约 4 秒，加载期说出的语音全部丢失。
+fn last_active_is_idle(elapsed: Option<Duration>, limit_secs: u64) -> bool {
+    match elapsed {
+        Some(e) => e >= Duration::from_secs(limit_secs),
+        None => false,
+    }
+}
+
 fn release_if_idle(limit_secs: u64) {
-    // 判定与取走放在同一把 G 锁内：`stop()` 收尾期间（STOPPING）与 `touch_active()`
-    // 之后不会出现「刚活动过却被释放」或「收尾中引擎被抽走」的竞态。
+    // 判定与取走放在同一把 G 锁内：`stop()` 收尾期间（STOPPING）、启动中（STARTING，
+    // 正在加载引擎/建流）与 `touch_active()` 之后不会出现「刚活动过却被释放」
+    // 或「启动/收尾中引擎被抽走」的竞态。
     let mut g = lock_g();
     if g.worker.is_some()
+        || STARTING.load(Ordering::SeqCst)
         || STOPPING.load(Ordering::SeqCst)
         || (g.engine.is_none() && g.offline.is_none())
     {
         return;
     }
-    let idle_ok = match *LAST_ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) {
-        Some(t) => t.elapsed() >= Duration::from_secs(limit_secs),
-        None => true,
-    };
+    let idle_ok = last_active_is_idle(
+        LAST_ACTIVE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map(|t| t.elapsed()),
+        limit_secs,
+    );
     if !idle_ok {
         return;
     }
@@ -502,19 +524,14 @@ fn start_inner() -> Result<(), String> {
         crate::log(&format!("VOICE reject: sink hwnd={} 不在前台线程", sink));
         return Err("sink stale".into());
     }
-    let engine = ensure_engine()?;
-    touch_active();
-    let mut g = lock_g();
-    if g.worker.is_some() || STOPPING.load(Ordering::SeqCst) {
-        return Err("already".into());
-    }
     // 不在开始时建空组合：实测 Typora（Chromium 系编辑器）对空组合会立刻失效，
     // 后续 range.SetText 全部 0x80040201。改为等到第一段识别文本出现时再 `begin <全文>`
     // 一次性建组合（与第 1 步探针验证通过的路径一致），之后只做差异改写。
-    let stream = match engine.start() {
-        Ok(s) => s,
-        Err(e) => return Err(e),
-    };
+    //
+    // 先起采集、再确保引擎就绪：首次加载流式引擎约 4 秒，期间胶囊已弹出、用户已经在说话。
+    // 若等引擎加载完才开采集，这段时间的语音全部丢失，会话结束时音频 0 帧、无字提交
+    // （表现就是「第一次点麦克风说不上字，关掉再点第二次才正常」）。现在采集立即开始，
+    // 帧先在同进程无界队列里排队，引擎就绪后解码线程立刻补喂，一个字都不丢。
     let (tx, rx) = mpsc::channel::<Vec<f32>>();
     let stop = Arc::new(AtomicBool::new(false));
     let reason = Arc::new(AtomicU8::new(0));
@@ -525,6 +542,7 @@ fn start_inner() -> Result<(), String> {
         .spawn(move || {
             let r = capture::capture(src, stop_c, |f| {
                 // 实时 RMS 喂给语音胶囊：每帧约 10ms，窗口线程据此驱动点状竖线起伏
+                //（引擎加载期间也照常更新，用户看到波形就知道已经在收音）
                 let rms = if f.is_empty() {
                     0.0
                 } else {
@@ -538,12 +556,44 @@ fn start_inner() -> Result<(), String> {
             }
         })
         .map_err(|e| format!("创建采集线程失败: {}", e))?;
+    let engine = match ensure_engine() {
+        Ok(e) => e,
+        Err(e) => {
+            stop.store(true, Ordering::SeqCst);
+            let _ = cap_join.join();
+            return Err(e);
+        }
+    };
+    touch_active();
+    let mut g = lock_g();
+    if g.worker.is_some() || STOPPING.load(Ordering::SeqCst) {
+        drop(g);
+        stop.store(true, Ordering::SeqCst);
+        let _ = cap_join.join();
+        return Err("already".into());
+    }
+    let stream = match engine.start() {
+        Ok(s) => s,
+        Err(e) => {
+            drop(g);
+            stop.store(true, Ordering::SeqCst);
+            let _ = cap_join.join();
+            return Err(e);
+        }
+    };
     let stop_w = stop.clone();
     let reason_w = reason.clone();
-    let join = std::thread::Builder::new()
+    let join = match std::thread::Builder::new()
         .name("zime-voice-dec".into())
         .spawn(move || run_decode(stream, rx, stop_w, reason_w, cap_join))
-        .map_err(|e| format!("创建解码线程失败: {}", e))?;
+    {
+        Ok(j) => j,
+        Err(e) => {
+            drop(g);
+            stop.store(true, Ordering::SeqCst);
+            return Err(format!("创建解码线程失败: {}", e));
+        }
+    };
     g.worker = Some(Worker { join, stop, reason });
     // 预热精修模型（约 1s，后台线程；松手时已就绪，不占会话启动时间）。
     // 单模型默认不启用精修，只有显式选用精修模型时才预热。
@@ -1040,4 +1090,24 @@ fn run_decode(
         ));
     }
     *FINAL_TEXT.lock().unwrap_or_else(|e| e.into_inner()) = final_text;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::last_active_is_idle;
+    use std::time::Duration;
+
+    #[test]
+    fn no_activity_record_is_not_idle() {
+        // 服务刚启动 / 预热刚完成、从未有过语音活动：不能被闲置监视当成闲置而释放。
+        assert!(!last_active_is_idle(None, 3));
+        assert!(!last_active_is_idle(None, super::IDLE_RELEASE_DEFAULT_SECS));
+    }
+
+    #[test]
+    fn idle_threshold_boundary() {
+        assert!(!last_active_is_idle(Some(Duration::from_secs(1)), 3));
+        assert!(last_active_is_idle(Some(Duration::from_secs(3)), 3));
+        assert!(last_active_is_idle(Some(Duration::from_secs(10)), 3));
+    }
 }
