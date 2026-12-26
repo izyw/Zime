@@ -71,6 +71,164 @@ pub const DARK: Tokens = Tokens {
     accent: (236, 106, 76),
 };
 
+/// 主题预设：每套各有一组浅色 / 深色 token，`paper`（素笺，默认）即上面的 LIGHT / DARK。
+/// 用户可在设置→外观里整组切换；自定义色（cand_bg / cand_text / cand_hl）仍叠在预设之上。
+#[derive(Clone, Copy)]
+pub struct Preset {
+    pub id: &'static str,
+    #[allow(dead_code)]
+    pub name: &'static str,
+    pub light: Tokens,
+    pub dark: Tokens,
+}
+
+pub const PRESETS: [Preset; 4] = [
+    Preset { id: "paper", name: "素笺", light: LIGHT, dark: DARK },
+    Preset {
+        id: "eyecare",
+        name: "护眼",
+        light: Tokens {
+            surface: (245, 241, 230),
+            border: (226, 220, 204),
+            line: (228, 222, 207),
+            hover: (236, 231, 217),
+            press: (226, 220, 204),
+            ink: (58, 53, 44),
+            ink2: (110, 102, 88),
+            ink3: (126, 118, 102),
+            accent: (180, 85, 45),
+        },
+        dark: Tokens {
+            surface: (32, 31, 27),
+            border: (56, 54, 46),
+            line: (58, 56, 48),
+            hover: (48, 46, 39),
+            press: (60, 57, 49),
+            ink: (238, 234, 222),
+            ink2: (172, 166, 150),
+            ink3: (146, 140, 126),
+            accent: (232, 128, 92),
+        },
+    },
+    Preset {
+        id: "indigo",
+        name: "靛青",
+        light: Tokens {
+            surface: (247, 248, 252),
+            border: (224, 228, 240),
+            line: (227, 231, 241),
+            hover: (237, 240, 247),
+            press: (226, 230, 242),
+            ink: (30, 34, 48),
+            ink2: (96, 102, 122),
+            ink3: (116, 122, 140),
+            accent: (63, 92, 168),
+        },
+        dark: Tokens {
+            surface: (22, 24, 32),
+            border: (44, 48, 62),
+            line: (46, 50, 64),
+            hover: (36, 39, 51),
+            press: (47, 51, 65),
+            ink: (235, 237, 245),
+            ink2: (160, 166, 184),
+            ink3: (136, 142, 160),
+            accent: (120, 152, 232),
+        },
+    },
+    Preset {
+        id: "blossom",
+        name: "绯樱",
+        light: Tokens {
+            surface: (252, 247, 247),
+            border: (238, 226, 229),
+            line: (239, 229, 231),
+            hover: (245, 237, 238),
+            press: (238, 226, 229),
+            ink: (45, 32, 36),
+            ink2: (112, 94, 100),
+            ink3: (130, 112, 118),
+            accent: (176, 62, 92),
+        },
+        dark: Tokens {
+            surface: (30, 23, 26),
+            border: (56, 45, 50),
+            line: (58, 47, 52),
+            hover: (46, 36, 40),
+            press: (58, 46, 51),
+            ink: (245, 236, 238),
+            ink2: (180, 162, 168),
+            ink3: (150, 134, 140),
+            accent: (230, 120, 148),
+        },
+    },
+];
+
+/// 候选窗不透明度百分比范围（60..=100，默认 100 = 完全不透明）。
+pub const OPACITY_MIN: u32 = 60;
+pub const OPACITY_MAX: u32 = 100;
+pub const OPACITY_DEFAULT: u32 = 100;
+
+static PRESET: AtomicU8 = AtomicU8::new(0);
+static OPACITY: AtomicU32 = AtomicU32::new(OPACITY_DEFAULT);
+/// 候选窗投影开关（默认开；关闭时经 DWM 关掉非客户区渲染/投影）。
+static SHADOW: AtomicBool = AtomicBool::new(true);
+
+fn preset_index(id: &str) -> Option<usize> {
+    PRESETS.iter().position(|p| p.id == id)
+}
+
+/// 当前主题预设（id 串）。
+#[allow(dead_code)]
+pub fn preset() -> &'static str {
+    PRESETS[PRESET.load(Ordering::SeqCst) as usize].id
+}
+
+/// 解析并设置主题预设；非法返回 None 且不改状态。
+pub fn set_preset(id: &str) -> Option<&'static str> {
+    let i = preset_index(id.trim())?;
+    if PRESET.swap(i as u8, Ordering::SeqCst) != i as u8 {
+        bump();
+    }
+    Some(PRESETS[i].id)
+}
+
+/// 当前预设的浅 / 深 token 组。
+#[allow(dead_code)]
+pub fn preset_tokens() -> Tokens {
+    let p = PRESETS[PRESET.load(Ordering::SeqCst) as usize];
+    if is_dark() { p.dark } else { p.light }
+}
+
+/// 设置候选窗不透明度（60..=100）。非法返回 None 且不改状态。
+pub fn set_opacity(pct: u32) -> Option<u32> {
+    if !(OPACITY_MIN..=OPACITY_MAX).contains(&pct) {
+        return None;
+    }
+    OPACITY.store(pct, Ordering::SeqCst);
+    Some(pct)
+}
+
+/// 候选窗不透明度（60..=100）。
+pub fn opacity() -> u32 {
+    OPACITY.load(Ordering::SeqCst)
+}
+
+/// 把 0..255 的动画透明度映射到用户设置的不透明度上限。
+pub fn with_opacity(alpha: u8) -> u8 {
+    ((alpha as u32 * opacity()) / 100) as u8
+}
+
+/// 设置候选窗投影开关；返回是否开启。
+pub fn set_shadow(on: bool) {
+    SHADOW.store(on, Ordering::SeqCst);
+}
+
+/// 候选窗投影是否开启。
+pub fn shadow() -> bool {
+    SHADOW.load(Ordering::SeqCst)
+}
+
 const M_AUTO: u8 = 0;
 const M_LIGHT: u8 = 1;
 const M_DARK: u8 = 2;
@@ -546,7 +704,8 @@ pub fn cur() -> Tokens {
     if high_contrast() {
         return hc_tokens();
     }
-    let mut t = if is_dark() { DARK } else { LIGHT };
+    let preset = PRESETS[PRESET.load(Ordering::SeqCst) as usize];
+    let mut t = if is_dark() { preset.dark } else { preset.light };
     let bg = cand_bg();
     let text = cand_text();
     let accent = cand_hl();

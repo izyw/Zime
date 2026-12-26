@@ -2065,7 +2065,7 @@ fn tick_show_anim(h: HWND) {
     });
     let rise = (SHOW_RISE as f64 * scale()).round() as i32;
     let dy = ((1.0 - ease) * rise as f32).round() as i32;
-    let alpha = (ease * 255.0).round().clamp(0.0, 255.0) as u8;
+    let alpha = theme::with_opacity((ease * 255.0).round().clamp(0.0, 255.0) as u8);
     unsafe {
         let _ = SetLayeredWindowAttributes(h, COLORREF(0), alpha, LWA_ALPHA);
         // 位移没变时只改透明度，省掉 SetWindowPos（原本每 15ms 一次位置重设）
@@ -2093,7 +2093,7 @@ fn stop_show_anim(h: HWND) {
     ANIM_T0.with(|c| *c.borrow_mut() = None);
     unsafe {
         let _ = KillTimer(Some(h), TIMER_SHOW);
-        let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+        let _ = SetLayeredWindowAttributes(h, COLORREF(0), theme::with_opacity(255), LWA_ALPHA);
     }
 }
 
@@ -2131,13 +2131,13 @@ fn tick_fade(h: HWND) {
     let ms = if out { HIDE_MS } else { FADE_MS };
     let t = (t0.elapsed().as_millis() as f32 / ms as f32).clamp(0.0, 1.0);
     let ease = 1.0 - (1.0 - t) * (1.0 - t);
-    let alpha = if out {
+    let alpha = theme::with_opacity(if out {
         ((1.0 - ease) * 255.0).round().clamp(0.0, 255.0) as u8
     } else {
         (FADE_FROM as f32 + (255.0 - FADE_FROM as f32) * ease)
             .round()
             .clamp(0.0, 255.0) as u8
-    };
+    });
     unsafe {
         let _ = SetLayeredWindowAttributes(h, COLORREF(0), alpha, LWA_ALPHA);
     }
@@ -2152,7 +2152,7 @@ fn tick_fade(h: HWND) {
             WIN_GEO.with(|g| g.borrow_mut().shown = false);
             unsafe {
                 let _ = ShowWindow(h, SW_HIDE);
-                let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+                let _ = SetLayeredWindowAttributes(h, COLORREF(0), theme::with_opacity(255), LWA_ALPHA);
             }
         }
     }
@@ -2187,7 +2187,7 @@ fn refresh_window() {
         FADE_T0.with(|c| *c.borrow_mut() = None);
         unsafe {
             let _ = KillTimer(Some(h), TIMER_FADE);
-            let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+            let _ = SetLayeredWindowAttributes(h, COLORREF(0), theme::with_opacity(255), LWA_ALPHA);
         }
     }
     // 内容淡入标记（翻页后由 update_items 置位）：本帧消费掉
@@ -2655,7 +2655,13 @@ pub fn apply_theme() {
         if DWM_ROUND.with(|c| c.get()) {
             set_border_color(h, theme::cur().border);
         }
-        let _ = unsafe { InvalidateRect(Some(h), None, true) };
+        crate::gfx::set_window_shadow(h, theme::shadow());
+        let _ = unsafe {
+            if WIN_GEO.with(|c| c.borrow().shown) {
+                let _ = SetLayeredWindowAttributes(h, COLORREF(0), theme::with_opacity(255), LWA_ALPHA);
+            }
+            InvalidateRect(Some(h), None, true)
+        };
     }
 }
 
@@ -2733,6 +2739,7 @@ pub fn start() {
         };
         HWND_VAL.store(h.0 as isize, Ordering::Release);
         DWM_ROUND.with(|c| c.set(round_window(h, Some(theme::cur().border))));
+        crate::gfx::set_window_shadow(h, theme::shadow());
         // 把首次 emoji 绘制的 DWrite/D2D/字体回退冷启动挪到启动期（此前实测首段 emop
         // 峰值 38ms、候选窗整帧 P99 被拉到 26ms）；窗口创建后拿它自己的 DC 一起预热。
         let wdc = GetDC(Some(h));

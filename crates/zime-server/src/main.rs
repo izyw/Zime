@@ -114,6 +114,14 @@ struct Config {
     hot_key: [String; hotkey::N],
     /// 外观主题：auto（跟随系统）/ light / dark
     theme: String,
+    /// 主题预设：paper（素笺，默认）/ eyecare（护眼）/ indigo（靛青）/ blossom（绯樱）
+    theme_preset: String,
+    /// 候选窗不透明度百分比（60..=100，默认 100）
+    cand_opacity: u32,
+    /// 候选窗是否带投影（默认 true）
+    cand_shadow: bool,
+    /// 状态栏显示哪些按钮（逗号分隔：ascii,full,punct,trad,shot,voice,settings；空 = 全部）
+    bar_show: String,
     /// 外观自定义：候选窗字号（96 DPI 设计像素 15..=32）、字重（400/500/600/700）、
     /// 候选窗背景色与文字色（"auto" 跟随主题，或 "#RRGGBB"）
     font_px: i32,
@@ -184,6 +192,10 @@ impl Default for Config {
             hot_on: std::array::from_fn(|i| hotkey::ACTS[i].default_on),
             hot_key: std::array::from_fn(|i| hotkey::ACTS[i].default_key.to_string()),
             theme: "auto".to_string(),
+            theme_preset: "paper".to_string(),
+            cand_opacity: theme::OPACITY_DEFAULT,
+            cand_shadow: true,
+            bar_show: "ascii,full,punct,trad,shot,voice,settings".to_string(),
             font_px: theme::FONT_PX_DEFAULT,
             font_weight: theme::FONT_WEIGHT_DEFAULT,
             font_cn: String::new(),
@@ -292,6 +304,18 @@ fn load_config() -> Config {
                 if let Some(m) = theme::parse_mode(v) {
                     c.theme = m.to_string();
                 }
+            } else if let Some(v) = line.strip_prefix("theme_preset=") {
+                if let Some(p) = theme::PRESETS.iter().find(|p| p.id == v.trim()) {
+                    c.theme_preset = p.id.to_string();
+                }
+            } else if let Some(v) = line.strip_prefix("cand_opacity=") {
+                if let Ok(n) = v.trim().parse::<u32>() {
+                    c.cand_opacity = n.clamp(theme::OPACITY_MIN, theme::OPACITY_MAX);
+                }
+            } else if let Some(v) = line.strip_prefix("cand_shadow=") {
+                c.cand_shadow = truthy(v);
+            } else if let Some(v) = line.strip_prefix("bar_show=") {
+                c.bar_show = bar::canon_show(v);
             } else if let Some(v) = line.strip_prefix("fontsize=") {
                 if let Ok(n) = v.trim().parse::<i32>() {
                     c.font_px = n.clamp(theme::FONT_PX_MIN, theme::FONT_PX_MAX);
@@ -423,6 +447,10 @@ fn sane_cand_pos(x: i32, y: i32) -> (i32, i32) {
 
 /// 把配置里的外观自定义（字号 / 字重 / 配色 / 候选窗形态）灌进 theme。
 fn apply_style(c: &Config) {
+    theme::set_preset(&c.theme_preset);
+    theme::set_opacity(c.cand_opacity);
+    theme::set_shadow(c.cand_shadow);
+    bar::set_buttons(&c.bar_show);
     theme::set_font_px(c.font_px);
     theme::set_font_weight(c.font_weight);
     theme::set_font_cn(&c.font_cn);
@@ -453,7 +481,7 @@ fn save_config(c: &Config) -> std::io::Result<()> {
     std::fs::write(
         &p,
         format!(
-            "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nbar_auto_hide={}\nbar_hide_secs={}\nfuzzy={}\n{}theme={}\nfontsize={}\nfontweight={}\nfont_cn={}\nfont_py={}\ncand_bg={}\ncand_text={}\ncand_hl={}\ncand_style={}\nsingle_py={}\nsel_fill={}\nsym_mid={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\nim_hot={}\n",
+            "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nbar_auto_hide={}\nbar_hide_secs={}\nbar_show={}\nfuzzy={}\n{}theme={}\ntheme_preset={}\ncand_opacity={}\ncand_shadow={}\nfontsize={}\nfontweight={}\nfont_cn={}\nfont_py={}\ncand_bg={}\ncand_text={}\ncand_hl={}\ncand_style={}\nsingle_py={}\nsel_fill={}\nsym_mid={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\nim_hot={}\n",
             c.schema,
             c.emoji as u8,
             0u8, // ascii 是会话态，不落盘（始终写 0）
@@ -466,9 +494,13 @@ fn save_config(c: &Config) -> std::io::Result<()> {
             c.bar_y,
             c.bar_auto_hide as u8,
             c.bar_hide_secs,
+            c.bar_show,
             c.fuzzy,
             hots,
             c.theme,
+            c.theme_preset,
+            c.cand_opacity,
+            c.cand_shadow as u8,
             c.font_px,
             c.font_weight,
             if c.font_cn.trim().is_empty() { "-" } else { c.font_cn.trim() },
@@ -5919,13 +5951,16 @@ fn handle_line(line: &str) -> (String, bool) {
             }
             (
                 format!(
-                    "CONF schema={} emoji={} layout={} page={} fuzzy={} theme={} fontsize={} fontweight={} font_cn={} font_py={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} bar_auto_hide={} bar_hide_secs={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={}{} update_url={}\n",
+                    "CONF schema={} emoji={} layout={} page={} fuzzy={} theme={} theme_preset={} cand_opacity={} cand_shadow={} fontsize={} fontweight={} font_cn={} font_py={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} bar_auto_hide={} bar_hide_secs={} bar_show={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={}{} update_url={}\n",
                     c.schema,
                     c.emoji as u8,
                     if c.vertical { "vertical" } else { "horizontal" },
                     c.page,
                     c.fuzzy,
                     c.theme,
+                    c.theme_preset,
+                    c.cand_opacity,
+                    c.cand_shadow as u8,
                     c.font_px,
                     c.font_weight,
                     hex_or_dash(&c.font_cn),
@@ -5939,6 +5974,7 @@ fn handle_line(line: &str) -> (String, bool) {
                     c.sym_mid as u8,
                     c.bar_auto_hide as u8,
                     c.bar_hide_secs,
+                    c.bar_show,
                     c.autostart as u8,
                     c.voice_provider,
                     hex_or_dash(&c.voice_base_url),
@@ -6205,6 +6241,54 @@ fn handle_line(line: &str) -> (String, bool) {
                 }
                 // SET theme <auto|light|dark>：外观主题 → 立即换肤 + 落盘
                 "theme" => (set_theme(val), false),
+                // SET theme_preset <paper|eyecare|indigo|blossom>：整组主题预设 → 立即换肤 + 落盘
+                "theme_preset" => match theme::set_preset(val) {
+                    Some(id) => {
+                        let mut c = load_config();
+                        c.theme_preset = id.to_string();
+                        let _ = save_config(&c);
+                        window::apply_theme();
+                        bar::apply_theme();
+                        log(&format!("SET theme_preset={}", id));
+                        (format!("OK theme_preset {}\n", id), false)
+                    }
+                    None => ("ERR theme_preset\n".to_string(), false),
+                },
+                // SET cand_opacity <60..100>：候选窗不透明度百分比 → 立即生效 + 落盘
+                "cand_opacity" => match val.trim().parse::<u32>().ok().and_then(theme::set_opacity) {
+                    Some(n) => {
+                        let mut c = load_config();
+                        c.cand_opacity = n;
+                        let _ = save_config(&c);
+                        window::apply_theme();
+                        log(&format!("SET cand_opacity={}", n));
+                        (format!("OK cand_opacity {}\n", n), false)
+                    }
+                    None => ("ERR cand_opacity\n".to_string(), false),
+                },
+                // SET cand_shadow <0|1>：候选窗投影开关 → 立即生效 + 落盘
+                "cand_shadow" => {
+                    let on = truthy(val);
+                    theme::set_shadow(on);
+                    let mut c = load_config();
+                    c.cand_shadow = on;
+                    let _ = save_config(&c);
+                    window::apply_theme();
+                    log(&format!("SET cand_shadow={}", on as u8));
+                    (format!("OK cand_shadow {}\n", on as u8), false)
+                }
+                // SET bar_show <清单>：状态栏显示哪些按钮（逗号分隔；all = 全部）→ 立即重排 + 落盘
+                "bar_show" => match bar::parse_show(val) {
+                    Some(canon) => {
+                        let mut c = load_config();
+                        c.bar_show = canon.clone();
+                        let _ = save_config(&c);
+                        bar::set_buttons(&canon);
+                        log(&format!("SET bar_show={}", canon));
+                        (format!("OK bar_show {}\n", canon), false)
+                    }
+                    None => ("ERR bar_show\n".to_string(), false),
+                },
                 // SET learn <0|1>：用户词典学习开关 → 受管 patch + 子进程部署 + 重载引擎
                 "learn" => {
                     let on = truthy(val);

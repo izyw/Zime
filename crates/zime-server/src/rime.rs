@@ -486,7 +486,7 @@ impl Rime {
 
     /// 不学词的选词：只在该学词时走 `commit_ex`；不该学时走这里。
     ///
-    /// librime 1.18 已经没有 `private_mode` 开关，学词挂在 `Memory::OnCommit`（监听
+    /// librime 1.19（及 1.18）已经没有 `private_mode` 开关，学词挂在 `Memory::OnCommit`（监听
     /// `Context::commit_notifier`）：
     /// - 选中整串候选时 librime 会直接提交并学词（记进待定事务），这里立刻补一个
     ///   空组合退格键触发 `Memory::OnUnhandledKey → DiscardSession`，回滚整笔事务，

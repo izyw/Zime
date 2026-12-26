@@ -6,7 +6,7 @@
 //! # Rime user dictionary
 //! #@/db_name	rime_ice
 //! #@/db_type	userdb
-//! #@/rime_version	1.18.0
+//! #@/rime_version	1.19.0
 //! #@/tick	39
 //! #@/user_id	<uid>
 //! ni hao 	你好	c=24 d=21.7562 t=39
@@ -40,7 +40,7 @@ const DEFAULT_HEAD: [&str; 6] = [
     "# Rime user dictionary",
     "#@/db_name\trime_ice",
     "#@/db_type\tuserdb",
-    "#@/rime_version\t1.18.0",
+    "#@/rime_version\t1.19.0",
     "#@/tick\t0",
     "#@/user_id\tunknown",
 ];
@@ -506,7 +506,7 @@ pub fn user_entry_count(path: &Path) -> usize {
 mod tests {
     use super::*;
 
-    const SAMPLE: &str = "# Rime user dictionary\n#@/db_name\trime_ice\n#@/db_type\tuserdb\n#@/rime_version\t1.18.0\n#@/tick\t39\n#@/user_id\tuid-1\nnan ren \t男人\tc=50 d=50 t=39\nni hao \t你好\tc=24 d=21.7562 t=39\nni hao \t拟好\tc=15 d=13.8345 t=38\nni hao \t坏词\tc=-100 d=13.8 t=39\n";
+    const SAMPLE: &str = "# Rime user dictionary\n#@/db_name\trime_ice\n#@/db_type\tuserdb\n#@/rime_version\t1.19.0\n#@/tick\t39\n#@/user_id\tuid-1\nnan ren \t男人\tc=50 d=50 t=39\nni hao \t你好\tc=24 d=21.7562 t=39\nni hao \t拟好\tc=15 d=13.8345 t=38\nni hao \t坏词\tc=-100 d=13.8 t=39\n";
 
     #[test]
     fn snapshot_roundtrip() {

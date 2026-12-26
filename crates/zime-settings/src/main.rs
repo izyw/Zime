@@ -113,6 +113,107 @@ const THEMES: [(&str, &str, &str); 3] = [
     ("light", "浅色", "白纸素笺 + 朱砂点睛，默认皮肤「素笺」"),
     ("dark", "深色", "暖墨纸面 + 朱砂，夜间不刺眼"),
 ];
+/// 状态栏按钮显示清单（与服务端 bar::SHOW_ITEMS 同序）：(id, 显示名)。
+const BAR_SHOW_ITEMS: [(&str, &str); 7] = [
+    ("ascii", "英 / 中"),
+    ("full", "全 / 半角"),
+    ("punct", "中 / 英标点"),
+    ("trad", "简 / 繁"),
+    ("shot", "截图"),
+    ("voice", "语音"),
+    ("settings", "设置"),
+];
+/// 主题预设（与服务端 theme::PRESETS 同 id / 顺序）：
+/// id、名称、描述、浅色(表面, 墨, 强调)、深色(表面, 墨, 强调)。
+const PRESETS: [(&str, &str, &str, [u8; 3], [u8; 3], [u8; 3], [u8; 3], [u8; 3], [u8; 3]); 4] = [
+    (
+        "paper",
+        "素笺",
+        "纸白表面配朱砂强调色（默认皮肤）",
+        [255, 255, 255],
+        [27, 26, 24],
+        [194, 70, 44],
+        [27, 27, 25],
+        [243, 241, 236],
+        [236, 106, 76],
+    ),
+    (
+        "eyecare",
+        "护眼",
+        "暖米色表面配赤陶强调色，长时间阅读更柔和",
+        [245, 241, 230],
+        [58, 53, 44],
+        [180, 85, 45],
+        [32, 31, 27],
+        [238, 234, 222],
+        [232, 128, 92],
+    ),
+    (
+        "indigo",
+        "靛青",
+        "冷白表面配靛蓝强调色，清爽素净",
+        [247, 248, 252],
+        [30, 34, 48],
+        [63, 92, 168],
+        [22, 24, 32],
+        [235, 237, 245],
+        [120, 152, 232],
+    ),
+    (
+        "blossom",
+        "绯樱",
+        "淡粉表面配樱红强调色",
+        [252, 247, 247],
+        [45, 32, 36],
+        [176, 62, 92],
+        [30, 23, 26],
+        [245, 236, 238],
+        [230, 120, 148],
+    ),
+];
+
+fn preset_info(
+    id: &str,
+) -> &'static (
+    &'static str,
+    &'static str,
+    &'static str,
+    [u8; 3],
+    [u8; 3],
+    [u8; 3],
+    [u8; 3],
+    [u8; 3],
+    [u8; 3],
+) {
+    PRESETS.iter().find(|p| p.0 == id).unwrap_or(&PRESETS[0])
+}
+
+/// 状态栏按钮显示清单规范化：空 / `all` → 全部按钮；未知项忽略；结果为空 → 全部；按固定顺序逗号拼接。
+fn canon_bar_show(s: &str) -> String {
+    let all = || {
+        BAR_SHOW_ITEMS
+            .iter()
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let t = s.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("all") {
+        return all();
+    }
+    let want: Vec<&str> = t.split(',').map(|x| x.trim()).collect();
+    let out: Vec<&str> = BAR_SHOW_ITEMS
+        .iter()
+        .filter(|(id, _)| want.iter().any(|w| w.eq_ignore_ascii_case(id)))
+        .map(|(id, _)| *id)
+        .collect();
+    if out.is_empty() {
+        all()
+    } else {
+        out.join(",")
+    }
+}
+
 /// 实时预览的示例候选：11 项（比「每页候选数」最大档 10 多 1 项），
 /// 前几项以双字词为主、穿插单字（贴近日常第一页候选的形态：双字词多时会在
 /// 最大宽度处截断并出现右侧渐隐），页码 `-1-` 与翻页器「下一页」可用态始终可见。
@@ -414,6 +515,12 @@ struct Draft {
     hot_key: [String; HOT_N],
     /// 外观主题：auto / light / dark
     theme: String,
+    /// 主题预设：paper / eyecare / indigo / blossom
+    theme_preset: String,
+    /// 候选窗不透明度（60–100）
+    cand_opacity: u32,
+    /// 候选窗投影开关
+    cand_shadow: bool,
     /// 候选窗字号（96 DPI 设计像素）
     font_px: i32,
     /// 候选窗字重（400 / 500 / 600 / 700）
@@ -436,6 +543,8 @@ struct Draft {
     /// 状态栏：停止输入后是否自动隐藏（默认开）与等待时长（秒，1–3600，默认 60）
     bar_auto_hide: bool,
     bar_hide_secs: String,
+    /// 状态栏显示哪些按钮（BAR_SHOW_ITEMS 的 id，至少一个）
+    bar_show: Vec<String>,
     /// [voice] 云端自备识别：provider（none/openai）、接口地址、模型名
     voice_provider: String,
     voice_base_url: String,
@@ -725,6 +834,12 @@ enum Message {
     /// 状态栏：停止输入后自动隐藏开关 / 隐藏等待时长输入（秒）
     BarAutoHide(bool),
     BarHideSecs(String),
+    /// 状态栏显示哪些按钮（按钮 id）
+    BarShowToggle(&'static str),
+    /// 主题预设 / 候选窗不透明度 / 候选窗投影
+    ThemePreset(String),
+    CandOpacity(u32),
+    CandShadow(bool),
     /// 导出诊断包（zip）并打开所在目录
     ExportDiag,
     /// 打开本机目录：config / logs / crashes / models
@@ -883,6 +998,9 @@ impl Draft {
                 _ => "auto",
             }
             .to_string(),
+            theme_preset: c.theme_preset(),
+            cand_opacity: c.cand_opacity(),
+            cand_shadow: c.cand_shadow(),
             font_px: c.font_px(),
             font_weight: c.font_weight(),
             cand_bg: c.cand_bg(),
@@ -896,6 +1014,7 @@ impl Draft {
             sym_mid: c.flag("sym_mid", true),
             bar_auto_hide: c.bar_auto_hide(),
             bar_hide_secs: c.bar_hide_secs().to_string(),
+            bar_show: c.bar_show().split(',').map(|x| x.to_string()).collect(),
             voice_provider: match c.get("voice_provider", "none").as_str() {
                 "openai" => "openai",
                 _ => "none",
@@ -929,6 +1048,9 @@ impl Draft {
             hot_on: std::array::from_fn(|i| HOT_ACTS[i].default_on),
             hot_key: std::array::from_fn(|i| HOT_ACTS[i].default_key.to_string()),
             theme: "auto".to_string(),
+            theme_preset: "paper".to_string(),
+            cand_opacity: 100,
+            cand_shadow: true,
             font_px: 21,
             font_weight: 400,
             cand_bg: "auto".to_string(),
@@ -942,6 +1064,7 @@ impl Draft {
             sym_mid: true,
             bar_auto_hide: true,
             bar_hide_secs: "60".to_string(),
+            bar_show: BAR_SHOW_ITEMS.iter().map(|(id, _)| id.to_string()).collect(),
             voice_provider: "none".to_string(),
             voice_base_url: String::new(),
             voice_model: String::new(),
@@ -1204,6 +1327,15 @@ impl App {
         if d.theme != s.theme {
             changes.push(("theme".into(), d.theme.clone()));
         }
+        if d.theme_preset != s.theme_preset {
+            changes.push(("theme_preset".into(), d.theme_preset.clone()));
+        }
+        if d.cand_opacity != s.cand_opacity {
+            changes.push(("cand_opacity".into(), d.cand_opacity.to_string()));
+        }
+        if d.cand_shadow != s.cand_shadow {
+            changes.push(("cand_shadow".into(), (d.cand_shadow as u8).to_string()));
+        }
         if d.font_px != s.font_px {
             changes.push(("fontsize".into(), d.font_px.to_string()));
         }
@@ -1240,6 +1372,9 @@ impl App {
         }
         if d.bar_auto_hide != s.bar_auto_hide {
             changes.push(("bar_auto_hide".into(), (d.bar_auto_hide as u8).to_string()));
+        }
+        if d.bar_show != s.bar_show {
+            changes.push(("bar_show".into(), canon_bar_show(&d.bar_show.join(","))));
         }
         // 等待时长先在本地校验范围（1–3600 秒）；非法输入不进 SET 队列，只报错
         if d.bar_hide_secs.trim() != s.bar_hide_secs.trim() {
@@ -1569,6 +1704,21 @@ impl App {
                     self.draft.bar_hide_secs = v;
                 }
             }
+            Message::BarShowToggle(id) => {
+                // 至少保留一个按钮：最后一个已勾选的不可取消
+                if self.draft.bar_show.iter().any(|x| x == id) {
+                    if self.draft.bar_show.len() > 1 {
+                        self.draft.bar_show.retain(|x| x != id);
+                    }
+                } else {
+                    self.draft.bar_show.push(id.to_string());
+                }
+                let canon = canon_bar_show(&self.draft.bar_show.join(","));
+                self.draft.bar_show = canon.split(',').map(|x| x.to_string()).collect();
+            }
+            Message::ThemePreset(v) => self.draft.theme_preset = v,
+            Message::CandOpacity(n) => self.draft.cand_opacity = n.clamp(60, 100),
+            Message::CandShadow(on) => self.draft.cand_shadow = on,
             Message::ExportDiag => match export_diag() {
                 Ok(p) => {
                     if let Some(dir) = p.parent() {
@@ -3579,7 +3729,7 @@ impl App {
         .align_y(iced::Alignment::Center);
         let info = column![
             text("许可：GPLv3（GNU General Public License v3.0）").size(12).color(u.muted),
-            text("引擎：librime 1.18 内核 + 内置词库；服务端 / 探针 / 安装器为纯 Rust，设置界面为 iced 0.14。")
+            text("引擎：librime 1.19 内核 + 内置词库；服务端 / 探针 / 安装器为纯 Rust，设置界面为 iced 0.14。")
                 .size(12)
                 .color(u.muted),
             text("仅支持 64 位宿主进程（x64）；32 位程序内由系统输入法接管。")
@@ -3657,10 +3807,31 @@ impl App {
         ]
         .spacing(8)
         .align_y(iced::Alignment::Center);
+        let mut btns = row![].spacing(14);
+        for (id, name) in BAR_SHOW_ITEMS.iter() {
+            let on = self.draft.bar_show.iter().any(|x| x == id);
+            let cb = checkbox(on)
+                .label(*name)
+                .style(checkbox_style)
+                .on_toggle(move |_| Message::BarShowToggle(id));
+            btns = btns.push(cb);
+        }
         let col = column![
             section_title("状态栏", u),
             head,
             input_field("隐藏等待时长", secs.into(), u),
+            input_field(
+                "状态栏按钮",
+                column![
+                    btns,
+                    text("勾选要在状态栏上显示的按钮（至少保留一个；取消到最后一个时不会再隐藏）。按钮顺序固定，状态栏宽度随可见按钮自动收窄；隐藏的按钮只影响显示，对应功能仍可用快捷键或设置里的开关控制。")
+                        .size(12)
+                        .color(u.muted),
+                ]
+                .spacing(6)
+                .into(),
+                u
+            ),
             text("自动隐藏只按「是否正在输入」判断：打字时状态栏必定显示，停手到点才收起；切换窗口或切换输入法不再让它立刻闪现或闪退。鼠标停在状态栏上时不会收起。关闭自动隐藏后，状态栏在输入后一直显示，可用状态栏热键（默认 Ctrl+Alt+B）手动收起或呼出。")
                 .size(12)
                 .color(u.muted),
@@ -3750,16 +3921,25 @@ impl App {
     /// 草稿下候选窗的实际配色（与服务端 theme::cur() 同一套推导规则）：
     /// 表面色 → 墨色、次级墨、悬停底、分隔线、描边、强调色。
     fn preview_palette(&self, u: Ui) -> Pv {
+        // 主题预设：未自定义颜色时按预设的浅 / 深色表面、墨色、强调色取（与服务端 theme::cur() 一致）
+        let is_paper = self.draft.theme_preset == "paper";
+        let pi = preset_info(&self.draft.theme_preset);
+        let (ps, pin, pa) = if self.dark() { (pi.6, pi.7, pi.8) } else { (pi.3, pi.4, pi.5) };
+        let p_surface = Color::from_rgb8(ps[0], ps[1], ps[2]);
+        let p_ink = Color::from_rgb8(pin[0], pin[1], pin[2]);
+        let p_accent = Color::from_rgb8(pa[0], pa[1], pa[2]);
         let bg_custom = self.draft.cand_bg != "auto";
         let bg = if bg_custom {
-            parse_hex_color(&self.draft.cand_bg).unwrap_or(u.paper)
-        } else {
+            parse_hex_color(&self.draft.cand_bg).unwrap_or(p_surface)
+        } else if is_paper {
             u.paper
+        } else {
+            p_surface
         };
         let ink = if self.draft.cand_text != "auto" {
-            parse_hex_color(&self.draft.cand_text).unwrap_or(u.txt)
+            parse_hex_color(&self.draft.cand_text).unwrap_or(p_ink)
         } else if !bg_custom {
-            u.txt
+            if is_paper { u.txt } else { p_ink }
         } else {
             // 背景自定义、文字自动：按背景明暗配墨色或纸白（与服务端一致）
             let l = 0.299 * bg.r + 0.587 * bg.g + 0.114 * bg.b;
@@ -3770,20 +3950,22 @@ impl App {
             }
         };
         let accent = if self.draft.cand_hl == "auto" {
-            u.accent
+            if is_paper { u.accent } else { p_accent }
         } else {
-            parse_hex_color(&self.draft.cand_hl).unwrap_or(u.accent)
+            parse_hex_color(&self.draft.cand_hl).unwrap_or(p_accent)
         };
         let fw = self.draft.font_weight;
         let sel_fw = fw.saturating_add(250).min(700);
         let sel_bg = mixc(bg, accent, if self.dark() { 0.08 } else { 0.04 });
+        // 不透明度：整窗底色的 alpha 按百分比缩放（预览里透出面板底色，近似真实半透明叠加）
+        let op = (self.draft.cand_opacity.clamp(60, 100) as f32) / 100.0;
         Pv {
-            bg,
+            bg: Color { a: bg.a * op, ..bg },
             ink,
             ink2: mixc(bg, ink, 0.68),
             ink3: mixc(bg, ink, 0.60),
             line: mixc(bg, ink, 0.10),
-            border: if bg_custom { mixc(bg, ink, 0.08) } else { u.preview_border },
+            border: if bg_custom { mixc(bg, ink, 0.08) } else if is_paper { u.preview_border } else { mixc(bg, ink, 0.09) },
             accent,
             sel_fill: self.draft.sel_fill,
             sel_bg,
@@ -4008,7 +4190,7 @@ impl App {
             col = col.push(self.color_edit_row(k, u));
         }
         col = col.push(
-            text("「自动」跟随上面的深浅主题；左侧色块显示当前取色；点「自定义…」可输入任意 #RRGGBB 色值，编辑行里可随时「恢复自动」。强调色只用在四处：输入光标、拼音下划线、选中候选的序号与词下 2px 批注线、状态栏激活键；选中候选的浅底是朱砂按 4%（深色 8%）叠在背景上，关掉开关即回到无底色。改选自定义背景色后，文字保持「自动」会按背景明暗自动配墨色或纸白。上方预览会立刻反映效果，点「应用」或「确定」后才会保存并生效。")
+            text("「自动」跟随上面的外观主题与主题预设；左侧色块显示当前取色；点「自定义…」可输入任意 #RRGGBB 色值，编辑行里可随时「恢复自动」。强调色只用在四处：输入光标、拼音下划线、选中候选的序号与词下 2px 批注线、状态栏激活键；选中候选的浅底是强调色按 4%（深色 8%）叠在背景上，关掉开关即回到无底色。改选自定义背景色后，文字保持「自动」会按背景明暗自动配墨色或纸白。上方预览会立刻反映效果（含预设配色、窗口不透明度与投影开关），点「应用」或「确定」后才会保存并生效。")
                 .size(12)
                 .color(u.muted),
         );
@@ -4077,6 +4259,61 @@ impl App {
             .map(|(_, _, d)| *d)
             .unwrap_or("");
         let theme_sel = sel_of(&theme_opts, &self.draft.theme);
+        let preset_opts: Vec<Opt<String>> = PRESETS
+            .iter()
+            .map(|p| Opt::new(p.0.to_string(), format!("{} · {}", p.1, p.2)))
+            .collect();
+        let cur_preset = preset_info(&self.draft.theme_preset);
+        // 预设色卡：四块小色板（浅色表面 + 墨字示例 + 强调色点），点选即换预设预览
+        let mut swatches = row![].spacing(8).align_y(iced::Alignment::Center);
+        for p in PRESETS.iter() {
+            let selected = p.0 == self.draft.theme_preset;
+            let surf = Color::from_rgb8(p.3[0], p.3[1], p.3[2]);
+            let ink = Color::from_rgb8(p.4[0], p.4[1], p.4[2]);
+            let acc = Color::from_rgb8(p.5[0], p.5[1], p.5[2]);
+            let dot = container(
+                Space::new()
+                    .width(Length::Fixed(10.0))
+                    .height(Length::Fixed(10.0)),
+            )
+            .style(move |_: &Theme| container::Style {
+                background: Some(Background::Color(acc)),
+                border: Border { radius: 5.0.into(), ..Default::default() },
+                ..Default::default()
+            });
+            let inner = column![
+                row![
+                    text("你好").size(13).color(ink),
+                    Space::new().width(Length::Fill),
+                    dot,
+                ]
+                .align_y(iced::Alignment::Center),
+                text(p.1).size(12).color(if selected { acc } else { ink }),
+            ]
+            .spacing(3);
+            let chip = container(inner)
+                .padding([6, 10])
+                .width(Length::Fixed(96.0))
+                .style(move |_: &Theme| container::Style {
+                    background: Some(Background::Color(surf)),
+                    border: Border {
+                        color: if selected { acc } else { u.border },
+                        width: if selected { 2.0 } else { 1.0 },
+                        radius: 8.0.into(),
+                    },
+                    ..Default::default()
+                });
+            let b = button(chip)
+                .padding(0)
+                .style(|_, _| button::Style::default())
+                .on_press(Message::ThemePreset(p.0.to_string()));
+            swatches = swatches.push(b);
+        }
+        let opacity_opts: Vec<Opt<u32>> = (60..=100)
+            .step_by(5)
+            .map(|n| Opt::new(n, format!("{}%", n)))
+            .collect();
+        let cur_op = self.draft.cand_opacity.clamp(60, 100);
         let col = column![
             section_title("外观", u),
             field("外观主题", pick(theme_opts, theme_sel, Message::Theme), u),
@@ -4087,6 +4324,41 @@ impl App {
             ))
             .size(12)
             .color(u.muted),
+            pick_field(
+                "主题预设",
+                preset_opts,
+                &self.draft.theme_preset,
+                Message::ThemePreset,
+                u
+            ),
+            swatches,
+            text(format!(
+                "当前预设「{}」：{}。预设整组替换候选窗、状态栏与面板的纸面、墨色和强调色；在下方「候选窗口」里单独改过的自定义色 / 字号 / 字重 / 形态仍优先叠加在预设之上。",
+                cur_preset.1, cur_preset.2
+            ))
+            .size(12)
+            .color(u.muted),
+            row![
+                pick_field(
+                    "候选窗不透明度",
+                    opacity_opts,
+                    &cur_op,
+                    Message::CandOpacity,
+                    u
+                ),
+                container(
+                    checkbox(self.draft.cand_shadow)
+                        .label("候选窗投影（关闭后窗边无阴影）")
+                        .style(checkbox_style)
+                        .on_toggle(Message::CandShadow)
+                )
+                .padding([20, 0]),
+            ]
+            .spacing(18)
+            .align_y(iced::Alignment::Start),
+            text("不透明度 60%–100% 只影响候选窗（出现、翻页与显示的整窗底色）；状态栏与设置界面始终不透明。上方「候选窗口」的实时预览会同步显示预设配色、透明度与投影开关的说明；实际效果点「应用」或「确定」后生效。")
+                .size(12)
+                .color(u.muted),
         ]
         .spacing(10);
         card(col.into(), u)
@@ -4611,6 +4883,9 @@ fn label_of(key: &str) -> &'static str {
         "layout" => "排列方向",
         "fuzzy" => "模糊音",
         "theme" => "外观主题",
+        "theme_preset" => "主题预设",
+        "cand_opacity" => "候选窗不透明度",
+        "cand_shadow" => "候选窗投影",
         "fontsize" => "候选窗字号",
         "fontweight" => "候选窗字重",
         "cand_bg" => "候选背景色",
@@ -4624,6 +4899,7 @@ fn label_of(key: &str) -> &'static str {
         "sym_mid" => "对称符号后光标居中",
         "bar_auto_hide" => "状态栏自动隐藏",
         "bar_hide_secs" => "状态栏隐藏等待时长",
+        "bar_show" => "状态栏按钮",
         "ascii" => "英文输入",
         "full" => "全角字符",
         "punct" => "英文标点",
@@ -4651,6 +4927,8 @@ fn describe_err(key: &str, resp: &str) -> String {
         format!("{}：组合无效或输入法不可用", label_of(key))
     } else if resp.contains("hotkey badspec") {
         format!("{}：组合无效（需至少一个修饰键）", label_of(key))
+    } else if resp.starts_with("ERR theme_preset") {
+        format!("{}：取值无效（可选 paper / eyecare / indigo / blossom）", label_of(key))
     } else if resp.starts_with("ERR theme") {
         format!("{}：取值无效（可选 auto / light / dark）", label_of(key))
     } else if resp.starts_with("ERR fontsize") {
@@ -4671,6 +4949,15 @@ fn describe_err(key: &str, resp: &str) -> String {
         format!("{}：取值无效（可选 0 / 1）", label_of(key))
     } else if resp.starts_with("ERR bar_hide_secs") {
         format!("{}：请输入 1–3600 之间的整数（秒）", label_of(key))
+    } else if resp.starts_with("ERR cand_opacity") {
+        format!("{}：取值超出范围（60–100）", label_of(key))
+    } else if resp.starts_with("ERR cand_shadow") {
+        format!("{}：取值无效（可选 0 / 1）", label_of(key))
+    } else if resp.starts_with("ERR bar_show") {
+        format!(
+            "{}：按钮清单无效（至少保留一个，可选 ascii / full / punct / trad / shot / voice / settings）",
+            label_of(key)
+        )
     } else if resp.starts_with("ERR cand_") {
         format!("{}：颜色写法无效（需 #RRGGBB）", label_of(key))
     } else if resp.starts_with("ERR voice_url") {
@@ -6898,6 +7185,32 @@ impl Config {
             .ok()
             .filter(|n| (1..=3600).contains(n))
             .unwrap_or(60)
+    }
+    /// 主题预设 id（paper / eyecare / indigo / blossom，非法回落 paper）
+    fn theme_preset(&self) -> String {
+        let v = self.get("theme_preset", "paper").trim().to_ascii_lowercase();
+        if PRESETS.iter().any(|p| p.0 == v) {
+            v
+        } else {
+            "paper".to_string()
+        }
+    }
+    /// 候选窗不透明度（60–100，默认 100）
+    fn cand_opacity(&self) -> u32 {
+        self.get("cand_opacity", "100")
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|n| (60..=100).contains(n))
+            .unwrap_or(100)
+    }
+    /// 候选窗投影开关（默认开）
+    fn cand_shadow(&self) -> bool {
+        self.flag("cand_shadow", true)
+    }
+    /// 状态栏按钮显示清单（规范化后的逗号串，空配置 = 全部）
+    fn bar_show(&self) -> String {
+        canon_bar_show(&self.get("bar_show", ""))
     }
     fn cand_style(&self) -> String {
         match self.get("cand_style", "double").trim().to_ascii_lowercase().as_str() {

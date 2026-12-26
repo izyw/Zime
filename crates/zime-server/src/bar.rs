@@ -35,10 +35,11 @@ use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteObject,
-    DrawTextW, EndPaint, FillRect, GetDC, GetTextExtentPoint32W, InvalidateRect, ReleaseDC,
-    SelectObject, SetBkMode, SetTextColor, SetWindowRgn, ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC,
-    HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
+    DrawTextW, EndPaint, FillRect, GetDC, GetMonitorInfoW, GetTextExtentPoint32W, InvalidateRect,
+    MonitorFromPoint, ReleaseDC, SelectObject, SetBkMode, SetTextColor, SetWindowRgn,
+    ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
@@ -165,6 +166,94 @@ enum Btn {
     Shot,
     Voice,
     Settings,
+}
+
+/// 状态栏按钮定制：位掩码决定显示哪些按钮（默认全部显示）。
+/// 位值：ascii=1 full=2 punct=4 trad=8 shot=16 voice=32 settings=64。
+pub const SHOW_ITEMS: [(&str, u32); 7] = [
+    ("ascii", 1),
+    ("full", 2),
+    ("punct", 4),
+    ("trad", 8),
+    ("shot", 16),
+    ("voice", 32),
+    ("settings", 64),
+];
+const SHOW_ALL: u32 = 127;
+static SHOW: Mutex<u32> = Mutex::new(SHOW_ALL);
+
+/// 解析按钮显示清单：空串 / `all` = 全部；未知记号忽略；结果至少保留一个按钮。
+/// 返回按固定顺序拼好的规范写法（配置与 CONF 用同一口径）。
+pub fn canon_show(s: &str) -> String {
+    let t = s.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("all") {
+        return SHOW_ITEMS.iter().map(|x| x.0).collect::<Vec<_>>().join(",");
+    }
+    let mut mask = 0u32;
+    for tok in t.split(|c| c == ',' || c == ' ' || c == '+') {
+        let tok = tok.trim().to_ascii_lowercase();
+        if let Some((_, bit)) = SHOW_ITEMS.iter().find(|(id, _)| *id == tok) {
+            mask |= *bit;
+        }
+    }
+    if mask == 0 {
+        mask = SHOW_ALL;
+    }
+    SHOW_ITEMS.iter().filter(|(_, b)| mask & *b != 0).map(|x| x.0).collect::<Vec<_>>().join(",")
+}
+
+/// 严格解析（协议 SET 用）：含未知记号或解析后一个按钮都没有 → None。
+pub fn parse_show(s: &str) -> Option<String> {
+    let t = s.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("all") {
+        return Some(canon_show(t));
+    }
+    let mut mask = 0u32;
+    for tok in t.split(',') {
+        let tok = tok.trim().to_ascii_lowercase();
+        let (_, bit) = SHOW_ITEMS.iter().find(|(id, _)| *id == tok)?;
+        mask |= *bit;
+    }
+    if mask == 0 {
+        return None;
+    }
+    Some(SHOW_ITEMS.iter().filter(|(_, b)| mask & *b != 0).map(|x| x.0).collect::<Vec<_>>().join(","))
+}
+
+fn show_mask() -> u32 {
+    SHOW.lock().map(|g| *g).unwrap_or(SHOW_ALL)
+}
+
+/// 设置状态栏显示哪些按钮（规范清单见 `canon_show`）；窗口线程下一拍按新宽度重新排版。
+pub fn set_buttons(s: &str) {
+    let canon = canon_show(s);
+    let mask = SHOW_ITEMS
+        .iter()
+        .filter(|(id, _)| canon.split(',').any(|x| x == *id))
+        .fold(0u32, |a, (_, b)| a | *b);
+    if let Ok(mut g) = SHOW.lock() {
+        if *g != mask {
+            *g = mask;
+            if let Some(h) = hwnd() {
+                unsafe {
+                    let _ = PostMessageW(Some(h), WM_APP_REFRESH, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    }
+}
+
+fn btn_shown(b: Btn) -> bool {
+    let bit = match b {
+        Btn::Ascii => 1,
+        Btn::Full => 2,
+        Btn::Punct => 4,
+        Btn::Trad => 8,
+        Btn::Shot => 16,
+        Btn::Voice => 32,
+        Btn::Settings => 64,
+    };
+    show_mask() & bit != 0
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -424,7 +513,7 @@ fn compute_bar(hdc: HDC, _st: &Status) -> BarLayout {
     let pad = sc(T::PAD);
     let f = font(T::FONT, T::FONT_W);
     let mut x = pad;
-    let mut btns: Vec<(Btn, RECT)> = Vec::with_capacity(6);
+    let mut btns: Vec<(Btn, RECT)> = Vec::with_capacity(7);
 
     let text_btns = [
         (Btn::Ascii, btn_width(hdc, f, "中", "英")),
@@ -432,7 +521,13 @@ fn compute_bar(hdc: HDC, _st: &Status) -> BarLayout {
         (Btn::Punct, btn_width(hdc, f, "。，", ",.")),
         (Btn::Trad, btn_width(hdc, f, "繁", "简")),
     ];
+    let icon_btns = [Btn::Shot, Btn::Voice, Btn::Settings];
+    let has_text = text_btns.iter().any(|(b, _)| btn_shown(*b));
+    let has_icon = icon_btns.iter().any(|b| btn_shown(*b));
     for (b, w) in text_btns {
+        if !btn_shown(b) {
+            continue;
+        }
         btns.push((
             b,
             RECT {
@@ -445,19 +540,25 @@ fn compute_bar(hdc: HDC, _st: &Status) -> BarLayout {
         x += w + gap;
     }
 
-    // 分隔线：1×14，左右各留 3（外加 flex gap 2）
+    // 分隔线：1×14，左右各留 3（外加 flex gap 2）；某一组按钮全被隐藏时不画分隔线
+    let mut sep = RECT::default();
     let sep_l = x + sc(T::SEP_M);
     let sh = sc(T::SEP_H);
-    let sep = RECT {
-        left: sep_l,
-        top: cy - sh / 2,
-        right: sep_l + 1,
-        bottom: cy - sh / 2 + sh,
-    };
-    x = sep_l + 1 + gap + sc(T::SEP_M);
+    if has_text && has_icon {
+        sep = RECT {
+            left: sep_l,
+            top: cy - sh / 2,
+            right: sep_l + 1,
+            bottom: cy - sh / 2 + sh,
+        };
+        x = sep_l + 1 + gap + sc(T::SEP_M);
+    }
 
     let w_icon = (sc(T::ICON) + sc(T::BTN_PADX) * 2).max(sc(T::BTN_MIN_W));
-    for b in [Btn::Shot, Btn::Voice, Btn::Settings] {
+    for b in icon_btns {
+        if !btn_shown(b) {
+            continue;
+        }
         btns.push((
             b,
             RECT {
@@ -470,7 +571,7 @@ fn compute_bar(hdc: HDC, _st: &Status) -> BarLayout {
         x += w_icon + gap;
     }
     BarLayout {
-        w: x - gap + pad,
+        w: (x - gap + pad).max(pad * 2 + 1),
         h: hgt,
         btns,
         sep,
@@ -531,16 +632,18 @@ unsafe fn paint(h: HWND, dc: HDC) {
         Some((argb(t.border), 1.0)),
     );
 
-    // 分隔线
-    g.round_rect(
-        l.sep.left as f32,
-        l.sep.top as f32,
-        l.sep.right as f32,
-        l.sep.bottom as f32,
-        0.0,
-        Some(argb(t.line)),
-        None,
-    );
+    // 分隔线（某一组按钮全隐藏时不画）
+    if l.sep.right > l.sep.left {
+        g.round_rect(
+            l.sep.left as f32,
+            l.sep.top as f32,
+            l.sep.right as f32,
+            l.sep.bottom as f32,
+            0.0,
+            Some(argb(t.line)),
+            None,
+        );
+    }
 
     let br = sc(T::BTN_RADIUS) as f32;
     let fpx = sc(T::FONT);
@@ -710,12 +813,43 @@ fn draw_gear_icon(g: &Gfx, r: &RECT, col: (u8, u8, u8)) {
 // ---------------------------------------------------------------- 定位
 
 /// 默认位置：屏幕右下角、任务栏上方（离边 24px）。
-fn default_pos(w: i32, hgt: i32) -> (i32, i32) {
+/// 点 (x, y) 所在显示器的工作区（rcWork，已扣掉任务栏）；取不到退回主屏整屏。
+fn work_area_at(x: i32, y: i32) -> RECT {
     unsafe {
-        let sw = GetSystemMetrics(SM_CXSCREEN);
-        let sh = GetSystemMetrics(SM_CYSCREEN);
-        ((sw - w - 24).max(0), (sh - hgt - 56).max(0))
+        let mon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return mi.rcWork;
+        }
+        RECT {
+            left: 0,
+            top: 0,
+            right: GetSystemMetrics(SM_CXSCREEN),
+            bottom: GetSystemMetrics(SM_CYSCREEN),
+        }
     }
+}
+
+/// 把矩形左上角夹进以 (px, py) 所在显示器的工作区（多屏时按所在屏夹取，不再只看主屏）。
+fn clamp_in_work(x: i32, y: i32, w: i32, hgt: i32, px: i32, py: i32) -> (i32, i32) {
+    let wa = work_area_at(px, py);
+    (
+        x.clamp(wa.left, (wa.right - w).max(wa.left)),
+        y.clamp(wa.top, (wa.bottom - hgt).max(wa.top)),
+    )
+}
+
+/// 默认位置：光标所在显示器的工作区右下角、任务栏上方（与旧版主屏公式同构）。
+fn default_pos(w: i32, hgt: i32) -> (i32, i32) {
+    let (cx, cy) = unsafe {
+        let mut p = POINT::default();
+        if GetCursorPos(&mut p).is_ok() { (p.x, p.y) } else { (0, 0) }
+    };
+    let wa = work_area_at(cx, cy);
+    ((wa.right - w - 24).max(wa.left), (wa.bottom - hgt - 56).max(wa.top))
 }
 
 /// 把状态栏窗口显示出来（不抢焦点、重新压回置顶层）。
@@ -807,16 +941,14 @@ fn show_initial() {
     let l = layout_now();
     let w = l.w.max(1);
     let hgt = l.h.max(1);
-    let (bx, by) = match START_POS.lock().ok().and_then(|g| *g) {
-        Some((x, y)) => (x, y),
-        None => default_pos(w, hgt),
-    };
     unsafe {
-        let sw = GetSystemMetrics(SM_CXSCREEN);
-        let sh = GetSystemMetrics(SM_CYSCREEN);
-        // 记住的位置可能来自分辨率更大的显示器，夹回当前屏幕内
-        let bx = bx.clamp(0, (sw - w).max(0));
-        let by = by.clamp(0, (sh - hgt).max(0));
+        let (bx, by) = match START_POS.lock().ok().and_then(|g| *g) {
+            Some((x, y)) => {
+                // 记住的位置可能来自已断开 / 分辨率更大的显示器：按该位置最近的显示器工作区夹回
+                clamp_in_work(x, y, w, hgt, x + w / 2, y + hgt / 2)
+            }
+            None => default_pos(w, hgt),
+        };
         if !DWM_ROUND.with(|c| c.get()) {
             let d = sc(T::RADIUS) * 2 + 1;
             let rgn = CreateRoundRectRgn(0, 0, w + 1, hgt + 1, d, d);
@@ -854,10 +986,10 @@ fn move_window(nx: i32, ny: i32) -> (i32, i32) {
         (c.w, c.h)
     });
     unsafe {
-        let sw = GetSystemMetrics(SM_CXSCREEN);
-        let sh = GetSystemMetrics(SM_CYSCREEN);
-        let nx = nx.clamp(0, (sw - w).max(0));
-        let ny = ny.clamp(0, (sh - hgt).max(0));
+        // 拖动中按光标所在显示器的工作区夹取：可跨屏拖动，不越出当前屏工作区
+        let mut cp = POINT::default();
+        let _ = GetCursorPos(&mut cp);
+        let (nx, ny) = clamp_in_work(nx, ny, w, hgt, cp.x, cp.y);
         let _ = SetWindowPos(h, Some(HWND_TOPMOST), nx, ny, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
         GEO.with(|g| {
             let mut c = g.borrow_mut();
@@ -875,6 +1007,33 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
     match msg {
         WM_APP_REFRESH => {
             sync_dpi(h);
+            // 主题 / 按钮定制变化后按新宽度重新排版：保持底边与右边缘位置不跳出工作区
+            let l = layout_now();
+            if l.w > 0 {
+                GEO.with(|g| {
+                    let mut c = g.borrow_mut();
+                    let (nx, ny) = if c.shown {
+                        clamp_in_work(c.x + c.w - l.w, c.y + c.h - l.h, l.w, l.h, c.x, c.y)
+                    } else {
+                        (c.x, c.y)
+                    };
+                    c.x = nx;
+                    c.y = ny;
+                    c.w = l.w;
+                    c.h = l.h;
+                    if c.shown {
+                        let _ = SetWindowPos(
+                            h,
+                            Some(HWND_TOPMOST),
+                            nx,
+                            ny,
+                            l.w,
+                            l.h,
+                            SWP_NOACTIVATE,
+                        );
+                    }
+                });
+            }
             let _ = InvalidateRect(Some(h), None, false);
             LRESULT(0)
         }

@@ -285,6 +285,21 @@ pub fn round_window(h: HWND, border: Option<(u8, u8, u8)>) -> bool {
     }
 }
 
+/// 打开 / 关闭 DWM 给顶层窗画的投影（DWMWA_NCRENDERING_POLICY：USEWINDOWSTYLE=0 / DISABLED=1）。
+/// 关闭投影后 Win11 圆角仍由 DWMWA_WINDOW_CORNER_PREFERENCE 生效，只是四周不再有柔和阴影。
+pub fn set_window_shadow(h: HWND, on: bool) {
+    let policy: i32 = if on { 0 } else { 1 };
+    unsafe {
+        // DWMWA_NCRENDERING_POLICY(2)
+        let _ = DwmSetWindowAttribute(
+            h,
+            DWMWINDOWATTRIBUTE(2),
+            &policy as *const i32 as *const core::ffi::c_void,
+            4,
+        );
+    }
+}
+
 /// 设置 DWM 绘制的 1px 窗口描边颜色（COLORREF = 0x00BBGGRR）。
 pub fn set_border_color(h: HWND, border: (u8, u8, u8)) {
     let color: u32 = (border.0 as u32) | ((border.1 as u32) << 8) | ((border.2 as u32) << 16);
