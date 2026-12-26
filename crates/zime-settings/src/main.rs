@@ -48,37 +48,6 @@ const TABS: [(Tab, &str); 8] = [
     (Tab::About, "关于"),
 ];
 
-/// 设置搜索索引（V1.4.9 T9）：（设置项标题，所在标签页，额外关键词）。
-const SEARCH_ITEMS: &[(&str, Tab, &str)] = &[
-    ("输出方案 / 全拼 / 双拼", Tab::General, "方案 schema 全拼 双拼 rime_ice 自然码 emoji 表情"),
-    ("模糊音", Tab::General, "模糊音 平翘舌 前后鼻音 方言 fuzzy"),
-    ("候选排列方向", Tab::General, "横排 竖排 方向 layout vertical horizontal"),
-    ("每页候选数", Tab::General, "每页 候选 数量 page"),
-    ("状态栏按钮显示", Tab::General, "状态栏 按钮 隐藏 显示 截图 简繁 语音 设置 ascii full punct trad shot voice settings bar_show"),
-    ("状态栏自动隐藏与时长", Tab::General, "状态栏 自动隐藏 停留 时长 bar_auto_hide bar_hide_secs"),
-    ("符号与中英标点", Tab::General, "符号 标点 sym_mid 全角 半角"),
-    ("主题模式与预设配色", Tab::Appearance, "主题 深色 浅色 预设 paper eyecare indigo blossom 配色 颜色 theme theme_preset"),
-    ("候选窗不透明度与投影", Tab::Appearance, "不透明度 透明度 投影 阴影 opacity shadow cand_opacity cand_shadow"),
-    ("候选窗字号与字重", Tab::Appearance, "字号 字体大小 字重 fontsize fontweight"),
-    ("候选窗中文字体 / 拼音字体", Tab::Appearance, "字体 中文字体 拼音字体 font font_cn font_py 字体筛选"),
-    ("候选窗背景 / 文字 / 强调色", Tab::Appearance, "背景色 文字色 强调色 颜色 cand_bg cand_text cand_hl 自定义颜色"),
-    ("候选窗形态（双行 / 单行 / 面板）", Tab::Appearance, "形态 双行 单行 紧凑 折行 面板 cand_style single_wrap"),
-    ("候选选中底色与单行拼音", Tab::Appearance, "选中 底色 sel_fill 单行 拼音 single_py"),
-    ("全局快捷键 / 截图键 / 语音键", Tab::Shortcuts, "快捷键 热键 截图 语音 中英切换 简繁 标点 hotkey hot_shot_key"),
-    ("按键与快捷操作说明", Tab::Shortcuts, "按键 帮助 翻页 选词 回车 空格 说明"),
-    ("输入法顺序 / 默认输入法 / 移除恢复", Tab::InputMethods, "输入法 顺序 默认 删除 移除 恢复 列表 im"),
-    ("语音模型与语音包下载", Tab::Voice, "语音 模型 下载 语音包 vpack asr 离线"),
-    ("语音云端识别与 API Key", Tab::Voice, "语音 云端 openai api key 模型 接口 连接测试"),
-    ("语音触发方式（按住 / 切换）", Tab::Voice, "语音 触发 按住 hold toggle voice_mode"),
-    ("词库概况 / 同步目录 / 打开目录", Tab::Dict, "词库 同步 目录 rime 快照 dict syncdir"),
-    ("用户词条列表", Tab::Dict, "用户词 词条 列表 dictwords 清空 展开"),
-    ("学习与词频管理（自造词 / 置顶 / 降权）", Tab::Dict, "词频 自造词 置顶 降权 删除 清空 学习 zfreq"),
-    ("自定义短语", Tab::Dict, "短语 自定义短语 缩写 phrases zphrase 添加"),
-    ("配置导入 / 导出", Tab::General, "配置 导入 导出 备份 config.ini 恢复 迁移 cfgexport cfgimport"),
-    ("在线更新 / 更新源", Tab::Update, "更新 升级 新版本 下载 update url"),
-    ("关于 / 版本 / 诊断包", Tab::About, "关于 版本 诊断 日志 诊断包"),
-];
-
 /// 云端识别供应商选项（与服务端 `voice_provider` 对应；默认关闭）。
 const PROVIDERS: [(&str, &str); 2] = [("none", "关闭（仅本地识别）"), ("openai", "OpenAI 兼容接口")];
 
@@ -830,6 +799,10 @@ struct App {
     note: String,
     /// 正在录制哪一个热键（HOT_ACTS 下标）；None = 没在录
     recording: Option<usize>,
+    /// 已启用但被其他程序占用的全局热键下标（HOTCHECK 探测结果）
+    hot_busy: Vec<usize>,
+    /// 快捷键页的冲突 / 改键提示（完整显示，不走底部截断）
+    hot_note: String,
     /// 是否显示首启欢迎卡片（点「知道了」后写 welcome=1 并不再显示）
     show_welcome: bool,
     tab: Tab,
@@ -895,8 +868,6 @@ struct App {
     /// 自定义短语添加表单（T6）
     phrase_code: String,
     phrase_text: String,
-    /// 设置搜索（T9）：搜索框文本
-    search_query: String,
     /// 配置导入导出（T9）：文件路径、提示、进行中、导入二次确认
     cfg_io_path: String,
     cfg_io_note: String,
@@ -1061,11 +1032,9 @@ enum Message {
     PhraseText(String),
     PhraseAdd,
     PhraseDone(String),
-    /// 设置搜索（T9）：输入关键词、点击结果跳转标签页
-    SearchInput(String),
-    SearchGoto(Tab),
-    /// 配置导入导出（T9）：路径输入、导出、导入（二次确认）、完成
+    /// 配置导入导出（T9）：文件路径选择/输入、导出、导入（二次确认）、完成
     CfgIoPath(String),
+    CfgPickImport,
     CfgExport,
     CfgImportAsk,
     CfgImportCancel,
@@ -1221,6 +1190,8 @@ impl App {
             starting_service: false,
             note: String::new(),
             recording: None,
+            hot_busy: Vec::new(),
+            hot_note: String::new(),
             show_welcome: welcome_pending(),
             tab,
             models: Vec::new(),
@@ -1260,7 +1231,6 @@ impl App {
             zfreq_confirm: None,
             phrase_code: String::new(),
             phrase_text: String::new(),
-            search_query: String::new(),
             cfg_io_path: config_path().with_file_name("config-export.ini").to_string_lossy().to_string(),
             cfg_io_note: String::new(),
             cfg_io_busy: None,
@@ -1759,6 +1729,9 @@ impl App {
                 self.im_restore_confirm = None;
                 self.confirm_clear = false;
                 self.zfreq_confirm = None;
+                if t == Tab::Shortcuts {
+                    self.refresh_hot_conflicts();
+                }
                 if t == Tab::Dict {
                     self.reload_dict();
                     self.reload_zfreq();
@@ -2293,26 +2266,36 @@ impl App {
                     self.phrase_text.clear();
                 }
             }
-            Message::SearchInput(q) => {
-                self.search_query = q;
-            }
-            Message::SearchGoto(t) => {
-                self.search_query.clear();
-                self.note = format!("已跳转到「{}」标签页。", tab_title(t));
-                return self.update(Message::Tab(t));
-            }
             Message::CfgIoPath(v) => {
                 self.cfg_io_path = v;
+            }
+            Message::CfgPickImport => {
+                match pick_cfg_open() {
+                    Some(p) => {
+                        self.cfg_io_path = p;
+                        self.cfg_io_note.clear();
+                    }
+                    None => self.cfg_io_note = "未选择配置文件。".to_string(),
+                }
             }
             Message::CfgExport => {
                 if self.cfg_io_busy.is_some() {
                     return Task::none();
                 }
-                let path = self.cfg_io_path.trim().to_string();
-                if path.is_empty() {
-                    self.cfg_io_note = "请先填写导出文件路径（绝对路径，如 C:\\Users\\你\\zime-config.ini）。".to_string();
-                    return Task::none();
-                }
+                let path = if self.cfg_io_path.trim().is_empty() {
+                    match pick_cfg_save() {
+                        Some(p) => {
+                            self.cfg_io_path = p.clone();
+                            p
+                        }
+                        None => {
+                            self.cfg_io_note = "未选择导出位置。".to_string();
+                            return Task::none();
+                        }
+                    }
+                } else {
+                    self.cfg_io_path.trim().to_string()
+                };
                 self.cfg_io_confirm = false;
                 self.cfg_io_busy = Some(format!("正在导出配置到 {}…", path));
                 self.cfg_io_note.clear();
@@ -2328,8 +2311,13 @@ impl App {
                     return Task::none();
                 }
                 if self.cfg_io_path.trim().is_empty() {
-                    self.cfg_io_note = "请先填写要导入的配置文件路径（绝对路径）。".to_string();
-                    return Task::none();
+                    match pick_cfg_open() {
+                        Some(p) => self.cfg_io_path = p,
+                        None => {
+                            self.cfg_io_note = "未选择配置文件。".to_string();
+                            return Task::none();
+                        }
+                    }
                 }
                 self.cfg_io_confirm = true;
                 self.cfg_io_note.clear();
@@ -2654,6 +2642,7 @@ impl App {
             Message::HotToggle(idx, on) => {
                 if idx < HOT_N {
                     self.draft.hot_on[idx] = on;
+                    self.refresh_hot_conflicts();
                 }
             }
             Message::HotRecord(idx) => {
@@ -2677,9 +2666,14 @@ impl App {
                 }
                 if let Some(spec) = key_to_spec(&key, mods) {
                     if let Some(im) = self.im_recording.clone() {
-                        // 输入法切换热键：与正在启用的全局动作 / 其它输入法重键时提示并放弃本次录制
+                        // 输入法切换热键：先查内部重键，再探测系统/第三方占用，冲突时放弃本次录制
                         if let Some(who) = self.im_hot_conflict(&spec, &im) {
                             self.im_note = format!("该快捷键已被「{}」占用，请换一组。", who);
+                        } else if Self::hot_probe(&spec) == 1 {
+                            self.im_note = format!(
+                                "快捷键 {} 已被其他程序占用，请换一组。",
+                                pretty_hot(&spec)
+                            );
                         } else {
                             self.draft.im_hot.retain(|(s, _)| !s.eq_ignore_ascii_case(&im));
                             self.draft.im_hot.push((im, spec));
@@ -2691,9 +2685,24 @@ impl App {
                     }
                     if let Some(which) = self.recording {
                         if which < HOT_N {
-                            self.draft.hot_key[which] = spec;
+                            if let Some(who) = self.hot_draft_conflict(&spec, Some(which)) {
+                                self.hot_note = format!(
+                                    "组合 {} 已被「{}」占用，请换一组；已保留原键位。",
+                                    pretty_hot(&spec),
+                                    who
+                                );
+                            } else if Self::hot_probe(&spec) == 1 {
+                                self.hot_note = format!(
+                                    "组合 {} 已被其他程序占用，请换一组；已保留原键位。",
+                                    pretty_hot(&spec)
+                                );
+                            } else {
+                                self.draft.hot_key[which] = spec;
+                                self.hot_note.clear();
+                            }
                         }
                         self.recording = None;
+                        self.refresh_hot_conflicts();
                     }
                 }
             }
@@ -2903,14 +2912,8 @@ impl App {
         for (tab, title) in TABS {
             tabs = tabs.push(self.tab_button(tab, title));
         }
-        let search_in = text_input("搜索设置项（如 候选字号 / 语音 / 热键）", &self.search_query)
-            .on_input(Message::SearchInput)
-            .padding([7, 10])
-            .size(13)
-            .width(Length::Fixed(270.0))
-            .style(text_input_style);
         let tabbar = container(
-            row![tabs, Space::new().width(Length::Fill), search_in]
+            row![tabs, Space::new().width(Length::Fill)]
                 .align_y(iced::Alignment::Center)
                 .width(Length::Fill),
         )
@@ -2934,16 +2937,8 @@ impl App {
             Tab::Update => "body-update",
             Tab::About => "body-about",
         };
-        // 设置搜索（T9）：输入关键词时把正文替换为结果列表，点击结果跳转到对应标签页
-        let searching = !self.search_query.trim().is_empty();
         // 外观页把「实时预览」钉在滚动区上方：滚到下面的字号 / 颜色选项时也能看到效果
-        let body: Element<'_, Message> = if searching {
-            scrollable(column![self.view_search_results(u)])
-                .style(scrollable_style)
-                .id("body-search")
-                .height(Length::Fill)
-                .into()
-        } else if self.tab == Tab::Appearance {
+        let body: Element<'_, Message> = if self.tab == Tab::Appearance {
             column![
                 container(self.cand_preview(u))
                     .padding(iced::Padding { top: 0.0, right: 0.0, bottom: 12.0, left: 0.0 })
@@ -3083,95 +3078,42 @@ impl App {
         items
     }
 
-    /// 设置搜索结果页（T9）：按标题 / 关键词 / 标签页名匹配，点击跳到对应标签页。
-    fn view_search_results(&self, u: Ui) -> Element<'_, Message> {
-        let q = self.search_query.trim().to_lowercase();
-        let hits: Vec<(&str, Tab, &str)> = SEARCH_ITEMS
-            .iter()
-            .filter(|(title, tab, keys)| {
-                title.to_lowercase().contains(&q)
-                    || keys.to_lowercase().contains(&q)
-                    || tab_title(*tab).to_lowercase().contains(&q)
-            })
-            .copied()
-            .collect();
-        let mut col = column![
-            section_title("设置搜索", u),
-            text(format!(
-                "关键词「{}」：找到 {} 项（点击右侧按钮或标签名跳转到对应标签页）",
-                self.search_query.trim(),
-                hits.len()
-            ))
-            .size(12)
-            .color(u.muted),
-        ]
-        .spacing(8);
-        if hits.is_empty() {
-            col = col.push(
-                text("没有匹配的设置项，试试「候选」「字号」「颜色」「语音」「热键」「状态栏」「短语」「配置」等关键词。")
-                    .size(12)
-                    .color(u.muted),
-            );
-        }
-        for (title, tab, keys) in hits.into_iter().take(16) {
-            let bd = u.border;
-            let bg = u.hover;
-            let line = row![
-                text(title.to_string()).size(13).color(u.txt),
-                text(keys.to_string()).size(11).color(u.muted),
-                Space::new().width(Length::Fill),
-                button(text(tab_title(tab)).size(12))
-                    .padding([4, 12])
-                    .style(secondary_button)
-                    .on_press(Message::SearchGoto(tab)),
-            ]
-            .spacing(10)
-            .align_y(iced::Alignment::Center);
-            col = col.push(
-                container(line)
-                    .padding([6, 10])
-                    .width(Length::Fill)
-                    .style(move |_: &Theme| container::Style {
-                        background: Some(Background::Color(bg)),
-                        border: Border { color: bd, width: 1.0, radius: 8.0.into() },
-                        ..Default::default()
-                    }),
-            );
-        }
-        card(col.into(), u)
-    }
-
     /// 常用标签页 · 配置导入 / 导出（T9）。
     fn view_config_io(&self, u: Ui) -> Element<'_, Message> {
         let busy = self.cfg_io_busy.is_some();
-        let path = self.cfg_io_path.trim().to_string();
         let mut col = column![
             section_title("配置导入 / 导出", u),
-            text("导出当前配置、置顶与自定义词、学习词频和自定义短语到绝对路径 .ini 文件（不含语音密钥与输入原文）；导入会校验并备份旧文件为 .bak，失败自动回滚，且保留本机语音密钥。外观、主题、状态栏等导入后立即生效；输入方案、模糊音、学习开关与同步目录在重启服务后完全生效。")
+            text("导出当前配置、置顶与自定义词、学习词频和自定义短语到 .ini 文件（不含语音密钥与输入原文）；导入会校验并备份旧文件为 .bak，失败自动回滚，且保留本机语音密钥。路径留空时点按钮直接弹出文件选择框，也可手填绝对路径。外观、主题、状态栏等导入后立即生效；输入方案、模糊音、学习开关与同步目录在重启服务后完全生效。")
                 .size(12)
                 .color(u.muted),
         ]
         .spacing(8);
-        col = col.push(input_field(
-            "文件路径",
-            text_input("例如 C:\\Users\\你\\zime-config.ini", &self.cfg_io_path)
-                .on_input(Message::CfgIoPath)
-                .padding([7, 10])
-                .size(13)
-                .style(text_input_style)
-                .into(),
-            u,
-        ));
         col = col.push(
             row![
-                button(text(if busy { "处理中…" } else { "导出配置" }).size(12))
+                text_input("例如 C:\\Users\\你\\zime-config.ini", &self.cfg_io_path)
+                    .on_input(Message::CfgIoPath)
+                    .padding([7, 10])
+                    .size(13)
+                    .style(text_input_style)
+                    .width(Length::Fill),
+                button(text("浏览…").size(12))
+                    .padding([6, 12])
+                    .style(secondary_button)
+                    .on_press(Message::CfgPickImport),
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center),
+        );
+        col = col.push(
+            row![
+                button(text(if busy { "处理中…" } else { "导出配置…" }).size(12))
                     .padding([6, 14])
                     .style(secondary_button)
-                    .on_press_maybe(if busy || path.is_empty() { None } else { Some(Message::CfgExport) }),
+                    .on_press_maybe(if busy { None } else { Some(Message::CfgExport) }),
                 button(text("导入配置…").size(12))
                     .padding([6, 14])
                     .style(secondary_button)
-                    .on_press_maybe(if busy || path.is_empty() { None } else { Some(Message::CfgImportAsk) }),
+                    .on_press_maybe(if busy { None } else { Some(Message::CfgImportAsk) }),
             ]
             .spacing(8),
         );
@@ -4175,7 +4117,7 @@ impl App {
         let col = column![
             section_title("诊断", u),
             btns,
-            text("诊断包（zip）含当前配置、服务/探针日志尾部、崩溃记录与系统信息，排查问题时发给开发者即可。")
+            text("诊断包（zip）含脱敏后的当前配置（不含语音密钥）、服务/探针日志尾部、崩溃记录与系统信息，排查问题时发给开发者即可。")
                 .size(12)
                 .color(u.muted),
         ]
@@ -4214,31 +4156,30 @@ impl App {
         ]
         .spacing(8)
         .align_y(iced::Alignment::Center);
-        let mut btns = row![].spacing(14);
-        for (id, name) in BAR_SHOW_ITEMS.iter() {
-            let on = self.draft.bar_show.iter().any(|x| x == id);
-            let cb = checkbox(on)
-                .label(*name)
-                .style(checkbox_style)
-                .on_toggle(move |_| Message::BarShowToggle(id));
-            btns = btns.push(cb);
+        // 7 个复选按钮按 4 + 3 分两行通栏排布：单行宽度会撑出卡片右边界造成裁切
+        let mut btn_rows: Vec<Element<'_, Message>> = Vec::new();
+        for chunk in BAR_SHOW_ITEMS.chunks(4) {
+            let mut r = row![].spacing(16);
+            for (id, name) in chunk {
+                let on = self.draft.bar_show.iter().any(|x| x == id);
+                let cb = checkbox(on)
+                    .label(*name)
+                    .size(13)
+                    .style(checkbox_style)
+                    .on_toggle(move |_| Message::BarShowToggle(id));
+                r = r.push(cb);
+            }
+            btn_rows.push(r.into());
         }
         let col = column![
             section_title("状态栏", u),
             head,
             input_field("隐藏等待时长", secs.into(), u),
-            input_field(
-                "状态栏按钮",
-                column![
-                    btns,
-                    text("勾选要在状态栏上显示的按钮（至少保留一个；取消到最后一个时不会再隐藏）。按钮顺序固定，状态栏宽度随可见按钮自动收窄；隐藏的按钮只影响显示，对应功能仍可用快捷键或设置里的开关控制。")
-                        .size(12)
-                        .color(u.muted),
-                ]
-                .spacing(6)
-                .into(),
-                u
-            ),
+            text("状态栏按钮").size(13).color(u.txt),
+            column(btn_rows).spacing(6),
+            text("勾选要在状态栏上显示的按钮（至少保留一个；取消到最后一个时不会再隐藏）。按钮顺序固定，状态栏宽度随可见按钮自动收窄；隐藏的按钮只影响显示，对应功能仍可用快捷键或设置里的开关控制。")
+                .size(12)
+                .color(u.muted),
             text("自动隐藏只按「是否正在输入」判断：打字时状态栏必定显示，停手到点才收起；切换窗口或切换输入法不再让它立刻闪现或闪退。鼠标停在状态栏上时不会收起。关闭自动隐藏后，状态栏在输入后一直显示，可用状态栏热键（默认 Ctrl+Alt+B）手动收起或呼出。")
                 .size(12)
                 .color(u.muted),
@@ -4733,14 +4674,21 @@ impl App {
     fn hot_row(&self, idx: usize, u: Ui) -> Element<'_, Message> {
         let act = &HOT_ACTS[idx];
         let recording = self.recording == Some(idx);
-        let key_txt = if recording { "请按下新组合…".to_string() } else { pretty_hot(&self.draft.hot_key[idx]) };
+        let busy = self.hot_busy.contains(&idx);
+        let key_txt = if recording {
+            "请按下新组合…".to_string()
+        } else if busy {
+            format!("{}（被占用）", pretty_hot(&self.draft.hot_key[idx]))
+        } else {
+            pretty_hot(&self.draft.hot_key[idx])
+        };
         let rec_msg = if recording { Message::CancelRecord } else { Message::HotRecord(idx) };
         let enabled = self.draft.hot_on[idx];
         column![
             row![
                 checkbox(enabled).label(act.title).style(checkbox_style).on_toggle(move |v| Message::HotToggle(idx, v)),
                 Space::new().width(Length::Fill),
-                text(key_txt).size(13).color(if recording { u.accent } else { u.txt }),
+                text(key_txt).size(13).color(if recording { u.accent } else if busy { u.warn } else { u.txt }),
                 button(text(if recording { "取消录制" } else { "改键" }).size(12))
                     .padding([5, 12])
                     .style(secondary_button)
@@ -4757,11 +4705,30 @@ impl App {
     fn view_shortcuts(&self, u: Ui) -> Element<'_, Message> {
         let mut col = column![
             section_title("全局快捷键", u),
-            text("勾选即启用，点「改键」后按下新的组合即可；未勾选的热键不占用任何按键。")
+            text("勾选即启用，点「改键」后按下新的组合即可；未勾选的热键不占用任何按键。录制时会实时检测与 Zime 内部及系统/其他程序的冲突。")
                 .size(12)
                 .color(u.muted),
         ]
         .spacing(10);
+        if !self.hot_busy.is_empty() {
+            let names: Vec<String> = self
+                .hot_busy
+                .iter()
+                .map(|&i| format!("{}（{}）", HOT_ACTS[i].title, pretty_hot(&self.draft.hot_key[i])))
+                .collect();
+            col = col.push(
+                text(format!(
+                    "检测到 {} 组已启用快捷键被其他程序占用：{}。点对应行的「改键」换一组，或关闭该开关。",
+                    names.len(),
+                    names.join("、")
+                ))
+                .size(12)
+                .color(u.warn),
+            );
+        }
+        if !self.hot_note.is_empty() {
+            col = col.push(text(self.hot_note.clone()).size(12).color(u.warn));
+        }
         for i in 0..HOT_N {
             col = col.push(self.hot_row(i, u));
             if HOT_ACTS[i].id == "voice" {
@@ -4793,12 +4760,58 @@ impl App {
             );
         } else {
             col = col.push(
-                text("若提示被占用，说明别的程序先注册了这组键，换一组即可；失败时会保留原键位。")
+                text("若某组键显示「被占用」，说明别的程序先注册了它；换一组或关闭开关，应用失败时会保留原键位。")
                     .size(12)
                     .color(u.muted),
             );
         }
         card(col.into(), u)
+    }
+
+    /// 服务端只读探测某组合的占用情况：0 空闲 / 1 被其他程序占用 / 2 本服务已注册 / 3 非法。
+    fn hot_probe(spec: &str) -> u8 {
+        match server_request(&format!("HOTCHECK {}", hex_or_dash(spec))) {
+            Some(r) => r
+                .trim()
+                .strip_prefix("OK hotcheck ")
+                .and_then(|v| v.trim().parse::<u8>().ok())
+                .unwrap_or(0),
+            None => 0,
+        }
+    }
+
+    /// 重新探测所有已启用全局热键的外部占用情况（进入快捷键页 / 改开关时调用）。
+    fn refresh_hot_conflicts(&mut self) {
+        self.hot_busy.clear();
+        if !self.service_ok {
+            return;
+        }
+        for i in 0..HOT_N {
+            if self.draft.hot_on[i] && Self::hot_probe(&self.draft.hot_key[i]) == 1 {
+                self.hot_busy.push(i);
+            }
+        }
+    }
+
+    /// 草稿内部的快捷键冲突：命中另一个已启用的全局动作或输入法切换键时返回占用者。
+    fn hot_draft_conflict(&self, spec: &str, for_idx: Option<usize>) -> Option<String> {
+        for i in 0..HOT_N {
+            if Some(i) != for_idx && self.draft.hot_on[i] && self.draft.hot_key[i] == spec {
+                return Some(format!("全局快捷键「{}」", HOT_ACTS[i].title));
+            }
+        }
+        for (s, k) in &self.draft.im_hot {
+            if k == spec {
+                let name = self
+                    .ims
+                    .iter()
+                    .find(|r| r.spec.eq_ignore_ascii_case(s))
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| s.clone());
+                return Some(format!("输入法「{}」的切换快捷键", name));
+            }
+        }
+        None
     }
 
     /// 录制输入法切换快捷键时的冲突检查：命中另一个输入法或已启用的全局动作时返回占用者。
@@ -5315,7 +5328,7 @@ fn describe_err(key: &str, resp: &str) -> String {
     } else if resp.starts_with("ERR bar_hide_secs") {
         format!("{}：请输入 1–3600 之间的整数（秒）", label_of(key))
     } else if resp.starts_with("ERR cand_opacity") {
-        format!("{}：取值超出范围（60–100）", label_of(key))
+        format!("{}：取值超出范围（85–100）", label_of(key))
     } else if resp.starts_with("ERR cand_shadow") {
         format!("{}：取值无效（可选 0 / 1）", label_of(key))
     } else if resp.starts_with("ERR bar_show") {
@@ -6395,11 +6408,6 @@ fn human_bytes(n: u64) -> String {
     }
 }
 
-/// 标签页中文名（设置搜索结果显示用）。
-fn tab_title(tab: Tab) -> &'static str {
-    TABS.iter().find(|(t, _)| *t == tab).map(|(_, n)| *n).unwrap_or("")
-}
-
 /// CFGEXPORT 应答 → 中文提示。
 fn format_cfgexport_result(path: &str, resp: &str) -> String {
     if let Some(rest) = resp.trim().strip_prefix("OK cfgexport ") {
@@ -7079,8 +7087,14 @@ fn pick_tsv_file() -> Option<String> {
     pick_open_file("选择要导入的词库 TSV", "词库 TSV (*.tsv;*.txt)", "*.tsv;*.txt")
 }
 
-/// 系统保存对话框（IFileSaveDialog）：选导出词库 TSV 的位置 → 绝对路径；取消返回 None。
-fn pick_tsv_save() -> Option<String> {
+/// 系统保存对话框（IFileSaveDialog）的通用实现：选导出位置 → 绝对路径；取消返回 None。
+fn pick_save_file(
+    title: &str,
+    filter_name: &str,
+    filter_spec: &str,
+    default_ext: &str,
+    default_name: &str,
+) -> Option<String> {
     use windows::core::PCWSTR;
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
@@ -7088,11 +7102,11 @@ fn pick_tsv_save() -> Option<String> {
     };
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{FileSaveDialog, IFileSaveDialog, SIGDN_FILESYSPATH};
-    let wtitle = zime_reg::wide0("导出用户词库 TSV");
-    let wname = zime_reg::wide0("词库 TSV (*.tsv)");
-    let wspec = zime_reg::wide0("*.tsv");
-    let wext = zime_reg::wide0("tsv");
-    let wfile = zime_reg::wide0("Zime-用户词库.tsv");
+    let wtitle = zime_reg::wide0(title);
+    let wname = zime_reg::wide0(filter_name);
+    let wspec = zime_reg::wide0(filter_spec);
+    let wext = zime_reg::wide0(default_ext);
+    let wfile = zime_reg::wide0(default_name);
     unsafe {
         let inited = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).is_ok();
         let r = (|| -> Option<String> {
@@ -7118,6 +7132,27 @@ fn pick_tsv_save() -> Option<String> {
         }
         r
     }
+}
+
+/// 选要导入的配置备份 .ini。
+fn pick_cfg_open() -> Option<String> {
+    pick_open_file("选择要导入的 Zime 配置文件", "Zime 配置 (*.ini;*.txt)", "*.ini;*.txt")
+}
+
+/// 选配置导出位置 .ini。
+fn pick_cfg_save() -> Option<String> {
+    pick_save_file(
+        "导出 Zime 配置",
+        "Zime 配置 (*.ini)",
+        "*.ini",
+        "ini",
+        "Zime-配置备份.ini",
+    )
+}
+
+/// 选导出词库 TSV 的位置。
+fn pick_tsv_save() -> Option<String> {
+    pick_save_file("导出用户词库 TSV", "词库 TSV (*.tsv)", "*.tsv", "tsv", "Zime-用户词库.tsv")
 }
 
 /// 枚举本机已安装的字体族名（GDI EnumFontFamiliesExW；去重、按名称排序）。
@@ -7761,7 +7796,9 @@ fn export_diag() -> Result<PathBuf, String> {
     };
 
     if let Ok(b) = std::fs::read(config_path()) {
-        add(&mut zw, "config.ini", &b)?;
+        let text = String::from_utf8_lossy(&b);
+        // 与 CFGEXPORT 同一口径：诊断包里的 config.ini 恒定清空 voice_key
+        add(&mut zw, "config.ini", zime_reg::sanitize_config_text(&text).as_bytes())?;
     }
     let logs = base.join("logs");
     for name in ["server.log", "probe.log"] {
@@ -8236,5 +8273,29 @@ mod tests {
         assert_eq!(rows[0].utc, "2026-12-26 01:02:03");
         assert!(parse_imremoved("OK imremoved 0").is_empty());
         assert!(parse_imremoved("ERR x").is_empty());
+    }
+
+    #[test]
+    fn export_diag_sanitizes_voice_key() {
+        use std::io::Read;
+        let dir = std::path::PathBuf::from(r"E:\test\scratch\zime_diag_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("ZIME_DATA_DIR", &dir);
+        std::fs::write(
+            dir.join("config.ini"),
+            "schema=rime_ice\nvoice_key=sk-diag-secret\npage=7\n",
+        )
+        .unwrap();
+        let zip_path = export_diag().expect("诊断包应生成成功");
+        let f = std::fs::File::open(&zip_path).unwrap();
+        let mut z = zip::ZipArchive::new(f).unwrap();
+        let mut s = String::new();
+        z.by_name("config.ini").unwrap().read_to_string(&mut s).unwrap();
+        assert!(s.contains("schema=rime_ice"));
+        assert!(s.contains("page=7"));
+        assert!(s.contains("voice_key=\n"));
+        assert!(!s.contains("sk-diag-secret"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

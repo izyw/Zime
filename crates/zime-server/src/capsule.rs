@@ -910,6 +910,22 @@ unsafe fn cursor_in_pill() -> bool {
 /// 定时器每拍：按采集电平平滑后重绘并更新；同时按光标位置刷新悬停态
 /// （胶囊上方是 alpha=0 的透明区，指针移到那里后本窗口收不到 WM_MOUSEMOVE，
 /// 所以悬停不能只靠鼠标消息维护）。
+/// 仅显示失败气泡时，若气泡文本与缩放未变且已渲染过，则这一拍无需全缓冲重绘。
+/// 胶囊会话激活时始终返回 false（波形/悬停/草稿需要逐帧更新）。
+fn bubble_frame_unchanged(
+    session: bool,
+    text: &str,
+    scale: f32,
+    cur_text: &str,
+    cur_scale: f32,
+    has_mask: bool,
+) -> bool {
+    !session
+        && has_mask
+        && text == cur_text
+        && (scale - cur_scale).abs() <= 0.01
+}
+
 unsafe fn tick(h: HWND) {
     let now = Instant::now();
     let (bubble_text, bubble_active) = match BUBBLE.lock().map(|g| g.clone()).unwrap_or_default() {
@@ -932,6 +948,16 @@ unsafe fn tick(h: HWND) {
         let mut b = cell.borrow_mut();
         let c = &mut *b;
         if c.w <= 0 || c.h <= 0 || c.bits.is_null() {
+            return;
+        }
+        if bubble_frame_unchanged(
+            session,
+            &bubble_text,
+            c.scale,
+            &c.bubble_text,
+            c.bubble_scale,
+            c.bubble_mask.is_some(),
+        ) {
             return;
         }
         if has_cp && session {
@@ -1641,5 +1667,16 @@ mod tests {
         if let Ok(mut g) = BUBBLE.lock() {
             *g = None;
         }
+    }
+
+    #[test]
+    fn bubble_only_skips_redraw_when_unchanged() {
+        assert!(bubble_frame_unchanged(false, "麦克风不可用", 1.0, "麦克风不可用", 1.0, true));
+        // 文本或 DPI 变化、尚未渲染过时需要重绘
+        assert!(!bubble_frame_unchanged(false, "新提示", 1.0, "旧提示", 1.0, true));
+        assert!(!bubble_frame_unchanged(false, "麦克风不可用", 1.5, "麦克风不可用", 1.0, true));
+        assert!(!bubble_frame_unchanged(false, "麦克风不可用", 1.0, "麦克风不可用", 1.0, false));
+        // 会话激活时始终逐帧绘制波形/悬停/草稿
+        assert!(!bubble_frame_unchanged(true, "麦克风不可用", 1.0, "麦克风不可用", 1.0, true));
     }
 }

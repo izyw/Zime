@@ -200,7 +200,7 @@ class Runner:
 
 def sec_proto(r, srv):
     print("\n[proto] 协议基础")
-    r.eq("HELLO 5", srv.rq("HELLO 5"), "OK 5 zime-server-%s" % os.environ.get("ZIME_VER", "1.5.1"))
+    r.eq("HELLO 5", srv.rq("HELLO 5"), "OK 5 zime-server-%s" % os.environ.get("ZIME_VER", "1.6.1"))
     r.eq("HELLO 4 拒绝", srv.rq("HELLO 4"), "ERR version expect 5")
     r.eq("PING", srv.rq("PING"), "PONG")
 
@@ -938,13 +938,23 @@ def sec_hotkey(r, srv):
     r.eq("改键 shift+ctrl+9 → 规范为 ctrl+shift+9", srv.rq("SET hot_shot_key shift+ctrl+9"),
          "OK hot_shot_key ctrl+shift+9")
     r.eq("CONF hot_shot_key 规范化", conf(srv).get("hot_shot_key"), "ctrl+shift+9")
-    r.eq("恢复 hot_shot_key 默认", srv.rq("SET hot_shot_key ctrl+alt+a"), "OK hot_shot_key ctrl+alt+a")
-    r.eq("CONF hot_shot_key 默认", conf(srv).get("hot_shot_key"), "ctrl+alt+a")
+    # 环境容错：用 HOTCHECK 探测默认截图键是否已被第三方程序占用；
+    # 占用时断言服务端正确拒绝并回滚旧键位，避免把环境冲突误报成代码回归。
+    shot_default_busy = srv.rq("HOTCHECK " + hx("ctrl+alt+a")) == "OK hotcheck 1"
+    if shot_default_busy:
+        r.eq("恢复 hot_shot_key 默认（外部占用→拒绝并回滚）",
+             srv.rq("SET hot_shot_key ctrl+alt+a"), "ERR hotkey busy")
+        r.eq("CONF hot_shot_key 占用回滚后保持原值", conf(srv).get("hot_shot_key"), "ctrl+shift+9")
+    else:
+        r.eq("恢复 hot_shot_key 默认", srv.rq("SET hot_shot_key ctrl+alt+a"),
+             "OK hot_shot_key ctrl+alt+a")
+        r.eq("CONF hot_shot_key 默认", conf(srv).get("hot_shot_key"), "ctrl+alt+a")
 
     # 非法键位 / 未知动作
     r.eq("badspec: 无修饰键", srv.rq("SET hot_shot_key a"), "ERR hotkey badspec")
     r.eq("badspec: 两个主键", srv.rq("SET hot_shot_key ctrl+a+b"), "ERR hotkey badspec")
-    r.eq("badspec 不改已有键位", conf(srv).get("hot_shot_key"), "ctrl+alt+a")
+    r.eq("badspec 不改已有键位", conf(srv).get("hot_shot_key"),
+         "ctrl+shift+9" if shot_default_busy else "ctrl+alt+a")
     r.eq("未知动作 hot_nope", srv.rq("SET hot_nope 1"), "ERR badarg")
     r.eq("未知动作 hot_nope_key", srv.rq("SET hot_nope_key ctrl+alt+z"), "ERR badarg")
 

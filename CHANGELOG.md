@@ -1,6 +1,23 @@
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.5.1`，每段 1~9、逢 9 进位：1.4.9 → 1.5.1），对外显示为 `V1.5.1`。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.6.1`，每段 1~9、逢 9 进位：1.5.1 → 1.6.1），对外显示为 `V1.6.1`。
+
+## [V1.6.1] — 2026-12-26
+
+版本号 `1.5.1 → 1.6.1`。本版在 V1.5.1 之后做复查打磨，覆盖隐私口径、短语正确性、设置交互、空闲与热路径性能、热键冲突检测、测试脚本恢复安全与实机覆盖：
+
+1. **诊断包脱敏**：`zime-reg::sanitize_config_text()` 作为配置脱敏单真源，服务端 `CFGEXPORT` 与设置界面 `export_diag()` 共用；诊断包内 `config.ini` 恒定清空 `voice_key`，不再随 zip 带出 DPAPI 密文，与配置导出口径一致。
+2. **自定义短语按代码精确展开**：新增 `PSlot::Phrase { code, title }`，注入时候选绑定短语代码，COMMIT 按 `code` 精确反查正文，消除不同短语首行标题撞车时误展开；短语已删除时退回标题而不误展开别条。
+3. **全角开关不改写短语正文**：`commit_text_fullwidth()` 对展开后的自定义短语正文跳过全角转换，`{date}` / `{time}` 展开结果保持半角，普通候选仍按全角开关转换。
+4. **移除「设置搜索」功能**：删除 `SEARCH_ITEMS` 静态索引、顶部搜索框、搜索结果页与相关消息/状态，界面改为纯标签页导航，避免静态索引与控件漂移；README 设置界面说明同步。
+5. **配置导入 / 导出增加系统文件选择框**：新增「浏览…」按钮与导入/导出 `IFileOpenDialog` / `IFileSaveDialog` 复用，路径留空时点导出/导入直接弹框，同时保留手填绝对路径。
+6. **胶囊气泡空闲重绘回收**：`capsule.rs` 的 `SetTimer`/`KillTimer` 本就按需启停；补充 `bubble_frame_unchanged()`，仅显示失败气泡且内容/缩放未变时跳过 16 ms 全缓冲重绘。
+7. **排序缓存热路径去读盘**：新增 `CFG_GEN` 配置代次（`load_config()` 读盘时递增），`RANK_CACHE` 键由模糊音字符串改存 `CFG_GEN`，`rank_items` 命中缓存不再 `metadata()` / 克隆整个 `Config`；`arrange_slots` 提前一次读配置保证外部编辑即时失效。
+8. **设置页「状态栏按钮」布局与文案**：7 个复选按钮原单行排在 100px 标签右侧，宽度超出卡片右边界造成右侧裁切；改为通栏 4 + 3 两行排布，说明文案通栏完整显示；同步修正 `ERR cand_opacity` 提示中的旧范围 `60–100` → `85–100`。
+9. **热键冲突检测**：新增 `hotkey::probe()` 与 `HOTCHECK <hex>` 只读探测（0 空闲 / 1 外部占用 / 2 本服务已注册 / 3 非法），与热键线程注册循环互斥、探测后立即注销不抢占按键；设置页录制热键时实时检查草稿内部重键与外部占用并拒绝冲突键位，进入「快捷键」页与切换开关时批量探测，页内标出「被占用」与具体组合；`regress.py` 引入 `HOTCHECK` 环境占用容错，在第三方占用默认截图键时断言拒绝并回滚，不再误报代码回归。
+10. **隔离测试脚本服务恢复安全**：`tools/run_daily_isolated.py` 停机前记录普通服务是否运行，用 `finally` + `atexit` + `SIGINT`/`SIGTERM` 保证异常与中断都会恢复；原本未运行则结束时不凭空拉起；停机状态文件写在隔离目录上级（不受 `--fresh` 清理），进程被强杀留下停机状态时下次运行自动恢复，启动失败重试并给出手动恢复命令。
+11. **实机覆盖与用户词表清理**：提取 `window::clamp_candidate_pos` / `bar::clamp_to_area` 纯函数并补多屏负坐标、混合 DPI、小工作区单测；`write_freq_entries` 改原子写；备份用户数据后通过 `ZFREQ DEL` 清理「中國」测试残留并将 `userfreq.tsv` 重复历史压缩为每词最高词频（17606 → 1100 行，备份 `E:\test\zime-userdata-backup-20261226`）；新增 `E:\test\scratch\verify_realtime.py` 实测 HOTCHECK、真实显示器/DPI 钳制、音频输入设备、语音胶囊窗口（LAYERED | NOACTIVATE、不抢焦点、自动隐藏）与输入法移除/恢复成对可逆（IMLIST 与注册表完全一致）。
+12. **验证**：`cargo test --workspace --release --offline` **130/130**；`tools/regress.py` **396/396**（20 张界面基线重录并同步 `docs/screenshots`）；`run_daily_isolated.py --fresh` 88/88 + 快检 13/13；`rare_words_test.py` 120/120 词、378/378 字；`verify_fixes.py`、`verify_polish.py`、`verify_realtime.py` 真实管道与实机专项全过。
 
 ## [V1.5.1] — 2026-12-26
 

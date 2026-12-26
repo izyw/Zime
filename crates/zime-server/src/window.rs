@@ -2385,24 +2385,8 @@ fn refresh_window() {
         // （扣掉任务栏），放不下就贴边 / 翻到光标上方。
         // 双保险：若服务误传了 (0,0)，前面已沿用窗口上一次的位置，绝不贴屏幕左上角。
         let (sx, sy) = (ax, ay);
-        let (wl, wt, wr, wb) = work_area(sx, sy);
-        let mut x = sx;
-        if x + w > wr {
-            x = wr - w - 4;
-        }
-        if x < wl {
-            x = wl;
-        }
-        let mut y = sy;
-        if y + hgt > wb {
-            y -= hgt + sc(28);
-        }
-        if y < wt {
-            y = wt;
-        }
-        if y + hgt > wb {
-            y = wb - hgt;
-        }
+        let wa = work_area(sx, sy);
+        let (x, y) = clamp_candidate_pos(sx, sy, w, hgt, sc(28), wa);
         let (fresh, need_pos, need_rgn) = WIN_GEO.with(|cell| {
             let c = cell.borrow();
             (
@@ -2469,6 +2453,36 @@ fn refresh_window() {
             w
         ));
     }
+}
+
+/// 把候选窗左上角夹进光标所在显示器的工作区（多屏混合 DPI 下的纯函数，坐标为物理像素）。
+/// 右下放不下时优先贴右边、再把 y 翻到光标上方；最后兜底保证不越过工作区上/下界。
+fn clamp_candidate_pos(
+    sx: i32,
+    sy: i32,
+    w: i32,
+    hgt: i32,
+    pad: i32,
+    (wl, wt, wr, wb): (i32, i32, i32, i32),
+) -> (i32, i32) {
+    let mut x = sx;
+    if x + w > wr {
+        x = wr - w - 4;
+    }
+    if x < wl {
+        x = wl;
+    }
+    let mut y = sy;
+    if y + hgt > wb {
+        y -= hgt + pad;
+    }
+    if y < wt {
+        y = wt;
+    }
+    if y + hgt > wb {
+        y = wb - hgt;
+    }
+    (x, y)
 }
 
 /// 点 (x, y) 所在显示器的可用工作区（左、上、右、下）。取不到就退回主屏。
@@ -3159,6 +3173,20 @@ mod tests {
             assert_eq!(tag_label(TAG_CORRECT), "纠");
             assert!(is_match_tag(TAG_FUZZY) && is_match_tag(TAG_CORRECT));
             assert!(!is_match_tag(TAG_CUSTOM));
+        }
+
+        #[test]
+        fn clamp_candidate_pos_handles_multi_monitor_and_flip() {
+            // 主屏下方贴边：翻转到光标上方
+            let primary = (0, 0, 1920, 1040);
+            assert_eq!(clamp_candidate_pos(1800, 1030, 300, 120, 28, primary), (1616, 882));
+            // 左侧副屏负坐标、工作区更高（125% 缩放）：按副屏工作区夹取
+            let left = (-1920, 0, 0, 1350);
+            assert_eq!(clamp_candidate_pos(-100, 1300, 300, 120, 28, left), (-304, 1152));
+            // 光标落在大屏右下：仍不越出该屏工作区
+            let right = (1920, 0, 5760, 2160);
+            let (x, y) = clamp_candidate_pos(5700, 2140, 300, 120, 28, right);
+            assert!(x + 300 <= right.2 && y + 120 <= right.3);
         }
     }
 }

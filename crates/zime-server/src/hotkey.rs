@@ -309,6 +309,10 @@ static SHARED: Mutex<Shared> = Mutex::new(Shared {
 });
 static CVAR: Condvar = Condvar::new();
 static TID: AtomicU32 = AtomicU32::new(0);
+/// 探测外部热键占用时与热键线程注册循环互斥，避免同时争抢同一组合。
+static PROBE_LOCK: Mutex<()> = Mutex::new(());
+/// 临时探测用的热键 ID（与 ID_BASE..ID_BASE+N+im.len() 不重叠）。
+const PROBE_ID: i32 = ID_BASE - 1;
 
 fn lock_shared() -> std::sync::MutexGuard<'static, Shared> {
     SHARED.lock().unwrap_or_else(|e| e.into_inner())
@@ -349,6 +353,46 @@ pub fn apply_all(on: &[bool; N], specs: &[String; N], im: &[(String, String)]) -
         s.ok.clone()
     } else {
         vec![false; total]
+    }
+}
+
+/// 只读探测某组快捷键当前是否被占用，不改动任何已有热键。
+/// 返回：0 = 空闲可用，1 = 被其他程序占用，2 = 已被本服务注册，3 = 写法非法。
+pub fn probe(spec: &str) -> u8 {
+    let Some(h) = parse(spec) else {
+        return 3;
+    };
+    let _guard = PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let s = lock_shared();
+        for i in 0..N {
+            if s.on[i]
+                && parse(&s.spec[i])
+                    .map(|x| x.canonical == h.canonical)
+                    .unwrap_or(false)
+            {
+                return 2;
+            }
+        }
+        for (_, key) in &s.im {
+            if parse(key).map(|x| x.canonical == h.canonical).unwrap_or(false) {
+                return 2;
+            }
+        }
+    }
+    unsafe {
+        let r = RegisterHotKey(
+            None,
+            PROBE_ID,
+            HOT_KEY_MODIFIERS(h.mods | MOD_NOREPEAT.0),
+            h.vk,
+        );
+        if r.is_ok() {
+            let _ = UnregisterHotKey(None, PROBE_ID);
+            0
+        } else {
+            1
+        }
     }
 }
 
@@ -401,6 +445,7 @@ pub fn start(on_act: fn(usize), on_shift_tap: fn()) {
                     (want, s.seq)
                 };
                 if seq != last_done {
+                    let _probe_guard = PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                     // 槽位数量变了（输入法增删）：全部注销后按新表重来
                     if want.len() != reg.len() {
                         for (i, r) in reg.iter().enumerate() {
@@ -585,5 +630,18 @@ mod tests {
                 assert_ne!(ACTS[i].default_key, ACTS[j].default_key);
             }
         }
+    }
+
+    #[test]
+    fn probe_rejects_invalid_and_does_not_steal_hotkey() {
+        assert_eq!(probe(""), 3);
+        assert_eq!(probe("a"), 3);
+        assert_eq!(probe("ctrl+f25"), 3);
+        // 探测必须无副作用：同一组合连续两次结果一致，且不占用按键
+        let spec = "ctrl+alt+shift+f24";
+        let a = probe(spec);
+        let b = probe(spec);
+        assert!(a == 0 || a == 1);
+        assert_eq!(a, b);
     }
 }

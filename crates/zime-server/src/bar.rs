@@ -833,13 +833,21 @@ fn work_area_at(x: i32, y: i32) -> RECT {
     }
 }
 
+/// 把矩形左上角夹进工作区 (l,t,r,b) 的纯函数（多屏混合 DPI 下坐标均为物理像素）。
+fn clamp_to_area(
+    x: i32,
+    y: i32,
+    w: i32,
+    hgt: i32,
+    (l, t, r, b): (i32, i32, i32, i32),
+) -> (i32, i32) {
+    (x.clamp(l, (r - w).max(l)), y.clamp(t, (b - hgt).max(t)))
+}
+
 /// 把矩形左上角夹进以 (px, py) 所在显示器的工作区（多屏时按所在屏夹取，不再只看主屏）。
 fn clamp_in_work(x: i32, y: i32, w: i32, hgt: i32, px: i32, py: i32) -> (i32, i32) {
     let wa = work_area_at(px, py);
-    (
-        x.clamp(wa.left, (wa.right - w).max(wa.left)),
-        y.clamp(wa.top, (wa.bottom - hgt).max(wa.top)),
-    )
+    clamp_to_area(x, y, w, hgt, (wa.left, wa.top, wa.right, wa.bottom))
 }
 
 /// 默认位置：光标所在显示器的工作区右下角、任务栏上方（与旧版主屏公式同构）。
@@ -1759,5 +1767,26 @@ pub fn update(st: Status) {
 pub fn set_start_pos(pos: Option<(i32, i32)>) {
     if let Ok(mut g) = START_POS.lock() {
         *g = pos;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_to_area_handles_multi_monitor_and_mixed_dpi() {
+        // 主屏 1920x1080（100%）
+        let primary = (0, 0, 1920, 1040);
+        assert_eq!(clamp_to_area(1900, 1030, 200, 40, primary), (1720, 1000));
+        // 左侧副屏（负坐标，125% 缩放后的物理像素）
+        let left = (-1920, 0, 0, 1350);
+        assert_eq!(clamp_to_area(-120, 1340, 200, 40, left), (-200, 1310));
+        assert_eq!(clamp_to_area(-100, -50, 200, 40, left), (-200, 0));
+        // 右侧高 DPI 副屏（4K 物理像素）
+        let right = (1920, 0, 5760, 2160);
+        assert_eq!(clamp_to_area(5700, 2140, 200, 40, right), (5560, 2120));
+        // 工作区比窗口还小：贴左上角，不产生负坐标
+        assert_eq!(clamp_to_area(50, 50, 500, 100, (0, 0, 100, 60)), (0, 0));
     }
 }

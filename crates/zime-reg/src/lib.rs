@@ -777,9 +777,38 @@ pub fn relaunch_elevated(args: &str) -> Result<(), String> {
     }
 }
 
+/// 配置文本脱敏：恒定清空 `voice_key`（DPAPI 密文或明文都不应离开本机）。
+/// 供服务端 `CFGEXPORT` 与设置界面诊断包共用，避免两处口径漂移。
+pub fn sanitize_config_text(text: &str) -> String {
+    let mut out: String = text
+        .lines()
+        .map(|l| {
+            if l.trim_start().starts_with("voice_key=") {
+                "voice_key="
+            } else {
+                l
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    out.push('\n');
+    out
+}
+
 #[cfg(test)]
 mod version_tests {
     use super::*;
+
+    #[test]
+    fn sanitize_config_text_clears_voice_key() {
+        let src = "schema=rime_ice\n  voice_key=sk-secret\ndata=abc\r\nvoice_key=\n";
+        let out = sanitize_config_text(src);
+        assert!(out.contains("schema=rime_ice"));
+        assert!(out.contains("data=abc"));
+        assert!(!out.contains("sk-secret"));
+        assert!(!out.contains("data=abc\r"));
+        assert!(out.contains("voice_key=\n"));
+    }
 
     #[test]
     fn display_rules() {

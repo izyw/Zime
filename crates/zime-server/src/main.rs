@@ -233,6 +233,12 @@ fn config_path() -> std::path::PathBuf {
 /// 配置缓存：每次 CAND / COMMIT / PUNCT 都要读 config.ini，但文件极少变。
 /// 按 (修改时间, 长度) 命中缓存，外部改动（编辑器保存）会重新读盘；save_config 写盘后清空。
 static CFG_CACHE: Mutex<Option<((std::time::SystemTime, u64), Config)>> = Mutex::new(None);
+/// 配置代次：每次磁盘配置被重新读取（含外部编辑）递增，作为排序缓存键的一部分，
+/// 让 `rank_items` 命中缓存时无需再读 config.ini / 克隆整个 Config。
+static CFG_GEN: AtomicU64 = AtomicU64::new(1);
+fn bump_cfg_gen() {
+    CFG_GEN.fetch_add(1, Ordering::SeqCst);
+}
 
 fn load_config() -> Config {
     let path = config_path();
@@ -391,6 +397,7 @@ fn load_config() -> Config {
             *g = Some((key, c.clone()));
         }
     }
+    bump_cfg_gen();
     c
 }
 
@@ -1393,11 +1400,11 @@ fn phrase_expand(body: &str) -> String {
         .replace("{time}", &time)
 }
 
-/// 若候选文本是某条短语的标题，返回展开后的完整正文；否则 None。
-fn phrase_resolve(title: &str) -> Option<String> {
+/// 按短语代码精确反查并展开完整正文；标题撞车时也不会误展开别的短语。
+fn phrase_resolve_by_code(code: &str) -> Option<String> {
     phrases_list()
         .iter()
-        .find(|(_, body)| phrase_title(body) == title)
+        .find(|(c, _)| c.eq_ignore_ascii_case(code))
         .map(|(_, body)| phrase_expand(body))
 }
 
@@ -1808,7 +1815,7 @@ fn write_freq_entries(entries: &[(String, u32)]) {
     for (w, n) in entries {
         s.push_str(&format!("{}\t{}\n", w, n));
     }
-    if let Err(e) = std::fs::write(&p, s) {
+    if let Err(e) = atomic_write(&p, s.as_bytes()) {
         log(&format!("ZFREQ write freq fail: {}", e));
     }
     if let Ok(mut g) = USER_FREQ.lock() {
@@ -2077,19 +2084,7 @@ const CFG_BACKUP_END: &str = "# ZIME_BACKUP_END";
 
 /// 导出脱敏：清空 voice_key（DPAPI 密文也不导出，避免泄露与跨机误用）。
 fn cfg_sanitize(text: &str) -> String {
-    let mut out: String = text
-        .lines()
-        .map(|l| {
-            if l.trim_start().starts_with("voice_key=") {
-                "voice_key="
-            } else {
-                l
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    out.push('\n');
-    out
+    zime_reg::sanitize_config_text(text)
 }
 
 /// 解析备份包：返回（脱敏 config.ini 正文, [(文件名, 解码后的内容)]）。
@@ -2310,6 +2305,7 @@ fn window_page_tags(spelling: &str, words: &[String]) -> Vec<u8> {
     for (i, word) in words.iter().enumerate() {
         let slot = slots.get(i);
         let mut tag = match slot {
+            Some(PSlot::Phrase { title, .. }) if title == word => window::TAG_PHRASE,
             Some(PSlot::Inj(w)) if w == word => {
                 classify_src_tag(
                     slot,
@@ -2360,6 +2356,7 @@ fn classify_src_tag(
     phrase: bool,
 ) -> u8 {
     match slot {
+        Some(PSlot::Phrase { .. }) => window::TAG_PHRASE,
         Some(PSlot::Inj(w)) if w == word => {
             if pinned {
                 // 置顶词由钉子标识，不重复画微标
@@ -2393,36 +2390,37 @@ pub(crate) fn menu_refresh() {
 
 /// 该拼写下应注入首页最前的人工词：置顶词在前、自定义词其次、自造词库最后；
 /// 已在候选里的不重复插入（排序时由 rank_items 的优先级位提到前面）。
-fn inject_words(spelling: &str, items: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let add = |w: &str, out: &mut Vec<String>| {
+fn inject_words(spelling: &str, items: &[String]) -> Vec<PSlot> {
+    let mut out: Vec<PSlot> = Vec::new();
+    let add = |slot: PSlot, out: &mut Vec<PSlot>| {
+        let w = slot.inj_text();
         if !w.is_empty()
             && !items.iter().any(|x| x == w)
-            && !out.iter().any(|x| x == w)
+            && !out.iter().any(|s| s.inj_text() == w)
             && !items.is_empty()
             && !suppressed_has(spelling, w)
         {
-            out.push(w.to_string());
+            out.push(slot);
         }
     };
     for (sp, w) in phrases_list().iter() {
         if !spelling.is_empty() && sp.eq_ignore_ascii_case(spelling) {
-            add(&phrase_title(w), &mut out);
+            add(PSlot::Phrase { code: sp.clone(), title: phrase_title(w) }, &mut out);
         }
     }
     for (sp, w) in pinned_list().iter() {
         if pair_matches(sp, spelling) {
-            add(w, &mut out);
+            add(PSlot::Inj(w.clone()), &mut out);
         }
     }
     for (sp, w) in custom_list().iter() {
         if pair_matches(sp, spelling) {
-            add(w, &mut out);
+            add(PSlot::Inj(w.clone()), &mut out);
         }
     }
     for (sp, w) in learned_list().iter() {
         if pair_matches(sp, spelling) {
-            add(w, &mut out);
+            add(PSlot::Inj(w.clone()), &mut out);
         }
     }
     out
@@ -2436,8 +2434,8 @@ fn bump_rank_gen() {
 }
 
 /// 排序结果缓存：只存「排序后的下标序列」不存候选文本。
-/// key = (拼写, 候选集合哈希, RANK_GEN, 模糊音配置, 纠错开关)。上限 256 条，满了整体清空。
-static RANK_CACHE: Mutex<Option<HashMap<(String, u64, u64, String, bool), Arc<Vec<usize>>>>> =
+/// key = (拼写, 候选集合哈希, RANK_GEN, CFG_GEN, 纠错开关)。上限 256 条，满了整体清空。
+static RANK_CACHE: Mutex<Option<HashMap<(String, u64, u64, u64, bool), Arc<Vec<usize>>>>> =
     Mutex::new(None);
 const RANK_CACHE_MAX: usize = 256;
 
@@ -2454,6 +2452,16 @@ fn rank_items_hash(items: &[String]) -> u64 {
     h
 }
 
+fn rank_cache_key(
+    spelling: &str,
+    items: &[String],
+    gen: u64,
+    cfg_gen: u64,
+    correction: bool,
+) -> (String, u64, u64, u64, bool) {
+    (spelling.to_string(), rank_items_hash(items), gen, cfg_gen, correction)
+}
+
 fn apply_rank_order(items: &[String], orig: &[usize], order: &[usize]) -> (Vec<String>, Vec<usize>) {
     (
         order.iter().map(|&i| items[i].clone()).collect(),
@@ -2468,20 +2476,14 @@ fn apply_rank_order(items: &[String], orig: &[usize], order: &[usize]) -> (Vec<S
 /// 全拼方案下，引擎带进来的模糊/邻键纠错候选（拼音与当前拼写不一致，如 moshi 里的「你是」）
 /// 排在精确候选之后，避免它们在别处被选过很多次后靠使用次数顶成首位。
 /// `items` 与 `orig` 同步重排返回。
-/// 结果按 (拼写, 候选集合, RANK_GEN, 模糊音, 纠错开关) 缓存排序下标，命中时不再逐词查读音。
+/// 结果按 (拼写, 候选集合, RANK_GEN, CFG_GEN, 纠错开关) 缓存排序下标，命中时不再读配置或逐词查读音。
 fn rank_items(spelling: &str, items: &[String], orig: &[usize]) -> (Vec<String>, Vec<usize>) {
     if items.len() <= 1 {
         return (items.to_vec(), orig.to_vec());
     }
     let gen = RANK_GEN.load(Ordering::SeqCst);
-    let cfg = load_config();
-    let cache_key = (
-        spelling.to_string(),
-        rank_items_hash(items),
-        gen,
-        cfg.fuzzy.clone(),
-        CORRECTION_ON.load(Ordering::Relaxed),
-    );
+    let cfg_gen = CFG_GEN.load(Ordering::SeqCst);
+    let cache_key = rank_cache_key(spelling, items, gen, cfg_gen, CORRECTION_ON.load(Ordering::Relaxed));
     if let Ok(g) = RANK_CACHE.lock() {
         if let Some(map) = g.as_ref() {
             if let Some(order) = map.get(&cache_key) {
@@ -2614,6 +2616,8 @@ fn rank_items(spelling: &str, items: &[String], orig: &[usize]) -> (Vec<String>,
 #[derive(Clone)]
 enum PSlot {
     Inj(String),
+    /// 自定义短语：记录 code 以便 COMMIT 精确反查完整正文，避免按首行标题反查时撞车。
+    Phrase { code: String, title: String },
     Engine(usize),
     Sym(usize),
     /// 长句补充候选：按音节给出的常用字（下标指向 LongState::pieces）
@@ -2623,6 +2627,17 @@ enum PSlot {
     SymCat(String),
     /// v 键符号面板分类内的具体符号（文本直接来自内置的 symbols_v 数据）
     VStr(String),
+}
+
+impl PSlot {
+    /// 注入槽位对应的显示文本（非注入槽位返回空串）。
+    fn inj_text(&self) -> &str {
+        match self {
+            PSlot::Inj(w) | PSlot::SymCat(w) | PSlot::VStr(w) => w,
+            PSlot::Phrase { title, .. } => title,
+            _ => "",
+        }
+    }
 }
 
 /// v 键符号面板的分类表：(引擎拼写代码, 面板显示名)。
@@ -3097,9 +3112,11 @@ fn arrange_slots(spelling: &str, c: &rime::Candidates) -> (Vec<String>, Vec<PSlo
         }
         return (items, slots, false);
     }
+    // 先读一次配置（含外部编辑检测并推进 CFG_GEN），rank_items 即可纯内存命中缓存
+    let cfg = load_config();
     let (eng0, orig0) = ordered_engine(spelling, &c.items);
     let (eng, orig) = rank_items(spelling, &eng0, &orig0);
-    let extra = symbol_slice(spelling, load_config().emoji);
+    let extra = symbol_slice(spelling, cfg.emoji);
     let layout = page_layout(&eng, &extra, c.page_size.max(1) as usize, ascii_word_input(spelling));
     // 首页没能排进去的 librime 首页候选（被 emoji/符号注入挤掉的尾部项）：
     // 按重排后的顺序记下来，下一翻页先显示它们，避免这些字永远翻不到。
@@ -3172,9 +3189,9 @@ fn page_items(spelling: &str, c: &rime::Candidates) -> (Vec<String>, bool) {
         let inj = inject_words(spelling, &items);
         if !inj.is_empty() {
             let pos = items.iter().take_while(|w| is_pinned_item(spelling, w)).count();
-            for (k, w) in inj.into_iter().enumerate() {
-                items.insert(pos + k, w.clone());
-                slots.insert(pos + k, PSlot::Inj(w));
+            for (k, slot) in inj.into_iter().enumerate() {
+                items.insert(pos + k, slot.inj_text().to_string());
+                slots.insert(pos + k, slot);
             }
         }
         // 注入词（置顶 / 自定义 / 自造词）同样占首页槽位：超出 page_size 的尾部项顺延到溢出页最前面。
@@ -4670,6 +4687,16 @@ fn to_fullwidth(s: &str) -> String {
     out
 }
 
+/// 上屏前的全角转换：自定义短语正文是用户预存的模板（含 {date}/{time} 展开结果），
+/// 不应被输入态的全角开关改写；普通候选仍按全角开关把 ASCII 转全角。
+fn commit_text_fullwidth(text: String, full: bool, phrase_expanded: bool) -> String {
+    if full && !phrase_expanded {
+        to_fullwidth(&text)
+    } else {
+        text
+    }
+}
+
 fn hex_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 2);
     for b in s.as_bytes() {
@@ -5894,6 +5921,11 @@ fn handle_line(line: &str) -> (String, bool) {
             _ => (format!("ERR version expect {}\n", PROTO_VERSION), false),
         },
         "PING" => ("PONG\n".to_string(), false),
+        // HOTCHECK <hex|->：只读探测组合键占用情况（0 空闲 / 1 外部占用 / 2 本服务占用 / 3 非法）
+        "HOTCHECK" => match dash_or_hex(it.next().unwrap_or("")) {
+            Some(spec) => (format!("OK hotcheck {}\n", hotkey::probe(&spec)), false),
+            None => ("ERR badarg\n".to_string(), false),
+        },
         // STATUS：探针查询当前输入状态（中/英、全/半角、中英标点、简/繁）
         "STATUS" => {
             let st = status_now();
@@ -7198,6 +7230,7 @@ fn handle_line(line: &str) -> (String, bool) {
                     }
                     let mut text: Option<String>;
                     let mut rest: Option<String> = None;
+                    let mut phrase_expanded = false;
                     // v 键符号面板选了某个分类：回复 ENTER <hex代码>，探针把组合拼写切成该代码继续出候选
                     let mut enter: Option<String> = None;
                     // 学习门槛：真正选词前按本页展示文本判断这次是否允许 librime 学词
@@ -7220,6 +7253,13 @@ fn handle_line(line: &str) -> (String, bool) {
                         Some(PSlot::Inj(w)) => {
                             src = "inject";
                             text = Some(w);
+                            with_engine(|r| r.clear());
+                        }
+                        Some(PSlot::Phrase { code, title }) => {
+                            // 按 code 精确反查正文；标题撞车或短语已删除时退回标题，绝不展开别条
+                            src = "inject";
+                            phrase_expanded = true;
+                            text = Some(phrase_resolve_by_code(&code).unwrap_or(title));
                             with_engine(|r| r.clear());
                         }
                         Some(PSlot::Sym(si)) => {
@@ -7364,17 +7404,6 @@ fn handle_line(line: &str) -> (String, bool) {
                         rest = None;
                     }
                     let mut text = text.unwrap_or_else(|| eff.clone());
-                    // 自定义短语（T6）：候选显示首行标题，上屏时展开为完整多行正文并替换日期/时间变量
-                    let phrase_expanded = if src == "inject" {
-                        if let Some(body) = phrase_resolve(&text) {
-                            text = body;
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
                     // 动态词频：整词上屏成功记一次（部分提交、符号、演示词表、长句补充字、短语正文都不计）
                     if rest.is_none()
                         && !phrase_expanded
@@ -7396,10 +7425,9 @@ fn handle_line(line: &str) -> (String, bool) {
                         learn_gate_commit(&eff, &gate_word, gate_allow);
                     }
                     // 全角开关：rime 的 full_shape 只作用于标点映射，字母/数字仍是半角。
-                    // 这里在上屏前把 ASCII 可打印字符统一换成全角（空格 → 全角空格）。
-                    if status_now().full {
-                        text = to_fullwidth(&text);
-                    }
+                    // 这里在上屏前把 ASCII 可打印字符统一换成全角（空格 → 全角空格）；
+                    // 自定义短语正文（含展开的日期/时间）保持原样，不被全角化。
+                    text = commit_text_fullwidth(text, status_now().full, phrase_expanded);
                     // 短语正文可能很长且含个人信息，日志只记长度，不落盘正文
                     let text_for_log = if phrase_expanded {
                         format!("<phrase {} chars>", text.chars().count())
@@ -8255,5 +8283,52 @@ mod tests {
         assert_eq!(classify_src_tag(Some(&PSlot::Long(2)), "的", false, false, false, false), window::TAG_LONG);
         assert_eq!(classify_src_tag(Some(&PSlot::Engine(0)), "你好", false, true, true, true), window::TAG_NONE);
         assert_eq!(classify_src_tag(None, "你好", false, true, true, true), window::TAG_NONE);
+        // 短语槽位直接标「短」，不依赖标题反查
+        let ph = PSlot::Phrase { code: "addr2".into(), title: "常用地址".into() };
+        assert_eq!(ph.inj_text(), "常用地址");
+        assert_eq!(classify_src_tag(Some(&ph), "常用地址", false, false, false, false), window::TAG_PHRASE);
+    }
+
+    #[test]
+    fn phrase_resolve_by_code_avoids_title_collision() {
+        let old = PHRASES.lock().unwrap().clone();
+        *PHRASES.lock().unwrap() = Some(Arc::new(vec![
+            ("addr1".into(), "常用地址\n北京".into()),
+            ("addr2".into(), "常用地址\n上海".into()),
+        ]));
+        assert_eq!(phrase_resolve_by_code("addr2").unwrap(), "常用地址\n上海");
+        assert_eq!(phrase_resolve_by_code("ADDR1").unwrap(), "常用地址\n北京");
+        assert!(phrase_resolve_by_code("missing").is_none());
+        *PHRASES.lock().unwrap() = old;
+    }
+
+    #[test]
+    fn fullwidth_skips_expanded_phrase_body() {
+        assert_eq!(
+            commit_text_fullwidth("日期：2026-12-26".into(), true, true),
+            "日期：2026-12-26"
+        );
+        assert_eq!(
+            commit_text_fullwidth("日期：2026-12-26".into(), false, true),
+            "日期：2026-12-26"
+        );
+        assert_eq!(
+            commit_text_fullwidth("hello, world".into(), true, false),
+            "ｈｅｌｌｏ，\u{3000}ｗｏｒｌｄ"
+        );
+        assert_eq!(
+            commit_text_fullwidth("hello, world".into(), false, false),
+            "hello, world"
+        );
+    }
+
+    #[test]
+    fn rank_cache_key_tracks_config_gen() {
+        let items = vec!["你好".to_string()];
+        let k1 = rank_cache_key("nihao", &items, 1, 1, true);
+        assert_eq!(k1, rank_cache_key("nihao", &items, 1, 1, true));
+        assert_ne!(k1, rank_cache_key("nihao", &items, 1, 2, true));
+        assert_ne!(k1, rank_cache_key("nihao", &items, 2, 1, true));
+        assert_ne!(k1, rank_cache_key("nihao", &items, 1, 1, false));
     }
 }
