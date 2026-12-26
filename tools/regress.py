@@ -769,6 +769,66 @@ def sec_phrase(r, srv):
 
 
 # ---------------------------------------------------------------------------
+# 2c. 配置导出 / 导入（V1.4.9 T9）
+# ---------------------------------------------------------------------------
+
+
+def sec_cfg(r, srv):
+    import os
+    import tempfile
+    print("\n[cfg] 配置导出 / 导入")
+    tmp = tempfile.gettempdir()
+    good = os.path.join(tmp, "zime_regress_cfg_%d.ini" % os.getpid())
+    good2 = os.path.join(tmp, "zime_regress_cfg2_%d.ini" % os.getpid())
+    missing = os.path.join(tmp, "zime_regress_missing_%d.ini" % os.getpid())
+    for f in (good, good2, missing):
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+    orig_page = conf(srv).get("page", "9")
+    bak = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Zime", "config.ini.bak")
+    bak_existed = os.path.isfile(bak)
+    r.eq("CFGEXPORT 相对路径拒绝", srv.rq("CFGEXPORT " + hx("relative.ini")), "ERR cfgexport")
+    r.eq("CFGIMPORT 不存在的文件拒绝", srv.rq("CFGIMPORT " + hx(missing)), "ERR cfgimport")
+    r.eq("CFGIMPORT 相对路径拒绝", srv.rq("CFGIMPORT " + hx("relative.ini")), "ERR cfgimport")
+    srv.rq("SET page 5")
+    resp = srv.rq("CFGEXPORT " + hx(good))
+    r.check("CFGEXPORT 导出成功", resp.startswith("OK cfgexport ") and os.path.isfile(good), resp)
+    exported = ""
+    try:
+        exported = open(good, "r", encoding="utf-8").read()
+    except OSError:
+        pass
+    r.check("导出文件包含 config.ini 规范键", "schema=" in exported and "page=5" in exported, exported[:80])
+    sop = srv.rq("CFGIMPORT " + hx(good))
+    r.check("CFGIMPORT 导入成功并返回配置项数", sop.startswith("OK cfgimport ") and int(sop.split()[-1]) >= 20, sop)
+    r.eq("导入后外观/状态类配置即时回写", conf(srv).get("page"), "5")
+    r.check("导入自动备份 config.ini.bak", os.path.isfile(bak), "")
+    # 修改导出文件中的每页候选数为 7，再导入验证生效；最后恢复原值
+    try:
+        with open(good2, "w", encoding="utf-8") as f:
+            f.write(exported.replace("page=5", "page=7"))
+    except OSError:
+        pass
+    srv.rq("SET page 5")
+    resp2 = srv.rq("CFGIMPORT " + hx(good2))
+    r.check("CFGIMPORT 修改后的导出文件成功", resp2.startswith("OK cfgimport "), resp2)
+    r.eq("导入文件中的 page=7 已生效", conf(srv).get("page"), "7")
+    srv.rq("SET page %s" % orig_page)
+    for f in (good, good2):
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+    if not bak_existed:
+        try:
+            os.remove(bak)
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
 # 3. 细粒度模糊音
 # ---------------------------------------------------------------------------
 
@@ -1527,7 +1587,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--no-ui", action="store_true", help="跳过 UI 截图段")
     ap.add_argument("--update-baseline", action="store_true", help="重建 tools/baseline/*.bmp")
-    ap.add_argument("--only", default="", help="逗号分隔：proto,set,phrase,fuzzy,hotkey,check,voice,dict,ui")
+    ap.add_argument("--only", default="", help="逗号分隔：proto,set,phrase,cfg,fuzzy,hotkey,check,voice,dict,ui")
     args = ap.parse_args()
 
     try:
@@ -1554,6 +1614,8 @@ def main():
             sec_set(r, srv)
         if do("phrase"):
             sec_phrase(r, srv)
+        if do("cfg"):
+            sec_cfg(r, srv)
         if do("fuzzy"):
             sec_fuzzy(r, srv)
         if do("hotkey"):

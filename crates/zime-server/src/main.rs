@@ -1924,6 +1924,92 @@ fn zfreq_decay() -> usize {
     kept.len()
 }
 
+// ---------------------------------------------------------------- 配置导入导出（T9）
+
+/// 校验导出/导入路径：非空、绝对路径、长度合理、无 NUL。
+fn cfg_io_path(path: &str) -> Option<std::path::PathBuf> {
+    let t = path.trim();
+    if t.is_empty() || t.len() > 1024 || t.contains('\0') {
+        return None;
+    }
+    let p = std::path::PathBuf::from(t);
+    if !p.is_absolute() {
+        return None;
+    }
+    Some(p)
+}
+
+/// 把当前生效配置（config.ini 规范文本）导出到指定绝对路径；返回写出字节数。
+fn cfg_export(path: &str) -> Option<usize> {
+    let dst = cfg_io_path(path)?;
+    let _ = load_config();
+    if !config_path().exists() {
+        let c = load_config();
+        let _ = save_config(&c);
+    }
+    let src = std::fs::read(config_path()).ok()?;
+    if let Some(dir) = dst.parent() {
+        std::fs::create_dir_all(dir).ok()?;
+    }
+    std::fs::write(&dst, &src).ok()?;
+    log(&format!("CFGEXPORT {} bytes -> {:?}", src.len(), dst));
+    Some(src.len())
+}
+
+/// 从指定配置文件导入：校验后覆盖 config.ini（先备份为 config.ini.bak），
+/// 逐键按既有解析规则规范化并回写，再即时应用外观 / 状态栏 / 状态等运行期设置。
+/// 返回规范化后的配置项数（方案 / 模糊音 / 学习 / 每页候选等需重启服务完全生效）。
+fn cfg_import(path: &str) -> Option<usize> {
+    let src = cfg_io_path(path)?;
+    let meta = std::fs::metadata(&src).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 256 * 1024 {
+        return None;
+    }
+    let text = std::fs::read_to_string(&src).ok()?;
+    if text.contains('\0') {
+        return None;
+    }
+    let cfgp = config_path();
+    if let Some(dir) = cfgp.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if cfgp.exists() {
+        let _ = std::fs::copy(&cfgp, cfgp.with_extension("ini.bak"));
+    }
+    std::fs::write(&cfgp, text.as_bytes()).ok()?;
+    if let Ok(mut g) = CFG_CACHE.lock() {
+        *g = None;
+    }
+    // 按既有配置解析规则逐键校验 / 回落，再写回规范文件（未识别的行被丢弃）
+    let c = load_config();
+    save_config(&c).ok()?;
+    if let Ok(mut g) = CFG_CACHE.lock() {
+        *g = None;
+    }
+    // 运行期即时生效的部分：主题 / 外观 / 方向 / 状态栏 / 状态 / 热键 / 自启
+    let _ = theme::set_mode(&c.theme);
+    apply_style(&c);
+    window::set_orient(if c.vertical {
+        window::Orient::Vertical
+    } else {
+        window::Orient::Horizontal
+    });
+    bar::set_view(c.vertical, c.page);
+    apply_status(bar::Status {
+        ascii: c.ascii,
+        full: c.full,
+        punct: c.punct,
+        trad: c.trad,
+    });
+    let _ = apply_hotkeys(&c);
+    let _ = apply_autostart(c.autostart);
+    window::apply_theme();
+    bar::apply_theme();
+    let n = std::fs::read_to_string(&cfgp).map(|s| s.lines().filter(|l| !l.trim().is_empty()).count()).unwrap_or(0);
+    log(&format!("CFGIMPORT {} lines -> {:?}", n, src));
+    Some(n)
+}
+
 /// 候选来源微标（T13）：按页内下标返回该项来源类别（供候选窗画微标）。
 /// 依据最近一页槽位（LAST_PAGE）：注入词区分自定义词 / 自造词（置顶词已有钉子，返回 0 不重复标），
 /// 符号槽位标「符」、长句补充字标「补」；普通引擎候选不标。
@@ -5534,6 +5620,26 @@ fn handle_line(line: &str) -> (String, bool) {
             }
             log(&format!("CMENU idx={} op={} done={}", idx, op, done as u8));
             (format!("OK cmenu {}\n", done as u8), false)
+        }
+        // CFGEXPORT <hex 绝对路径>：导出配置 → OK cfgexport <字节数> / ERR cfgexport
+        // CFGIMPORT <hex 绝对路径>：导入配置（自动备份 config.ini.bak）→ OK cfgimport <配置项数> / ERR cfgimport
+        "CFGEXPORT" => {
+            let Some(path) = it.next().and_then(hex_decode) else {
+                return ("ERR cfgexport\n".to_string(), false);
+            };
+            match cfg_export(&path) {
+                Some(n) => (format!("OK cfgexport {}\n", n), false),
+                None => ("ERR cfgexport\n".to_string(), false),
+            }
+        }
+        "CFGIMPORT" => {
+            let Some(path) = it.next().and_then(hex_decode) else {
+                return ("ERR cfgimport\n".to_string(), false);
+            };
+            match cfg_import(&path) {
+                Some(n) => (format!("OK cfgimport {}\n", n), false),
+                None => ("ERR cfgimport\n".to_string(), false),
+            }
         }
         // ZPHRASE：自定义短语管理（设置「词库」页与测试用，V1.4.9 T6）
         //   ZPHRASE LIST [<hex 过滤词>]           → OK zphrase <n> <hex(code\tphrase)...>

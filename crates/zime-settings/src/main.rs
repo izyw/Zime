@@ -48,6 +48,37 @@ const TABS: [(Tab, &str); 8] = [
     (Tab::About, "关于"),
 ];
 
+/// 设置搜索索引（V1.4.9 T9）：（设置项标题，所在标签页，额外关键词）。
+const SEARCH_ITEMS: &[(&str, Tab, &str)] = &[
+    ("输出方案 / 全拼 / 双拼", Tab::General, "方案 schema 全拼 双拼 rime_ice 自然码 emoji 表情"),
+    ("模糊音", Tab::General, "模糊音 平翘舌 前后鼻音 方言 fuzzy"),
+    ("候选排列方向", Tab::General, "横排 竖排 方向 layout vertical horizontal"),
+    ("每页候选数", Tab::General, "每页 候选 数量 page"),
+    ("状态栏按钮显示", Tab::General, "状态栏 按钮 隐藏 显示 截图 简繁 语音 设置 ascii full punct trad shot voice settings bar_show"),
+    ("状态栏自动隐藏与时长", Tab::General, "状态栏 自动隐藏 停留 时长 bar_auto_hide bar_hide_secs"),
+    ("符号与中英标点", Tab::General, "符号 标点 sym_mid 全角 半角"),
+    ("主题模式与预设配色", Tab::Appearance, "主题 深色 浅色 预设 paper eyecare indigo blossom 配色 颜色 theme theme_preset"),
+    ("候选窗不透明度与投影", Tab::Appearance, "不透明度 透明度 投影 阴影 opacity shadow cand_opacity cand_shadow"),
+    ("候选窗字号与字重", Tab::Appearance, "字号 字体大小 字重 fontsize fontweight"),
+    ("候选窗中文字体 / 拼音字体", Tab::Appearance, "字体 中文字体 拼音字体 font font_cn font_py 字体筛选"),
+    ("候选窗背景 / 文字 / 强调色", Tab::Appearance, "背景色 文字色 强调色 颜色 cand_bg cand_text cand_hl 自定义颜色"),
+    ("候选窗形态（双行 / 单行 / 面板）", Tab::Appearance, "形态 双行 单行 紧凑 折行 面板 cand_style single_wrap"),
+    ("候选选中底色与单行拼音", Tab::Appearance, "选中 底色 sel_fill 单行 拼音 single_py"),
+    ("全局快捷键 / 截图键 / 语音键", Tab::Shortcuts, "快捷键 热键 截图 语音 中英切换 简繁 标点 hotkey hot_shot_key"),
+    ("按键与快捷操作说明", Tab::Shortcuts, "按键 帮助 翻页 选词 回车 空格 说明"),
+    ("输入法顺序 / 默认输入法 / 移除恢复", Tab::InputMethods, "输入法 顺序 默认 删除 移除 恢复 列表 im"),
+    ("语音模型与语音包下载", Tab::Voice, "语音 模型 下载 语音包 vpack asr 离线"),
+    ("语音云端识别与 API Key", Tab::Voice, "语音 云端 openai api key 模型 接口 连接测试"),
+    ("语音触发方式（按住 / 切换）", Tab::Voice, "语音 触发 按住 hold toggle voice_mode"),
+    ("词库概况 / 同步目录 / 打开目录", Tab::Dict, "词库 同步 目录 rime 快照 dict syncdir"),
+    ("用户词条列表", Tab::Dict, "用户词 词条 列表 dictwords 清空 展开"),
+    ("学习与词频管理（自造词 / 置顶 / 降权）", Tab::Dict, "词频 自造词 置顶 降权 删除 清空 学习 zfreq"),
+    ("自定义短语", Tab::Dict, "短语 自定义短语 缩写 phrases zphrase 添加"),
+    ("配置导入 / 导出", Tab::General, "配置 导入 导出 备份 config.ini 恢复 迁移 cfgexport cfgimport"),
+    ("在线更新 / 更新源", Tab::Update, "更新 升级 新版本 下载 update url"),
+    ("关于 / 版本 / 诊断包", Tab::About, "关于 版本 诊断 日志 诊断包"),
+];
+
 /// 云端识别供应商选项（与服务端 `voice_provider` 对应；默认关闭）。
 const PROVIDERS: [(&str, &str); 2] = [("none", "关闭（仅本地识别）"), ("openai", "OpenAI 兼容接口")];
 
@@ -808,6 +839,13 @@ struct App {
     /// 自定义短语添加表单（T6）
     phrase_code: String,
     phrase_text: String,
+    /// 设置搜索（T9）：搜索框文本
+    search_query: String,
+    /// 配置导入导出（T9）：文件路径、提示、进行中、导入二次确认
+    cfg_io_path: String,
+    cfg_io_note: String,
+    cfg_io_busy: Option<String>,
+    cfg_io_confirm: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -967,6 +1005,16 @@ enum Message {
     PhraseText(String),
     PhraseAdd,
     PhraseDone(String),
+    /// 设置搜索（T9）：输入关键词、点击结果跳转标签页
+    SearchInput(String),
+    SearchGoto(Tab),
+    /// 配置导入导出（T9）：路径输入、导出、导入（二次确认）、完成
+    CfgIoPath(String),
+    CfgExport,
+    CfgImportAsk,
+    CfgImportCancel,
+    CfgImport,
+    CfgIoDone(String),
     Apply,
     Ok,
     Cancel,
@@ -1156,6 +1204,11 @@ impl App {
             zfreq_confirm: None,
             phrase_code: String::new(),
             phrase_text: String::new(),
+            search_query: String::new(),
+            cfg_io_path: config_path().with_file_name("config-export.ini").to_string_lossy().to_string(),
+            cfg_io_note: String::new(),
+            cfg_io_busy: None,
+            cfg_io_confirm: false,
             upd: UpdState::default(),
             upd_url: String::new(),
         };
@@ -2184,6 +2237,78 @@ impl App {
                     self.phrase_text.clear();
                 }
             }
+            Message::SearchInput(q) => {
+                self.search_query = q;
+            }
+            Message::SearchGoto(t) => {
+                self.search_query.clear();
+                self.note = format!("已跳转到「{}」标签页。", tab_title(t));
+                return self.update(Message::Tab(t));
+            }
+            Message::CfgIoPath(v) => {
+                self.cfg_io_path = v;
+            }
+            Message::CfgExport => {
+                if self.cfg_io_busy.is_some() {
+                    return Task::none();
+                }
+                let path = self.cfg_io_path.trim().to_string();
+                if path.is_empty() {
+                    self.cfg_io_note = "请先填写导出文件路径（绝对路径，如 C:\\Users\\你\\zime-config.ini）。".to_string();
+                    return Task::none();
+                }
+                self.cfg_io_confirm = false;
+                self.cfg_io_busy = Some(format!("正在导出配置到 {}…", path));
+                self.cfg_io_note.clear();
+                let line = format!("CFGEXPORT {}", hex_or_dash(&path));
+                let p = path;
+                return Task::perform(
+                    async move { server_request(&line).unwrap_or_default() },
+                    move |r| Message::CfgIoDone(format_cfgexport_result(&p, &r)),
+                );
+            }
+            Message::CfgImportAsk => {
+                if self.cfg_io_busy.is_some() {
+                    return Task::none();
+                }
+                if self.cfg_io_path.trim().is_empty() {
+                    self.cfg_io_note = "请先填写要导入的配置文件路径（绝对路径）。".to_string();
+                    return Task::none();
+                }
+                self.cfg_io_confirm = true;
+                self.cfg_io_note.clear();
+            }
+            Message::CfgImportCancel => {
+                self.cfg_io_confirm = false;
+            }
+            Message::CfgImport => {
+                if self.cfg_io_busy.is_some() {
+                    return Task::none();
+                }
+                self.cfg_io_confirm = false;
+                let path = self.cfg_io_path.trim().to_string();
+                self.cfg_io_busy = Some(format!("正在从 {} 导入配置…", path));
+                self.cfg_io_note.clear();
+                let line = format!("CFGIMPORT {}", hex_or_dash(&path));
+                return Task::perform(
+                    async move { server_request(&line).unwrap_or_default() },
+                    |r| Message::CfgIoDone(format_cfgimport_result(&r)),
+                );
+            }
+            Message::CfgIoDone(text) => {
+                self.cfg_io_busy = None;
+                self.cfg_io_note = text;
+                // 导入成功：以磁盘实际配置回填草稿，并刷新依赖配置的分区
+                if self.cfg_io_note.starts_with("已导入") {
+                    let real = Draft::load();
+                    self.saved = real.clone();
+                    self.draft = real;
+                    self.confirm_reset = false;
+                    self.reload_zfreq();
+                    self.reload_dict();
+                    self.reload_ims();
+                }
+            }
             Message::CheckUpdate => {
                 if self.upd.checking || self.upd.installing {
                     return Task::none();
@@ -2722,9 +2847,19 @@ impl App {
         for (tab, title) in TABS {
             tabs = tabs.push(self.tab_button(tab, title));
         }
-        let tabbar = container(tabs)
-            .padding(iced::Padding { top: 0.0, right: 24.0, bottom: 10.0, left: 24.0 })
-            .width(Length::Fill);
+        let search_in = text_input("搜索设置项（如 候选字号 / 语音 / 热键）", &self.search_query)
+            .on_input(Message::SearchInput)
+            .padding([7, 10])
+            .size(13)
+            .width(Length::Fixed(270.0))
+            .style(text_input_style);
+        let tabbar = container(
+            row![tabs, Space::new().width(Length::Fill), search_in]
+                .align_y(iced::Alignment::Center)
+                .width(Length::Fill),
+        )
+        .padding(iced::Padding { top: 0.0, right: 24.0, bottom: 10.0, left: 24.0 })
+        .width(Length::Fill);
         let hairline = container(Space::new().height(1)).width(Length::Fill).style(move |_: &Theme| {
             container::Style {
                 background: Some(Background::Color(u.border)),
@@ -2743,8 +2878,16 @@ impl App {
             Tab::Update => "body-update",
             Tab::About => "body-about",
         };
+        // 设置搜索（T9）：输入关键词时把正文替换为结果列表，点击结果跳转到对应标签页
+        let searching = !self.search_query.trim().is_empty();
         // 外观页把「实时预览」钉在滚动区上方：滚到下面的字号 / 颜色选项时也能看到效果
-        let body: Element<'_, Message> = if self.tab == Tab::Appearance {
+        let body: Element<'_, Message> = if searching {
+            scrollable(column![self.view_search_results(u)])
+                .style(scrollable_style)
+                .id("body-search")
+                .height(Length::Fill)
+                .into()
+        } else if self.tab == Tab::Appearance {
             column![
                 container(self.cand_preview(u))
                     .padding(iced::Padding { top: 0.0, right: 0.0, bottom: 12.0, left: 0.0 })
@@ -2851,6 +2994,7 @@ impl App {
                 items.push(self.view_schema(u));
                 items.push(self.view_fuzzy(u));
                 items.push(self.view_symbols(u));
+                items.push(self.view_config_io(u));
             }
             Tab::Appearance => {
                 items.push(self.view_appearance(u));
@@ -2883,7 +3027,128 @@ impl App {
         items
     }
 
-    /// 首启欢迎卡片：只在第一次打开设置时出现，点「知道了」落盘 welcome=1。
+    /// 设置搜索结果页（T9）：按标题 / 关键词 / 标签页名匹配，点击跳到对应标签页。
+    fn view_search_results(&self, u: Ui) -> Element<'_, Message> {
+        let q = self.search_query.trim().to_lowercase();
+        let hits: Vec<(&str, Tab, &str)> = SEARCH_ITEMS
+            .iter()
+            .filter(|(title, tab, keys)| {
+                title.to_lowercase().contains(&q)
+                    || keys.to_lowercase().contains(&q)
+                    || tab_title(*tab).to_lowercase().contains(&q)
+            })
+            .copied()
+            .collect();
+        let mut col = column![
+            section_title("设置搜索", u),
+            text(format!(
+                "关键词「{}」：找到 {} 项（点击右侧按钮或标签名跳转到对应标签页）",
+                self.search_query.trim(),
+                hits.len()
+            ))
+            .size(12)
+            .color(u.muted),
+        ]
+        .spacing(8);
+        if hits.is_empty() {
+            col = col.push(
+                text("没有匹配的设置项，试试「候选」「字号」「颜色」「语音」「热键」「状态栏」「短语」「配置」等关键词。")
+                    .size(12)
+                    .color(u.muted),
+            );
+        }
+        for (title, tab, keys) in hits.into_iter().take(16) {
+            let bd = u.border;
+            let bg = u.hover;
+            let line = row![
+                text(title.to_string()).size(13).color(u.txt),
+                text(keys.to_string()).size(11).color(u.muted),
+                Space::new().width(Length::Fill),
+                button(text(tab_title(tab)).size(12))
+                    .padding([4, 12])
+                    .style(secondary_button)
+                    .on_press(Message::SearchGoto(tab)),
+            ]
+            .spacing(10)
+            .align_y(iced::Alignment::Center);
+            col = col.push(
+                container(line)
+                    .padding([6, 10])
+                    .width(Length::Fill)
+                    .style(move |_: &Theme| container::Style {
+                        background: Some(Background::Color(bg)),
+                        border: Border { color: bd, width: 1.0, radius: 8.0.into() },
+                        ..Default::default()
+                    }),
+            );
+        }
+        card(col.into(), u)
+    }
+
+    /// 常用标签页 · 配置导入 / 导出（T9）。
+    fn view_config_io(&self, u: Ui) -> Element<'_, Message> {
+        let busy = self.cfg_io_busy.is_some();
+        let path = self.cfg_io_path.trim().to_string();
+        let mut col = column![
+            section_title("配置导入 / 导出", u),
+            text("把当前配置（config.ini）导出到一个绝对路径的 .ini 文件，或从导出的文件导入并覆盖当前配置。导入前会自动把旧配置备份为 config.ini.bak；只认已支持的配置键，非法值按默认值回落。外观、主题、状态栏等导入后立即生效；输入方案、模糊音、学习开关、每页候选与同步目录在重启服务后完全生效。")
+                .size(12)
+                .color(u.muted),
+        ]
+        .spacing(8);
+        col = col.push(input_field(
+            "文件路径",
+            text_input("例如 C:\\Users\\你\\zime-config.ini", &self.cfg_io_path)
+                .on_input(Message::CfgIoPath)
+                .padding([7, 10])
+                .size(13)
+                .style(text_input_style)
+                .into(),
+            u,
+        ));
+        col = col.push(
+            row![
+                button(text(if busy { "处理中…" } else { "导出配置" }).size(12))
+                    .padding([6, 14])
+                    .style(secondary_button)
+                    .on_press_maybe(if busy || path.is_empty() { None } else { Some(Message::CfgExport) }),
+                button(text("导入配置…").size(12))
+                    .padding([6, 14])
+                    .style(secondary_button)
+                    .on_press_maybe(if busy || path.is_empty() { None } else { Some(Message::CfgImportAsk) }),
+            ]
+            .spacing(8),
+        );
+        if self.cfg_io_confirm {
+            col = col.push(
+                row![
+                    text("导入会用该文件覆盖当前配置（旧配置自动备份为 config.ini.bak），确定继续？")
+                        .size(12)
+                        .color(u.warn),
+                    Space::new().width(Length::Fill),
+                    button(text("确认导入").size(12))
+                        .padding([5, 12])
+                        .style(danger_button)
+                        .on_press_maybe(if busy { None } else { Some(Message::CfgImport) }),
+                    button(text("取消").size(12))
+                        .padding([5, 12])
+                        .style(secondary_button)
+                        .on_press(Message::CfgImportCancel),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+            );
+        }
+        if let Some(b) = &self.cfg_io_busy {
+            col = col.push(text(b.clone()).size(12).color(u.warn));
+        }
+        if !self.cfg_io_note.is_empty() {
+            col = col.push(text(self.cfg_io_note.clone()).size(12).color(u.txt));
+        }
+        card(col.into(), u)
+    }
+
+    /// 首启欢迎卡片：只在第一次打开设置时出现，点「知道了」后落盘 welcome=1。
     fn view_welcome(&self, u: Ui) -> Element<'_, Message> {
         let tips = [
             "按 Shift 切换中 / 英文；空格或回车选第一候选，数字键选候选，↑↓ / 滚轮 / - = 翻页，Esc 取消。",
@@ -6036,6 +6301,31 @@ fn human_bytes(n: u64) -> String {
         format!("{} KB", n / 1024)
     } else {
         format!("{} B", n)
+    }
+}
+
+/// 标签页中文名（设置搜索结果显示用）。
+fn tab_title(tab: Tab) -> &'static str {
+    TABS.iter().find(|(t, _)| *t == tab).map(|(_, n)| *n).unwrap_or("")
+}
+
+/// CFGEXPORT 应答 → 中文提示。
+fn format_cfgexport_result(path: &str, resp: &str) -> String {
+    if let Some(rest) = resp.trim().strip_prefix("OK cfgexport ") {
+        let n: u64 = rest.trim().parse().unwrap_or(0);
+        format!("已导出配置到 {}（{} 字节）。", path, n)
+    } else {
+        dict_fail("导出配置", "cfgexport", resp)
+    }
+}
+
+/// CFGIMPORT 应答 → 中文提示。
+fn format_cfgimport_result(resp: &str) -> String {
+    if let Some(rest) = resp.trim().strip_prefix("OK cfgimport ") {
+        let n: u64 = rest.trim().parse().unwrap_or(0);
+        format!("已导入配置（共 {} 项）。外观、主题、状态栏等已即时生效；输入方案、模糊音、学习开关、每页候选与同步目录将在重启服务后完全生效。旧配置已备份为 config.ini.bak。", n)
+    } else {
+        dict_fail("导入配置", "cfgimport", resp)
     }
 }
 
