@@ -124,6 +124,15 @@ pub fn pair_complete(s: &str) -> Option<String> {
     }
 }
 
+/// 字符串是否恰好是一个两码元的成对符号（如 `「」`、`“”`、`（）`）。
+pub fn is_pair(s: &str) -> bool {
+    let mut it = s.chars();
+    match (it.next(), it.next(), it.next()) {
+        (Some(a), Some(b), None) => PAIRS.iter().any(|&(o, c)| o == a && c == b),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -355,6 +355,25 @@ def sec_proto(r, srv):
     r.eq("PUNCT 40 sym_mid=0 → 单个（", srv.rq("PUNCT 40"), "TEXT %s" % hx("（"))
     r.eq("SET sym_mid 1", srv.rq("SET sym_mid 1"), "OK sym_mid 1")
 
+    # 精确符号码：si→④、yinhao→“” 追加在首页末尾，不替换字词
+    si_list = cands(srv, "si")
+    r.check("CAND si 含④且不挤字词",
+            "④" in si_list and sum(1 for x in si_list if "\u4e00" <= x[0] <= "\u9fff") >= 6, si_list)
+    yh_list = cands(srv, "yinhao")
+    r.check("CAND yinhao 含“”且不挤字词",
+            "“”" in yh_list and sum(1 for x in yh_list if "\u4e00" <= x[0] <= "\u9fff") >= 7, yh_list)
+    srv.rq("HIDE")
+
+    # 自定义标点键映射：覆盖 Rime 默认标点，支持单左半符号补全与居中
+    r.eq("SET punct_map 34=「」", srv.rq("SET punct_map " + hx("34=「」")), "OK punct_map " + hx("34=「」"))
+    r.eq("PUNCT 34 自定义「」 MID 1", srv.rq("PUNCT 34"), "TEXT %s MID 1" % hx("「」"))
+    r.eq("CONF punct_map 同步", conf(srv).get("punct_map"), hx("34=「」"))
+    r.eq("SET punct_map 单左半「自动补全", srv.rq("SET punct_map " + hx("34=「")), "OK punct_map " + hx("34=「"))
+    r.eq("PUNCT 34 补全「」 MID 1", srv.rq("PUNCT 34"), "TEXT %s MID 1" % hx("「」"))
+    r.eq("SET punct_map 非法 hex 拒绝", srv.rq("SET punct_map zz"), "ERR punct_map")
+    r.eq("SET punct_map 清空", srv.rq("SET punct_map -"), "OK punct_map -")
+    r.eq("PUNCT 34 恢复默认", srv.rq("PUNCT 34"), "TEXT %s MID 1" % hx("“”"))
+
     # 全角开关：英文模式（ascii=1）上屏原始 ASCII，再经 to_fullwidth 转全角
     srv.rq("SET ascii 1")
     r.check("SET full 1", srv.rq("SET full 1").startswith("STAT "), "")
@@ -700,13 +719,9 @@ def sec_set(r, srv):
     r.eq("SET voice_mode 非法值拒绝", srv.rq("SET voice_mode press"), "ERR voice_mode")
     r.eq("CONF voice_mode 仍为 hold", conf(srv).get("voice_mode"), "hold")
 
-    # 主题预设 / 候选窗不透明度 / 投影 / 状态栏按钮显示（V1.4.9 T12 + T8）
-    for p in ("paper", "eyecare", "indigo", "blossom"):
-        r.eq("SET theme_preset %s" % p, srv.rq("SET theme_preset %s" % p), "OK theme_preset %s" % p)
-        r.eq("CONF theme_preset=%s" % p, conf(srv).get("theme_preset"), p)
-    r.eq("SET theme_preset 非法值拒绝", srv.rq("SET theme_preset bogus"), "ERR theme_preset")
-    r.eq("非法主题预设不改配置", conf(srv).get("theme_preset"), "blossom")
-    r.eq("还原 theme_preset paper", srv.rq("SET theme_preset paper"), "OK theme_preset paper")
+    # 主题预设已移除，仅保留逐项自定义 / 候选窗不透明度 / 投影 / 状态栏按钮显示
+    r.eq("SET theme_preset 已移除", srv.rq("SET theme_preset paper"), "ERR badarg")
+    r.eq("CONF 不含 theme_preset", conf(srv).get("theme_preset"), None)
     r.eq("SET cand_opacity 90", srv.rq("SET cand_opacity 90"), "OK cand_opacity 90")
     r.eq("CONF cand_opacity=90", conf(srv).get("cand_opacity"), "90")
     for bad in ("84", "101", "abc", "-5"):

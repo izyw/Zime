@@ -114,8 +114,6 @@ struct Config {
     hot_key: [String; hotkey::N],
     /// 外观主题：auto（跟随系统）/ light / dark
     theme: String,
-    /// 主题预设：paper（素笺，默认）/ eyecare（护眼）/ indigo（靛青）/ blossom（绯樱）
-    theme_preset: String,
     /// 候选窗不透明度百分比（60..=100，默认 100）
     cand_opacity: u32,
     /// 候选窗是否带投影（默认 true）
@@ -143,6 +141,8 @@ struct Config {
     sel_fill: bool,
     /// 输入成对符号（括号、引号等）后是否把光标移到两个符号中间（默认开）
     sym_mid: bool,
+    /// 自定义标点键映射：`34=「」;39=『』`（keysym 十进制=目标符号），覆盖 Rime 默认标点输出
+    punct_map: String,
     /// 首启欢迎是否已看过（设置界面写入；服务端只负责原样保留）
     welcome: bool,
     /// 开机自动启动后台服务（写/删 HKCU\...\Run\Zime），默认开启
@@ -192,7 +192,6 @@ impl Default for Config {
             hot_on: std::array::from_fn(|i| hotkey::ACTS[i].default_on),
             hot_key: std::array::from_fn(|i| hotkey::ACTS[i].default_key.to_string()),
             theme: "auto".to_string(),
-            theme_preset: "paper".to_string(),
             cand_opacity: theme::OPACITY_DEFAULT,
             cand_shadow: true,
             bar_show: "ascii,full,punct,trad,shot,voice,settings".to_string(),
@@ -207,6 +206,7 @@ impl Default for Config {
             single_py: true,
             sel_fill: true,
             sym_mid: true,
+            punct_map: String::new(),
             welcome: false,
             autostart: true,
             voice_provider: "none".to_string(),
@@ -310,10 +310,8 @@ fn load_config() -> Config {
                 if let Some(m) = theme::parse_mode(v) {
                     c.theme = m.to_string();
                 }
-            } else if let Some(v) = line.strip_prefix("theme_preset=") {
-                if let Some(p) = theme::PRESETS.iter().find(|p| p.id == v.trim()) {
-                    c.theme_preset = p.id.to_string();
-                }
+            } else if line.starts_with("theme_preset=") {
+                // 旧配置里的整套主题预设已移除，忽略即可；自定义颜色仍生效
             } else if let Some(v) = line.strip_prefix("cand_opacity=") {
                 if let Ok(n) = v.trim().parse::<u32>() {
                     c.cand_opacity = n.clamp(theme::OPACITY_MIN, theme::OPACITY_MAX);
@@ -358,6 +356,8 @@ fn load_config() -> Config {
                 c.sel_fill = truthy(v);
             } else if let Some(v) = line.strip_prefix("sym_mid=") {
                 c.sym_mid = truthy(v);
+            } else if let Some(v) = line.strip_prefix("punct_map=") {
+                c.punct_map = canon_punct_map(v);
             } else if let Some(v) = line.strip_prefix("welcome=") {
                 c.welcome = truthy(v);
             } else if let Some(v) = line.strip_prefix("autostart=") {
@@ -454,7 +454,6 @@ fn sane_cand_pos(x: i32, y: i32) -> (i32, i32) {
 
 /// 把配置里的外观自定义（字号 / 字重 / 配色 / 候选窗形态）灌进 theme。
 fn apply_style(c: &Config) {
-    theme::set_preset(&c.theme_preset);
     theme::set_opacity(c.cand_opacity);
     theme::set_shadow(c.cand_shadow);
     bar::set_buttons(&c.bar_show);
@@ -506,7 +505,7 @@ fn save_config(c: &Config) -> std::io::Result<()> {
     atomic_write(
         &p,
         format!(
-            "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nbar_auto_hide={}\nbar_hide_secs={}\nbar_show={}\nfuzzy={}\n{}theme={}\ntheme_preset={}\ncand_opacity={}\ncand_shadow={}\nfontsize={}\nfontweight={}\nfont_cn={}\nfont_py={}\ncand_bg={}\ncand_text={}\ncand_hl={}\ncand_style={}\nsingle_py={}\nsel_fill={}\nsym_mid={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\nim_hot={}\n",
+            "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nbar_auto_hide={}\nbar_hide_secs={}\nbar_show={}\nfuzzy={}\n{}theme={}\ncand_opacity={}\ncand_shadow={}\nfontsize={}\nfontweight={}\nfont_cn={}\nfont_py={}\ncand_bg={}\ncand_text={}\ncand_hl={}\ncand_style={}\nsingle_py={}\nsel_fill={}\nsym_mid={}\npunct_map={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\nim_hot={}\n",
             c.schema,
             c.emoji as u8,
             0u8, // ascii 是会话态，不落盘（始终写 0）
@@ -523,7 +522,6 @@ fn save_config(c: &Config) -> std::io::Result<()> {
             c.fuzzy,
             hots,
             c.theme,
-            c.theme_preset,
             c.cand_opacity,
             c.cand_shadow as u8,
             c.font_px,
@@ -537,6 +535,7 @@ fn save_config(c: &Config) -> std::io::Result<()> {
             c.single_py as u8,
             c.sel_fill as u8,
             c.sym_mid as u8,
+            c.punct_map,
             c.welcome as u8,
             c.autostart as u8,
             c.voice_provider,
@@ -810,6 +809,9 @@ fn init_engine() {
 /// 返回 (候选, 来源, 页号, 是否末页)。
 /// 首页最多展示的符号候选数（数字/符号/表情）
 const SYMBOL_MAX: usize = 3;
+/// 精确符号码（如 si→④、yinhao→“”）在首页末尾额外追加的个数；
+/// 追加在字词槽位已排满之后，绝不替换任何字词候选。
+const EXTRA_SYM_ON_HOME: usize = 2;
 
 /// 首页候选槽位的来源：引擎第 i 个候选，或符号表第 i 个候选。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2272,111 +2274,6 @@ fn cfg_import(path: &str) -> Option<usize> {
     Some(n)
 }
 
-/// 纯判定：引擎候选的「匹配解释」标签（自动纠错优先于模糊音，其余 0 = 不标）。
-fn match_explain_tag(spelling: &str, word: &str, corrected: bool, fuzzy: &correct::FuzzyFold) -> u8 {
-    if corrected {
-        return window::TAG_CORRECT;
-    }
-    if correct::fuzzy_hit(word, spelling, fuzzy) {
-        return window::TAG_FUZZY;
-    }
-    window::TAG_NONE
-}
-
-/// 页级候选来源 / 匹配微标（T13 优化）：一次加锁读取 LAST_PAGE 与词表，按页算出整页标签，
-/// 消除「每候选多次加锁 + 克隆 4 份 Arc」带来的排序缓存收益回吐。
-/// 注入词区分短语 / 自定义词 / 自造词（置顶词已有钉子，不重复标），符号标「符」、
-/// 长句补充字标「补」；引擎候选在自动纠错或模糊音命中时标「纠」/「糊」。
-fn window_page_tags(spelling: &str, words: &[String]) -> Vec<u8> {
-    let slots = LAST_PAGE.lock().ok().map(|g| g.1.clone()).unwrap_or_default();
-    let pinned = pinned_list();
-    let custom = custom_list();
-    let learned = learned_list();
-    let phrases = phrases_list();
-    let cfg = load_config();
-    let fuzzy = correct::FuzzyFold::from_csv(&cfg.fuzzy);
-    let eff = LAST_EFF
-        .lock()
-        .ok()
-        .map(|g| (g.0.clone(), g.1.clone()))
-        .unwrap_or_default();
-    let corrected = !eff.0.is_empty() && eff.0 != eff.1;
-    let mut out = Vec::with_capacity(words.len());
-    for (i, word) in words.iter().enumerate() {
-        let slot = slots.get(i);
-        let mut tag = match slot {
-            Some(PSlot::Phrase { title, .. }) if title == word => window::TAG_PHRASE,
-            Some(PSlot::Inj(w)) if w == word => {
-                classify_src_tag(
-                    slot,
-                    word,
-                    pinned.iter().any(|(_, x)| x == word),
-                    custom.iter().any(|(_, x)| x == word),
-                    learned.iter().any(|(_, x)| x == word),
-                    phrases.iter().any(|(_, x)| phrase_title(x) == word.as_str()),
-                )
-            }
-            Some(PSlot::Sym(_)) | Some(PSlot::SymCat(_)) | Some(PSlot::VStr(_)) => window::TAG_SYM,
-            Some(PSlot::Long(_)) => window::TAG_LONG,
-            _ => window::TAG_NONE,
-        };
-        if tag == window::TAG_NONE && matches!(slot, Some(PSlot::Engine(_))) {
-            tag = match_explain_tag(spelling, word, corrected, &fuzzy);
-        }
-        out.push(tag);
-    }
-    out
-}
-
-/// 单条来源微标（兼容单测与逐项 hook 回退）。
-fn window_src_tag(_spelling: &str, word: &str, i: usize) -> u8 {
-    let slots = LAST_PAGE.lock().ok().map(|g| g.1.clone()).unwrap_or_default();
-    let slot = slots.get(i);
-    let inj = matches!(slot, Some(PSlot::Inj(w)) if w == word);
-    let (pinned, custom, learned, phrase) = if inj {
-        (
-            pinned_list().iter().any(|(_, x)| x == word),
-            custom_list().iter().any(|(_, x)| x == word),
-            learned_list().iter().any(|(_, x)| x == word),
-            phrases_list().iter().any(|(_, x)| phrase_title(x) == word),
-        )
-    } else {
-        (false, false, false, false)
-    };
-    classify_src_tag(slot, word, pinned, custom, learned, phrase)
-}
-
-/// 纯映射：给定槽位与词表归属，判断该候选项的来源微标类别（便于单测）。
-fn classify_src_tag(
-    slot: Option<&PSlot>,
-    word: &str,
-    pinned: bool,
-    custom: bool,
-    learned: bool,
-    phrase: bool,
-) -> u8 {
-    match slot {
-        Some(PSlot::Phrase { .. }) => window::TAG_PHRASE,
-        Some(PSlot::Inj(w)) if w == word => {
-            if pinned {
-                // 置顶词由钉子标识，不重复画微标
-                window::TAG_NONE
-            } else if phrase {
-                window::TAG_PHRASE
-            } else if custom {
-                window::TAG_CUSTOM
-            } else if learned {
-                window::TAG_LEARNED
-            } else {
-                window::TAG_NONE
-            }
-        }
-        Some(PSlot::Sym(_)) | Some(PSlot::SymCat(_)) | Some(PSlot::VStr(_)) => window::TAG_SYM,
-        Some(PSlot::Long(_)) => window::TAG_LONG,
-        Some(PSlot::Inj(_)) | Some(PSlot::Engine(_)) | None => window::TAG_NONE,
-    }
-}
-
 /// 右键菜单操作后重算并刷新候选窗（按最近一次查询的原始拼写）。
 pub(crate) fn menu_refresh() {
     let raw = LAST_RAW.lock().map(|g| g.clone()).unwrap_or_default();
@@ -3117,6 +3014,8 @@ fn arrange_slots(spelling: &str, c: &rime::Candidates) -> (Vec<String>, Vec<PSlo
     let (eng0, orig0) = ordered_engine(spelling, &c.items);
     let (eng, orig) = rank_items(spelling, &eng0, &orig0);
     let extra = symbol_slice(spelling, cfg.emoji);
+    // 命中精确符号码时不在 page_layout 的空位补符号，统一交给 page_items 在首页末尾追加，
+    // 既保证符号可见，也绝不占用字词槽位或与其他路径重复注入。
     let layout = page_layout(&eng, &extra, c.page_size.max(1) as usize, ascii_word_input(spelling));
     // 首页没能排进去的 librime 首页候选（被 emoji/符号注入挤掉的尾部项）：
     // 按重排后的顺序记下来，下一翻页先显示它们，避免这些字永远翻不到。
@@ -3184,7 +3083,7 @@ fn arrange_slots(spelling: &str, c: &rime::Candidates) -> (Vec<String>, Vec<PSlo
 /// 同时记下每个位置的真实来源（LAST_PAGE）供 COMMIT 精确取词。
 /// 返回（最终显示候选, 首页是否含注入的符号类候选）。
 fn page_items(spelling: &str, c: &rime::Candidates) -> (Vec<String>, bool) {
-    let (mut items, mut slots, has_sym) = arrange_slots(spelling, c);
+    let (mut items, mut slots, mut has_sym) = arrange_slots(spelling, c);
     if c.page_no.max(0) == 0 {
         let inj = inject_words(spelling, &items);
         if !inj.is_empty() {
@@ -3217,6 +3116,41 @@ fn page_items(spelling: &str, c: &rime::Candidates) -> (Vec<String>, bool) {
                             last,
                         });
                     }
+                }
+            }
+        }
+        // 精确符号码（如 si→④、yinhao→“”）额外追加在首页末尾：
+        // 字词槽位已按 page_size 排满、溢出词已入溢出页，此处只在末尾追加符号，
+        // 不替换任何字词，也不占用字词名额；翻页时 SHOWN_SYMS 负责去重。
+        let extra = symbol_slice(spelling, load_config().emoji);
+        if !extra.is_empty() {
+            let mut shown = SHOWN_SYMS
+                .lock()
+                .ok()
+                .and_then(|g| if g.0 == spelling { Some(g.1.clone()) } else { None })
+                .unwrap_or_default();
+            let cap = c.page_size.max(1) as usize + EXTRA_SYM_ON_HOME;
+            // 页面补位阶段可能已放入一两个符号，合计不超过 EXTRA_SYM_ON_HOME 个
+            let mut added = extra
+                .iter()
+                .filter(|w| items.iter().any(|x| x.as_str() == **w))
+                .count();
+            for (si, w) in extra.iter().enumerate() {
+                if added >= EXTRA_SYM_ON_HOME || items.len() >= cap {
+                    break;
+                }
+                if items.iter().any(|x| x == w) || shown.iter().any(|x| x == w) {
+                    continue;
+                }
+                shown.push((*w).to_string());
+                items.push((*w).to_string());
+                slots.push(PSlot::Sym(si));
+                added += 1;
+            }
+            if added > 0 {
+                has_sym = true;
+                if let Ok(mut g) = SHOWN_SYMS.lock() {
+                    *g = (spelling.to_string(), shown);
                 }
             }
         }
@@ -4665,6 +4599,61 @@ fn keysym_char(ks: i32) -> Option<char> {
     } else {
         None
     }
+}
+
+/// 自定义标点映射文本 → [(keysym, 目标符号)]。
+/// 格式 `34=「」;39=『』`（keysym 为 ASCII 键码，如 34 对应 Shift+' 的 `"`）。
+/// 单条非法则忽略，不影响其余条目；目标符号最长 8 码元，不含分隔符与控制字符。
+fn parse_punct_map(s: &str) -> Vec<(i32, String)> {
+    let mut out = Vec::new();
+    for part in s.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = part.split_once('=') else { continue };
+        let Ok(ks) = k.trim().parse::<i32>() else { continue };
+        let v = v.trim();
+        if keysym_char(ks).map(|c| c.is_ascii_alphanumeric()).unwrap_or(true)
+            || v.is_empty()
+            || v.chars().count() > 8
+            || v.chars().any(|c| c.is_control() || matches!(c, ';' | '='))
+        {
+            continue;
+        }
+        out.push((ks, v.to_string()));
+    }
+    out
+}
+
+/// 规范化自定义标点映射：同键后者覆盖前者，按 keysym 升序输出。
+fn canon_punct_map(s: &str) -> String {
+    let mut v = parse_punct_map(s);
+    v.sort_by_key(|(ks, _)| *ks);
+    let mut out: Vec<(i32, String)> = Vec::new();
+    for (ks, text) in v.into_iter().rev() {
+        if out.last().map(|(k, _)| *k) != Some(ks) {
+            out.push((ks, text));
+        }
+    }
+    out.reverse();
+    out.into_iter()
+        .map(|(ks, t)| format!("{}={}", ks, t))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// 查自定义标点映射：命中时返回（实际输出文本, 是否成对光标居中）。
+/// 填单个左半符号（如「）时按 sym_mid 自动补成「」；填两码元成对符号（如「」）时直接居中。
+fn custom_punct_text(map: &str, ks: i32, sym_mid: bool) -> Option<(String, bool)> {
+    let (_, raw) = parse_punct_map(map).into_iter().find(|(k, _)| *k == ks)?;
+    let out = if sym_mid && raw.chars().count() == 1 {
+        symbols::pair_complete(&raw).unwrap_or(raw)
+    } else {
+        raw
+    };
+    let mid = sym_mid && symbols::is_pair(&out);
+    Some((out, mid))
 }
 
 /// ASCII 可打印字符 → 全角；空格 → 全角空格（U+3000）。其余字符原样保留。
@@ -6640,14 +6629,13 @@ fn handle_line(line: &str) -> (String, bool) {
             }
             (
                 format!(
-                    "CONF schema={} emoji={} layout={} page={} fuzzy={} theme={} theme_preset={} cand_opacity={} cand_shadow={} fontsize={} fontweight={} font_cn={} font_py={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} bar_auto_hide={} bar_hide_secs={} bar_show={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={}{} update_url={}\n",
+                    "CONF schema={} emoji={} layout={} page={} fuzzy={} theme={} cand_opacity={} cand_shadow={} fontsize={} fontweight={} font_cn={} font_py={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} punct_map={} bar_auto_hide={} bar_hide_secs={} bar_show={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={}{} update_url={}\n",
                     c.schema,
                     c.emoji as u8,
                     if c.vertical { "vertical" } else { "horizontal" },
                     c.page,
                     c.fuzzy,
                     c.theme,
-                    c.theme_preset,
                     c.cand_opacity,
                     c.cand_shadow as u8,
                     c.font_px,
@@ -6661,6 +6649,7 @@ fn handle_line(line: &str) -> (String, bool) {
                     c.single_py as u8,
                     c.sel_fill as u8,
                     c.sym_mid as u8,
+                    hex_or_dash(&c.punct_map),
                     c.bar_auto_hide as u8,
                     c.bar_hide_secs,
                     c.bar_show,
@@ -6930,19 +6919,6 @@ fn handle_line(line: &str) -> (String, bool) {
                 }
                 // SET theme <auto|light|dark>：外观主题 → 立即换肤 + 落盘
                 "theme" => (set_theme(val), false),
-                // SET theme_preset <paper|eyecare|indigo|blossom>：整组主题预设 → 立即换肤 + 落盘
-                "theme_preset" => match theme::set_preset(val) {
-                    Some(id) => {
-                        let mut c = load_config();
-                        c.theme_preset = id.to_string();
-                        let _ = save_config(&c);
-                        window::apply_theme();
-                        bar::apply_theme();
-                        log(&format!("SET theme_preset={}", id));
-                        (format!("OK theme_preset {}\n", id), false)
-                    }
-                    None => ("ERR theme_preset\n".to_string(), false),
-                },
                 // SET cand_opacity <60..100>：候选窗不透明度百分比 → 立即生效 + 落盘
                 "cand_opacity" => match val.trim().parse::<u32>().ok().and_then(theme::set_opacity) {
                     Some(n) => {
@@ -7149,6 +7125,21 @@ fn handle_line(line: &str) -> (String, bool) {
                     let _ = save_config(&c);
                     log(&format!("SET sym_mid={}", on as u8));
                     (format!("OK sym_mid {}\n", on as u8), false)
+                }
+                // SET punct_map <hex UTF-8>：自定义标点键映射（如 34=「」）→ 立即生效 + 落盘
+                "punct_map" => {
+                    let text = if val == "-" { Some(String::new()) } else { hex_decode(val) };
+                    match text {
+                        Some(raw) => {
+                            let canon = canon_punct_map(&raw);
+                            let mut c = load_config();
+                            c.punct_map = canon.clone();
+                            let _ = save_config(&c);
+                            log(&format!("SET punct_map {}", canon));
+                            (format!("OK punct_map {}\n", if canon.is_empty() { "-".to_string() } else { hex_encode(&canon) }), false)
+                        }
+                        None => ("ERR punct_map\n".to_string(), false),
+                    }
                 }
                 // SET bar_auto_hide <0|1>：停止输入后是否自动隐藏状态栏 → 立即重算计时 + 落盘
                 "bar_auto_hide" => {
@@ -7470,8 +7461,13 @@ fn handle_line(line: &str) -> (String, bool) {
                     bar::note_input();
                     let st = status_now();
                     let base = ch.to_string();
-                    let sym_mid = load_config().sym_mid;
-                    let mut t = if st.full {
+                    let cfg = load_config();
+                    let sym_mid = cfg.sym_mid;
+                    // 自定义标点映射优先于 Rime 默认标点与全/半角开关；未配置时走原规则
+                    let custom = custom_punct_text(&cfg.punct_map, ks, sym_mid);
+                    let mut t = if let Some((ref out, _)) = custom {
+                        out.clone()
+                    } else if st.full {
                         to_fullwidth(&base)
                     } else if st.punct || st.ascii {
                         base
@@ -7486,7 +7482,7 @@ fn handle_line(line: &str) -> (String, bool) {
                     // 输出，开合交给探针：左引号自动补成 “”（光标居中），光标后已有闭引号则跳过。
                     // 成对补全与居中由 sym_mid 开关统一控制，不受全角/中文标点/英文模式影响
                     // （否则开了「全角」或「标点」后按括号就不补全了）。
-                    if sym_mid {
+                    if sym_mid && custom.is_none() {
                         match t.as_str() {
                             "”" => t = "“".to_string(),
                             "’" => t = "‘".to_string(),
@@ -7495,15 +7491,21 @@ fn handle_line(line: &str) -> (String, bool) {
                     }
                     // 光标居中设置开启时：按左括号 / 左引号自动补全另一半（如 （ → （）、“ → “”），
                     // 由探针在插入后把光标移到两符号中间；关闭时只输入单个符号（光标自然在后面）。
-                    let out = if sym_mid {
+                    let out = if custom.is_some() {
+                        t.clone()
+                    } else if sym_mid {
                         symbols::pair_complete(&t).unwrap_or_else(|| t.clone())
                     } else {
                         t.clone()
                     };
-                    let mid = sym_mid && out.chars().count() == 2 && out != t;
+                    let mid = custom
+                        .as_ref()
+                        .map(|(_, m)| *m)
+                        .unwrap_or(sym_mid && out.chars().count() == 2 && out != t);
                     log(&format!(
-                        "PUNCT 0x{:X} ascii={} full={} punct={} sym_mid={} mid={} -> {:?}",
-                        ks, st.ascii as u8, st.full as u8, st.punct as u8, sym_mid as u8, mid as u8, out
+                        "PUNCT 0x{:X} ascii={} full={} punct={} sym_mid={} custom={} mid={} -> {:?}",
+                        ks, st.ascii as u8, st.full as u8, st.punct as u8,
+                        sym_mid as u8, custom.is_some() as u8, mid as u8, out
                     ));
                     // FULL 1：告诉探针当前是全角模式（不做「数字后标点保持半角」的替换）
                     let full_flag = if st.full { " FULL 1" } else { "" };
@@ -7775,8 +7777,6 @@ fn main() {
     ));
     window::set_flip_hook(window_flip);
     window::set_pin_hook(is_pinned_item);
-    window::set_tag_hook(window_src_tag);
-    window::set_page_tag_hook(window_page_tags);
     window::set_menu_hook(cand_menu);
     {
         let c = load_config();
@@ -8196,6 +8196,45 @@ mod tests {
     }
 
     #[test]
+    fn exact_symbol_codes_append_without_replacing_words() {
+        // 精确符号码（si→④、yinhao→“”）追加在首页末尾，不替换任何字词候选
+        let words: Vec<String> = ["四", "死", "似", "寺", "伺", "饲", "肆"].iter().map(|s| s.to_string()).collect();
+        let c = rime::Candidates {
+            items: words.clone(),
+            page_no: 0,
+            is_last_page: true,
+            page_size: 7,
+            ..Default::default()
+        };
+        let (items, has_sym) = page_items("si", &c);
+        assert!(has_sym);
+        assert_eq!(&items[..7], &words[..], "符号不得挤掉任何字词");
+        assert_eq!(&items[7..], &["4️⃣", "④"]);
+        let slots = LAST_PAGE.lock().unwrap().1.clone();
+        assert!(matches!(slots[7], PSlot::Sym(0)));
+        assert!(matches!(slots[8], PSlot::Sym(1)));
+
+        let words2: Vec<String> = ["引号", "一号", "一号店", "音频", "银号", "引好", "音号"]
+            .iter().map(|s| s.to_string()).collect();
+        let c2 = rime::Candidates {
+            items: words2.clone(),
+            page_no: 0,
+            is_last_page: true,
+            page_size: 7,
+            ..Default::default()
+        };
+        let (items2, has_sym2) = page_items("yinhao", &c2);
+        assert!(has_sym2);
+        let mut a = items2[..7].to_vec();
+        a.sort();
+        let mut b = words2.clone();
+        b.sort();
+        assert_eq!(a, b, "符号不得挤掉任何字词");
+        assert_eq!(items2[7], "“”");
+        assert_eq!(items2.len(), 7 + EXTRA_SYM_ON_HOME);
+    }
+
+    #[test]
     fn apply_rank_order_keeps_items_and_orig_aligned() {
         let items = vec!["a".to_string(), "b".to_string(), "c".to_string()];
         let orig = vec![2usize, 0, 1];
@@ -8255,41 +8294,6 @@ mod tests {
     }
 
     #[test]
-    fn match_explain_tag_covers_correction() {
-        let inert = correct::FuzzyFold::from_csv("");
-        assert_eq!(match_explain_tag("x", "测试", true, &inert), window::TAG_CORRECT);
-        assert_eq!(match_explain_tag("x", "测试", false, &inert), window::TAG_NONE);
-        let fuzzy = correct::FuzzyFold::from_csv("zh=z");
-        assert_eq!(match_explain_tag("zi", "知", true, &fuzzy), window::TAG_CORRECT);
-        // 模糊音命中判定由 correct::fuzzy_hit_with_pinyin 独立单测覆盖（不依赖词典初始化）
-        assert_eq!(match_explain_tag("zhi", "知", false, &fuzzy), window::TAG_NONE);
-    }
-
-    #[test]
-    fn candidate_source_tag_mapping() {
-        let inj = PSlot::Inj("测试词".to_string());
-        // 注入词：按词表归属区分自定义短语 / 自定义词 / 自造词，置顶词不重复标，普通注入不标
-        assert_eq!(classify_src_tag(Some(&inj), "测试词", false, true, true, true), window::TAG_PHRASE);
-        assert_eq!(classify_src_tag(Some(&inj), "测试词", false, true, true, false), window::TAG_CUSTOM);
-        assert_eq!(classify_src_tag(Some(&inj), "测试词", false, false, true, false), window::TAG_LEARNED);
-        assert_eq!(classify_src_tag(Some(&inj), "测试词", true, true, true, true), window::TAG_NONE);
-        assert_eq!(classify_src_tag(Some(&inj), "测试词", false, false, false, false), window::TAG_NONE);
-        // 词不相同时不按注入词处理
-        assert_eq!(classify_src_tag(Some(&inj), "别的词", false, true, false, false), window::TAG_NONE);
-        // 符号 / 长句补充字 / 普通引擎候选
-        assert_eq!(classify_src_tag(Some(&PSlot::Sym(0)), "，", false, false, false, false), window::TAG_SYM);
-        assert_eq!(classify_src_tag(Some(&PSlot::SymCat("vfh".into())), "符号", false, false, false, false), window::TAG_SYM);
-        assert_eq!(classify_src_tag(Some(&PSlot::VStr("❤".into())), "❤", false, false, false, false), window::TAG_SYM);
-        assert_eq!(classify_src_tag(Some(&PSlot::Long(2)), "的", false, false, false, false), window::TAG_LONG);
-        assert_eq!(classify_src_tag(Some(&PSlot::Engine(0)), "你好", false, true, true, true), window::TAG_NONE);
-        assert_eq!(classify_src_tag(None, "你好", false, true, true, true), window::TAG_NONE);
-        // 短语槽位直接标「短」，不依赖标题反查
-        let ph = PSlot::Phrase { code: "addr2".into(), title: "常用地址".into() };
-        assert_eq!(ph.inj_text(), "常用地址");
-        assert_eq!(classify_src_tag(Some(&ph), "常用地址", false, false, false, false), window::TAG_PHRASE);
-    }
-
-    #[test]
     fn phrase_resolve_by_code_avoids_title_collision() {
         let old = PHRASES.lock().unwrap().clone();
         *PHRASES.lock().unwrap() = Some(Arc::new(vec![
@@ -8330,5 +8334,24 @@ mod tests {
         assert_ne!(k1, rank_cache_key("nihao", &items, 1, 2, true));
         assert_ne!(k1, rank_cache_key("nihao", &items, 2, 1, true));
         assert_ne!(k1, rank_cache_key("nihao", &items, 1, 1, false));
+    }
+
+    #[test]
+    fn custom_punct_map_parses_and_resolves() {
+        assert_eq!(
+            canon_punct_map("39=『』;34=「」;34=【】;bad=xx;99=；"),
+            "34=【】;39=『』"
+        );
+        // Shift+'（keysym 34）自定义为「」：成对居中
+        assert_eq!(custom_punct_text("34=「」", 34, true), Some(("「」".into(), true)));
+        // 只填左半「：自动补成「」并居中
+        assert_eq!(custom_punct_text("34=「", 34, true), Some(("「」".into(), true)));
+        // 关闭成对居中：原样输出用户设定
+        assert_eq!(custom_punct_text("34=「」", 34, false), Some(("「」".into(), false)));
+        assert_eq!(custom_punct_text("34=「", 34, false), Some(("「".into(), false)));
+        // 非成对符号不居中
+        assert_eq!(custom_punct_text("46=……", 46, true), Some(("……".into(), false)));
+        // 未配置的键返回 None，走默认标点规则
+        assert_eq!(custom_punct_text("34=「」", 46, true), None);
     }
 }

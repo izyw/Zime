@@ -110,7 +110,7 @@ fn fuzzy_legacy_codes(code: &str) -> &'static [&'static str] {
 const PAGES: [u32; 8] = [3, 4, 5, 6, 7, 8, 9, 10];
 const THEMES: [(&str, &str, &str); 3] = [
     ("auto", "跟随系统", "随 Windows 的浅色 / 深色设置自动切换"),
-    ("light", "浅色", "白纸素笺 + 朱砂点睛，默认皮肤「素笺」"),
+    ("light", "浅色", "白纸素笺 + 朱砂点睛，默认底色"),
     ("dark", "深色", "暖墨纸面 + 朱砂，夜间不刺眼"),
 ];
 /// 状态栏按钮显示清单（与服务端 bar::SHOW_ITEMS 同序）：(id, 显示名)。
@@ -123,8 +123,8 @@ const BAR_SHOW_ITEMS: [(&str, &str); 7] = [
     ("voice", "语音"),
     ("settings", "设置"),
 ];
-/// 一套主题预设的浅 / 深 token 表：与服务端 `theme::PRESETS` 的 `Tokens`
-/// 逐值一致（surface / border / line / ink / ink2 / ink3 / accent）。
+/// 默认配色的浅 / 深 token 表：与服务端 `theme::PRESETS[0]` 逐值一致（surface / border / line / ink / ink2 / ink3 / accent）。
+/// 仅在颜色项选「自动」时作为底色，界面不再提供整套主题预设切换。
 #[derive(Clone, Copy)]
 struct PvTokens {
     surface: [u8; 3],
@@ -136,113 +136,31 @@ struct PvTokens {
     accent: [u8; 3],
 }
 
-/// 主题预设（与服务端 theme::PRESETS 同 id / 顺序 / 名称 / 色值）。
 struct PresetDef {
-    id: &'static str,
-    name: &'static str,
-    desc: &'static str,
     light: PvTokens,
     dark: PvTokens,
 }
 
-const PRESETS: [PresetDef; 4] = [
-    PresetDef {
-        id: "paper",
-        name: "素笺",
-        desc: "纸白表面配朱砂强调色（默认皮肤）",
-        light: PvTokens {
-            surface: [255, 255, 255],
-            border: [237, 237, 236],
-            line: [234, 234, 234],
-            ink: [27, 26, 24],
-            ink2: [103, 100, 94],
-            ink3: [120, 116, 108],
-            accent: [194, 70, 44],
-        },
-        dark: PvTokens {
-            surface: [27, 27, 25],
-            border: [48, 48, 46],
-            line: [50, 50, 48],
-            ink: [243, 241, 236],
-            ink2: [166, 162, 154],
-            ink3: [142, 138, 130],
-            accent: [236, 106, 76],
-        },
+const DEFAULT_PV: PresetDef = PresetDef {
+    light: PvTokens {
+        surface: [255, 255, 255],
+        border: [237, 237, 236],
+        line: [234, 234, 234],
+        ink: [27, 26, 24],
+        ink2: [103, 100, 94],
+        ink3: [120, 116, 108],
+        accent: [194, 70, 44],
     },
-    PresetDef {
-        id: "eyecare",
-        name: "护眼",
-        desc: "暖米色表面配赤陶强调色，长时间阅读更柔和",
-        light: PvTokens {
-            surface: [245, 241, 230],
-            border: [226, 220, 204],
-            line: [228, 222, 207],
-            ink: [58, 53, 44],
-            ink2: [110, 102, 88],
-            ink3: [126, 118, 102],
-            accent: [180, 85, 45],
-        },
-        dark: PvTokens {
-            surface: [32, 31, 27],
-            border: [56, 54, 46],
-            line: [58, 56, 48],
-            ink: [238, 234, 222],
-            ink2: [172, 166, 150],
-            ink3: [146, 140, 126],
-            accent: [232, 128, 92],
-        },
+    dark: PvTokens {
+        surface: [27, 27, 25],
+        border: [48, 48, 46],
+        line: [50, 50, 48],
+        ink: [243, 241, 236],
+        ink2: [166, 162, 154],
+        ink3: [142, 138, 130],
+        accent: [236, 106, 76],
     },
-    PresetDef {
-        id: "indigo",
-        name: "靛青",
-        desc: "冷白表面配靛蓝强调色，清爽素净",
-        light: PvTokens {
-            surface: [247, 248, 252],
-            border: [224, 228, 240],
-            line: [227, 231, 241],
-            ink: [30, 34, 48],
-            ink2: [96, 102, 122],
-            ink3: [116, 122, 140],
-            accent: [63, 92, 168],
-        },
-        dark: PvTokens {
-            surface: [22, 24, 32],
-            border: [44, 48, 62],
-            line: [46, 50, 64],
-            ink: [235, 237, 245],
-            ink2: [160, 166, 184],
-            ink3: [136, 142, 160],
-            accent: [120, 152, 232],
-        },
-    },
-    PresetDef {
-        id: "blossom",
-        name: "绯樱",
-        desc: "淡粉表面配樱红强调色",
-        light: PvTokens {
-            surface: [252, 247, 247],
-            border: [238, 226, 229],
-            line: [239, 229, 231],
-            ink: [45, 32, 36],
-            ink2: [112, 94, 100],
-            ink3: [130, 112, 118],
-            accent: [176, 62, 92],
-        },
-        dark: PvTokens {
-            surface: [30, 23, 26],
-            border: [56, 45, 50],
-            line: [58, 47, 52],
-            ink: [245, 236, 238],
-            ink2: [180, 162, 168],
-            ink3: [150, 134, 140],
-            accent: [230, 120, 148],
-        },
-    },
-];
-
-fn preset_def(id: &str) -> &'static PresetDef {
-    PRESETS.iter().find(|p| p.id == id).unwrap_or(&PRESETS[0])
-}
+};
 
 /// 状态栏按钮显示清单规范化：空 / `all` → 全部按钮；未知项忽略；结果为空 → 全部；按固定顺序逗号拼接。
 fn canon_bar_show(s: &str) -> String {
@@ -443,6 +361,68 @@ fn hot_act_index(id: &str) -> Option<usize> {
     HOT_ACTS.iter().position(|a| a.id == id)
 }
 
+/// 可自定义的标点键（keysym 即 ASCII 键码；34 对应 Shift+' 的 `"`，39 对应单独的 `'`）。
+const PUNCT_KEYS: &[(i32, &str)] = &[
+    (34, "Shift + '（双引号键）"),
+    (39, "'（单引号键）"),
+    (40, "Shift + 9（左圆括号）"),
+    (41, "Shift + 0（右圆括号）"),
+    (44, ",（逗号）"),
+    (46, ".（句号）"),
+    (47, "/（斜杠）"),
+    (58, "Shift + ;（冒号）"),
+    (59, ";（分号）"),
+    (60, "Shift + ,（小于号）"),
+    (62, "Shift + .（大于号）"),
+    (63, "Shift + /（问号）"),
+    (91, "[（左方括号）"),
+    (92, "\\（反斜杠）"),
+    (93, "]（右方括号）"),
+    (96, "`（反引号）"),
+    (123, "Shift + [（左花括号）"),
+    (125, "Shift + ]（右花括号）"),
+    (126, "Shift + `（波浪号）"),
+];
+
+/// 解析自定义标点映射文本（与服务端同格式 `34=「」;39=『』`）。
+fn parse_punct_map_ui(s: &str) -> Vec<(i32, String)> {
+    let mut out = Vec::new();
+    for part in s.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = part.split_once('=') else { continue };
+        let Ok(ks) = k.trim().parse::<i32>() else { continue };
+        let v = v.trim();
+        if !PUNCT_KEYS.iter().any(|(key, _)| *key == ks)
+            || v.is_empty()
+            || v.chars().count() > 8
+            || v.chars().any(|c| c.is_control() || matches!(c, ';' | '='))
+        {
+            continue;
+        }
+        out.push((ks, v.to_string()));
+    }
+    out
+}
+
+fn canon_punct_map_ui_from(v: &[(i32, String)]) -> String {
+    let mut v = v.to_vec();
+    v.sort_by_key(|(ks, _)| *ks);
+    let mut out: Vec<(i32, String)> = Vec::new();
+    for (ks, text) in v.into_iter().rev() {
+        if out.last().map(|(k, _)| *k) != Some(ks) {
+            out.push((ks, text));
+        }
+    }
+    out.reverse();
+    out.into_iter()
+        .map(|(ks, t)| format!("{}={}", ks, t))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
 fn boot() -> (App, Task<Message>) {
     App::new()
 }
@@ -571,8 +551,6 @@ struct Draft {
     hot_key: [String; HOT_N],
     /// 外观主题：auto / light / dark
     theme: String,
-    /// 主题预设：paper / eyecare / indigo / blossom
-    theme_preset: String,
     /// 候选窗不透明度（60–100）
     cand_opacity: u32,
     /// 候选窗投影开关
@@ -596,6 +574,8 @@ struct Draft {
     font_py: String,
     /// 输入成对符号（括号、引号等）后是否把光标移到两个符号中间（默认开）
     sym_mid: bool,
+    /// 自定义标点键映射：`34=「」;39=『』`
+    punct_map: String,
     /// 状态栏：停止输入后是否自动隐藏（默认开）与等待时长（秒，1–3600，默认 60）
     bar_auto_hide: bool,
     bar_hide_secs: String,
@@ -793,6 +773,9 @@ struct App {
     color_edit_text: String,
     /// 自定义颜色输入格式提示
     color_edit_err: String,
+    /// 自定义标点键：当前选中的 keysym 与目标符号输入
+    punct_key: i32,
+    punct_text: String,
     service_ok: bool,
     /// 正在后台启动服务（点击「服务未运行 · 点击启动」后置 true，防重复点击）
     starting_service: bool,
@@ -900,13 +883,17 @@ enum Message {
     /// 字体下拉的筛选关键字
     FontFilter(String),
     SymMid(bool),
+    /// 自定义标点键：选择按键、输入目标符号、添加、删除
+    PunctKey(i32),
+    PunctText(String),
+    PunctMapAdd,
+    PunctMapDel(i32),
     /// 状态栏：停止输入后自动隐藏开关 / 隐藏等待时长输入（秒）
     BarAutoHide(bool),
     BarHideSecs(String),
     /// 状态栏显示哪些按钮（按钮 id）
     BarShowToggle(&'static str),
-    /// 主题预设 / 候选窗不透明度 / 候选窗投影
-    ThemePreset(String),
+    /// 候选窗不透明度 / 候选窗投影
     CandOpacity(u32),
     CandShadow(bool),
     /// 导出诊断包（zip）并打开所在目录
@@ -1075,7 +1062,6 @@ impl Draft {
                 _ => "auto",
             }
             .to_string(),
-            theme_preset: c.theme_preset(),
             cand_opacity: c.cand_opacity(),
             cand_shadow: c.cand_shadow(),
             font_px: c.font_px(),
@@ -1089,6 +1075,7 @@ impl Draft {
             font_cn: c.font_cn(),
             font_py: c.font_py(),
             sym_mid: c.flag("sym_mid", true),
+            punct_map: unhex_or_empty(&c.get("punct_map", "-")),
             bar_auto_hide: c.bar_auto_hide(),
             bar_hide_secs: c.bar_hide_secs().to_string(),
             bar_show: c.bar_show().split(',').map(|x| x.to_string()).collect(),
@@ -1125,7 +1112,6 @@ impl Draft {
             hot_on: std::array::from_fn(|i| HOT_ACTS[i].default_on),
             hot_key: std::array::from_fn(|i| HOT_ACTS[i].default_key.to_string()),
             theme: "auto".to_string(),
-            theme_preset: "paper".to_string(),
             cand_opacity: 100,
             cand_shadow: true,
             font_px: 21,
@@ -1139,6 +1125,7 @@ impl Draft {
             font_cn: String::new(),
             font_py: String::new(),
             sym_mid: true,
+            punct_map: String::new(),
             bar_auto_hide: true,
             bar_hide_secs: "60".to_string(),
             bar_show: BAR_SHOW_ITEMS.iter().map(|(id, _)| id.to_string()).collect(),
@@ -1181,6 +1168,8 @@ impl App {
             color_edit: None,
             color_edit_text: String::new(),
             color_edit_err: String::new(),
+            punct_key: 34,
+            punct_text: String::new(),
             service_ok: false,
             starting_service: false,
             note: String::new(),
@@ -1412,9 +1401,6 @@ impl App {
         if d.theme != s.theme {
             changes.push(("theme".into(), d.theme.clone()));
         }
-        if d.theme_preset != s.theme_preset {
-            changes.push(("theme_preset".into(), d.theme_preset.clone()));
-        }
         if d.cand_opacity != s.cand_opacity {
             changes.push(("cand_opacity".into(), d.cand_opacity.to_string()));
         }
@@ -1454,6 +1440,9 @@ impl App {
         }
         if d.sym_mid != s.sym_mid {
             changes.push(("sym_mid".into(), (d.sym_mid as u8).to_string()));
+        }
+        if d.punct_map != s.punct_map {
+            changes.push(("punct_map".into(), hex_or_dash(&d.punct_map)));
         }
         if d.bar_auto_hide != s.bar_auto_hide {
             changes.push(("bar_auto_hide".into(), (d.bar_auto_hide as u8).to_string()));
@@ -1785,6 +1774,26 @@ impl App {
             Message::FontPy(v) => self.draft.font_py = v,
             Message::FontFilter(v) => self.font_filter = v,
             Message::SymMid(on) => self.draft.sym_mid = on,
+            Message::PunctKey(ks) => self.punct_key = ks,
+            Message::PunctText(v) => self.punct_text = v,
+            Message::PunctMapAdd => {
+                let text = self.punct_text.trim();
+                if text.is_empty() || text.chars().count() > 8 || text.chars().any(|c| c.is_control() || matches!(c, ';' | '=')) {
+                    self.note = "自定义符号：请输入 1–8 个字符，不能含分号、等号或控制字符".into();
+                } else {
+                    let mut map = parse_punct_map_ui(&self.draft.punct_map);
+                    map.retain(|(k, _)| *k != self.punct_key);
+                    map.push((self.punct_key, text.to_string()));
+                    self.draft.punct_map = canon_punct_map_ui_from(&map);
+                    self.punct_text.clear();
+                    self.note.clear();
+                }
+            }
+            Message::PunctMapDel(ks) => {
+                let mut map = parse_punct_map_ui(&self.draft.punct_map);
+                map.retain(|(k, _)| *k != ks);
+                self.draft.punct_map = canon_punct_map_ui_from(&map);
+            }
             Message::BarAutoHide(on) => self.draft.bar_auto_hide = on,
             Message::BarHideSecs(v) => {
                 // 只收数字（最多 4 位，覆盖 1–3600）；空串允许（应用时再校验范围）
@@ -1804,7 +1813,6 @@ impl App {
                 let canon = canon_bar_show(&self.draft.bar_show.join(","));
                 self.draft.bar_show = canon.split(',').map(|x| x.to_string()).collect();
             }
-            Message::ThemePreset(v) => self.draft.theme_preset = v,
             Message::CandOpacity(n) => self.draft.cand_opacity = n.clamp(85, 100),
             Message::CandShadow(on) => self.draft.cand_shadow = on,
             Message::ExportDiag => match export_diag() {
@@ -4149,7 +4157,7 @@ impl App {
         card(col.into(), u)
     }
 
-    /// 符号输入：成对符号插入后光标是否居中；数字后句号自动用英文点。
+    /// 符号输入：成对符号光标居中、自定义标点键映射。
     fn view_symbols(&self, u: Ui) -> Element<'_, Message> {
         let mut col = column![
             section_title("符号输入", u),
@@ -4157,12 +4165,56 @@ impl App {
                 .label("输入括号、引号等对称符号时自动补全另一半，并把光标停在两个符号中间")
                 .style(checkbox_style)
                 .on_toggle(Message::SymMid),
-        ]
-        .spacing(10);
-        col = col.push(
             text("开启后按「(」自动补全「（）」并把光标停在中间，再按「)」跳过右括号；引号、书名号同理。输入数字后按句号始终上屏英文「.」。")
                 .size(12)
                 .color(u.muted),
+            text("自定义标点键").size(13).color(u.txt),
+            text("把某个标点键改成你自己的符号。例如选「Shift + '（双引号键）」填「」，之后按 Shift + ' 直接输出「」；只填左半「会自动补成「」并让光标停在中间。自定义优先于全角、中英标点开关。")
+                .size(12)
+                .color(u.muted),
+        ]
+        .spacing(10);
+        for (ks, val) in parse_punct_map_ui(&self.draft.punct_map) {
+            let key_label = PUNCT_KEYS
+                .iter()
+                .find(|(k, _)| *k == ks)
+                .map(|(_, l)| *l)
+                .unwrap_or("标点键");
+            col = col.push(
+                row![
+                    text(format!("{}  →  {}", key_label, val)).size(13).color(u.txt),
+                    Space::new().width(Length::Fill),
+                    button(text("删除").size(12))
+                        .padding([4, 10])
+                        .style(ghost_button)
+                        .on_press(Message::PunctMapDel(ks)),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+            );
+        }
+        let key_opts: Vec<Opt<i32>> = PUNCT_KEYS
+            .iter()
+            .map(|&(k, l)| Opt::new(k, l.to_string()))
+            .collect();
+        let key_sel = key_opts.iter().find(|o| o.value == self.punct_key).cloned();
+        col = col.push(
+            row![
+                container(pick(key_opts, key_sel, Message::PunctKey))
+                    .width(Length::FillPortion(2)),
+                text_input("目标符号，如 「」", &self.punct_text)
+                    .on_input(Message::PunctText)
+                    .padding([7, 10])
+                    .size(13)
+                    .width(Length::FillPortion(2))
+                    .style(text_input_style),
+                button(text("添加").size(12))
+                    .padding([7, 12])
+                    .style(primary_button)
+                    .on_press(Message::PunctMapAdd),
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center),
         );
         card(col.into(), u)
     }
@@ -4210,7 +4262,6 @@ impl App {
         let custom = |v: &str| if v.trim() == "auto" { None } else { parse_hex_color(v) };
         pv_palette_of(
             self.dark(),
-            &self.draft.theme_preset,
             custom(&self.draft.cand_bg),
             custom(&self.draft.cand_text),
             custom(&self.draft.cand_hl),
@@ -4434,7 +4485,7 @@ impl App {
             col = col.push(self.color_edit_row(k, u));
         }
         col = col.push(
-            text("「自动」跟随主题与预设；点「自定义…」可填任意 #RRGGBB，随时可「恢复自动」。改背景色时若文字保持「自动」，会自动匹配墨色或纸白。上方预览即时反映，点「应用」或「确定」后保存生效。")
+            text("「自动」跟随系统明暗使用素笺底色；点「自定义…」可填任意 #RRGGBB，随时可「恢复自动」。改背景色时若文字保持「自动」，会自动匹配墨色或纸白。上方预览即时反映，点「应用」或「确定」后保存生效。")
                 .size(12)
                 .color(u.muted),
         );
@@ -4503,56 +4554,6 @@ impl App {
             .map(|(_, _, d)| *d)
             .unwrap_or("");
         let theme_sel = sel_of(&theme_opts, &self.draft.theme);
-        let preset_opts: Vec<Opt<String>> = PRESETS
-            .iter()
-            .map(|p| Opt::new(p.id.to_string(), format!("{} · {}", p.name, p.desc)))
-            .collect();
-        let cur_preset = preset_def(&self.draft.theme_preset);
-        // 预设色卡：四块小色板（浅色表面 + 墨字示例 + 强调色点），点选即换预设预览
-        let mut swatches = row![].spacing(8).align_y(iced::Alignment::Center);
-        for p in PRESETS.iter() {
-            let selected = p.id == self.draft.theme_preset;
-            let surf = Color::from_rgb8(p.light.surface[0], p.light.surface[1], p.light.surface[2]);
-            let ink = Color::from_rgb8(p.light.ink[0], p.light.ink[1], p.light.ink[2]);
-            let acc = Color::from_rgb8(p.light.accent[0], p.light.accent[1], p.light.accent[2]);
-            let dot = container(
-                Space::new()
-                    .width(Length::Fixed(10.0))
-                    .height(Length::Fixed(10.0)),
-            )
-            .style(move |_: &Theme| container::Style {
-                background: Some(Background::Color(acc)),
-                border: Border { radius: 5.0.into(), ..Default::default() },
-                ..Default::default()
-            });
-            let inner = column![
-                row![
-                    text("你好").size(13).color(ink),
-                    Space::new().width(Length::Fill),
-                    dot,
-                ]
-                .align_y(iced::Alignment::Center),
-                text(p.name).size(12).color(if selected { acc } else { ink }),
-            ]
-            .spacing(3);
-            let chip = container(inner)
-                .padding([6, 10])
-                .width(Length::Fixed(96.0))
-                .style(move |_: &Theme| container::Style {
-                    background: Some(Background::Color(surf)),
-                    border: Border {
-                        color: if selected { acc } else { u.border },
-                        width: if selected { 2.0 } else { 1.0 },
-                        radius: 8.0.into(),
-                    },
-                    ..Default::default()
-                });
-            let b = button(chip)
-                .padding(0)
-                .style(|_, _| button::Style::default())
-                .on_press(Message::ThemePreset(p.id.to_string()));
-            swatches = swatches.push(b);
-        }
         let opacity_opts: Vec<Opt<u32>> = (85..=100)
             .step_by(5)
             .map(|n| Opt::new(n, format!("{}%", n)))
@@ -4562,23 +4563,9 @@ impl App {
             section_title("外观", u),
             field("外观主题", pick(theme_opts, theme_sel, Message::Theme), u),
             text(format!(
-                "{}。当前系统：{}。深色同时作用于候选窗、状态栏与设置界面；候选窗细节可在下方单独调整。",
+                "{}。当前系统：{}。深色同时作用于候选窗、状态栏与设置界面；候选窗的颜色、字号与形态全部在下方逐项自定义。",
                 desc,
                 if sys_dark { "深色" } else { "浅色" }
-            ))
-            .size(12)
-            .color(u.muted),
-            pick_field(
-                "主题预设",
-                preset_opts,
-                &self.draft.theme_preset,
-                Message::ThemePreset,
-                u
-            ),
-            swatches,
-            text(format!(
-                "当前预设「{}」：{}。单独调整的颜色与字号会叠加在预设之上。",
-                cur_preset.name, cur_preset.desc
             ))
             .size(12)
             .color(u.muted),
@@ -5199,7 +5186,6 @@ fn label_of(key: &str) -> &'static str {
         "layout" => "排列方向",
         "fuzzy" => "模糊音",
         "theme" => "外观主题",
-        "theme_preset" => "主题预设",
         "cand_opacity" => "候选窗不透明度",
         "cand_shadow" => "候选窗投影",
         "fontsize" => "候选窗字号",
@@ -5213,6 +5199,7 @@ fn label_of(key: &str) -> &'static str {
         "font_cn" => "中文字体",
         "font_py" => "拼音字体",
         "sym_mid" => "对称符号后光标居中",
+        "punct_map" => "自定义标点键",
         "bar_auto_hide" => "状态栏自动隐藏",
         "bar_hide_secs" => "状态栏隐藏等待时长",
         "bar_show" => "状态栏按钮",
@@ -5243,8 +5230,6 @@ fn describe_err(key: &str, resp: &str) -> String {
         format!("{}：组合无效或输入法不可用", label_of(key))
     } else if resp.contains("hotkey badspec") {
         format!("{}：组合无效（需至少一个修饰键）", label_of(key))
-    } else if resp.starts_with("ERR theme_preset") {
-        format!("{}：取值无效（可选 paper / eyecare / indigo / blossom）", label_of(key))
     } else if resp.starts_with("ERR theme") {
         format!("{}：取值无效（可选 auto / light / dark）", label_of(key))
     } else if resp.starts_with("ERR fontsize") {
@@ -5261,6 +5246,8 @@ fn describe_err(key: &str, resp: &str) -> String {
         format!("{}：字体名无效（不能为空、不超过 64 字符且不含控制字符）", label_of(key))
     } else if resp.starts_with("ERR sym_mid") {
         format!("{}：取值无效（可选 0 / 1）", label_of(key))
+    } else if resp.starts_with("ERR punct_map") {
+        format!("{}：映射内容无效", label_of(key))
     } else if resp.starts_with("ERR bar_auto_hide") {
         format!("{}：取值无效（可选 0 / 1）", label_of(key))
     } else if resp.starts_with("ERR bar_hide_secs") {
@@ -5513,15 +5500,14 @@ mod gdi_tw {
 }
 
 /// 按与服务端 `theme::cur()` / `sel_bg()` 完全相同的公式推导预览调色板：
-/// - 预设 / 深浅 → 该预设的一整套 token（surface / border / line / ink / ink2 / ink3 / accent）；
-/// - 无任何自定义色时原样使用预设 token；有自定义时按 `cur()` 的顺序覆盖并重算派生色：
+/// - 深浅 → 默认素笺的一整套 token（surface / border / line / ink / ink2 / ink3 / accent）；
+/// - 无任何自定义色时原样使用默认 token；有自定义时按 `cur()` 的顺序覆盖并重算派生色：
 ///   背景替换 surface、文字替换 ink（仅改背景时按背景亮度自动选墨/纸白）、强调色替换 accent，
 ///   再重算 ink2 = mix(surface, ink, .68)、ink3 = mix(surface, ink, .60)、line = mix(.10)，
-///   描边仅在自定义背景时改为 mix(surface, ink, .08)（否则保留预设 border）；
+///   描边仅在自定义背景时改为 mix(surface, ink, .08)（否则保留默认 border）；
 /// - 选中浅底 = mix(surface, accent, 深色 8% / 浅色 4%)；整窗底色 alpha = 不透明度百分比。
 fn pv_palette_of(
     dark: bool,
-    preset_id: &str,
     bg_custom: Option<Color>,
     text_custom: Option<Color>,
     hl_custom: Option<Color>,
@@ -5531,8 +5517,7 @@ fn pv_palette_of(
     font_cn: &str,
     font_py: &str,
 ) -> Pv {
-    let def = preset_def(preset_id);
-    let base = if dark { def.dark } else { def.light };
+    let base = if dark { DEFAULT_PV.dark } else { DEFAULT_PV.light };
     let rgb = |a: [u8; 3]| Color::from_rgb8(a[0], a[1], a[2]);
     let mut surface = rgb(base.surface);
     let mut ink = rgb(base.ink);
@@ -7593,15 +7578,6 @@ impl Config {
             .filter(|n| (1..=3600).contains(n))
             .unwrap_or(60)
     }
-    /// 主题预设 id（paper / eyecare / indigo / blossom，非法回落 paper）
-    fn theme_preset(&self) -> String {
-        let v = self.get("theme_preset", "paper").trim().to_ascii_lowercase();
-        if PRESETS.iter().any(|p| p.id == v) {
-            v
-        } else {
-            "paper".to_string()
-        }
-    }
     /// 候选窗不透明度（60–100，默认 100）
     fn cand_opacity(&self) -> u32 {
         self.get("cand_opacity", "100")
@@ -7990,30 +7966,28 @@ mod tests {
 
     #[test]
     fn preview_palette_matches_theme_tokens() {
-        // 预设默认态：预览调色板逐值等于预设 token（与服务端 theme::cur() 无自定义时一致）
-        for p in PRESETS.iter() {
-            for dark in [false, true] {
-                let tok = if dark { p.dark } else { p.light };
-                let pv = pv_palette_of(dark, p.id, None, None, None, 100, true, 400, "", "");
-                assert_eq!(c3(pv.bg), tok.surface, "{} dark={} surface", p.id, dark);
-                assert_eq!(c3(pv.border), tok.border, "{} dark={} border", p.id, dark);
-                assert_eq!(c3(pv.line), tok.line, "{} dark={} line", p.id, dark);
-                assert_eq!(c3(pv.ink), tok.ink, "{} dark={} ink", p.id, dark);
-                assert_eq!(c3(pv.ink2), tok.ink2, "{} dark={} ink2", p.id, dark);
-                assert_eq!(c3(pv.ink3), tok.ink3, "{} dark={} ink3", p.id, dark);
-                assert_eq!(c3(pv.accent), tok.accent, "{} dark={} accent", p.id, dark);
+        // 默认态：预览调色板逐值等于默认 token（与服务端 theme::cur() 无自定义时一致）
+        for dark in [false, true] {
+            let tok = if dark { DEFAULT_PV.dark } else { DEFAULT_PV.light };
+            let pv = pv_palette_of(dark, None, None, None, 100, true, 400, "", "");
+            assert_eq!(c3(pv.bg), tok.surface, "dark={} surface", dark);
+            assert_eq!(c3(pv.border), tok.border, "dark={} border", dark);
+            assert_eq!(c3(pv.line), tok.line, "dark={} line", dark);
+            assert_eq!(c3(pv.ink), tok.ink, "dark={} ink", dark);
+            assert_eq!(c3(pv.ink2), tok.ink2, "dark={} ink2", dark);
+            assert_eq!(c3(pv.ink3), tok.ink3, "dark={} ink3", dark);
+            assert_eq!(c3(pv.accent), tok.accent, "dark={} accent", dark);
                 // 选中浅底：朱砂按深色 8% / 浅色 4% 叠在表面上
                 let exp = mixc(
                     Color::from_rgb8(tok.surface[0], tok.surface[1], tok.surface[2]),
                     Color::from_rgb8(tok.accent[0], tok.accent[1], tok.accent[2]),
                     if dark { 0.08 } else { 0.04 },
                 );
-                assert_eq!(c3(pv.sel_bg), c3(exp), "{} dark={} sel_bg", p.id, dark);
-            }
+                assert_eq!(c3(pv.sel_bg), c3(exp), "dark={} sel_bg", dark);
         }
         // 自定义背景（深底）而文字自动：按亮度配纸白字，派生色 / 描边按 cur() 公式重算
         let bg = parse_hex_color("#232529").unwrap();
-        let pv = pv_palette_of(false, "paper", Some(bg), None, None, 100, true, 400, "", "");
+        let pv = pv_palette_of(false, Some(bg), None, None, 100, true, 400, "", "");
         assert_eq!(c3(pv.bg), [0x23, 0x25, 0x29]);
         assert_eq!(c3(pv.ink), [0xF3, 0xF1, 0xEC]);
         let surf = Color::from_rgb8(0x23, 0x25, 0x29);
@@ -8022,23 +7996,27 @@ mod tests {
         assert_eq!(c3(pv.ink3), c3(mixc(surf, ink, 0.60)));
         assert_eq!(c3(pv.line), c3(mixc(surf, ink, 0.10)));
         assert_eq!(c3(pv.border), c3(mixc(surf, ink, 0.08)));
-        // 仅自定义文字：保留预设描边与预设强调色，line 重算
-        let pv = pv_palette_of(false, "eyecare", None, parse_hex_color("#112233"), None, 100, true, 400, "", "");
+        // 仅自定义文字：保留默认描边与默认强调色，line 重算
+        let pv = pv_palette_of(false, None, parse_hex_color("#112233"), None, 100, true, 400, "", "");
         assert_eq!(c3(pv.ink), [0x11, 0x22, 0x33]);
-        assert_eq!(c3(pv.border), [226, 220, 204]);
-        assert_eq!(c3(pv.accent), [180, 85, 45]);
-        assert_eq!(c3(pv.line), c3(mixc(Color::from_rgb8(245, 241, 230), Color::from_rgb8(0x11, 0x22, 0x33), 0.10)));
+        assert_eq!(c3(pv.border), DEFAULT_PV.light.border);
+        assert_eq!(c3(pv.accent), DEFAULT_PV.light.accent);
+        assert_eq!(c3(pv.line), c3(mixc(Color::WHITE, Color::from_rgb8(0x11, 0x22, 0x33), 0.10)));
         // 自定义强调色：选中浅底跟随新强调色
-        let pv = pv_palette_of(false, "paper", None, None, parse_hex_color("#146078"), 100, true, 400, "", "");
+        let pv = pv_palette_of(false, None, None, parse_hex_color("#146078"), 100, true, 400, "", "");
         assert_eq!(c3(pv.accent), [0x14, 0x60, 0x78]);
         assert_eq!(c3(pv.sel_bg), c3(mixc(Color::WHITE, Color::from_rgb8(0x14, 0x60, 0x78), 0.04)));
         // 不透明度：整窗底 alpha 按百分比缩放
-        let pv = pv_palette_of(false, "paper", None, None, None, 60, false, 400, "", "");
+        let pv = pv_palette_of(false, None, None, None, 60, false, 400, "", "");
         assert!((pv.bg.a - 0.6).abs() < 1e-4, "alpha={}", pv.bg.a);
         assert!(!pv.sel_fill);
-        // 非法预设回落 paper
-        let pv = pv_palette_of(false, "bogus", None, None, None, 100, true, 400, "", "");
-        assert_eq!(c3(pv.bg), [255, 255, 255]);
+    }
+
+    #[test]
+    fn custom_punct_map_ui_roundtrip() {
+        let map = parse_punct_map_ui("39=『』;34=「」;34=【】;bad=xx");
+        assert_eq!(canon_punct_map_ui_from(&map), "34=【】;39=『』");
+        assert_eq!(parse_punct_map_ui(""), Vec::<(i32, String)>::new());
     }
 
     #[test]

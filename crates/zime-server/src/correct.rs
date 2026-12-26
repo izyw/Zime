@@ -262,6 +262,7 @@ impl FuzzyFold {
 
 /// 纯判定：给定候选词读音串（逗号分隔多读音）与输入拼写，是否属于模糊音命中
 /// （精确读音与拼写不一致，但按模糊规则折叠后一致）。不依赖词典，便于单测。
+#[allow(dead_code)]
 pub fn fuzzy_hit_with_pinyin(pinyin: &str, spelling: &str, fuzzy: &FuzzyFold) -> bool {
     if fuzzy.is_inert() || pinyin.is_empty() || spelling.is_empty() {
         return false;
@@ -270,17 +271,6 @@ pub fn fuzzy_hit_with_pinyin(pinyin: &str, spelling: &str, fuzzy: &FuzzyFold) ->
     pinyin
         .split(',')
         .any(|p| p != spelling && fuzzy.fold_pinyin(p) == folded_want)
-}
-
-/// 候选词是否由模糊音规则命中（供候选「糊」微标解释来源）。
-pub fn fuzzy_hit(word: &str, spelling: &str, fuzzy: &FuzzyFold) -> bool {
-    if fuzzy.is_inert() {
-        return false;
-    }
-    match info_map().get(word) {
-        Some(info) => fuzzy_hit_with_pinyin(&info.pinyin, spelling, fuzzy),
-        None => false,
-    }
 }
 
 /// 把无空格拼写切成最少个数的合法音节（DP 回溯）；切不动返回 None。
