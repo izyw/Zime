@@ -8,7 +8,7 @@
 
 #![allow(non_snake_case)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::{zeroed, ManuallyDrop};
 use std::ptr;
@@ -60,6 +60,9 @@ struct Host {
     composition: Option<ITfComposition>,
     /// 当前拼音串。
     spelling: String,
+    /// 宿主提前终止组合（如打开候选右键菜单后点到菜单外面）时，还留在文档里的原始拼音串。
+    /// 记下来后，用户再点选候选仍能向服务取词，并把文档光标前这段残留拼音替换成汉字。
+    orphan_spelling: String,
     /// 最近一次服务返回的候选列表（与 cached_spelling 对应）：上屏时直接取用，
     /// 省掉一次「COMMIT 拼写 序号」往返；翻页时由 flip 响应同步更新。
     cached_spelling: String,
@@ -84,6 +87,23 @@ struct Host {
 
 thread_local! {
     static HOST: RefCell<Host> = RefCell::new(Host::default());
+}
+
+thread_local! {
+    /// 探针自己主动结束组合（上屏/取消/部分提交）期间置真：
+    /// 宿主回调 OnCompositionTerminated 属于内部正常结束，不能把已提交的拼写误记成残留拼音。
+    static INTERNAL_END: Cell<bool> = Cell::new(false);
+}
+
+/// 内部结束组合的作用域守卫：构造时置位，离开作用域自动复位。
+struct InternalEndGuard(bool);
+impl Drop for InternalEndGuard {
+    fn drop(&mut self) {
+        INTERNAL_END.with(|c| c.set(self.0));
+    }
+}
+fn mark_internal_end() -> InternalEndGuard {
+    InternalEndGuard(INTERNAL_END.with(|c| c.replace(true)))
 }
 
 fn with_host<R>(f: impl FnOnce(&mut Host) -> R) -> R {
@@ -615,7 +635,7 @@ unsafe extern "system" fn sink_wndproc(
     if msg == WM_ZIME_CLICK {
         let idx = wparam.0;
         let ctx = with_host(|host| host.context.clone());
-        let empty = with_host(|host| host.spelling.is_empty());
+        let empty = with_host(|host| host.spelling.is_empty() && host.orphan_spelling.is_empty());
         log(&format!(
             "  click candidate idx={} ctx={} empty={}",
             idx,
@@ -1695,15 +1715,15 @@ fn server_translate(spelling: &str, index: usize) -> Option<Trans> {
 }
 
 /// 让服务计算候选并弹出候选窗（位置为预编辑串左下角的屏幕坐标），返回候选列表。
-fn push_candidates(spelling: &str, x: i32, y: i32) -> Option<Vec<String>> {
+/// 让服务算候选并把候选窗弹到预编辑串下方。
+fn push_candidates(spelling: &str, x: i32, y: i32, cx: Option<i32>) -> Option<Vec<String>> {
     let sink = ensure_sink_window();
-    let resp = server_request(&format!(
-        "CAND {} {} {} {}\n",
-        hex_encode(spelling),
-        x,
-        y,
-        sink
-    ))?;
+    // 第 5 个参数是预编辑串水平中心（单行形态对齐首选项用）；量不到时省略，服务端回落旧行为
+    let cmd = match cx {
+        Some(c) => format!("CAND {} {} {} {} {}\n", hex_encode(spelling), x, y, sink, c),
+        None => format!("CAND {} {} {} {}\n", hex_encode(spelling), x, y, sink),
+    };
+    let resp = server_request(&cmd)?;
     parse_list(&resp)
 }
 
@@ -1874,15 +1894,18 @@ fn set_selection_at(
 /// 合并版「移光标到串尾 + 取候选窗坐标」：旧实现 set_caret_end 与 caret_point 各做一次
 /// range.Clone + Collapse（实测两者合计 0.8ms，占整个编辑会话一半以上）；
 /// 现在只克隆+折叠一次，先量位置（GetTextExt）再拿去 SetSelection。
+/// 返回 `(x, y, cx)`：`(x, y)` 为预编辑串右下角（候选窗锚点），`cx` 为预编辑串水平中心
+/// （单行紧凑形态下让首选项词条中心对齐到它正下方；量不到时为 None）。
 fn place_caret_end(
     context: &ITfContext,
     ec: u32,
     range: &windows::Win32::UI::TextServices::ITfRange,
-) -> (i32, i32) {
+) -> (i32, i32, Option<i32>) {
     // 先量「整段 range」的外接矩形：组合串是单行文本，末尾光标就在 (right, bottom)。
     // 关键修复：已有组合串时，折叠后的空 range 在部分宿主（记事本 TSF）里 GetTextExt
     // 会返回全 0，旧逻辑退回 getcaretpos 又因跨线程拿不到值落到 (0,0) → 候选窗贴到屏幕左上角。
     let mut pt: Option<(i32, i32)> = None;
+    let mut cx: Option<i32> = None;
     if let Ok(view) = unsafe { context.GetActiveView() } {
         let mut rc = windows::Win32::Foundation::RECT::default();
         let mut clipped = BOOL(0);
@@ -1890,6 +1913,9 @@ fn place_caret_end(
             && valid_point(rc.right, rc.bottom)
         {
             pt = Some((rc.right, rc.bottom));
+            if rc.left < rc.right {
+                cx = Some(rc.left + (rc.right - rc.left) / 2);
+            }
         }
     }
     let caret = match unsafe { range.Clone() } {
@@ -1903,7 +1929,7 @@ fn place_caret_end(
             } else {
                 LAST_CARET.with(|c| c.get()).unwrap_or(p)
             };
-            return p;
+            return (p.0, p.1, None);
         }
     };
     let _ = unsafe { caret.Collapse(ec, TF_ANCHOR_END) };
@@ -1927,7 +1953,7 @@ fn place_caret_end(
             None => p,
         }
     };
-    p
+    (p.0, p.1, if pt.is_some() { cx } else { None })
 }
 
 macro_rules! step {
@@ -2071,6 +2097,70 @@ fn set_caret_end(context: &ITfContext, ec: u32, range: &windows::Win32::UI::Text
     };
     let _ = unsafe { caret.Collapse(ec, TF_ANCHOR_END) };
     set_selection_at(context, ec, caret);
+}
+
+/// 组合被宿主提前终止、原始拼音残留在文档光标前时（orphan），在编辑会话里把这段残留拼音
+/// 替换成 `text`。仅当光标前恰好是记下的那段拼音时才替换（避免误伤用户已改动的文本；
+/// 校验不通过返回 None，由调用方退回普通插入）。成功返回覆盖新文本的 range。
+fn replace_orphan_with(
+    orphan: &str,
+    context: &ITfContext,
+    ec: u32,
+    text: &str,
+) -> Option<ITfRange> {
+    let units = orphan.encode_utf16().count();
+    if units == 0 {
+        return None;
+    }
+    let mut sel: [TF_SELECTION; 1] = unsafe { zeroed() };
+    let mut fetched = 0u32;
+    if unsafe { context.GetSelection(ec, TF_DEFAULT_SELECTION, &mut sel, &mut fetched) }.is_err()
+        || fetched == 0
+    {
+        return None;
+    }
+    let range = match &*sel[0].range {
+        Some(r) => r.clone(),
+        None => {
+            unsafe { ManuallyDrop::drop(&mut sel[0].range) };
+            return None;
+        }
+    };
+    unsafe { ManuallyDrop::drop(&mut sel[0].range) };
+    // 折叠到光标处，再把起点左移残留拼音长度：覆盖的就是光标前那段原样拼音
+    if unsafe { range.Collapse(ec, TF_ANCHOR_END) }.is_err() {
+        return None;
+    }
+    let mut shifted = 0i32;
+    if unsafe { range.ShiftStart(ec, -(units as i32), &mut shifted, ptr::null()) }.is_err()
+        || shifted != -(units as i32)
+    {
+        log(&format!(
+            "  orphan replace: ShiftStart got {} expect {}",
+            shifted,
+            -(units as i32)
+        ));
+        return None;
+    }
+    let (before, _) = read_range_text(&range, ec);
+    if !before.eq_ignore_ascii_case(orphan) {
+        log(&format!(
+            "  orphan replace: doc text {:?} != orphan {:?}, fallback insert",
+            before, orphan
+        ));
+        return None;
+    }
+    let w = wide(text);
+    if let Err(e) = unsafe { range.SetText(ec, 0, &w) } {
+        log(&format!(
+            "  orphan replace: SetText FAIL 0x{:08X}",
+            e.code().0 as u32
+        ));
+        return None;
+    }
+    set_caret_end(context, ec, &range);
+    log(&format!("  orphan replace {:?} -> {:?}", before, text));
+    Some(range)
 }
 
 thread_local! {
@@ -2274,11 +2364,13 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 apply_display_attr(&context, ec, &range);
                 t_attr = std::time::Instant::now();
                 // 光标移到预编辑串末尾并同时取候选窗坐标（只克隆+折叠一次）
-                let (x, y) = place_caret_end(&context, ec, &range);
+                let (x, y, cx) = place_caret_end(&context, ec, &range);
                 t_caret = std::time::Instant::now();
-                show_candidates_at(&spelling, x, y);
+                show_candidates_at(&spelling, x, y, cx);
                 t_query = std::time::Instant::now();
             } else {
+                // 开始新组合：之前宿主提前终止留下的残留拼音不再作为待替换目标
+                with_host(|host| host.orphan_spelling.clear());
                 // 从当前选区克隆一个 range，开始组合。
                 let mut sel: [TF_SELECTION; 1] = unsafe { zeroed() };
                 let mut fetched = 0u32;
@@ -2319,9 +2411,9 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 t_settext = std::time::Instant::now();
                 apply_display_attr(&context, ec, &r);
                 t_attr = std::time::Instant::now();
-                let (x, y) = place_caret_end(&context, ec, &r);
+                let (x, y, cx) = place_caret_end(&context, ec, &r);
                 t_caret = std::time::Instant::now();
-                show_candidates_at(&spelling, x, y);
+                show_candidates_at(&spelling, x, y, cx);
                 t_query = std::time::Instant::now();
                 with_host(|host| host.composition = Some(comp));
             }
@@ -2341,27 +2433,15 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
             Ok(())
         }
         Action::InsertPunct { text, mid, full } => {
-            // 数字后紧跟标点：句号/冒号/逗号保持半角（不参与中文标点 / 全角映射）。
+            // 数字/英文字母后紧跟标点：句号/冒号/逗号保持半角（不参与中文标点 / 全角映射）。
             // rime-ice 的 punctuator.digit_separators 是 ",.:"，但数字键由宿主直接输入，
-            // Rime 看不到光标前字符，只能由探针按光标前是否为 ASCII 数字补上这一步；
+            // Rime 看不到光标前字符，只能由探针按光标前是否为 ASCII 数字/字母补上这一步；
+            // 英文字母后（含拼音串回车 / Shift 原样上屏后）紧跟句号同样输出英文 `.`；
             // 全角模式（full）下不做替换，保留全角形状。
             let mut out = text.clone();
             if !full {
                 if let Some(prev) = char_before_caret(&context, ec) {
-                    if prev.is_ascii_digit() {
-                        let mut cs = out.chars();
-                        if let (Some(c), None) = (cs.next(), cs.next()) {
-                            let half = match c {
-                                '.' | '。' => Some('.'),
-                                ':' | '：' => Some(':'),
-                                ',' | '，' => Some(','),
-                                _ => None,
-                            };
-                            if let Some(h) = half {
-                                out = h.to_string();
-                            }
-                        }
-                    }
+                    out = half_punct_after(prev, &out);
                 }
             }
             // 自动补全的右半符号就在光标后面时（如已插入「（）」光标在中间，用户又按了「）」），
@@ -2419,20 +2499,23 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
         Action::CommitKeep(text, rest) => {
             // 部分提交：把已选中的前缀写入文档并结束当前组合，再立刻用剩余拼写开一段新组合，
             // 候选窗切到剩余拼写对应的候选（Rime 会话已在服务端同步为剩余拼写）。
+            let orphan = with_host(|host| host.orphan_spelling.clone());
             let w = wide(text);
             log(&format!("  CommitKeep {:?} rest={:?}", text, rest));
             if let Some(comp) = &composition {
                 let range = step!(unsafe { comp.GetRange() }, "comp.GetRange(keep)");
                 step!(unsafe { range.SetText(ec, 0, &w) }, "range.SetText(keep)");
                 clear_display_attr(&context, ec, &range);
+                let _end_guard = mark_internal_end();
                 step!(unsafe { comp.EndComposition(ec) }, "EndComposition(keep)");
                 set_caret_end(&context, ec, &range);
-            } else {
+            } else if replace_orphan_with(&orphan, &context, ec, text).is_none() {
                 log("  CommitKeep: no composition!");
             }
             with_host(|host| {
                 host.composition = None;
                 host.spelling = rest.clone();
+                host.orphan_spelling.clear();
                 host.cached_spelling.clear();
                 host.cached_cands.clear();
                 host.sel = 0;
@@ -2445,6 +2528,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
         Action::Commit(text) | Action::VoiceCommit(text) | Action::CommitMid(text) => {
             let is_plain_commit = matches!(action, Action::Commit(_));
             let is_mid_commit = matches!(action, Action::CommitMid(_));
+            let orphan = with_host(|host| host.orphan_spelling.clone());
             let w = wide(text);
             log(&format!("  Commit {:?}", text));
             let prof = prof_on();
@@ -2462,6 +2546,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 t_set = std::time::Instant::now();
                 clear_display_attr(&context, ec, &range);
                 t_clr = std::time::Instant::now();
+                let _end_guard = mark_internal_end();
                 step!(unsafe { comp.EndComposition(ec) }, "EndComposition");
                 t_endc = std::time::Instant::now();
                 // 提交完成后把光标放到刚上屏文本的末尾，下一轮预编辑才从正确位置开始。
@@ -2469,23 +2554,35 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 set_caret_end(&context, ec, &range);
                 after_range = Some(range);
             } else {
-                log("  Commit: no composition! 退而用 InsertTextAtSelection 插入");
-                if !text.is_empty() {
-                    let ias: ITfInsertAtSelection =
-                        step!(context.cast(), "cast ITfInsertAtSelection(commit)");
-                    let r = step!(
-                        unsafe {
-                            ias.InsertTextAtSelection(ec, INSERT_TEXT_AT_SELECTION_FLAGS(0), &w)
-                        },
-                        "InsertTextAtSelection(commit)"
-                    );
-                    set_caret_end(&context, ec, &r);
+                // 没有组合：可能是组合被宿主提前终止（原样拼音留在文档里）。
+                // 优先把残留拼音替换成上屏文本；替换不了才退回在光标处插入。
+                let replaced = if is_plain_commit || is_mid_commit {
+                    replace_orphan_with(&orphan, &context, ec, text)
+                } else {
+                    None
+                };
+                if let Some(r) = replaced {
                     after_range = Some(r);
+                } else {
+                    log("  Commit: no composition! 退而用 InsertTextAtSelection 插入");
+                    if !text.is_empty() {
+                        let ias: ITfInsertAtSelection =
+                            step!(context.cast(), "cast ITfInsertAtSelection(commit)");
+                        let r = step!(
+                            unsafe {
+                                ias.InsertTextAtSelection(ec, INSERT_TEXT_AT_SELECTION_FLAGS(0), &w)
+                            },
+                            "InsertTextAtSelection(commit)"
+                        );
+                        set_caret_end(&context, ec, &r);
+                        after_range = Some(r);
+                    }
                 }
             }
             with_host(|host| {
                 host.composition = None;
                 host.spelling.clear();
+                host.orphan_spelling.clear();
                 host.cached_spelling.clear();
                 host.cached_cands.clear();
                 host.sel = 0;
@@ -2557,6 +2654,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 text, insert_text, prefix
             ));
             if let Some(comp) = &composition {
+                let _end_guard = mark_internal_end();
                 step!(unsafe { comp.EndComposition(ec) }, "EndComposition(vcommit)");
             }
             if insert_text.is_empty() {
@@ -2592,11 +2690,13 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 if let Ok(range) = unsafe { comp.GetRange() } {
                     let _ = unsafe { range.SetText(ec, 0, &[]) };
                 }
+                let _end_guard = mark_internal_end();
                 let _ = unsafe { comp.EndComposition(ec) };
             }
             with_host(|host| {
                 host.composition = None;
                 host.spelling.clear();
+                host.orphan_spelling.clear();
                 host.cached_spelling.clear();
                 host.cached_cands.clear();
                 host.sel = 0;
@@ -2673,7 +2773,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 // 整串 range 重新取：挂显示属性 + 光标放串尾
                 let full = step!(unsafe { comp.GetRange() }, "comp.GetRange(voice full)");
                 apply_display_attr(&context, ec, &full);
-                let (x, y) = place_caret_end(&context, ec, &full);
+                let (x, y, _) = place_caret_end(&context, ec, &full);
                 let (readback, rlen) = read_range_text(&full, ec);
                 log(&format!(
                     "  voice draft old={:?} new={:?} prefix={} tail={:?} shifted={} readback={:?} rlen={} caret=({},{}) dt={:.2}ms",
@@ -2804,7 +2904,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 let r = step!(unsafe { comp.GetRange() }, "comp.GetRange(voice new)");
                 step!(unsafe { r.SetText(ec, 0, &w) }, "range.SetText(voice new)");
                 apply_display_attr(&context, ec, &r);
-                let (x, y) = place_caret_end(&context, ec, &r);
+                let (x, y, _) = place_caret_end(&context, ec, &r);
                 let (readback, rlen) = read_range_text(&r, ec);
                 log(&format!(
                     "  voice begin text={:?} tail={:?} readback={:?} rlen={} caret=({},{}) dt={:.2}ms",
@@ -2879,10 +2979,13 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
 }
 
 /// 让服务算候选并把候选窗弹到预编辑串下方。
-fn show_candidates_at(spelling: &str, x: i32, y: i32) {
-    match push_candidates(spelling, x, y) {
+fn show_candidates_at(spelling: &str, x: i32, y: i32, cx: Option<i32>) {
+    match push_candidates(spelling, x, y, cx) {
         Some(list) => {
-            log(&format!("  candidates({})= {:?} @{},{}", spelling, list, x, y));
+            log(&format!(
+                "  candidates({})= {:?} @{},{} cx={:?}",
+                spelling, list, x, y, cx
+            ));
             // 候选列表缓存下来：空格/数字键上屏时直接用，省掉一次 COMMIT 往返
             with_host(|host| {
                 host.cached_spelling = spelling.to_string();
@@ -2920,11 +3023,34 @@ fn request_punct(ks: i32) -> Option<(String, bool, bool)> {
     Some((t, mid, full))
 }
 
+/// 前一个字符是 ASCII 数字/字母时，把句号统一成半角 `.`，冒号/逗号仅在数字后保持半角；
+/// 只有单个字符的标点映射才替换，成对符号等原样返回。
+fn half_punct_after(prev: char, out: &str) -> String {
+    let digit = prev.is_ascii_digit();
+    let alpha = prev.is_ascii_alphabetic();
+    if !(digit || alpha) {
+        return out.to_string();
+    }
+    let mut cs = out.chars();
+    if let (Some(c), None) = (cs.next(), cs.next()) {
+        let half = match c {
+            '.' | '。' => Some('.'),
+            ':' | '：' if digit => Some(':'),
+            ',' | '，' if digit => Some(','),
+            _ => None,
+        };
+        if let Some(h) = half {
+            return h.to_string();
+        }
+    }
+    out.to_string()
+}
+
 /// 组合中按标点：先按当前选中的候选上屏该词，再跟该标点键对应的文本。
 /// 成对符号（如 `（` 补全的 `（）`、引号 `“”`）完整补全，并用一次 CommitMid
 /// 把光标放到成对符号中间（与空拼写时的 InsertPunct 行为一致）。
 fn compose_punct_commit(context: &ITfContext, ks: i32) -> bool {
-    let Some((p, mid, _full)) = request_punct(ks) else {
+    let Some((p, mid, full)) = request_punct(ks) else {
         return false;
     };
     if p.is_empty() {
@@ -2932,6 +3058,15 @@ fn compose_punct_commit(context: &ITfContext, ks: i32) -> bool {
     }
     let sel = with_host(|host| host.sel);
     let cand = resolve_commit(context.clone(), sel).into_text();
+    // 组合中按标点会先上屏当前候选再跟标点：若上屏文本以 ASCII 字母/数字结尾
+    // （如中文模式直打英文词 hello 后按句号），同样按半角处理，避免得到 `hello。`。
+    let p = if full {
+        p
+    } else if let Some(prev) = cand.chars().last() {
+        half_punct_after(prev, &p)
+    } else {
+        p
+    };
     let text = format!("{}{}", cand, p);
     let pair = mid && p.chars().count() == 2 && p.encode_utf16().count() == 2;
     if pair {
@@ -2954,12 +3089,19 @@ fn compose_punct_commit(context: &ITfContext, ks: i32) -> bool {
 fn resolve_commit(context: ITfContext, index: usize) -> Trans {
     let (s, cached) = with_host(|host| {
         host.context = Some(context);
-        let cached = if host.cached_spelling == host.spelling && index < host.cached_cands.len() {
+        // 组合被宿主提前终止（右键菜单点菜单外面）时 spelling 已清空：
+        // 用记下的残留拼音继续向服务取上屏文本，点选候选才不会退化成「不上屏」。
+        let s = if host.spelling.is_empty() {
+            host.orphan_spelling.clone()
+        } else {
+            host.spelling.clone()
+        };
+        let cached = if host.cached_spelling == s && index < host.cached_cands.len() {
             Some(host.cached_cands[index].clone())
         } else {
             None
         };
-        (host.spelling.clone(), cached)
+        (s, cached)
     });
     match server_translate(&s, index) {
         Some(t) => {
@@ -3235,6 +3377,7 @@ impl ITfTextInputProcessor_Impl for ZimeService_Impl {
             host.sink = Some(comp_sink);
             host.composition = None;
             host.spelling.clear();
+            host.orphan_spelling.clear();
             host.voice_text.clear();
             host.voice_host_prefix.clear();
             host.in_voice = false;
@@ -3293,6 +3436,7 @@ impl ITfTextInputProcessor_Impl for ZimeService_Impl {
             host.context = None;
             host.composition = None;
             host.spelling.clear();
+            host.orphan_spelling.clear();
             host.cached_spelling.clear();
             host.cached_cands.clear();
             host.sel = 0;
@@ -3310,7 +3454,8 @@ impl ITfTextInputProcessor_Impl for ZimeService_Impl {
 
 impl ITfCompositionSink_Impl for ZimeService_Impl {
     fn OnCompositionTerminated(&self, _ecwrite: u32, _pcomposition: Ref<ITfComposition>) -> Result<()> {
-        let kept = with_host(|host| {
+        let internal = INTERNAL_END.with(|c| c.get());
+        let (kept, orphan) = with_host(|host| {
             let kept = if host.in_voice && !host.voice_text.is_empty() {
                 // 语音草稿被宿主终止：文本通常已作为普通文本留在文档里，记为已落定前缀，
                 // 防止松手提交时再插一遍造成重复上屏。
@@ -3319,13 +3464,26 @@ impl ITfCompositionSink_Impl for ZimeService_Impl {
             } else {
                 String::new()
             };
+            // 非语音、非探针主动结束：宿主把当前组合原样提交进了文档（例如右键菜单开着时
+            // 点到菜单外面，宿主收到点击后终止组合）。记下这段残留拼音，之后点选候选时替换掉。
+            let orphan = if !internal && kept.is_empty() && !host.spelling.is_empty() {
+                host.orphan_spelling = host.spelling.clone();
+                host.spelling.clone()
+            } else {
+                String::new()
+            };
             host.composition = None;
             host.spelling.clear();
             host.voice_text.clear();
             host.in_voice = false;
-            kept
+            (kept, orphan)
         });
-        if kept.is_empty() {
+        if !orphan.is_empty() {
+            log(&format!(
+                "OnCompositionTerminated: external, orphan spelling={:?}",
+                orphan
+            ));
+        } else if kept.is_empty() {
             log("OnCompositionTerminated");
         } else {
             log(&format!(

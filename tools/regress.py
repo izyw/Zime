@@ -65,7 +65,7 @@ def set_welcome(val):
 
 IDS = ["shot", "trad", "ascii", "full", "punct", "bar", "settings", "voice"]
 KEY_DEFAULT = {
-    "shot": "ctrl+alt+a",
+    "shot": "alt+a",
     "trad": "ctrl+shift+f",
     "ascii": "ctrl+alt+e",
     "full": "ctrl+alt+f",
@@ -200,7 +200,7 @@ class Runner:
 
 def sec_proto(r, srv):
     print("\n[proto] 协议基础")
-    r.eq("HELLO 5", srv.rq("HELLO 5"), "OK 5 zime-server-%s" % os.environ.get("ZIME_VER", "1.6.6"))
+    r.eq("HELLO 5", srv.rq("HELLO 5"), "OK 5 zime-server-%s" % os.environ.get("ZIME_VER", "1.6.7"))
     r.eq("HELLO 4 拒绝", srv.rq("HELLO 4"), "ERR version expect 5")
     r.eq("PING", srv.rq("PING"), "PONG")
 
@@ -365,6 +365,7 @@ def sec_proto(r, srv):
     srv.rq("HIDE")
 
     # 自定义标点键映射：覆盖 Rime 默认标点，支持单左半符号补全与居中
+    punct_orig = conf(srv).get("punct_map", "-")
     r.eq("SET punct_map 34=「」", srv.rq("SET punct_map " + hx("34=「」")), "OK punct_map " + hx("34=「」"))
     r.eq("PUNCT 34 自定义「」 MID 1", srv.rq("PUNCT 34"), "TEXT %s MID 1" % hx("「」"))
     r.eq("CONF punct_map 同步", conf(srv).get("punct_map"), hx("34=「」"))
@@ -373,6 +374,9 @@ def sec_proto(r, srv):
     r.eq("SET punct_map 非法 hex 拒绝", srv.rq("SET punct_map zz"), "ERR punct_map")
     r.eq("SET punct_map 清空", srv.rq("SET punct_map -"), "OK punct_map -")
     r.eq("PUNCT 34 恢复默认", srv.rq("PUNCT 34"), "TEXT %s MID 1" % hx("“”"))
+    # 还原测试前的自定义标点规则（新安装默认含 91=「」;123=〔〕，不能让回归把它清掉）
+    srv.rq("SET punct_map " + punct_orig)
+    r.eq("CONF punct_map 恢复测试前值", conf(srv).get("punct_map"), punct_orig)
 
     # 全角开关：英文模式（ascii=1）上屏原始 ASCII，再经 to_fullwidth 转全角
     srv.rq("SET ascii 1")
@@ -987,21 +991,21 @@ def sec_hotkey(r, srv):
     r.eq("CONF hot_shot_key 规范化", conf(srv).get("hot_shot_key"), "ctrl+shift+9")
     # 环境容错：用 HOTCHECK 探测默认截图键是否已被第三方程序占用；
     # 占用时断言服务端正确拒绝并回滚旧键位，避免把环境冲突误报成代码回归。
-    shot_default_busy = srv.rq("HOTCHECK " + hx("ctrl+alt+a")) == "OK hotcheck 1"
+    shot_default_busy = srv.rq("HOTCHECK " + hx("alt+a")) == "OK hotcheck 1"
     if shot_default_busy:
         r.eq("恢复 hot_shot_key 默认（外部占用→拒绝并回滚）",
-             srv.rq("SET hot_shot_key ctrl+alt+a"), "ERR hotkey busy")
+             srv.rq("SET hot_shot_key alt+a"), "ERR hotkey busy")
         r.eq("CONF hot_shot_key 占用回滚后保持原值", conf(srv).get("hot_shot_key"), "ctrl+shift+9")
     else:
-        r.eq("恢复 hot_shot_key 默认", srv.rq("SET hot_shot_key ctrl+alt+a"),
-             "OK hot_shot_key ctrl+alt+a")
-        r.eq("CONF hot_shot_key 默认", conf(srv).get("hot_shot_key"), "ctrl+alt+a")
+        r.eq("恢复 hot_shot_key 默认", srv.rq("SET hot_shot_key alt+a"),
+             "OK hot_shot_key alt+a")
+        r.eq("CONF hot_shot_key 默认", conf(srv).get("hot_shot_key"), "alt+a")
 
     # 非法键位 / 未知动作
     r.eq("badspec: 无修饰键", srv.rq("SET hot_shot_key a"), "ERR hotkey badspec")
     r.eq("badspec: 两个主键", srv.rq("SET hot_shot_key ctrl+a+b"), "ERR hotkey badspec")
     r.eq("badspec 不改已有键位", conf(srv).get("hot_shot_key"),
-         "ctrl+shift+9" if shot_default_busy else "ctrl+alt+a")
+         "ctrl+shift+9" if shot_default_busy else "alt+a")
     r.eq("未知动作 hot_nope", srv.rq("SET hot_nope 1"), "ERR badarg")
     r.eq("未知动作 hot_nope_key", srv.rq("SET hot_nope_key ctrl+alt+z"), "ERR badarg")
 
@@ -1742,8 +1746,8 @@ def restore(srv, snap):
         steps.append("SET schema %s" % snap["schema"])
         steps.append("SET emoji %s" % snap.get("emoji", "0"))
     for k in ("emoji", "layout", "page", "theme", "fontsize", "fontweight", "cand_bg", "cand_text",
-              "cand_hl", "cand_style", "single_py", "sel_fill", "sym_mid", "bar_auto_hide", "bar_hide_secs",
-              "bar_hide_fullscreen", "autostart", "fuzzy", "voice_mode"):
+              "cand_hl", "cand_style", "single_py", "sel_fill", "sym_mid", "punct_map", "bar_auto_hide",
+              "bar_hide_secs", "bar_hide_fullscreen", "autostart", "fuzzy", "voice_mode"):
         if cur.get(k) != snap.get(k):
             steps.append("SET %s %s" % (k, snap.get(k, "")))
     # 词库：学习开关（CONF 里是 0/1）与同步目录（CONF 里是 hex 或 `-`，可直接回填）

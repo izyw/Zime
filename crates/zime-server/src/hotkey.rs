@@ -146,7 +146,7 @@ const ID_BASE: i32 = 100;
 /// 自定义消息：键位或开关变化，让热键线程重新注册。
 const WM_APP_RELOAD: u32 = 0x8001;
 
-pub const DEFAULT_SHOT: &str = "ctrl+alt+a";
+pub const DEFAULT_SHOT: &str = "alt+a";
 pub const DEFAULT_TRAD: &str = "ctrl+shift+f";
 pub const DEFAULT_ASCII: &str = "ctrl+alt+e";
 pub const DEFAULT_FULL: &str = "ctrl+alt+f";

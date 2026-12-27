@@ -288,6 +288,9 @@ struct State {
     is_last: bool,
     x: i32,
     y: i32,
+    /// 预编辑拼音串的水平中心（屏幕物理像素；探针量不到时为 None）。
+    /// 单行形态（紧凑 / 折行）下用它把首选项词条中心对齐到拼音串正下方。
+    cx: Option<i32>,
     sink: isize,
     layout: Layout,
     hover: Hit,
@@ -1882,14 +1885,18 @@ fn paint(h: HWND, dc: HDC) {
             } else {
                 draw_word(dc, item, wr, f, l.font_word, weight, t.ink, item_bg);
             }
-            // 选中批注线：紧贴正文视觉下沿的 2px 直条（GDI 填充，省一次 GDI+ 调用）。
-            // 位置随字号走：行垂直中心 + 字号一半 + 1，避免大字号时压字（与设置预览同一公式）。
+            // 选中批注线：位于正文视觉下沿下方（留 3px 呼吸间距，不贴字），2px 直条（GDI 填充）。
+            // 位置随字号走：行垂直中心 + 字号一半 + 1 + 3；放不下时上移贴着项底，保证 2px 完整。
             if sel {
                 let uw = l.word_w.get(i).copied().unwrap_or(0);
                 if uw > 0 {
                     let rh = r.bottom - r.top;
-                    let y1 = r.top + (rh + l.font_word) / 2 + 1;
-                    let y2 = (y1 + sc(2).max(1)).min(r.bottom);
+                    let pen = sc(2).max(1);
+                    let mut y1 = r.top + (rh + l.font_word) / 2 + 1 + sc(3);
+                    if y1 + pen > r.bottom {
+                        y1 = (r.bottom - pen).max(r.top);
+                    }
+                    let y2 = (y1 + pen).min(r.bottom);
                     let ur = RECT {
                         left: wr.left,
                         top: y1,
@@ -2102,13 +2109,36 @@ fn start_show_anim(h: HWND) {
     ANIM_DY.with(|c| c.set(-999));
     unsafe {
         let _ = SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA);
-        SetTimer(Some(h), TIMER_SHOW, 15, None);
+    }
+    // 定时器必须建成功，否则首帧透明度 0 后再无消息推动动画，窗口会一直停在透明；
+    // 建不起来时放弃动画，直接恢复满不透明。
+    let timer_ok = unsafe { SetTimer(Some(h), TIMER_SHOW, 15, None) } != 0;
+    if !timer_ok {
+        ANIM_T0.with(|c| *c.borrow_mut() = None);
+        ANIM_DY.with(|c| c.set(-999));
+        unsafe {
+            let _ = SetLayeredWindowAttributes(h, COLORREF(0), theme::with_opacity(255), LWA_ALPHA);
+        }
+        return;
     }
     tick_show_anim(h);
 }
 
 fn tick_show_anim(h: HWND) {
-    let Some(t0) = ANIM_T0.with(|c| *c.borrow()) else { return };
+    let Some(t0) = ANIM_T0.with(|c| *c.borrow()) else {
+        // 定时器已结束后的陈旧消息：只要不在淡入/淡出中，就把不透明度拉回满值兜底
+        if FADE_T0.with(|c| c.borrow().is_none()) && !FADE_OUT.with(|c| c.get()) {
+            unsafe {
+                let _ = SetLayeredWindowAttributes(
+                    h,
+                    COLORREF(0),
+                    theme::with_opacity(255),
+                    LWA_ALPHA,
+                );
+            }
+        }
+        return;
+    };
     let elapsed = t0.elapsed().as_millis() as u32;
     let t = (elapsed as f32 / SHOW_MS as f32).clamp(0.0, 1.0);
     let ease = 1.0 - (1.0 - t) * (1.0 - t);
@@ -2138,6 +2168,8 @@ fn tick_show_anim(h: HWND) {
         ANIM_T0.with(|c| *c.borrow_mut() = None);
         unsafe {
             let _ = KillTimer(Some(h), TIMER_SHOW);
+            // 显式写回满不透明：不依赖最后一帧计算值，避免任何取整/配置边界导致停在半透明
+            let _ = SetLayeredWindowAttributes(h, COLORREF(0), theme::with_opacity(255), LWA_ALPHA);
         }
     }
 }
@@ -2286,7 +2318,25 @@ fn refresh_window() {
         // 双保险：若服务误传了 (0,0)，前面已沿用窗口上一次的位置，绝不贴屏幕左上角。
         let (sx, sy) = (ax, ay);
         let wa = work_area(sx, sy);
-        let (x, y) = clamp_candidate_pos(sx, sy, w, hgt, sc(28), wa);
+        // 单行形态（紧凑 / 折行）：候选窗不在光标右端展开，而是把首选项词条（划红线的
+        // 候选字/词）的水平中心对准预编辑拼音串中心，正落在拼音串下方，减少极速输入时
+        // 的眼动。拿不到拼音串中心或首选项宽度时退回旧行为（左上角贴光标右下角）。
+        let want_x = if matches!(st.layout.kind, Kind::Single | Kind::SingleWrap) {
+            let local = match (st.cx, st.layout.word_rects.first(), st.layout.word_w.first()) {
+                (Some(_), Some(wr), Some(ww)) if *ww > 0 => Some(wr.left + *ww / 2),
+                (Some(_), _, _) if st.layout.hint_rect.right > st.layout.hint_rect.left => {
+                    Some((st.layout.hint_rect.left + st.layout.hint_rect.right) / 2)
+                }
+                _ => None,
+            };
+            match (st.cx, local) {
+                (Some(cx), Some(lc)) => cx - lc,
+                _ => sx,
+            }
+        } else {
+            sx
+        };
+        let (x, y) = clamp_candidate_pos(want_x, sy, w, hgt, sc(28), wa);
         let (fresh, need_pos, need_rgn) = WIN_GEO.with(|cell| {
             let c = cell.borrow();
             (
@@ -2343,6 +2393,15 @@ fn refresh_window() {
         } else if want_fade {
             // 翻页 / 内容更新：同位置淡入，不再走出现动效（不位移）
             start_fade_in(h);
+        }
+        // 不透明度兜底：当前没有任何透明度动画在跑时，确保这个分层窗口处于满不透明。
+        // 覆盖「系统关闭动画 / 定时器未送达 / 动画标记异常丢失」等分支——否则带 WS_EX_LAYERED
+        // 的窗口若从未设过属性或停在 0，会一直透明到下一次布局变化（升级后首次显示即透明）。
+        if ANIM_T0.with(|c| c.borrow().is_none())
+            && FADE_T0.with(|c| c.borrow().is_none())
+            && !FADE_OUT.with(|c| c.get())
+        {
+            let _ = SetLayeredWindowAttributes(h, COLORREF(0), theme::with_opacity(255), LWA_ALPHA);
         }
     }
     if let Some(t0) = t0 {
@@ -2774,6 +2833,9 @@ pub fn start() {
     let _ = std::thread::Builder::new()
         .name("zime-cand-win".into())
         .spawn(|| unsafe {
+        // 系统动画/高对比偏好要在建窗、首次显示之前读一次：此前只在 WM_SETTINGCHANGE
+        // 时刷新，进程冷启动后若没收到该消息会沿用默认值，首帧动画路径可能与系统设置不符。
+        let _ = theme::refresh_system();
         gfx_init();
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
         let class_name = wide_nul("ZimeCandidateWindow");
@@ -2821,12 +2883,14 @@ pub fn start() {
     });
 }
 
-/// 显示候选窗。`spelling` 为实际拼写（置顶查询用），`x,y` 是预编辑文本左下角的屏幕坐标。
+/// 显示候选窗。`spelling` 为实际拼写（置顶查询用），`x,y` 是预编辑文本右下角（左下方）的
+/// 屏幕坐标，`cx` 是预编辑文本水平中心（单行形态对齐首选项用）。
 pub fn show(
     spelling: String,
     items: Vec<String>,
     x: i32,
     y: i32,
+    cx: Option<i32>,
     page: usize,
     is_last: bool,
     sink: isize,
@@ -2841,6 +2905,7 @@ pub fn show(
             is_last,
             x,
             y,
+            cx,
             sink,
             layout: Layout::default(),
             hover: Hit::None,

@@ -304,7 +304,7 @@ const HOT_ACTS: [HotAct; HOT_N] = [
         title: "框选截图",
         desc: "框选屏幕区域，截图直接进剪贴板",
         default_on: true,
-        default_key: "ctrl+alt+a",
+        default_key: "alt+a",
     },
     HotAct {
         id: "trad",
@@ -473,6 +473,16 @@ const PUNCT_PRESETS: &[(&str, &str)] = &[
 /// 目标符号下拉里「自定义…」选项的哨兵值（不是合法符号，只用于选项识别）。
 const PUNCT_CUSTOM: &str = "__custom__";
 
+/// 出厂自带的默认自定义标点键规则：`[` → 「」、Shift+`[`（`{`）→ 〔〕，用户可自行删除。
+const DEFAULT_PUNCT_MAP: &str = "91=「」;123=〔〕";
+
+/// 默认外观主题（浅色）。
+const DEFAULT_THEME: &str = "light";
+/// 默认候选窗形态（单行 · 紧凑）。
+const DEFAULT_CAND_STYLE: &str = "single";
+/// 默认每页候选数。
+const DEFAULT_PAGE: u32 = 7;
+
 /// 解析自定义标点映射文本（与服务端同格式 `34=「」;39=『』`）。
 fn parse_punct_map_ui(s: &str) -> Vec<(i32, String)> {
     let mut out = Vec::new();
@@ -564,7 +574,7 @@ fn main() -> iced::Result {
             hot_key("bar"),
             hot_key("settings"),
             hot_key("voice"),
-            match cfg.get("theme", "auto").as_str() { "light" => "light", "dark" => "dark", _ => "auto" },
+            match cfg.get("theme", DEFAULT_THEME).as_str() { "light" => "light", "dark" => "dark", "auto" => "auto", _ => DEFAULT_THEME },
             cfg.font_px(),
             cfg.font_weight(),
             cfg.cand_bg(),
@@ -1049,8 +1059,6 @@ struct App {
     dict_expand: bool,
     /// 本机已安装的字体族名（去重排序；外观页「中文字体 / 拼音字体」下拉用）
     sys_fonts: Vec<String>,
-    /// 字体下拉的筛选关键字（按子串过滤系统字体列表）
-    font_filter: String,
     /// 输入法管理器：草稿顺序（可上下移动、切换默认）、已生效顺序、是否已取回、提示语、
     /// 正在录快捷键的输入法标识
     ims: Vec<ImRow>,
@@ -1143,8 +1151,6 @@ enum Message {
     CandStyle(String),
     FontCn(String),
     FontPy(String),
-    /// 字体下拉的筛选关键字
-    FontFilter(String),
     SymMid(bool),
     /// 自定义标点键：展开 / 收起、选择按键、选择目标符号、输入自定义符号、添加、删除
     PunctToggle,
@@ -1342,10 +1348,10 @@ impl Draft {
             fuzzy,
             hot_on,
             hot_key,
-            theme: match c.get("theme", "auto").as_str() {
-                "light" => "light",
+            theme: match c.get("theme", DEFAULT_THEME).as_str() {
+                "auto" => "auto",
                 "dark" => "dark",
-                _ => "auto",
+                _ => DEFAULT_THEME,
             }
             .to_string(),
             cand_opacity: c.cand_opacity(),
@@ -1361,7 +1367,7 @@ impl Draft {
             font_cn: c.font_cn(),
             font_py: c.font_py(),
             sym_mid: c.flag("sym_mid", true),
-            punct_map: punct_map_from_config_ui(&c.get("punct_map", "-")),
+            punct_map: punct_map_from_config_ui(&c.get("punct_map", DEFAULT_PUNCT_MAP)),
             bar_auto_hide: c.bar_auto_hide(),
             bar_hide_secs: c.bar_hide_secs().to_string(),
             bar_show: c.bar_show().split(',').map(|x| x.to_string()).collect(),
@@ -1388,17 +1394,17 @@ impl Draft {
         }
     }
 
-    /// 「恢复默认」用的出厂设置（全拼、横排 9 候选、关闭模糊音、默认热键、跟随系统外观、标准字形与配色、云端识别关闭、学习开启、默认同步目录）。
+    /// 「恢复默认」用的出厂设置（全拼、浅色外观、单行紧凑候选窗、横排 7 候选、默认标点规则、关闭模糊音、默认热键、标准字形与配色、云端识别关闭、学习开启、默认同步目录）。
     fn defaults() -> Draft {
         Draft {
             schema: "rime_ice".to_string(),
             emoji: false,
             vertical: false,
-            page: 9,
+            page: DEFAULT_PAGE,
             fuzzy: Vec::new(),
             hot_on: std::array::from_fn(|i| HOT_ACTS[i].default_on),
             hot_key: std::array::from_fn(|i| HOT_ACTS[i].default_key.to_string()),
-            theme: "auto".to_string(),
+            theme: DEFAULT_THEME.to_string(),
             cand_opacity: 100,
             cand_shadow: true,
             font_px: 21,
@@ -1407,12 +1413,12 @@ impl Draft {
             cand_text: "auto".to_string(),
             cand_hl: "auto".to_string(),
             sel_fill: true,
-            cand_style: "double".to_string(),
+            cand_style: DEFAULT_CAND_STYLE.to_string(),
             single_py: true,
             font_cn: String::new(),
             font_py: String::new(),
             sym_mid: true,
-            punct_map: String::new(),
+            punct_map: DEFAULT_PUNCT_MAP.to_string(),
             bar_auto_hide: true,
             bar_hide_secs: "60".to_string(),
             bar_show: BAR_SHOW_ITEMS.iter().map(|(id, _)| id.to_string()).collect(),
@@ -1490,7 +1496,6 @@ impl App {
             confirm_clear: false,
             dict_expand: false,
             sys_fonts: list_system_fonts(),
-            font_filter: String::new(),
             ims: Vec::new(),
             saved_ims: Vec::new(),
             ims_loaded: false,
@@ -1689,7 +1694,6 @@ impl App {
                 self.draft.cand_bg = d.cand_bg;
                 self.draft.cand_text = d.cand_text;
                 self.draft.cand_hl = d.cand_hl;
-                self.font_filter.clear();
             }
             CardKind::Shortcuts => {
                 self.draft.hot_on = d.hot_on;
@@ -2214,7 +2218,6 @@ impl App {
             Message::CandStyle(v) => self.draft.cand_style = v,
             Message::FontCn(v) => self.draft.font_cn = v,
             Message::FontPy(v) => self.draft.font_py = v,
-            Message::FontFilter(v) => self.font_filter = v,
             Message::SymMid(on) => self.draft.sym_mid = on,
             Message::PunctToggle => self.punct_open = !self.punct_open,
             Message::PunctKey(ks) => self.punct_key = ks,
@@ -3917,11 +3920,17 @@ impl App {
                     }),
             );
         }
-        // 已安装的其他模型（本地导入 / 旧版目录）：只做展示
-        if !self.models.is_empty() {
-            col = col.push(text("已安装的模型").size(12).color(u.txt));
+        // 已安装的其他模型（本地导入 / 旧版目录）：只做展示。
+        // 上方档位卡片已经展示过的模型（id 相同且校验通过）不在这里重复出现。
+        let extra: Vec<&_> = self
+            .models
+            .iter()
+            .filter(|m| !(m.ok && self.tiers.iter().any(|t| t.id == m.id)))
+            .collect();
+        if !extra.is_empty() {
+            col = col.push(text("已安装的其他模型").size(12).color(u.txt));
         }
-        for m in &self.models {
+        for m in extra {
             let (kind_txt, kind_col) = match m.kind.as_str() {
                 "streaming" => ("流式", u.accent),
                 "refine" => ("精修", Color::from_rgb8(0x0E, 0x9F, 0x6E)),
@@ -4960,26 +4969,34 @@ impl App {
         card(col.into(), u)
     }
 
+    /// 输入方案：下拉选择（不再把全部方案平铺成一列卡片），下方显示选中方案的说明。
     fn view_schema(&self, u: Ui) -> Element<'_, Message> {
-        let mut col = column![card_head("输入方案", u, CardKind::Schema)].spacing(8);
-        for (id, title, desc) in SCHEMAS {
-            let selected = self.draft.schema == id;
-            let fg = if selected { u.on_accent } else { u.txt };
-            let sub = if selected { u.sub_on_accent } else { u.muted };
-            let label = row![
-                text(title).size(14).color(fg),
-                Space::new().width(Length::Fill),
-                text(if selected { "已选" } else { "" }).size(12).color(sub),
-            ]
-            .width(Length::Fill)
-            .align_y(iced::Alignment::Center);
-            let content = column![label, text(desc).size(12).color(sub)].spacing(2);
-            let b = button(content)
-                .width(Length::Fill)
-                .padding([8, 14])
-                .style(move |t: &Theme, status| option_style(t, status, selected));
-            col = col.push(b.on_press(Message::Schema(id)));
-        }
+        let opts: Vec<Opt<String>> = SCHEMAS
+            .iter()
+            .map(|(id, title, _)| Opt::new(id.to_string(), title.to_string()))
+            .collect();
+        // Message::Schema 需要 &'static str：从常量表反查回静态 id
+        let on = |id: String| -> Message {
+            let sid = SCHEMAS
+                .iter()
+                .find(|(sid, _, _)| *sid == id)
+                .map(|(sid, _, _)| *sid)
+                .unwrap_or(SCHEMAS[0].0);
+            Message::Schema(sid)
+        };
+        let desc = SCHEMAS
+            .iter()
+            .find(|(id, _, _)| *id == self.draft.schema)
+            .map(|(_, _, d)| *d)
+            .unwrap_or("");
+        let col = column![
+            card_head("输入方案", u, CardKind::Schema),
+            pick_field("输入方案", opts, &self.draft.schema, on, u),
+            text(format!("{}。切换方案后词库与编码随之变化，重启服务后完全生效。", desc))
+                .size(12)
+                .color(u.muted),
+        ]
+        .spacing(10);
         card(col.into(), u)
     }
 
@@ -4991,7 +5008,7 @@ impl App {
                 .label("输入括号、引号等对称符号时自动补全另一半，并把光标停在两个符号中间")
                 .style(checkbox_style)
                 .on_toggle(Message::SymMid),
-            text("开启后按「(」自动补全「（）」并把光标停在中间，再按「)」跳过右括号；引号、书名号同理。输入数字后按句号始终上屏英文「.」。")
+            text("开启后按「(」自动补全「（）」并把光标停在中间，再按「)」跳过右括号；引号、书名号同理。输入数字或英文字母后按句号始终上屏英文「.」，拼音串回车原样上屏、Shift 单击上屏后同理。")
                 .size(12)
                 .color(u.muted),
         ]
@@ -5155,9 +5172,22 @@ impl App {
             .width(Length::Fixed(w))
             .height(Length::Fixed(h))
             .into();
-        row![text("实时预览").size(12).color(u.muted), Space::new().width(8), cv]
-            .align_y(iced::Alignment::Center)
-            .into()
+        container(
+            row![
+                text("实时预览").size(12).color(u.muted),
+                Space::new().width(12),
+                container(cv).width(Length::Fill).center_x(Length::Fill),
+            ]
+            .align_y(iced::Alignment::Center),
+        )
+        .padding([10, 16])
+        .width(Length::Fill)
+        .style(move |_: &Theme| container::Style {
+            background: Some(Background::Color(u.card)),
+            border: Border { color: u.border, width: 1.0, radius: 12.0.into() },
+            ..Default::default()
+        })
+        .into()
     }
 
     /// 把草稿换算成一张预览场景：字号按 `window.rs` 的同一公式（取整 + 下限），
@@ -5187,15 +5217,11 @@ impl App {
     }
 
     /// 字体下拉选项：首项「默认（Microsoft YaHei UI）」，其后是本机已安装字体；
-    /// 按「字体筛选」关键字（不区分大小写的子串）过滤，当前已选字体始终保留，
-    /// 避免筛选后下拉框选中的值不在列表里而显示空白。
+    /// 当前已选字体始终保留，避免配置里的旧字体不在列表里而显示空白。
     fn font_options(&self, cur: &str) -> Vec<Opt<String>> {
-        let key = self.font_filter.trim().to_lowercase();
         let mut out = vec![Opt::new(String::new(), "默认（Microsoft YaHei UI）".to_string())];
         for f in &self.sys_fonts {
-            if f == cur || key.is_empty() || f.to_lowercase().contains(&key) {
-                out.push(Opt::new(f.clone(), f.clone()));
-            }
+            out.push(Opt::new(f.clone(), f.clone()));
         }
         if !cur.is_empty() && !out.iter().any(|o| o.value == cur) {
             out.push(Opt::new(cur.to_string(), cur.to_string()));
@@ -5203,15 +5229,16 @@ impl App {
         out
     }
 
-    /// 候选窗口：所有多选项统一做成下拉选择框，两列栅格对齐，顶部预览实时反映。
+    /// 候选窗口：按「形态与排列 / 字号与字体 / 配色」三组排布，
+    /// 下拉框与复选行统一左缘、两列栅格对齐，顶部实时预览即时反映。
     fn view_candidates(&self, u: Ui) -> Element<'_, Message> {
         let layout_opts = vec![
             Opt::new(false, "横向排列".to_string()),
             Opt::new(true, "竖向排列".to_string()),
         ];
         let style_opts = vec![
-            Opt::new("double".to_string(), "双行 · 默认".to_string()),
-            Opt::new("single".to_string(), "单行 · 紧凑".to_string()),
+            Opt::new("double".to_string(), "双行".to_string()),
+            Opt::new("single".to_string(), "单行 · 紧凑（默认）".to_string()),
             Opt::new("single_wrap".to_string(), "单行 · 折行".to_string()),
             Opt::new("panel".to_string(), "展开面板".to_string()),
         ];
@@ -5226,7 +5253,7 @@ impl App {
             .collect();
         let mut col = column![
             card_head("候选窗口", u, CardKind::Candidates),
-            checkbox(self.draft.emoji).label("显示 Emoji 候选").style(checkbox_style).on_toggle(Message::Emoji),
+            sub_title("形态与排列", u),
         ]
         .spacing(10);
 
@@ -5248,19 +5275,30 @@ impl App {
             );
             if self.draft.cand_style == "single" {
                 col = col.push(
-                    text("单行紧凑形态不显示拼音串：候选栏宽度随候选词变宽，不折行（输入内容仍以组字串形式显示在光标处）。")
+                    text("单行紧凑形态不显示拼音串：候选栏宽度随候选词变宽、不折行（输入内容仍以组字串显示在光标处）。")
                         .size(12)
                         .color(u.muted),
                 );
             } else if self.draft.cand_style == "single_wrap" {
                 col = col.push(
-                    text("单行折行形态不显示拼音串：候选栏保持固定宽度上限，一行放不下时折到下一行（输入内容仍以组字串形式显示在光标处）。")
+                    text("单行折行形态不显示拼音串：候选栏保持固定宽度上限，一行放不下时折到下一行（输入内容仍以组字串显示在光标处）。")
                         .size(12)
                         .color(u.muted),
                 );
             }
         }
+        col = col.push(input_field(
+            "显示 Emoji",
+            checkbox(self.draft.emoji)
+                .label("显示 Emoji 候选")
+                .style(checkbox_style)
+                .on_toggle(Message::Emoji)
+                .into(),
+            u,
+        ));
 
+        // 字号与字体
+        col = col.push(sub_title("字号与字体", u));
         col = col.push(
             row![
                 pick_field("每页候选数", page_opts, &self.draft.page, Message::Page, u),
@@ -5275,18 +5313,6 @@ impl App {
             ]
             .spacing(18),
         );
-        // 字体：中文字体（候选词/序号/提示）与拼音字体（组字串）分别可选；
-        // 下拉选项来自本机已安装字体，可先用「字体筛选」输入关键字缩小范围。
-        col = col.push(input_field(
-            "字体筛选",
-            text_input("输入字体名关键字筛选（如：楷、宋、雅黑、Mono）", &self.font_filter)
-                .on_input(Message::FontFilter)
-                .padding([7, 10])
-                .size(13)
-                .style(text_input_style)
-                .into(),
-            u,
-        ));
         col = col.push(
             row![
                 pick_field(
@@ -5307,16 +5333,22 @@ impl App {
             .spacing(18),
         );
         col = col.push(
-            text("「中文字体」用于候选词、序号与提示；「拼音字体」用于候选窗里的组字串。默认均为 Microsoft YaHei UI。上方预览会立刻按所选字体渲染，点「应用」或「确定」后候选窗才会换字体并保存生效。")
+            text("「中文字体」用于候选词、序号与提示；「拼音字体」用于候选窗里的组字串；默认均为 Microsoft YaHei UI。上方预览会立刻按所选字体渲染，点「应用」或「确定」后候选窗才会换字体并保存生效。")
                 .size(12)
                 .color(u.muted),
         );
-        col = col.push(
+
+        // 配色
+        col = col.push(sub_title("配色", u));
+        col = col.push(input_field(
+            "选中底色",
             checkbox(self.draft.sel_fill)
                 .label("选中候选铺一层浅朱砂底（关闭后只靠序号、加粗与批注线标识选中项）")
                 .style(checkbox_style)
-                .on_toggle(Message::SelFill),
-        );
+                .on_toggle(Message::SelFill)
+                .into(),
+            u,
+        ));
         col = col.push(
             column![
                 color_field(
@@ -5424,7 +5456,6 @@ impl App {
             .find(|(id, _, _)| *id == self.draft.theme)
             .map(|(_, _, d)| *d)
             .unwrap_or("");
-        let theme_sel = sel_of(&theme_opts, &self.draft.theme);
         let opacity_opts: Vec<Opt<u32>> = (85..=100)
             .step_by(5)
             .map(|n| Opt::new(n, format!("{}%", n)))
@@ -5432,33 +5463,28 @@ impl App {
         let cur_op = self.draft.cand_opacity.clamp(85, 100);
         let col = column![
             card_head("外观", u, CardKind::AppearanceCard),
-            field("外观主题", pick(theme_opts, theme_sel, Message::Theme), u),
+            row![
+                pick_field("外观主题", theme_opts, &self.draft.theme, Message::Theme, u),
+                pick_field("候选窗不透明度", opacity_opts, &cur_op, Message::CandOpacity, u),
+            ]
+            .spacing(18),
             text(format!(
-                "{}。当前系统：{}。深色同时作用于候选窗、状态栏与设置界面；候选窗的颜色、字号与形态全部在下方逐项自定义。",
+                "{}。当前系统：{}；深色同时作用于候选窗、状态栏与设置界面。不透明度（85%–100%）仅作用于候选窗，状态栏与设置界面始终不透明。",
                 desc,
                 if sys_dark { "深色" } else { "浅色" }
             ))
             .size(12)
             .color(u.muted),
-            row![
-                pick_field(
-                    "候选窗不透明度",
-                    opacity_opts,
-                    &cur_op,
-                    Message::CandOpacity,
-                    u
-                ),
-                container(
-                    checkbox(self.draft.cand_shadow)
-                        .label("候选窗投影（关闭后窗边无阴影）")
-                        .style(checkbox_style)
-                        .on_toggle(Message::CandShadow)
-                )
-                .padding([20, 0]),
-            ]
-            .spacing(18)
-            .align_y(iced::Alignment::Start),
-            text("不透明度仅作用于候选窗（85%–100%），状态栏与设置界面始终不透明；点「应用」或「确定」后生效。")
+            input_field(
+                "候选窗投影",
+                checkbox(self.draft.cand_shadow)
+                    .label("显示窗口阴影（关闭后窗边无阴影）")
+                    .style(checkbox_style)
+                    .on_toggle(Message::CandShadow)
+                    .into(),
+                u,
+            ),
+            text("外观改动在上方实时预览；点「应用」或「确定」后保存生效。")
                 .size(12)
                 .color(u.muted),
         ]
@@ -6737,8 +6763,8 @@ fn static_font_name(name: &str) -> &'static str {
 }
 
 /// 画一个候选项：序号（选中朱砂加粗 700，未选中三级墨 500）+ 词条（选中加粗 `sel_w`）+
-/// 选中时紧贴文字下沿的 2px 朱砂批注线（与 `window.rs` 同一公式：
-/// `y1 = 行顶 + (行高 + 正文字号) / 2 + 1`，整数除，高 2px，直角）。
+/// 选中时正文下方留 3px 间距的 2px 朱砂批注线（与 `window.rs` 同一公式：
+/// `y1 = 行顶 + (行高 + 正文字号) / 2 + 1 + 3`，整数除，高 2px，直角；放不下时上移贴项底）。
 /// `num_left` / `word_left` 为序号与词条左缘，`top` 为所在项顶，`row_h` 为项高，`max_w` 为批注线宽度上限。
 fn pv_item(
     sc: &mut PvScene,
@@ -6790,8 +6816,12 @@ fn pv_item(
         // 批注线宽 = 加粗量宽（真实窗 `uw = ww_b.min(word_right - wl)`），不随排布预留宽走
         let uw = pv2.w_word_bold(word, word_px).min(max_w).max(0.0);
         if uw > 0.0 {
-            let y1 = top + ((row_h + word_px) / 2.0).floor() + 1.0;
-            let y2 = (y1 + 2.0).min(top + row_h);
+            let pen = 2.0_f32;
+            let mut y1 = top + ((row_h + word_px) / 2.0).floor() + 1.0 + 3.0;
+            if y1 + pen > top + row_h {
+                y1 = (top + row_h - pen).max(top);
+            }
+            let y2 = (y1 + pen).min(top + row_h);
             sc.rect(word_left, y1, uw, y2 - y1, pv.accent, 0.0);
         }
     }
@@ -8104,7 +8134,6 @@ struct Ui {
     footer_border: Color,
     ok: Color,
     warn: Color,
-    sub_on_accent: Color,
     /// 朱砂强调色（浅色 / 深色各一档）
     accent: Color,
     /// 压在朱砂强调色上的文字色：浅色朱砂配纸白，深色亮朱砂配深墨（保证对比度）
@@ -8128,7 +8157,6 @@ impl Ui {
                 footer_border: Color::from_rgb8(0x33, 0x33, 0x2F),
                 ok: Color::from_rgb8(0x5C, 0xC9, 0x94),
                 warn: Color::from_rgb8(0xE3, 0xA4, 0x4F),
-                sub_on_accent: Color::from_rgb8(0x35, 0x1A, 0x12),
                 accent: ACCENT_ON_DARK,
                 on_accent: TXT,
                 paper: Color::from_rgb8(0x1B, 0x1B, 0x19),
@@ -8146,7 +8174,6 @@ impl Ui {
                 footer_border: Color::from_rgb8(0xE7, 0xE5, 0xE0),
                 ok: OK,
                 warn: WARN,
-                sub_on_accent: Color::from_rgb8(0xFF, 0xE9, 0xE2),
                 accent: ACCENT,
                 on_accent: Color::WHITE,
                 paper: Color::WHITE,
@@ -8161,6 +8188,23 @@ impl Ui {
 
 fn section_title(s: &str, u: Ui) -> Element<'static, Message> {
     text(s.to_string()).size(15).color(u.txt).into()
+}
+
+/// 卡片内的小节标题：左侧一枚朱砂竖条 + 标题，用来给同一卡片内的选项分组。
+fn sub_title(s: &str, u: Ui) -> Element<'static, Message> {
+    row![
+        container(Space::new().width(Length::Fixed(3.0)).height(Length::Fixed(12.0))).style(
+            move |_: &Theme| container::Style {
+                background: Some(Background::Color(u.accent)),
+                border: Border { radius: 2.0.into(), ..Default::default() },
+                ..Default::default()
+            }
+        ),
+        text(s.to_string()).size(13).color(u.txt),
+    ]
+    .spacing(6)
+    .align_y(iced::Alignment::Center)
+    .into()
 }
 
 /// 卡片标题行：标题 + 右侧弱化的「恢复默认」文字按钮（只重置本卡片草稿，点「应用 / 确定」才落盘）。
@@ -8475,7 +8519,7 @@ impl Config {
         self.get("layout", "horizontal") == "vertical"
     }
     fn page(&self) -> u32 {
-        self.get("page", "9").parse().ok().filter(|n| (1..=10).contains(n)).unwrap_or(9)
+        self.get("page", &DEFAULT_PAGE.to_string()).parse().ok().filter(|n| (1..=10).contains(n)).unwrap_or(DEFAULT_PAGE)
     }
     fn fuzzy(&self) -> Vec<String> {
         let s = self.get("fuzzy", "");
@@ -8535,11 +8579,12 @@ impl Config {
         canon_bar_show(&self.get("bar_show", ""))
     }
     fn cand_style(&self) -> String {
-        match self.get("cand_style", "double").trim().to_ascii_lowercase().as_str() {
+        match self.get("cand_style", DEFAULT_CAND_STYLE).trim().to_ascii_lowercase().as_str() {
             "single" => "single",
             "single_wrap" => "single_wrap",
             "panel" => "panel",
-            _ => "double",
+            "double" => "double",
+            _ => DEFAULT_CAND_STYLE,
         }
         .to_string()
     }

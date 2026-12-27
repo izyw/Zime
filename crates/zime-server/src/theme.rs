@@ -13,7 +13,7 @@
 //! - 模式 `auto` 跟随系统「应用使用浅色主题」，系统切换时两扇窗收到 WM_SETTINGCHANGE
 //!   后调用 `refresh_auto()` 即时换肤。
 //!
-//! 候选窗形态：`double`（双行，默认）/ `single`（单行紧凑）/ `panel`（展开面板）；
+//! 候选窗形态：`double`（双行）/ `single`（单行紧凑，默认）/ `single_wrap`（单行折行）/ `panel`（展开面板）。
 //! 单行紧凑形态不显示拼音串（`single_py` 旧开关保留存储但不再生效）。
 //! 外观支持分别指定中文字体与拼音字体（`font_cn` / `font_py`，默认 Microsoft YaHei UI）。
 //!
@@ -136,8 +136,8 @@ static GEN: AtomicU64 = AtomicU64::new(0);
 
 // ---------------------------------------------------------------- 候选窗形态
 //
-// double（双行，默认）：上行组字串 + 光标 + 页码，下行候选 + 更多按钮；
-// single（单行紧凑）：候选排一行，不显示拼音串；窗口宽度随候选内容变宽，不折行；
+// double（双行）：上行组字串 + 光标 + 页码，下行候选 + 更多按钮；
+// single（单行紧凑，默认）：候选排一行，不显示拼音串；窗口宽度随候选内容变宽，不折行；
 // single_wrap（单行折行）：候选排一行，宽度上限 452，放不下时折到下一行；
 // panel （展开面板）：5 列 × 2 行大面板，底栏组字串 + 翻页器。
 
@@ -147,7 +147,7 @@ const STYLE_SINGLE: u8 = 1;
 const STYLE_SINGLE_WRAP: u8 = 2;
 const STYLE_PANEL: u8 = 3;
 
-static CAND_STYLE: AtomicU8 = AtomicU8::new(STYLE_DOUBLE);
+static CAND_STYLE: AtomicU8 = AtomicU8::new(STYLE_SINGLE);
 static SINGLE_PY: AtomicBool = AtomicBool::new(true);
 
 /// 解析形态写法（大小写/空白容忍）；非法返回 None。
@@ -175,7 +175,7 @@ pub fn set_cand_style(s: &str) -> Option<&'static str> {
     Some(canon)
 }
 
-/// 当前候选窗形态（"double" / "single" / "single_wrap" / "panel"），默认 "double"。
+/// 当前候选窗形态（"double" / "single" / "single_wrap" / "panel"），默认 "single"。
 pub fn cand_style() -> &'static str {
     match CAND_STYLE.load(Ordering::SeqCst) {
         STYLE_SINGLE => "single",
@@ -751,15 +751,20 @@ mod tests {
 
     #[test]
     fn cand_style_roundtrip() {
-        assert_eq!(cand_style(), "double");
+        assert_eq!(cand_style(), "single");
         assert_eq!(parse_cand_style(" Single "), Some("single"));
         assert_eq!(parse_cand_style("PANEL"), Some("panel"));
         assert_eq!(parse_cand_style(" SINGLE_WRAP "), Some("single_wrap"));
         assert_eq!(parse_cand_style("grid"), None);
         let g0 = gen();
+        // 默认已是单行紧凑，先切到双行再验证切换会推进代数
+        assert_eq!(set_cand_style("double"), Some("double"));
+        assert_eq!(cand_style(), "double");
+        assert_ne!(gen(), g0);
+        let g1 = gen();
         assert_eq!(set_cand_style("single"), Some("single"));
         assert_eq!(cand_style(), "single");
-        assert_ne!(gen(), g0);
+        assert_ne!(gen(), g1);
         assert_eq!(set_cand_style("single"), Some("single"));
         assert_eq!(set_cand_style("bogus"), None);
         assert_eq!(cand_style(), "single");

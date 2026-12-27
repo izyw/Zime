@@ -194,7 +194,7 @@ impl Default for Config {
             fuzzy: String::new(),
             hot_on: std::array::from_fn(|i| hotkey::ACTS[i].default_on),
             hot_key: std::array::from_fn(|i| hotkey::ACTS[i].default_key.to_string()),
-            theme: "auto".to_string(),
+            theme: "light".to_string(),
             cand_opacity: theme::OPACITY_DEFAULT,
             cand_shadow: true,
             bar_show: "ascii,full,punct,trad,shot,voice,settings".to_string(),
@@ -205,11 +205,11 @@ impl Default for Config {
             cand_bg: "auto".to_string(),
             cand_text: "auto".to_string(),
             cand_hl: "auto".to_string(),
-            cand_style: "double".to_string(),
+            cand_style: "single".to_string(),
             single_py: true,
             sel_fill: true,
             sym_mid: true,
-            punct_map: String::new(),
+            punct_map: "91=「」;123=〔〕".to_string(),
             welcome: false,
             autostart: true,
             voice_provider: "none".to_string(),
@@ -427,22 +427,26 @@ fn canon_color(v: &str) -> String {
 /// 不能让候选窗甩到屏幕左上角，应沿用上一次的有效位置。
 static LAST_CAND_POS: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 
+/// 屏幕坐标是否落在虚拟桌面附近（过滤探针拿不到光标时的 (0,0) / 垃圾值）。
+fn pos_sane(x: i32, y: i32) -> bool {
+    if x == 0 && y == 0 {
+        return false;
+    }
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN,
+        };
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        x >= vx - 32 && x <= vx + vw + 32 && y >= vy - 32 && y <= vy + vh + 64
+    }
+}
+
 fn sane_cand_pos(x: i32, y: i32) -> (i32, i32) {
-    let ok = if x == 0 && y == 0 {
-        false
-    } else {
-        unsafe {
-            use windows::Win32::UI::WindowsAndMessaging::{
-                GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-                SM_YVIRTUALSCREEN,
-            };
-            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-            x >= vx - 32 && x <= vx + vw + 32 && y >= vy - 32 && y <= vy + vh + 64
-        }
-    };
+    let ok = pos_sane(x, y);
     if ok {
         if let Ok(mut g) = LAST_CAND_POS.lock() {
             *g = Some((x, y));
@@ -6162,12 +6166,13 @@ fn handle_line(line: &str) -> (String, bool) {
                 _ => ("ERR badarg\n".to_string(), false),
             }
         }
-        // CAND <hex拼写> <x> <y> <sink句柄>：算候选并弹出候选窗 → LIST <n> <hex1> ...
+        // CAND <hex拼写> <x> <y> <sink句柄> [<预编辑串中心x>]：算候选并弹出候选窗 → LIST <n> <hex1> ...
         "CAND" => {
             let hex = it.next().unwrap_or("");
-            let x: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-            let y: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let raw_x: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let raw_y: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
             let sink: isize = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let raw_cx: Option<i32> = it.next().and_then(|v| v.parse().ok());
             if sink != 0 {
                 LAST_SINK.store(sink, Ordering::SeqCst);
             }
@@ -6184,7 +6189,9 @@ fn handle_line(line: &str) -> (String, bool) {
                         list.first().map(|s| s.as_str()).unwrap_or("")
                     ));
                     log_candidates(|| format!("CANDFULL {:?} {:?}", spelling, list));
-                    let (x, y) = sane_cand_pos(x, y);
+                    let (x, y) = sane_cand_pos(raw_x, raw_y);
+                    // 预编辑串中心仅在与锚点同一组有效坐标时采信（单行形态对齐首选项用）
+                    let py_cx = raw_cx.filter(|c| (x, y) == (raw_x, raw_y) && pos_sane(*c, raw_y));
                     let sp = menu_spelling();
                     let mut resp = format!("LIST {}", list.len());
                     for c in &list {
@@ -6192,7 +6199,7 @@ fn handle_line(line: &str) -> (String, bool) {
                         resp.push_str(&hex_encode(c));
                     }
                     resp.push('\n');
-                    window::show(sp, list, x, y, page, is_last, sink);
+                    window::show(sp, list, x, y, py_cx, page, is_last, sink);
                     bar_set(cached_status());
                     bar::note_input();
                     (resp, false)
@@ -7861,6 +7868,9 @@ fn main() {
     window::set_pin_hook(is_pinned_item);
     window::set_menu_hook(cand_menu);
     {
+        // 先读一次系统无障碍偏好（减少动画 / 高对比）：此前只在 WM_SETTINGCHANGE 时刷新，
+        // 冷启动若没收到该消息会沿用默认值，首帧动效/配色与系统设置不一致
+        let _ = theme::refresh_system();
         let c = load_config();
         // 主题要先于两扇窗创建生效：首帧就是正确底色
         theme::set_mode(&c.theme);

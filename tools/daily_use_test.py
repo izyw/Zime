@@ -1016,15 +1016,20 @@ def t_punct_book(c):
     return c.eq("《%s》%s" % (top, nxt), note="左书名号后=%r" % mid)
 
 
-@case("punct", "方括号【】 + 选词后自动跳右：[ shi 空格 nihao 空格 → 【是】你好")
+@case("punct", "默认自定义标点 [ → 「」、{ → 〔〕 + 选词后自动跳右")
 def t_punct_bracket(c):
-    top = c.cand("shi")[0]
-    nxt = c.cand("nihao")[0]
-    c.seq("[")
-    mid = c.text()
-    c.seq("shi ")
-    c.seq("nihao ")
-    return c.eq("【%s】%s" % (top, nxt), note="左方括号后=%r" % mid)
+    for key, l, r in (("[", "「", "」"), ("{", "〔", "〕")):
+        c.reset()
+        top = c.cand("shi")[0]
+        nxt = c.cand("nihao")[0]
+        c.seq(key)
+        mid = c.text()
+        c.seq("shi ")
+        c.seq("nihao ")
+        ok, d = c.eq("%s%s%s%s" % (l, top, r, nxt), note="%s 后=%r" % (key, mid))
+        if not ok:
+            return False, d
+    return True, ""
 
 
 @case("punct", "中文破折号（Shift+- → ——）")
@@ -1049,6 +1054,30 @@ def t_punct_dun(c):
 def t_punct_digit_dot(c):
     c.seq("12.")
     return c.eq("12.")
+
+
+@case("punct", "拼音串回车原样上屏后按句号用英文点（nihao 回车 . → nihao.）")
+def t_punct_enter_then_dot(c):
+    c.seq("nihao<enter>.")
+    return c.eq("nihao.")
+
+
+@case("punct", "拼音串 Shift 单击上屏后按句号用英文点（nihao Shift . → nihao.）")
+def t_punct_shift_surface_then_dot(c):
+    c.seq("nihao")
+    c.seq("<shift>")
+    if c.stat().get("ascii") == 1:
+        c.seq(".")
+        c.seq("<shift>")
+    else:
+        c.seq(".")
+    return c.eq("nihao.")
+
+
+@case("punct", "中文模式直打英文词后按句号用英文点（hello. → hello.）")
+def t_punct_alpha_then_dot(c):
+    c.seq("hello.")
+    return c.eq("hello.")
 
 
 @case("punct", "中文货币符号（Shift+4 → ¥，按 rime-ice half_shape 配置）")
@@ -1448,6 +1477,75 @@ def t_cand_click(c):
     vis = cand_visible()
     ok = (got == top and not vis)
     return ok, "点击第1项期望=%r 实际=%r 候选窗可见=%s" % (top, got, vis)
+
+
+@case("cand", "右键候选后点菜单外（标题栏）再左键候选 → 仍上屏汉字且无残留拼音")
+def t_cand_rclick_outside(c):
+    top = c.cand("nihao")[0]
+    c.seq("nihao")
+    rc = cand_rect()
+    if not rc:
+        return False, "候选窗不可见"
+    old = wintypes.POINT()
+    USER32.GetCursorPos(ctypes.byref(old))
+    h = USER32.FindWindowW("ZimeCandidateWindow", None)
+    try:
+        scale = (USER32.GetDpiForWindow(h) or 96) / 96.0
+    except Exception:
+        scale = 1.0
+    try:
+        with open(config_path(), encoding="utf-8", errors="ignore") as f:
+            style = "single"
+            for ln in f:
+                ln = ln.strip()
+                if ln.startswith("cand_style="):
+                    style = ln.split("=", 1)[1].strip()
+                    break
+    except Exception:
+        style = "single"
+    x = rc[0] + int(round(28 * scale))
+    y0 = {"single": 22, "panel": 24}.get(style, 47)
+    y = rc[1] + int(round(y0 * scale))
+    menu = []
+    try:
+        # 右键第 1 个候选：弹出候选右键菜单
+        USER32.SetCursorPos(x, y)
+        time.sleep(0.12)
+        USER32.mouse_event(0x0008, 0, 0, 0, 0)
+        time.sleep(0.05)
+        USER32.mouse_event(0x0010, 0, 0, 0, 0)
+        time.sleep(0.5)
+        menu = [w for w in visible_windows() if w[2] in ("#32768", "#32769")]
+        if not menu:
+            return False, "右键菜单未弹出"
+        # 点菜单外的标题栏：宿主收到点击后提前终止组合，原样拼音 nihao 会被留在文档里
+        nrc = wintypes.RECT()
+        USER32.GetWindowRect(c.np.hwnd, ctypes.byref(nrc))
+        tx = (nrc.left + nrc.right) // 2
+        ty = nrc.top + int(round(12 * scale))
+        USER32.SetCursorPos(tx, ty)
+        time.sleep(0.12)
+        USER32.mouse_event(0x0002, 0, 0, 0, 0)
+        time.sleep(0.05)
+        USER32.mouse_event(0x0004, 0, 0, 0, 0)
+        time.sleep(0.55)
+        # 再左键候选窗里的第 1 项：应把残留拼音替换成汉字候选
+        rc2 = cand_rect()
+        if not rc2:
+            return False, "点菜单外后候选窗消失"
+        px = rc2[0] + int(round(28 * scale))
+        py = rc2[1] + int(round(y0 * scale))
+        USER32.SetCursorPos(px, py)
+        time.sleep(0.12)
+        USER32.mouse_event(0x0002, 0, 0, 0, 0)
+        time.sleep(0.05)
+        USER32.mouse_event(0x0004, 0, 0, 0, 0)
+        time.sleep(0.45)
+        got = c.text()
+    finally:
+        USER32.SetCursorPos(old.x, old.y)
+    ok = got == top
+    return ok, "期望=%r 实际=%r（右键菜单=%d）" % (top, got, len(menu))
 
 
 @case("cand", "无候选拼音 vv：候选窗提示仍可见，回车原样上屏")

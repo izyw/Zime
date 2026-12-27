@@ -1,13 +1,17 @@
 //! 输入法状态栏（浮条）——素笺 SuJian 默认皮肤。
 //!
 //! 视觉规范（96 DPI 基准，按 DPI 缩放）：高 36、圆角 8、内边距 3；
-//! 纸面底（surface）+ 1px 外描边（border），无彩色 Logo 块；
+//! 纸面底（surface）+ 1px 外描边（border）；
+//! 最左侧为输入法图标（朱砂圆角方块 + 白色 Z，与托盘/设置图标同款），热区 28×28，点击左键或右键均弹出状态栏菜单；
+//! 图标与文字开关组之间 1×14 分隔线（左右各留 3）；
 //! 左侧四枚文字开关 30×28（圆角 8，内边距 7，字 12.5px/500）：
 //! 中/英、全/半、。，/,。、简/繁；随后 1×14 分隔线（左右各留 3）；
 //! 右侧三枚 30×28 线性图标按钮（16px 线性、线宽 1.7）：相机（截图，与截图热键同入口）、
-//! 麦克风（语音输入会话中 = 朱砂）与齿轮（打开设置，替代旧版品牌方块）。
-//! 文字开关三态：悬停 = 墨 5% 底 + 墨色字；按下 = 墨 9% 底；激活 = 朱砂字（不铺色块）。
-//! 关闭态 = 中性次级墨（ink2）。汉字用 DirectWrite 居中抗锯齿绘制（失败退回 GDI），图标为 GDI+ 矢量。
+//! 麦克风（语音输入会话中 = 朱砂）与齿轮（打开设置）。
+//! 文字开关配色：默认组合（中文 / 半角 / 中文符号 / 简体）用深墨（ink），
+//! 仅非默认状态（英文 / 全角 / 英文符号 / 繁体）用朱砂（accent）高亮。
+//! 悬停 = 墨 5% 底 + 墨色字；按下 = 墨 9% 底。
+//! 汉字用 DirectWrite 居中抗锯齿绘制（失败退回 GDI），图标为 GDI+ 矢量。
 //!
 //! 交互：位置记在自己上次拖到的地方（默认屏幕右下、任务栏上方），始终置顶；
 //! 按住拖动可移动，松手后位置落盘，下次启动回到原处；
@@ -110,7 +114,24 @@ impl T {
     const ICON_PEN: f32 = 1.7;
     const SEP_H: i32 = 14;
     const SEP_M: i32 = 3;
+    /// 最左侧输入法图标（朱砂圆角方块 + 白色 Z）：可见方块边长与点击热区宽度
+    const LOGO: i32 = 20;
+    const LOGO_HIT: i32 = 28;
 }
+
+/// 品牌 Z 的多边形（归一化坐标，与 tools/make_icon.py 的 Z_POLY 一致，顺时针）。
+const LOGO_Z: [(f32, f32); 10] = [
+    (0.245, 0.275),
+    (0.755, 0.275),
+    (0.755, 0.410),
+    (0.435, 0.590),
+    (0.755, 0.590),
+    (0.755, 0.725),
+    (0.245, 0.725),
+    (0.245, 0.590),
+    (0.565, 0.410),
+    (0.245, 0.410),
+];
 
 // 配色统一来自 theme token（素笺：纸面 + 墨 + 朱砂；见 theme.rs）
 
@@ -259,6 +280,8 @@ fn btn_shown(b: Btn) -> bool {
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 enum Zone {
+    /// 最左侧输入法图标：左键 / 右键都弹出状态栏右键菜单
+    Logo,
     Btn(usize),
     #[default]
     None,
@@ -269,6 +292,8 @@ enum Zone {
 struct BarLayout {
     w: i32,
     h: i32,
+    logo: RECT,
+    sep_logo: RECT,
     btns: Vec<(Btn, RECT)>,
     sep: RECT,
 }
@@ -307,12 +332,12 @@ fn label(i: usize, st: &Status) -> &'static str {
     }
 }
 
-/// 按钮是否处于"激活"——决定朱砂还是次级墨。
+/// 文字按钮是否处于非默认状态（英文 / 全角 / 英文标点 / 繁体）——决定朱砂还是深墨。
 fn is_on(i: usize, st: &Status) -> bool {
     match i {
-        0 => !st.ascii,
+        0 => st.ascii,
         1 => st.full,
-        2 => !st.punct,
+        2 => st.punct,
         _ => st.trad,
     }
 }
@@ -518,6 +543,25 @@ fn compute_bar(hdc: HDC, _st: &Status) -> BarLayout {
     let mut x = pad;
     let mut btns: Vec<(Btn, RECT)> = Vec::with_capacity(7);
 
+    // 最左侧：输入法图标（朱砂圆角方块 + 白色 Z），点击弹状态栏右键菜单
+    let lw = sc(T::LOGO_HIT).max(sc(T::LOGO));
+    let logo = RECT {
+        left: x,
+        top: btop,
+        right: x + lw,
+        bottom: btop + bh,
+    };
+    x += lw + gap;
+    // 图标与文字开关组之间的分隔线
+    let sl = x + sc(T::SEP_M);
+    let sep_logo = RECT {
+        left: sl,
+        top: cy - sc(T::SEP_H) / 2,
+        right: sl + 1,
+        bottom: cy - sc(T::SEP_H) / 2 + sc(T::SEP_H),
+    };
+    x = sl + 1 + gap + sc(T::SEP_M);
+
     let text_btns = [
         (Btn::Ascii, btn_width(hdc, f, "中", "英")),
         (Btn::Full, btn_width(hdc, f, "全", "半")),
@@ -576,6 +620,8 @@ fn compute_bar(hdc: HDC, _st: &Status) -> BarLayout {
     BarLayout {
         w: (x - gap + pad).max(pad * 2 + 1),
         h: hgt,
+        logo,
+        sep_logo,
         btns,
         sep,
     }
@@ -596,6 +642,9 @@ fn layout_now() -> BarLayout {
 
 fn zone_at(x: i32) -> Zone {
     let l = layout_now();
+    if x >= l.logo.left && x < l.logo.right {
+        return Zone::Logo;
+    }
     for (i, (_, r)) in l.btns.iter().enumerate() {
         if x >= r.left && x < r.right {
             return Zone::Btn(i);
@@ -636,6 +685,17 @@ unsafe fn paint(h: HWND, dc: HDC) {
     );
 
     // 分隔线（某一组按钮全隐藏时不画）
+    if l.sep_logo.right > l.sep_logo.left {
+        g.round_rect(
+            l.sep_logo.left as f32,
+            l.sep_logo.top as f32,
+            l.sep_logo.right as f32,
+            l.sep_logo.bottom as f32,
+            0.0,
+            Some(argb(t.line)),
+            None,
+        );
+    }
     if l.sep.right > l.sep.left {
         g.round_rect(
             l.sep.left as f32,
@@ -649,6 +709,19 @@ unsafe fn paint(h: HWND, dc: HDC) {
     }
 
     let br = sc(T::BTN_RADIUS) as f32;
+    // 最左侧输入法图标：悬停 / 按下给底色反馈，图形为朱砂圆角方块 + 白色 Z
+    if hover == Zone::Logo || pressed == Zone::Logo {
+        g.round_rect(
+            l.logo.left as f32,
+            l.logo.top as f32,
+            l.logo.right as f32,
+            l.logo.bottom as f32,
+            br,
+            Some(argb(if pressed == Zone::Logo { t.press } else { t.hover })),
+            None,
+        );
+    }
+    draw_logo_box(&g, &l.logo, t.accent);
     let fpx = sc(T::FONT);
     let von = VOICE_ON.load(Ordering::SeqCst);
     for (i, (b, r)) in l.btns.iter().enumerate() {
@@ -675,10 +748,12 @@ unsafe fn paint(h: HWND, dc: HDC) {
             Btn::Voice => von,
             Btn::Settings => false,
         };
-        // 激活 = 朱砂字/图标；否则次级墨，悬停/按下时加深为墨
+        // 文字开关：默认组合（中文/半角/中文标点/简体）用深墨字，非默认状态（英文/全角/
+        // 英文标点/繁体）才用朱砂红；右侧图标按钮保持「激活朱砂、悬停/按下深墨、常态次墨」
+        let state_btn = matches!(b, Btn::Ascii | Btn::Full | Btn::Punct | Btn::Trad);
         let col = if on {
             t.accent
-        } else if hov || pr {
+        } else if state_btn || hov || pr {
             t.ink
         } else {
             t.ink2
@@ -713,6 +788,31 @@ unsafe fn paint(h: HWND, dc: HDC) {
             Btn::Settings => draw_gear_icon(&g, r, col),
         }
     }
+}
+
+/// 最左侧输入法图标：在热区中心画朱砂圆角方块 + 白色 Z（与托盘图标同形）。
+fn draw_logo_box(g: &Gfx, r: &RECT, accent: (u8, u8, u8)) {
+    let size = sc(T::LOGO) as f32;
+    if size <= 1.0 {
+        return;
+    }
+    let cx = (r.left + r.right) as f32 / 2.0;
+    let cy = (r.top + r.bottom) as f32 / 2.0;
+    let (l, t) = (cx - size / 2.0, cy - size / 2.0);
+    g.round_rect(
+        l,
+        t,
+        l + size,
+        t + size,
+        size * 0.235,
+        Some(argb(accent)),
+        None,
+    );
+    let pts: Vec<(f32, f32)> = LOGO_Z
+        .iter()
+        .map(|&(x, y)| (l + x * size, t + y * size))
+        .collect();
+    g.polyline(&pts, true, Some(argb((255, 255, 255))), None);
 }
 
 /// 16px 网格线性图标统一缩放：按钮中心 (cx, cy) 为原点，`u` = 图标 1px。
@@ -1285,7 +1385,13 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 }
             }
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
-            let which = match zone_at(x) {
+            let zone = zone_at(x);
+            if zone == Zone::Logo {
+                // 状态栏最左侧输入法图标：左键与右键一样弹出状态栏右键菜单
+                popup_menu(h, lparam);
+                return LRESULT(0);
+            }
+            let which = match zone {
                 Zone::Btn(0) => Some(Toggle::Ascii),
                 Zone::Btn(1) => Some(Toggle::Full),
                 Zone::Btn(2) => Some(Toggle::Punct),
