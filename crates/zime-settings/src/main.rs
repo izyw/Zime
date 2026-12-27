@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use iced::keyboard::{key::Named, Key, Modifiers};
 use iced::widget::{
     button, canvas, checkbox, column, container, pick_list, row, scrollable, text, text_input,
-    toggler, Space,
+    toggler, Space, Stack,
 };
 use iced::{
     mouse, Background, Border, Color, Element, Length, Point, Rectangle, Size, Subscription, Task,
@@ -549,7 +549,7 @@ fn main() -> iced::Result {
             cfg.get(&format!("hot_{}_key", act.id), act.default_key)
         };
         println!(
-            "配置：{} schema={} emoji={} layout={} page={} fuzzy={} hot_shot_key={} hot_trad_key={} hot_ascii_key={} hot_full_key={} hot_punct_key={} hot_bar_key={} hot_settings_key={} hot_voice_key={} theme={} fontsize={} fontweight={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} bar_auto_hide={} bar_hide_secs={} ascii={} full={} punct={} trad={} welcome={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={} update_url={}",
+            "配置：{} schema={} emoji={} layout={} page={} fuzzy={} hot_shot_key={} hot_trad_key={} hot_ascii_key={} hot_full_key={} hot_punct_key={} hot_bar_key={} hot_settings_key={} hot_voice_key={} theme={} fontsize={} fontweight={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} bar_auto_hide={} bar_hide_secs={} bar_hide_fullscreen={} ascii={} full={} punct={} trad={} welcome={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={} update_url={}",
             config_path().display(),
             cfg.schema(),
             cfg.emoji() as u8,
@@ -576,6 +576,7 @@ fn main() -> iced::Result {
             cfg.flag("sym_mid", true) as u8,
             cfg.bar_auto_hide() as u8,
             cfg.bar_hide_secs(),
+            cfg.bar_hide_fullscreen() as u8,
             cfg.flag("ascii", false) as u8,
             cfg.flag("full", false) as u8,
             cfg.flag("punct", false) as u8,
@@ -599,7 +600,7 @@ fn main() -> iced::Result {
     }
     // 窗口图标（标题栏 / 任务栏 / Alt+Tab）：与 exe 资源图标同一份图
     let icon = iced::window::icon::from_rgba(ICON_RGBA.to_vec(), ICON_SIZE, ICON_SIZE).ok();
-    let (win_w, win_h) = initial_window_size();
+    let (win_w, win_h, win_pos) = saved_window_layout();
     iced::application(boot, App::update, App::view)
         .title("Zime 设置")
         // 显式指定界面字体族：不指定时 iced 用泛型 sans-serif 回退，某些全新安装的
@@ -607,8 +608,14 @@ fn main() -> iced::Result {
         .default_font(ui_font(iced::font::Weight::Normal))
         .window(iced::window::Settings {
             size: (win_w, win_h).into(),
+            position: match win_pos {
+                Some((x, y)) => iced::window::Position::Specific(Point::new(x, y)),
+                None => iced::window::Position::Default,
+            },
             min_size: Some(Size::new(620.0, 540.0)),
             icon,
+            // 关闭前先问未保存改动：关窗请求交回应用自己处理
+            exit_on_close_request: false,
             ..Default::default()
         })
         // 窗口底色、标题栏、勾选框等系统控件跟随草稿里的外观选择（未应用前也能即时预览）
@@ -620,6 +627,16 @@ fn main() -> iced::Result {
 /// 设置窗口初始尺寸（逻辑像素）：默认 700×760；1366×768 这类矮屏按可用工作区高度
 /// 收窄到「工作区高 − 100」，避免底部「确定」落到屏幕外。
 fn initial_window_size() -> (f32, f32) {
+    let Some((_, _, work_w, work_h)) = primary_work_area_logical() else {
+        return (700.0, 760.0);
+    };
+    let w = 700.0_f32.min(work_w - 40.0).max(620.0);
+    let h = 760.0_f32.min(work_h - 100.0).max(540.0);
+    (w, h)
+}
+
+/// 主显示器工作区（逻辑像素，左上角为原点）。
+fn primary_work_area_logical() -> Option<(f32, f32, f32, f32)> {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::HiDpi::GetDpiForSystem;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -635,15 +652,105 @@ fn initial_window_size() -> (f32, f32) {
         )
     };
     if ok.is_err() || rc.right <= rc.left || rc.bottom <= rc.top {
-        return (700.0, 760.0);
+        return None;
     }
     let dpi = unsafe { GetDpiForSystem() };
     let scale = if dpi >= 48 { dpi as f32 / 96.0 } else { 1.0 };
-    let work_w = (rc.right - rc.left) as f32 / scale;
-    let work_h = (rc.bottom - rc.top) as f32 / scale;
-    let w = 700.0_f32.min(work_w - 40.0).max(620.0);
-    let h = 760.0_f32.min(work_h - 100.0).max(540.0);
-    (w, h)
+    let w = (rc.right - rc.left) as f32 / scale;
+    let h = (rc.bottom - rc.top) as f32 / scale;
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    Some((0.0, 0.0, w, h))
+}
+
+/// 设置界面自身的界面状态（窗口位置尺寸、已读更新说明版本），与 config.ini 分开存：
+/// `%LOCALAPPDATA%\Zime\settings-ui.ini`，避免被服务端 `save_config` 整份重写时抹掉。
+fn ui_state_path() -> PathBuf {
+    config_path().with_file_name("settings-ui.ini")
+}
+
+fn ui_state_all() -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    if let Ok(s) = std::fs::read_to_string(ui_state_path()) {
+        for line in s.lines() {
+            if let Some((k, v)) = line.trim().split_once('=') {
+                let k = k.trim();
+                if k.is_empty() {
+                    continue;
+                }
+                if let Some(e) = out.iter_mut().find(|(kk, _)| kk == k) {
+                    e.1 = v.trim().to_string();
+                } else {
+                    out.push((k.to_string(), v.trim().to_string()));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn ui_state_get(key: &str) -> String {
+    ui_state_all()
+        .into_iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v)
+        .unwrap_or_default()
+}
+
+fn ui_state_set(key: &str, val: &str) {
+    if let Some(d) = ui_state_path().parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let mut all = ui_state_all();
+    if let Some(e) = all.iter_mut().find(|(k, _)| k == key) {
+        e.1 = val.to_string();
+    } else {
+        all.push((key.to_string(), val.to_string()));
+    }
+    let mut s = String::new();
+    for (k, v) in &all {
+        s.push_str(&format!("{}={}\n", k, v));
+    }
+    let _ = std::fs::write(ui_state_path(), s);
+}
+
+/// 启动时的窗口尺寸与位置（逻辑像素）：记住上次的大小与位置；若窗口中心不在
+/// 主显示器工作区内（换过显示器 / 分辨率变了）则只沿用尺寸、位置回默认居中。
+fn saved_window_layout() -> (f32, f32, Option<(f32, f32)>) {
+    let (dw, dh) = initial_window_size();
+    let getf = |k: &str| {
+        ui_state_get(k)
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+    };
+    let (Some(mut w), Some(mut h), Some(x), Some(y)) =
+        (getf("win_w"), getf("win_h"), getf("win_x"), getf("win_y"))
+    else {
+        return (dw, dh, None);
+    };
+    if w < 620.0 || h < 540.0 {
+        w = dw;
+        h = dh;
+    }
+    let Some((wl, wt, wr, wb)) = primary_work_area_logical() else {
+        return (w, h, None);
+    };
+    let max_w = (wr - wl).max(620.0);
+    let max_h = (wb - wt).max(540.0);
+    let w = w.min(max_w);
+    let h = h.min(max_h);
+    let cx = x + w / 2.0;
+    let cy = y + h / 2.0;
+    if cx >= wl && cx <= wr && cy >= wt && cy <= wb {
+        let x = x.clamp(wl, (wr - w).max(wl));
+        let y = y.clamp(wt, (wb - h).max(wt));
+        (w, h, Some((x, y)))
+    } else {
+        (w, h, None)
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -689,6 +796,8 @@ struct Draft {
     bar_hide_secs: String,
     /// 状态栏显示哪些按钮（BAR_SHOW_ITEMS 的 id，至少一个）
     bar_show: Vec<String>,
+    /// 前台为全屏应用（游戏 / 全屏视频 / 演示）时是否暂不显示状态栏（默认开）
+    bar_hide_fullscreen: bool,
     /// [voice] 云端自备识别：provider（none/openai）、接口地址、模型名
     voice_provider: String,
     voice_base_url: String,
@@ -967,6 +1076,49 @@ struct App {
     cfg_io_note: String,
     cfg_io_busy: Option<String>,
     cfg_io_confirm: bool,
+    /// 关窗 / 取消时如有未保存改动弹出的确认层
+    close_confirm: bool,
+    /// 升级后首次打开：是否显示本次更新说明卡片
+    show_update_notes: bool,
+    /// 窗口位置尺寸（逻辑像素）：最近一次事件值、去抖定时器是否在等、代次
+    win_pos: Option<Point>,
+    win_size: Option<Size>,
+    win_timer_pending: bool,
+    win_gen: u64,
+    win_state_dirty: bool,
+    /// 自定义短语列表与正在编辑的原条目（原样保留用于先删后加）
+    phrases: Vec<(String, String)>,
+    phrase_edit: Option<(String, String)>,
+}
+
+/// 可按卡片单独恢复默认的设置卡片（只重置该卡片内的草稿字段，仍需「应用 / 确定」落盘）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CardKind {
+    StatusBar,
+    Schema,
+    Fuzzy,
+    Symbols,
+    AppearanceCard,
+    Candidates,
+    Shortcuts,
+    CloudVoice,
+    DictLearn,
+}
+
+impl CardKind {
+    fn title(self) -> &'static str {
+        match self {
+            CardKind::StatusBar => "状态栏",
+            CardKind::Schema => "输入方案",
+            CardKind::Fuzzy => "模糊音",
+            CardKind::Symbols => "符号输入",
+            CardKind::AppearanceCard => "外观",
+            CardKind::Candidates => "候选窗口",
+            CardKind::Shortcuts => "全局快捷键",
+            CardKind::CloudVoice => "云端识别",
+            CardKind::DictLearn => "词库概况",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1135,6 +1287,27 @@ enum Message {
     CfgImportCancel,
     CfgImport,
     CfgIoDone(String),
+    /// 状态栏全屏避让开关
+    BarHideFullscreen(bool),
+    /// 关窗 / 取消：确认保存并关闭 / 不保存直接关闭 / 返回
+    CloseRequested,
+    CloseConfirmSave,
+    CloseConfirmDiscard,
+    CloseConfirmCancel,
+    /// 更新说明卡片「知道了」
+    DismissUpdateNotes,
+    /// 窗口移动 / 缩放事件与去抖落盘（代次）
+    WindowMoved(Point),
+    WindowResized(Size),
+    PersistWindow(u64),
+    /// 自定义短语：刷新列表 / 删除 / 进入编辑 / 取消编辑 / 插入换行
+    ReloadPhrases,
+    PhraseDelete(String, String),
+    PhraseEdit(String, String),
+    PhraseCancelEdit,
+    PhraseNewline,
+    /// 卡片级恢复默认
+    CardReset(CardKind),
     Apply,
     Ok,
     Cancel,
@@ -1192,6 +1365,7 @@ impl Draft {
             bar_auto_hide: c.bar_auto_hide(),
             bar_hide_secs: c.bar_hide_secs().to_string(),
             bar_show: c.bar_show().split(',').map(|x| x.to_string()).collect(),
+            bar_hide_fullscreen: c.bar_hide_fullscreen(),
             voice_provider: match c.get("voice_provider", "none").as_str() {
                 "openai" => "openai",
                 _ => "none",
@@ -1242,6 +1416,7 @@ impl Draft {
             bar_auto_hide: true,
             bar_hide_secs: "60".to_string(),
             bar_show: BAR_SHOW_ITEMS.iter().map(|(id, _)| id.to_string()).collect(),
+            bar_hide_fullscreen: true,
             voice_provider: "none".to_string(),
             voice_base_url: String::new(),
             voice_model: String::new(),
@@ -1336,6 +1511,15 @@ impl App {
             cfg_io_confirm: false,
             upd: UpdState::default(),
             upd_url: String::new(),
+            close_confirm: false,
+            show_update_notes: update_notes_pending(),
+            win_pos: None,
+            win_size: None,
+            win_timer_pending: false,
+            win_gen: 0,
+            win_state_dirty: false,
+            phrases: Vec::new(),
+            phrase_edit: None,
         };
         // 窗口先出来；后台先确保服务在跑（必要时拉起同目录的 zime-server.exe），
         // 就绪后并行取语音数据与词库数据，语音页不必等词库扫描完才显示下载选项。
@@ -1423,6 +1607,119 @@ impl App {
         self.zfreq_rows = parse_zfreqlist(&r);
     }
 
+    /// 从服务端拉取自定义短语列表（`ZPHRASE LIST` → `(缩写代码, 正文)`）。
+    fn reload_phrases(&mut self) {
+        if !self.service_ok {
+            return;
+        }
+        let Some(r) = server_request("ZPHRASE LIST") else {
+            return;
+        };
+        self.phrases = parse_phraselist(&r);
+    }
+
+    /// 把窗口最近的位置 / 尺寸落盘到 settings-ui.ini。
+    fn save_window_state(&mut self) {
+        if self.win_state_dirty {
+            if let Some(p) = self.win_pos {
+                ui_state_set("win_x", &format!("{:.0}", p.x));
+                ui_state_set("win_y", &format!("{:.0}", p.y));
+            }
+            if let Some(s) = self.win_size {
+                if s.width >= 620.0 && s.height >= 540.0 {
+                    ui_state_set("win_w", &format!("{:.0}", s.width));
+                    ui_state_set("win_h", &format!("{:.0}", s.height));
+                }
+            }
+            self.win_state_dirty = false;
+        }
+    }
+
+    /// 点 X 或「取消」统一入口：有未保存改动先弹确认层，干净就直接退出。
+    fn request_exit(&mut self) -> Task<Message> {
+        if self.dirty() {
+            self.close_confirm = true;
+            self.confirm_reset = false;
+            self.recording = None;
+            self.im_recording = None;
+            self.note.clear();
+            Task::none()
+        } else {
+            self.save_window_state();
+            std::process::exit(0);
+        }
+    }
+
+    /// 单张卡片恢复默认：只改草稿里的对应字段，仍需点「应用 / 确定」才会落盘。
+    fn reset_card(&mut self, card: CardKind) {
+        let d = Draft::defaults();
+        match card {
+            CardKind::StatusBar => {
+                self.draft.bar_auto_hide = d.bar_auto_hide;
+                self.draft.bar_hide_secs = d.bar_hide_secs;
+                self.draft.bar_show = d.bar_show;
+                self.draft.bar_hide_fullscreen = d.bar_hide_fullscreen;
+            }
+            CardKind::Schema => self.draft.schema = d.schema,
+            CardKind::Fuzzy => self.draft.fuzzy = d.fuzzy,
+            CardKind::Symbols => {
+                self.draft.sym_mid = d.sym_mid;
+                self.draft.punct_map = d.punct_map;
+                self.punct_open = false;
+            }
+            CardKind::AppearanceCard => {
+                self.draft.theme = d.theme;
+                self.draft.cand_opacity = d.cand_opacity;
+                self.draft.cand_shadow = d.cand_shadow;
+                self.color_edit = None;
+                self.color_edit_err.clear();
+                self.sync_titlebar();
+            }
+            CardKind::Candidates => {
+                self.draft.emoji = d.emoji;
+                self.draft.vertical = d.vertical;
+                self.draft.cand_style = d.cand_style;
+                self.draft.page = d.page;
+                self.draft.font_px = d.font_px;
+                self.draft.font_weight = d.font_weight;
+                self.draft.font_cn = d.font_cn;
+                self.draft.font_py = d.font_py;
+                self.draft.sel_fill = d.sel_fill;
+                self.draft.single_py = d.single_py;
+                self.draft.cand_bg = d.cand_bg;
+                self.draft.cand_text = d.cand_text;
+                self.draft.cand_hl = d.cand_hl;
+                self.font_filter.clear();
+            }
+            CardKind::Shortcuts => {
+                self.draft.hot_on = d.hot_on;
+                self.draft.hot_key = d.hot_key;
+                self.draft.im_hot = d.im_hot;
+                self.draft.voice_mode = d.voice_mode;
+                self.recording = None;
+                self.im_recording = None;
+                self.hot_busy.clear();
+                self.hot_note.clear();
+            }
+            CardKind::CloudVoice => {
+                // 只恢复非敏感项：已保存的 API Key 保持不动（要清除请用 Key 行的「清除」按钮）
+                self.draft.voice_provider = d.voice_provider;
+                self.draft.voice_base_url = d.voice_base_url;
+                self.draft.voice_model = d.voice_model;
+                self.draft.cloud_agree = d.cloud_agree;
+                self.draft.voice_key_input.clear();
+            }
+            CardKind::DictLearn => {
+                self.draft.learn = d.learn;
+                self.draft.syncdir = d.syncdir;
+            }
+        }
+        self.note = format!(
+            "「{}」已恢复为默认（点「应用」或「确定」生效）。",
+            card.title()
+        );
+    }
+
     /// 从服务端取更新清单地址（界面展示前隐去 URL 里的账号密码）。
     fn reload_update_url(&mut self) {
         if let Some(r) = server_request("UPDATEURL") {
@@ -1444,9 +1741,16 @@ impl App {
         } else {
             Subscription::none()
         };
+        let wins = iced::window::events().filter_map(|(_, ev)| match ev {
+            iced::window::Event::CloseRequested => Some(Message::CloseRequested),
+            iced::window::Event::Moved(p) => Some(Message::WindowMoved(p)),
+            iced::window::Event::Resized(s) => Some(Message::WindowResized(s)),
+            _ => None,
+        });
         Subscription::batch([
             keys,
             iced::system::theme_changes().map(|_| Message::SysThemeChanged),
+            wins,
         ])
     }
 
@@ -1478,8 +1782,8 @@ impl App {
         self.draft != self.saved || self.ims != self.saved_ims
     }
 
-    /// 把草稿与已生效值的差异逐项推给服务：「SET <键> <值>」，并落盘。
-    fn apply_draft(&mut self) {
+    /// 把草稿与已生效值的差异逐项推给服务：「SET <键> <值>」，并落盘。返回是否全部成功。
+    fn apply_draft(&mut self) -> bool {
         let mut cfg = load_config();
         let mut errors: Vec<String> = Vec::new();
         let mut changes: Vec<(String, String)> = Vec::new();
@@ -1561,6 +1865,9 @@ impl App {
         }
         if d.bar_auto_hide != s.bar_auto_hide {
             changes.push(("bar_auto_hide".into(), (d.bar_auto_hide as u8).to_string()));
+        }
+        if d.bar_hide_fullscreen != s.bar_hide_fullscreen {
+            changes.push(("bar_hide_fullscreen".into(), (d.bar_hide_fullscreen as u8).to_string()));
         }
         if d.bar_show != s.bar_show {
             changes.push(("bar_show".into(), canon_bar_show(&d.bar_show.join(","))));
@@ -1699,7 +2006,8 @@ impl App {
             cfg.set("voice_key", disk.get("voice_key", "").as_str());
         }
         self.probe();
-        if errors.is_empty() {
+        let ok = errors.is_empty();
+        if ok {
             let _ = save_config(&cfg);
             let secs_canon = d
                 .bar_hide_secs
@@ -1732,9 +2040,22 @@ impl App {
         self.reload_dict();
         // 刷新系统输入法列表（顺序 / 默认以系统实际值为准）
         self.reload_ims();
+        ok
     }
 
     fn update(&mut self, msg: Message) -> Task<Message> {
+        // 关窗确认层是模态的：弹出期间只响应确认层自身三个操作与系统主题变化
+        if self.close_confirm
+            && !matches!(
+                msg,
+                Message::CloseConfirmSave
+                    | Message::CloseConfirmDiscard
+                    | Message::CloseConfirmCancel
+                    | Message::SysThemeChanged
+            )
+        {
+            return Task::none();
+        }
         // 任何非确认操作都会撤回「恢复默认」的二次确认，避免误触
         if self.confirm_reset
             && !matches!(msg, Message::ResetDefaults | Message::CancelReset | Message::SysThemeChanged)
@@ -1821,6 +2142,7 @@ impl App {
                     }
                     if self.tab == Tab::Dict {
                         self.reload_zfreq();
+                        self.reload_phrases();
                     }
                 }
             }
@@ -1838,6 +2160,7 @@ impl App {
                 if t == Tab::Dict {
                     self.reload_dict();
                     self.reload_zfreq();
+                    self.reload_phrases();
                 }
                 if t == Tab::Update {
                     self.reload_update_url();
@@ -1931,6 +2254,7 @@ impl App {
                 self.draft.punct_map = canon_punct_map_ui_from(&map);
             }
             Message::BarAutoHide(on) => self.draft.bar_auto_hide = on,
+            Message::BarHideFullscreen(on) => self.draft.bar_hide_fullscreen = on,
             Message::BarHideSecs(v) => {
                 // 只收数字（最多 4 位，覆盖 1–3600）；空串允许（应用时再校验范围）
                 if v.len() <= 4 && v.chars().all(|c| c.is_ascii_digit()) {
@@ -2366,22 +2690,85 @@ impl App {
                     self.zfreq_note = "请先填写缩写代码与短语内容。".to_string();
                     return Task::none();
                 }
-                self.zfreq_busy = Some(format!("正在添加自定义短语「{}」…", code));
+                let editing = self.phrase_edit.clone();
+                let is_edit = editing.is_some();
+                self.zfreq_busy = Some(if editing.is_some() {
+                    format!("正在保存自定义短语「{}」…", code)
+                } else {
+                    format!("正在添加自定义短语「{}」…", code)
+                });
                 self.zfreq_note.clear();
-                let line = format!("ZPHRASE ADD {} {}", hex_or_dash(&code), hex_or_dash(&phrase));
+                let add_line = format!("ZPHRASE ADD {} {}", hex_or_dash(&code), hex_or_dash(&phrase));
+                let del_line = editing
+                    .as_ref()
+                    .map(|(oc, op)| format!("ZPHRASE DEL {} {}", hex_or_dash(op), hex_or_dash(oc)));
                 return Task::perform(
-                    async move { server_request(&line).unwrap_or_default() },
-                    move |r| Message::PhraseDone(format_zphraseadd_result(&code, &phrase, &r)),
+                    async move {
+                        // 编辑保存 = 先删原条目（按原正文 + 原代码精确匹配）再加新条目
+                        if let Some(dl) = del_line {
+                            let _ = server_request(&dl);
+                        }
+                        server_request(&add_line).unwrap_or_default()
+                    },
+                    move |r| Message::PhraseDone(format_zphraseadd_result(&code, &phrase, &r, is_edit)),
                 );
             }
             Message::PhraseDone(text) => {
                 self.zfreq_busy = None;
                 self.zfreq_note = text;
                 self.reload_zfreq();
-                // 添加成功时清空表单，便于连续录入；失败保留内容方便修改
-                if self.zfreq_note.starts_with("已添加") {
+                self.reload_phrases();
+                // 添加 / 保存成功时清空表单，便于连续录入；失败保留内容方便修改
+                if self.zfreq_note.starts_with("已添加") || self.zfreq_note.starts_with("已保存") {
                     self.phrase_code.clear();
                     self.phrase_text.clear();
+                    self.phrase_edit = None;
+                }
+            }
+            Message::ReloadPhrases => {
+                self.reload_phrases();
+            }
+            Message::PhraseDelete(code, phrase) => {
+                if self.zfreq_busy.is_some() {
+                    return Task::none();
+                }
+                // 正在编辑同一缩写：顺手退出编辑态，避免保存时对已删条目做无效删除
+                if let Some((ec, _)) = &self.phrase_edit {
+                    if ec.eq_ignore_ascii_case(&code) {
+                        self.phrase_edit = None;
+                        self.phrase_code.clear();
+                        self.phrase_text.clear();
+                    }
+                }
+                self.zfreq_busy = Some(format!("正在删除自定义短语「{}」…", code));
+                self.zfreq_note.clear();
+                let line = format!("ZPHRASE DEL {} {}", hex_or_dash(&phrase), hex_or_dash(&code));
+                let c = code.clone();
+                return Task::perform(
+                    async move { server_request(&line).unwrap_or_default() },
+                    move |r| Message::PhraseDone(format_zphrasedel_result(&c, &r)),
+                );
+            }
+            Message::PhraseEdit(code, phrase) => {
+                if self.zfreq_busy.is_some() {
+                    return Task::none();
+                }
+                self.phrase_code = code.clone();
+                // 正文里的真实换行在单行输入框里用字面 `\n` 显示（提交时服务端会还原为换行）
+                self.phrase_text = phrase.replace('\n', "\\n");
+                self.phrase_edit = Some((code, phrase));
+                self.zfreq_note =
+                    "正在编辑该短语：改好后点「保存修改」（缩写与正文都可改）。".to_string();
+            }
+            Message::PhraseCancelEdit => {
+                self.phrase_edit = None;
+                self.phrase_code.clear();
+                self.phrase_text.clear();
+                self.zfreq_note.clear();
+            }
+            Message::PhraseNewline => {
+                if !self.phrase_text.ends_with("\\n") {
+                    self.phrase_text.push_str("\\n");
                 }
             }
             Message::CfgIoPath(v) => {
@@ -2689,6 +3076,12 @@ impl App {
                 let mut cfg = load_config();
                 cfg.set("welcome", "1");
                 let _ = save_config(&cfg);
+                // 首启欢迎已看：同步记下当前版本，避免下次打开又弹更新说明
+                ui_state_set("seen_version", zime_reg::VERSION);
+            }
+            Message::DismissUpdateNotes => {
+                self.show_update_notes = false;
+                ui_state_set("seen_version", zime_reg::VERSION);
             }
             Message::ResetDefaults => {
                 if !self.confirm_reset {
@@ -2970,15 +3363,80 @@ impl App {
             Message::Apply => {
                 self.recording = None;
                 self.im_recording = None;
-                self.apply_draft();
+                let _ = self.apply_draft();
             }
             Message::Ok => {
-                self.apply_draft();
+                self.recording = None;
+                self.im_recording = None;
+                let _ = self.apply_draft();
+                self.save_window_state();
                 std::process::exit(0);
             }
-            Message::Cancel => std::process::exit(0),
+            Message::Cancel => return self.request_exit(),
+            Message::CloseRequested => return self.request_exit(),
+            Message::CloseConfirmSave => {
+                let ok = self.apply_draft();
+                self.close_confirm = false;
+                if ok {
+                    self.save_window_state();
+                    std::process::exit(0);
+                }
+            }
+            Message::CloseConfirmDiscard => {
+                self.close_confirm = false;
+                self.save_window_state();
+                std::process::exit(0);
+            }
+            Message::CloseConfirmCancel => {
+                self.close_confirm = false;
+            }
+            Message::WindowMoved(p) => {
+                if p.x.is_finite() && p.y.is_finite() {
+                    self.win_pos = Some(p);
+                    self.win_state_dirty = true;
+                    return self.schedule_window_persist();
+                }
+            }
+            Message::WindowResized(s) => {
+                // 最小化时 Windows 会把窗口缩成 0×0 / 极小值，不当作用户调整后的尺寸
+                if s.width >= 300.0 && s.height >= 300.0 {
+                    self.win_size = Some(s);
+                    self.win_state_dirty = true;
+                    return self.schedule_window_persist();
+                }
+            }
+            Message::PersistWindow(g) => {
+                if g != self.win_gen {
+                    let g2 = self.win_gen;
+                    return Task::perform(
+                        async {
+                            std::thread::sleep(std::time::Duration::from_millis(600));
+                        },
+                        move |_| Message::PersistWindow(g2),
+                    );
+                }
+                self.win_timer_pending = false;
+                self.save_window_state();
+            }
+            Message::CardReset(card) => self.reset_card(card),
         }
         Task::none()
+    }
+
+    /// 窗口拖动 / 缩放去抖：同时只挂一个 600ms 的定时任务，等最后一次事件后落盘。
+    fn schedule_window_persist(&mut self) -> Task<Message> {
+        self.win_gen += 1;
+        if self.win_timer_pending {
+            return Task::none();
+        }
+        self.win_timer_pending = true;
+        let g = self.win_gen;
+        Task::perform(
+            async {
+                std::thread::sleep(std::time::Duration::from_millis(600));
+            },
+            move |_| Message::PersistWindow(g),
+        )
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -3134,11 +3592,62 @@ impl App {
             ..Default::default()
         });
 
-        container(column![header, tabbar, hairline, content, footer])
+        let base = container(column![header, tabbar, hairline, content, footer])
+            .width(Length::Fill)
+            .height(Length::Fill)
             .style(move |_: &Theme| container::Style {
                 background: Some(Background::Color(u.bg)),
                 ..Default::default()
-            })
+            });
+        if !self.close_confirm {
+            return base.into();
+        }
+        // 未保存改动的关闭确认：半透明遮罩 + 居中确认卡，阻断下层交互（update 里另有模态守卫）
+        let dialog = container(
+            column![
+                text("有未保存的改动").size(16).color(u.txt),
+                text("关闭窗口前，要把刚才的改动写入配置吗？").size(13).color(u.muted),
+                row![
+                    Space::new().width(Length::Fill),
+                    button(text("返回继续编辑").size(12))
+                        .padding([6, 14])
+                        .style(secondary_button)
+                        .on_press(Message::CloseConfirmCancel),
+                    button(text("不保存，直接关闭").size(12))
+                        .padding([6, 14])
+                        .style(danger_button)
+                        .on_press(Message::CloseConfirmDiscard),
+                    button(text("保存并关闭").size(12))
+                        .padding([6, 16])
+                        .style(primary_button)
+                        .on_press(Message::CloseConfirmSave),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+            ]
+            .spacing(14)
+            .width(Length::Fixed(380.0)),
+        )
+        .padding([20, 22])
+        .style(move |_: &Theme| container::Style {
+            background: Some(Background::Color(u.card)),
+            border: Border { color: u.border, width: 1.0, radius: 12.0.into() },
+            ..Default::default()
+        });
+        let overlay = container(dialog)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_: &Theme| container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.42))),
+                ..Default::default()
+            });
+        Stack::new()
+            .push(base)
+            .push(overlay)
+            .width(Length::Fill)
+            .height(Length::Fill)
             .into()
     }
 
@@ -3158,6 +3667,9 @@ impl App {
             Tab::General => {
                 if self.show_welcome {
                     items.push(self.view_welcome(u));
+                }
+                if self.show_update_notes {
+                    items.push(self.view_update_notes(u));
                 }
                 items.push(self.view_status_bar(u));
                 items.push(self.view_schema(u));
@@ -3283,6 +3795,33 @@ impl App {
                 .padding([5, 16])
                 .style(primary_button)
                 .on_press(Message::DismissWelcome),
+        ]);
+        container(col)
+            .padding(16)
+            .width(Length::Fill)
+            .style(move |_: &Theme| container::Style {
+                background: Some(Background::Color(u.card)),
+                border: Border { color: u.accent, width: 1.5, radius: 12.0.into() },
+                ..Default::default()
+            })
+            .into()
+    }
+
+    /// 升级后首次打开：本次更新说明卡片（点「知道了」记下已读版本，不再重复显示）。
+    fn view_update_notes(&self, u: Ui) -> Element<'_, Message> {
+        let mut col = column![
+            text(format!("已更新到 {} · 本次更新", zime_reg::version_tag())).size(16).color(u.txt)
+        ]
+        .spacing(6);
+        for t in UPDATE_HIGHLIGHTS {
+            col = col.push(text(format!("• {}", t)).size(12).color(u.muted));
+        }
+        col = col.push(row![
+            Space::new().width(Length::Fill),
+            button(text("知道了").size(12))
+                .padding([5, 16])
+                .style(primary_button)
+                .on_press(Message::DismissUpdateNotes),
         ]);
         container(col)
             .padding(16)
@@ -3528,7 +4067,7 @@ impl App {
         };
 
         let col = column![
-            section_title("云端识别（可选）", u),
+            card_head("云端识别（可选）", u, CardKind::CloudVoice),
             text("默认关闭，不会上传任何音频。可接入 OpenAI 兼容的语音转写接口（POST {接口地址}/audio/transcriptions）：松手时把整句音频发到云端识别，失败或返回空则自动回退本地精修。API Key 用 Windows DPAPI 加密后保存，界面与日志都不回显明文。")
                 .size(12)
                 .color(u.muted),
@@ -3575,7 +4114,7 @@ impl App {
         };
         let user_txt = format!("{} 条", group_thousands(d.user as u64));
         let col = column![
-            section_title("词库概况", u),
+            card_head("词库概况", u, CardKind::DictLearn),
             text("Zime 全部词库保存在本机，不联网、不上传。选词上屏时会记住你常用的词，下次排得更靠前。")
                 .size(12)
                 .color(u.muted),
@@ -3737,38 +4276,172 @@ impl App {
     /// 词库标签页 · 卡片三：自定义短语（缩写代码 → 短语）。
     fn view_dict_phrases(&self, u: Ui) -> Element<'_, Message> {
         let busy = self.zfreq_busy.is_some();
+        let editing = self.phrase_edit.is_some();
         let can_add = !busy
             && !self.phrase_code.trim().is_empty()
             && !self.phrase_text.trim().is_empty();
-        let col = column![
-            section_title("自定义短语", u),
-            text("输入缩写代码后，短语出现在该拼写候选最前。代码最长 32 位（字母 / 数字，不区分大小写）；正文最长 1000 字，用 \\n 换行，候选只显示首行、上屏展开全文；支持 {date} / {time} / {datetime}。")
+        let mut col = column![
+            row![
+                section_title("自定义短语", u),
+                Space::new().width(Length::Fill),
+                text(format!("已有 {} 条", self.phrases.len())).size(12).color(u.muted),
+                button(text("刷新列表").size(11))
+                    .padding([3, 8])
+                    .style(ghost_button)
+                    .on_press_maybe(if busy { None } else { Some(Message::ReloadPhrases) }),
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center)
+            .width(Length::Fill),
+            text("输入缩写代码后，短语出现在该拼写候选最前。代码最长 32 位（字母 / 数字，不区分大小写）；正文最长 1000 字；支持 {date} / {time} / {datetime}。下方列表里每条都能单独编辑或删除。")
                 .size(12)
                 .color(u.muted),
+        ]
+        .spacing(9);
+
+        // 已有短语列表：逐条显示代码与首行摘要，可就地编辑（替换保存）或删除
+        if self.phrases.is_empty() {
+            col = col.push(
+                text("还没有自定义短语。在下方填好缩写代码与短语内容，点「添加短语」即可。")
+                    .size(12)
+                    .color(u.muted),
+            );
+        } else {
+            for (code, phrase) in &self.phrases {
+                let is_editing = self
+                    .phrase_edit
+                    .as_ref()
+                    .map(|(c, p)| c == code && p == phrase)
+                    .unwrap_or(false);
+                let n_lines = phrase.split('\n').count();
+                let head = phrase.split('\n').next().unwrap_or("").to_string();
+                let summary = if n_lines > 1 {
+                    format!("{}  ·  共 {} 行", head, n_lines)
+                } else {
+                    head
+                };
+                let bd = if is_editing { u.accent } else { u.border };
+                let bg = if is_editing { u.hover } else { u.card };
+                let c_edit = code.clone();
+                let p_edit = phrase.clone();
+                let c_del = code.clone();
+                let p_del = phrase.clone();
+                col = col.push(
+                    container(
+                        row![
+                            text(code.clone()).size(13).color(u.txt).width(Length::Fixed(68.0)),
+                            text(summary).size(12).color(u.muted).width(Length::Fill),
+                            button(text(if is_editing { "编辑中" } else { "编辑" }).size(12))
+                                .padding([3, 10])
+                                .style(secondary_button)
+                                .on_press_maybe(if busy {
+                                    None
+                                } else {
+                                    Some(Message::PhraseEdit(c_edit, p_edit))
+                                }),
+                            button(text("删除").size(12))
+                                .padding([3, 10])
+                                .style(secondary_button)
+                                .on_press_maybe(if busy {
+                                    None
+                                } else {
+                                    Some(Message::PhraseDelete(c_del, p_del))
+                                }),
+                        ]
+                        .spacing(8)
+                        .align_y(iced::Alignment::Center),
+                    )
+                    .padding([6, 10])
+                    .width(Length::Fill)
+                    .style(move |_: &Theme| container::Style {
+                        background: Some(Background::Color(bg)),
+                        border: Border { color: bd, width: 1.0, radius: 8.0.into() },
+                        ..Default::default()
+                    }),
+                );
+            }
+        }
+
+        // 编辑 / 添加表单
+        if let Some((old_code, _)) = &self.phrase_edit {
+            col = col.push(
+                text(format!(
+                    "正在编辑「{}」：改完点「保存修改」，会替换原短语；改代码就等于改名。",
+                    old_code
+                ))
+                .size(12)
+                .color(u.accent),
+            );
+        }
+        col = col.push(
             row![
                 text_input("缩写代码（如 dz）", &self.phrase_code)
                     .on_input(Message::PhraseCode)
                     .on_submit(Message::PhraseAdd)
                     .padding([7, 10])
                     .size(13)
-                    .width(Length::Fixed(200.0))
+                    .width(Length::Fixed(180.0))
                     .style(text_input_style),
-                text_input("短语内容（如 地址\\n邮编；支持 {date}）", &self.phrase_text)
-                    .on_input(Message::PhraseText)
-                    .on_submit(Message::PhraseAdd)
-                    .padding([7, 10])
-                    .size(13)
-                    .width(Length::Fill)
-                    .style(text_input_style),
-                button(text(if busy { "处理中…" } else { "添加短语" }).size(12))
-                    .padding([6, 14])
-                    .style(primary_button)
-                    .on_press_maybe(if can_add { Some(Message::PhraseAdd) } else { None }),
+                text_input(
+                    "短语内容（多行点右侧「换行」，也可输入 \\n）",
+                    &self.phrase_text
+                )
+                .on_input(Message::PhraseText)
+                .on_submit(Message::PhraseAdd)
+                .padding([7, 10])
+                .size(13)
+                .width(Length::Fill)
+                .style(text_input_style),
+                button(text("换行").size(12))
+                    .padding([6, 10])
+                    .style(secondary_button)
+                    .on_press(Message::PhraseNewline),
             ]
-            .spacing(8)
+            .spacing(6)
             .align_y(iced::Alignment::Center),
-        ]
-        .spacing(9);
+        );
+        let mut actions = row![].spacing(6).align_y(iced::Alignment::Center);
+        if editing {
+            actions = actions.push(
+                button(text("取消编辑").size(12))
+                    .padding([6, 12])
+                    .style(secondary_button)
+                    .on_press(Message::PhraseCancelEdit),
+            );
+        }
+        let main_label = if busy {
+            if editing {
+                "保存中…"
+            } else {
+                "添加中…"
+            }
+        } else if editing {
+            "保存修改"
+        } else {
+            "添加短语"
+        };
+        actions = actions.push(
+            button(text(main_label).size(12))
+                .padding([6, 16])
+                .style(primary_button)
+                .on_press_maybe(if can_add { Some(Message::PhraseAdd) } else { None }),
+        );
+        col = col.push(
+            row![Space::new().width(Length::Fill), actions]
+                .align_y(iced::Alignment::Center)
+                .width(Length::Fill),
+        );
+        if let Some(b) = &self.zfreq_busy {
+            col = col.push(text(b.clone()).size(12).color(u.warn));
+        }
+        if !self.zfreq_note.is_empty() {
+            col = col.push(text(self.zfreq_note.clone()).size(12).color(u.txt));
+        }
+        col = col.push(
+            text("「换行」会在短语里插入换行：候选栏只显示首行，上屏时展开全文。")
+                .size(12)
+                .color(u.muted),
+        );
         card(col.into(), u)
     }
 
@@ -4256,13 +4929,30 @@ impl App {
             }
             btn_rows.push(r.into());
         }
+        let fullscreen = row![
+            column![
+                text("全屏应用时暂不显示状态栏").size(14).color(u.txt),
+                text("前台是独占全屏的游戏、全屏视频或演示时自动收起，不再浮在画面上；退出全屏或下次输入时恢复。")
+                    .size(12)
+                    .color(u.muted),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            toggler(self.draft.bar_hide_fullscreen)
+                .size(22.0)
+                .on_toggle(Message::BarHideFullscreen)
+                .style(toggler_style),
+        ]
+        .spacing(12)
+        .align_y(iced::Alignment::Center);
         let col = column![
-            section_title("状态栏", u),
+            card_head("状态栏", u, CardKind::StatusBar),
             head,
             input_field("隐藏等待时长", secs.into(), u),
+            fullscreen,
             text("状态栏按钮").size(13).color(u.txt),
             column(btn_rows).spacing(6),
-            text("勾选要显示的按钮（至少保留一个）；隐藏按钮不影响对应功能。自动隐藏只看是否在打字：输入时显示，停手到点收起，鼠标停在状态栏上不会收起；关闭后可用热键（默认 Ctrl+Alt+B）手动收起或呼出。")
+            text("勾选要显示的按钮（至少保留一个）；隐藏按钮不影响对应功能。自动隐藏只看是否在打字：输入时显示，停手到点收起，鼠标停在状态栏上不会收起；关闭后可用热键（默认 Ctrl+Alt+B）手动收起或呼出。全屏避让只对覆盖整个显示器的全屏窗口生效（最大化窗口不触发），默认开启。")
                 .size(12)
                 .color(u.muted),
         ]
@@ -4271,7 +4961,7 @@ impl App {
     }
 
     fn view_schema(&self, u: Ui) -> Element<'_, Message> {
-        let mut col = column![section_title("输入方案", u)].spacing(8);
+        let mut col = column![card_head("输入方案", u, CardKind::Schema)].spacing(8);
         for (id, title, desc) in SCHEMAS {
             let selected = self.draft.schema == id;
             let fg = if selected { u.on_accent } else { u.txt };
@@ -4296,7 +4986,7 @@ impl App {
     /// 符号输入：成对符号光标居中、自定义标点键映射（默认收起，点击标题行展开）。
     fn view_symbols(&self, u: Ui) -> Element<'_, Message> {
         let mut col = column![
-            section_title("符号输入", u),
+            card_head("符号输入", u, CardKind::Symbols),
             checkbox(self.draft.sym_mid)
                 .label("输入括号、引号等对称符号时自动补全另一半，并把光标停在两个符号中间")
                 .style(checkbox_style)
@@ -4403,7 +5093,7 @@ impl App {
     /// 模糊音：按类别分组，每对只勾一次（如 in = ing 同时覆盖 in→ing 与 ing→in）。
     fn view_fuzzy(&self, u: Ui) -> Element<'_, Message> {
         let full = self.draft.schema == "rime_ice";
-        let mut col = column![section_title("模糊音", u)].spacing(10);
+        let mut col = column![card_head("模糊音", u, CardKind::Fuzzy)].spacing(10);
         for (group, items) in FUZZY_GROUPS {
             let mut g = column![text(group.to_string()).size(13).color(u.txt)].spacing(6);
             for pair in items.chunks(2) {
@@ -4535,7 +5225,7 @@ impl App {
             .map(|&(name, w)| Opt::new(w, format!("{} · {}", name, w)))
             .collect();
         let mut col = column![
-            section_title("候选窗口", u),
+            card_head("候选窗口", u, CardKind::Candidates),
             checkbox(self.draft.emoji).label("显示 Emoji 候选").style(checkbox_style).on_toggle(Message::Emoji),
         ]
         .spacing(10);
@@ -4741,7 +5431,7 @@ impl App {
             .collect();
         let cur_op = self.draft.cand_opacity.clamp(85, 100);
         let col = column![
-            section_title("外观", u),
+            card_head("外观", u, CardKind::AppearanceCard),
             field("外观主题", pick(theme_opts, theme_sel, Message::Theme), u),
             text(format!(
                 "{}。当前系统：{}。深色同时作用于候选窗、状态栏与设置界面；候选窗的颜色、字号与形态全部在下方逐项自定义。",
@@ -4810,7 +5500,7 @@ impl App {
 
     fn view_shortcuts(&self, u: Ui) -> Element<'_, Message> {
         let mut col = column![
-            section_title("全局快捷键", u),
+            card_head("全局快捷键", u, CardKind::Shortcuts),
             text("勾选即启用，点「改键」后按下新的组合即可；未勾选的热键不占用任何按键。录制时会实时检测与 Zime 内部及系统/其他程序的冲突。")
                 .size(12)
                 .color(u.muted),
@@ -6696,19 +7386,68 @@ fn zfreq_kind_label(kind: &str) -> &'static str {
     }
 }
 
+/// 解析服务端 `ZPHRASE LIST` 回包：`OK zphrase <n> <hex(code\tphrase)...>`。
+fn parse_phraselist(resp: &str) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    let t = resp.trim();
+    let Some(rest) = t.strip_prefix("OK zphrase ") else {
+        return rows;
+    };
+    let mut it = rest.split_whitespace();
+    let _n: usize = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    for tok in it {
+        let s = unhex_or_empty(tok);
+        if let Some((code, phrase)) = s.split_once('\t') {
+            let code = code.trim().to_ascii_lowercase();
+            if !code.is_empty() && !phrase.is_empty() {
+                rows.push((code, phrase.to_string()));
+            }
+        }
+    }
+    rows
+}
+
 /// ZPHRASE ADD 应答 → 中文提示。
-fn format_zphraseadd_result(code: &str, phrase: &str, resp: &str) -> String {
+fn format_zphraseadd_result(code: &str, phrase: &str, resp: &str, editing: bool) -> String {
     let t = resp.trim();
     if let Some(rest) = t.strip_prefix("OK zphraseadd ") {
         if rest.trim() == "1" {
-            format!("已添加自定义短语「{} → {}」。", code.trim().to_ascii_lowercase(), phrase)
+            if editing {
+                format!("已保存修改：自定义短语「{} → {}」。", code.trim().to_ascii_lowercase(), phrase)
+            } else {
+                format!("已添加自定义短语「{} → {}」。", code.trim().to_ascii_lowercase(), phrase)
+            }
+        } else if editing {
+            format!(
+                "保存未生效：自定义短语「{} → {}」与已有条目相同，未改动。",
+                code.trim().to_ascii_lowercase(),
+                phrase
+            )
         } else {
             format!("自定义短语「{} → {}」已存在，无需重复添加。", code.trim().to_ascii_lowercase(), phrase)
         }
     } else if t.starts_with("ERR zphrase") {
-        "添加失败：缩写代码需为 1–32 位英文字母或数字，短语需为 1–200 字且不含制表符 / 换行。".to_string()
+        format!(
+            "{}：缩写代码需为 1–32 位英文字母或数字，短语需为 1–1000 字，不能含制表符；换行请用「换行」按钮或输入 \\n。",
+            if editing { "保存失败" } else { "添加失败" }
+        )
     } else {
-        dict_fail("添加自定义短语", "zphraseadd", resp)
+        dict_fail(if editing { "保存修改" } else { "添加自定义短语" }, "zphraseadd", resp)
+    }
+}
+
+/// ZPHRASE DEL 应答 → 中文提示。
+fn format_zphrasedel_result(code: &str, resp: &str) -> String {
+    let t = resp.trim();
+    if let Some(rest) = t.strip_prefix("OK zphrasedel ") {
+        let n: u64 = rest.trim().parse().unwrap_or(0);
+        if n > 0 {
+            format!("已删除自定义短语「{}」。", code.trim().to_ascii_lowercase())
+        } else {
+            format!("没有找到自定义短语「{}」（可能已被删除）。", code.trim().to_ascii_lowercase())
+        }
+    } else {
+        dict_fail("删除自定义短语", "zphrasedel", resp)
     }
 }
 
@@ -7424,6 +8163,21 @@ fn section_title(s: &str, u: Ui) -> Element<'static, Message> {
     text(s.to_string()).size(15).color(u.txt).into()
 }
 
+/// 卡片标题行：标题 + 右侧弱化的「恢复默认」文字按钮（只重置本卡片草稿，点「应用 / 确定」才落盘）。
+fn card_head(title: &'static str, u: Ui, card: CardKind) -> Element<'static, Message> {
+    row![
+        section_title(title, u),
+        Space::new().width(Length::Fill),
+        button(text("恢复默认").size(11))
+            .padding([3, 8])
+            .style(ghost_button)
+            .on_press(Message::CardReset(card)),
+    ]
+    .align_y(iced::Alignment::Center)
+    .width(Length::Fill)
+    .into()
+}
+
 /// 输入法状态小标签（默认 / 使用中）：彩色圆角底 + 白字。
 fn im_tag(label: &str, color: Color) -> Element<'static, Message> {
     container(text(label.to_string()).size(10).color(Color::WHITE))
@@ -7759,6 +8513,10 @@ impl Config {
             .filter(|n| (1..=3600).contains(n))
             .unwrap_or(60)
     }
+    /// 前台为全屏应用（游戏 / 全屏视频 / 演示）时是否暂不显示状态栏（默认开）
+    fn bar_hide_fullscreen(&self) -> bool {
+        self.flag("bar_hide_fullscreen", true)
+    }
     /// 候选窗不透明度（60–100，默认 100）
     fn cand_opacity(&self) -> u32 {
         self.get("cand_opacity", "100")
@@ -7917,6 +8675,25 @@ fn welcome_pending() -> bool {
         }
     }
 }
+
+/// 升级后首次打开设置：非首启用户（欢迎卡片不会再出现）且上次看过的版本
+/// 不是当前版本时，在「常用」页顶部显示本次更新说明卡片。
+fn update_notes_pending() -> bool {
+    if welcome_pending() {
+        return false;
+    }
+    ui_state_get("seen_version").trim() != zime_reg::VERSION
+}
+
+/// 本次更新的要点（「常用」页更新说明卡片列出）。
+const UPDATE_HIGHLIGHTS: [&str; 6] = [
+    "关闭窗口或点「取消」时，如有未保存的改动会先询问：保存并关闭 / 不保存 / 返回，不再静默丢弃。",
+    "「常用」页状态栏新增「全屏应用时暂不显示」开关：玩全屏游戏、看全屏视频或演示时不再浮在画面上（默认开，可用热键呼出）。",
+    "设置窗口会记住上次的大小与位置，下次打开保持原位。",
+    "「词库」页自定义短语支持逐条查看、编辑、删除，并可直接插入换行，不用再删了重加。",
+    "各设置卡片标题右侧新增「恢复默认」，可只重置这一张卡片的设置，不影响其他设置。",
+    "升级后首次打开会显示这份更新说明；在「更新」页仍可检查新版本。",
+];
 
 fn config_path() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
@@ -8398,5 +9175,41 @@ mod tests {
         assert!(s.contains("voice_key=\n"));
         assert!(!s.contains("sk-diag-secret"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_phraselist_and_results() {
+        // LIST 返回内存里的真实换行文本：解出后可供列表摘要、编辑与先删后加保存复用
+        let t1 = hex_or_dash("dz\t地址\n邮编");
+        let t2 = hex_or_dash("RQ\t确认");
+        let resp = format!("OK zphrase 2 {} {}", t1, t2);
+        let rows = parse_phraselist(&resp);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], ("dz".to_string(), "地址\n邮编".to_string()));
+        assert_eq!(rows[1], ("rq".to_string(), "确认".to_string()));
+        assert!(parse_phraselist("OK zphrase 0").is_empty());
+        assert!(parse_phraselist("ERR badarg").is_empty());
+        // 空代码 / 空正文的条目跳过
+        let bad = format!("OK zphrase 1 {}", hex_or_dash(" \t "));
+        assert!(parse_phraselist(&bad).is_empty());
+        // 删除应答文案
+        let del_ok = format_zphrasedel_result("DZ", "OK zphrasedel 1");
+        assert!(del_ok.contains("已删除") && del_ok.contains("dz"), "{}", del_ok);
+        let del_no = format_zphrasedel_result("dz", "OK zphrasedel 0");
+        assert!(del_no.contains("没有找到"), "{}", del_no);
+        let del_err = format_zphrasedel_result("dz", "ERR zphrasedel x");
+        assert!(del_err.contains("删除自定义短语"), "{}", del_err);
+        // 添加失败提示引导用「换行」按钮或输入字面 \n
+        let add_err = format_zphraseadd_result("dz", "地址", "ERR zphrase", false);
+        assert!(add_err.contains("换行") && add_err.contains("\\n"), "{}", add_err);
+        let add_ok = format_zphraseadd_result("DZ", "地址", "OK zphraseadd 1", false);
+        assert!(add_ok.contains("已添加") && add_ok.contains("dz"), "{}", add_ok);
+        let add_dup = format_zphraseadd_result("dz", "地址", "OK zphraseadd 0", false);
+        assert!(add_dup.contains("已存在"), "{}", add_dup);
+        // 编辑保存成功的文案应与「添加」区分，失败时提示「保存失败」
+        let edit_ok = format_zphraseadd_result("DZ", "地址", "OK zphraseadd 1", true);
+        assert!(edit_ok.contains("已保存修改") && edit_ok.contains("dz"), "{}", edit_ok);
+        let edit_err = format_zphraseadd_result("dz", "地址", "ERR zphrase", true);
+        assert!(edit_err.contains("保存失败"), "{}", edit_err);
     }
 }

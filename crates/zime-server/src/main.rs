@@ -106,6 +106,8 @@ struct Config {
     /// 状态栏：停止输入后是否自动隐藏（默认开）与等待时长（秒，1..=3600，默认 60）
     bar_auto_hide: bool,
     bar_hide_secs: u32,
+    /// 状态栏：前台为全屏应用（游戏 / 全屏视频 / 演示）时是否暂不显示（默认开）
+    bar_hide_fullscreen: bool,
     /// 模糊音规则代码（逗号分隔，细粒度：zh-z,ch-c,...；兼容旧档位 zcs,nl,fh,ng）
     fuzzy: String,
     /// 全局快捷键：每项一个开关 + 一个键位（规范写法，见 hotkey::parse）；
@@ -188,6 +190,7 @@ impl Default for Config {
             bar_y: -1,
             bar_auto_hide: true,
             bar_hide_secs: bar::HIDE_SECS_DEFAULT,
+            bar_hide_fullscreen: true,
             fuzzy: String::new(),
             hot_on: std::array::from_fn(|i| hotkey::ACTS[i].default_on),
             hot_key: std::array::from_fn(|i| hotkey::ACTS[i].default_key.to_string()),
@@ -293,6 +296,8 @@ fn load_config() -> Config {
                 if let Ok(n) = v.trim().parse::<u32>() {
                     c.bar_hide_secs = n.clamp(bar::HIDE_SECS_MIN, bar::HIDE_SECS_MAX);
                 }
+            } else if let Some(v) = line.strip_prefix("bar_hide_fullscreen=") {
+                c.bar_hide_fullscreen = truthy(v);
             } else if let Some(v) = line.strip_prefix("fuzzy=") {
                 c.fuzzy = v.trim().to_string();
             } else if let Some((k, v)) = line.strip_prefix("hot_").and_then(|r| r.split_once('=')) {
@@ -469,6 +474,8 @@ fn apply_style(c: &Config) {
     theme::set_sel_fill(c.sel_fill);
     // 状态栏自动隐藏：窗口还没建时只落静态量，第一次输入活动挂计时即可生效
     bar::set_auto_hide(c.bar_auto_hide, c.bar_hide_secs);
+    // 全屏应用时暂不显示状态栏（默认开）
+    bar::set_hide_fullscreen(c.bar_hide_fullscreen);
 }
 
 /// 原子写文件：先写同目录临时文件，再 rename 覆盖目标；失败时清理临时文件。
@@ -505,7 +512,7 @@ fn save_config(c: &Config) -> std::io::Result<()> {
     atomic_write(
         &p,
         format!(
-            "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nbar_auto_hide={}\nbar_hide_secs={}\nbar_show={}\nfuzzy={}\n{}theme={}\ncand_opacity={}\ncand_shadow={}\nfontsize={}\nfontweight={}\nfont_cn={}\nfont_py={}\ncand_bg={}\ncand_text={}\ncand_hl={}\ncand_style={}\nsingle_py={}\nsel_fill={}\nsym_mid={}\npunct_map={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\nim_hot={}\n",
+            "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nbar_auto_hide={}\nbar_hide_secs={}\nbar_show={}\nbar_hide_fullscreen={}\nfuzzy={}\n{}theme={}\ncand_opacity={}\ncand_shadow={}\nfontsize={}\nfontweight={}\nfont_cn={}\nfont_py={}\ncand_bg={}\ncand_text={}\ncand_hl={}\ncand_style={}\nsingle_py={}\nsel_fill={}\nsym_mid={}\npunct_map={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\nim_hot={}\n",
             c.schema,
             c.emoji as u8,
             0u8, // ascii 是会话态，不落盘（始终写 0）
@@ -519,6 +526,7 @@ fn save_config(c: &Config) -> std::io::Result<()> {
             c.bar_auto_hide as u8,
             c.bar_hide_secs,
             c.bar_show,
+            c.bar_hide_fullscreen as u8,
             c.fuzzy,
             hots,
             c.theme,
@@ -6689,7 +6697,7 @@ fn handle_line(line: &str) -> (String, bool) {
             }
             (
                 format!(
-                    "CONF schema={} emoji={} layout={} page={} fuzzy={} theme={} cand_opacity={} cand_shadow={} fontsize={} fontweight={} font_cn={} font_py={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} punct_map={} bar_auto_hide={} bar_hide_secs={} bar_show={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={}{} update_url={}\n",
+                    "CONF schema={} emoji={} layout={} page={} fuzzy={} theme={} cand_opacity={} cand_shadow={} fontsize={} fontweight={} font_cn={} font_py={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} punct_map={} bar_auto_hide={} bar_hide_secs={} bar_show={} bar_hide_fullscreen={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={}{} update_url={}\n",
                     c.schema,
                     c.emoji as u8,
                     if c.vertical { "vertical" } else { "horizontal" },
@@ -6713,6 +6721,7 @@ fn handle_line(line: &str) -> (String, bool) {
                     c.bar_auto_hide as u8,
                     c.bar_hide_secs,
                     c.bar_show,
+                    c.bar_hide_fullscreen as u8,
                     c.autostart as u8,
                     c.voice_provider,
                     hex_or_dash(&c.voice_base_url),
@@ -7226,6 +7235,19 @@ fn handle_line(line: &str) -> (String, bool) {
                     bar::set_auto_hide(c.bar_auto_hide, c.bar_hide_secs);
                     log(&format!("SET bar_hide_secs={}", secs));
                     (format!("OK bar_hide_secs {}\n", secs), false)
+                }
+                // SET bar_hide_fullscreen <0|1>：前台全屏应用（游戏 / 全屏视频 / 演示）时是否暂不显示状态栏 → 立即生效 + 落盘
+                "bar_hide_fullscreen" => {
+                    if val != "0" && val != "1" {
+                        return ("ERR bar_hide_fullscreen\n".to_string(), false);
+                    }
+                    let on = val == "1";
+                    let mut c = load_config();
+                    c.bar_hide_fullscreen = on;
+                    let _ = save_config(&c);
+                    bar::set_hide_fullscreen(on);
+                    log(&format!("SET bar_hide_fullscreen={}", on as u8));
+                    (format!("OK bar_hide_fullscreen {}\n", on as u8), false)
                 }
                 _ => ("ERR badarg\n".to_string(), false),
             }

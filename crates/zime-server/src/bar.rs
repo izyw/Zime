@@ -36,7 +36,7 @@ use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POI
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteObject,
     DrawTextW, EndPaint, FillRect, GetDC, GetMonitorInfoW, GetTextExtentPoint32W, InvalidateRect,
-    MonitorFromPoint, ReleaseDC, SelectObject, SetBkMode, SetTextColor, SetWindowRgn,
+    MonitorFromPoint, MonitorFromWindow, ReleaseDC, SelectObject, SetBkMode, SetTextColor, SetWindowRgn,
     ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER,
     DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
@@ -53,7 +53,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, IsWindowVisible, KillTimer,
+    DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+    GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, KillTimer,
     LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
     SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
     HWND_TOPMOST, IDC_ARROW, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
@@ -335,6 +336,8 @@ static IME_ACTIVE: AtomicBool = AtomicBool::new(false);
 static USER_HIDDEN: AtomicBool = AtomicBool::new(false);
 /// 停止输入后是否自动隐藏状态栏（默认开）；由 `set_auto_hide` 更新。
 static AUTO_HIDE: AtomicBool = AtomicBool::new(true);
+/// 前台是全屏应用（游戏 / 全屏视频 / 演示）时是否暂不显示状态栏（默认开）；由 `set_hide_fullscreen` 更新。
+static HIDE_FULLSCREEN: AtomicBool = AtomicBool::new(true);
 /// 停止输入后等待多少秒自动隐藏（默认 60）；由 `set_auto_hide` 更新。
 static HIDE_SECS: AtomicU64 = AtomicU64::new(HIDE_SECS_DEFAULT as u64);
 /// 最近一次输入活动（或手动显示状态栏）的时刻；自动隐藏从这一刻起算。
@@ -860,6 +863,53 @@ fn default_pos(w: i32, hgt: i32) -> (i32, i32) {
     ((wa.right - w - 24).max(wa.left), (wa.bottom - hgt - 56).max(wa.top))
 }
 
+/// 窗口外框是否恰好铺满整块显示器（全屏应用判定，四边各留 2px 容差）：游戏全屏、全屏视频、演示模式都会命中。
+/// 注意不能用「覆盖」判定：Win10+ 普通最大化窗口的窗口矩形因不可见边框会比显示器大一圈（左右上下各 8px），
+/// 用覆盖会把它误判成全屏，导致最大化窗口前状态栏永远不显示。
+fn rect_fills_monitor(win: (i32, i32, i32, i32), mon: (i32, i32, i32, i32)) -> bool {
+    let (l, t, r, b) = win;
+    let (ml, mt, mr, mb) = mon;
+    (l - ml).abs() <= 2 && (t - mt).abs() <= 2 && (r - mr).abs() <= 2 && (b - mb).abs() <= 2
+}
+
+/// 前台窗口是否为全屏应用（且开启了「全屏时暂不显示状态栏」）。
+/// 状态栏 / 候选窗从不抢前台；桌面与任务栏不会铺满整块显示器，不会被误判；最大化窗口（IsZoomed）显式排除。
+fn foreground_is_fullscreen() -> bool {
+    if !HIDE_FULLSCREEN.load(Ordering::SeqCst) {
+        return false;
+    }
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || IsIconic(fg).as_bool() || !IsWindowVisible(fg).as_bool() {
+            return false;
+        }
+        if IsZoomed(fg).as_bool() {
+            return false;
+        }
+        if let Some(h) = hwnd() {
+            if fg == h {
+                return false;
+            }
+        }
+        let mut wr = RECT::default();
+        if GetWindowRect(fg, &mut wr).is_err() {
+            return false;
+        }
+        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return false;
+        }
+        rect_fills_monitor(
+            (wr.left, wr.top, wr.right, wr.bottom),
+            (mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom),
+        )
+    }
+}
+
 /// 把状态栏窗口显示出来（不抢焦点、重新压回置顶层）。
 /// 状态栏每次置顶都会跑到候选窗之上（同为置顶窗，后置顶者在上），所以置顶完立即把候选窗
 /// 重新提到最上面（候选窗不可见时该调用为空操作）。
@@ -881,13 +931,21 @@ fn show_bar(h: HWND) {
 
 /// 窗口线程内：记录一次输入活动——刷新最后输入时刻、确保可见（手动隐藏除外）、重挂自动隐藏定时器。
 /// 任何新的输入活动都撤销挂起的「切走输入法短延迟收起」。
+/// 前台是全屏应用（游戏 / 全屏视频）时暂不显示状态栏，避免压在画面上。
 unsafe fn touch_input(h: HWND) {
     let _ = KillTimer(Some(h), HIDE_SOON_TIMER);
     if let Ok(mut g) = LAST_INPUT.lock() {
         *g = Some(Instant::now());
     }
     if !USER_HIDDEN.load(Ordering::SeqCst) {
-        show_bar(h);
+        if foreground_is_fullscreen() {
+            if IsWindowVisible(h).as_bool() {
+                tip_hide(h);
+                let _ = ShowWindow(h, SW_HIDE);
+            }
+        } else {
+            show_bar(h);
+        }
     }
     arm_hide_timer(h);
 }
@@ -1050,9 +1108,16 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             touch_input(h);
             LRESULT(0)
         }
-        // 自动隐藏设置变了：开着就按新等待时长重算，关掉就撤掉定时器
+        // 自动隐藏 / 全屏避让设置变了：全屏中先收起；开着自动隐藏就按新等待时长重算，关掉就撤掉定时器
         WM_APP_AUTOHIDE => {
-            if AUTO_HIDE.load(Ordering::SeqCst)
+            if foreground_is_fullscreen()
+                && IsWindowVisible(h).as_bool()
+                && !USER_HIDDEN.load(Ordering::SeqCst)
+            {
+                tip_hide(h);
+                let _ = ShowWindow(h, SW_HIDE);
+                let _ = KillTimer(Some(h), HIDE_TIMER);
+            } else if AUTO_HIDE.load(Ordering::SeqCst)
                 && IsWindowVisible(h).as_bool()
                 && !USER_HIDDEN.load(Ordering::SeqCst)
             {
@@ -1330,6 +1395,18 @@ pub fn note_input() {
 pub fn set_auto_hide(on: bool, secs: u32) {
     AUTO_HIDE.store(on, Ordering::SeqCst);
     HIDE_SECS.store(secs.clamp(HIDE_SECS_MIN, HIDE_SECS_MAX) as u64, Ordering::SeqCst);
+    if let Some(h) = hwnd() {
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_APP_AUTOHIDE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// 更新「全屏应用时暂不显示状态栏」设置（默认开）。任意线程可调用。
+pub fn set_hide_fullscreen(on: bool) {
+    if HIDE_FULLSCREEN.swap(on, Ordering::SeqCst) == on {
+        return;
+    }
     if let Some(h) = hwnd() {
         unsafe {
             let _ = PostMessageW(Some(h), WM_APP_AUTOHIDE, WPARAM(0), LPARAM(0));
@@ -1788,5 +1865,26 @@ mod tests {
         assert_eq!(clamp_to_area(5700, 2140, 200, 40, right), (5560, 2120));
         // 工作区比窗口还小：贴左上角，不产生负坐标
         assert_eq!(clamp_to_area(50, 50, 500, 100, (0, 0, 100, 60)), (0, 0));
+    }
+
+    #[test]
+    fn rect_covers_monitor_detects_fullscreen() {
+        let mon = (0, 0, 1920, 1080);
+        // 恰好铺满整屏（四边对齐）
+        assert!(rect_fills_monitor((0, 0, 1920, 1080), mon));
+        assert!(rect_fills_monitor((-1, -1, 1921, 1081), mon));
+        // 2px 容差内的轻微偏移
+        assert!(rect_fills_monitor((-2, 0, 1920, 1080), mon));
+        // Win10+ 最大化窗口：窗口矩形比显示器大一圈（不可见边框），不能算全屏
+        assert!(!rect_fills_monitor((-8, -8, 1928, 1088), mon));
+        // 留出任务栏的窗口不算全屏
+        assert!(!rect_fills_monitor((0, 0, 1920, 1040), mon));
+        // 窗口模式 / 半屏窗口不算
+        assert!(!rect_fills_monitor((100, 100, 1200, 900), mon));
+        assert!(!rect_fills_monitor((960, 0, 1920, 1080), mon));
+        // 副屏（负坐标）同样按该屏整屏判定
+        let left = (-1920, 0, 0, 1080);
+        assert!(rect_fills_monitor((-1920, 0, 0, 1080), left));
+        assert!(!rect_fills_monitor((-1920, 0, -800, 1080), left));
     }
 }

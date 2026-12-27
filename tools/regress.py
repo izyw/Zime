@@ -78,7 +78,7 @@ KEY_ON_DEFAULT = {"shot": 1, "trad": 1, "ascii": 0, "full": 0, "punct": 0, "bar"
 CHECK_FIELDS = (
     ["schema=", "emoji=", "layout=", "page=", "fuzzy=", "theme=", "fontsize=", "fontweight=",
      "cand_bg=", "cand_text=", "cand_hl=", "cand_style=", "single_py=", "sel_fill=", "sym_mid=",
-     "bar_auto_hide=", "bar_hide_secs=",
+     "bar_auto_hide=", "bar_hide_secs=", "bar_hide_fullscreen=",
      "ascii=", "full=", "punct=", "trad=", "welcome=",
      "autostart=", "voice_provider=", "voice_base_url=", "voice_model=", "voice_key_set=",
      "cloud_agree=", "voice_mode=", "learn=", "syncdir=", "update_url="]
@@ -200,14 +200,14 @@ class Runner:
 
 def sec_proto(r, srv):
     print("\n[proto] 协议基础")
-    r.eq("HELLO 5", srv.rq("HELLO 5"), "OK 5 zime-server-%s" % os.environ.get("ZIME_VER", "1.6.5"))
+    r.eq("HELLO 5", srv.rq("HELLO 5"), "OK 5 zime-server-%s" % os.environ.get("ZIME_VER", "1.6.6"))
     r.eq("HELLO 4 拒绝", srv.rq("HELLO 4"), "ERR version expect 5")
     r.eq("PING", srv.rq("PING"), "PONG")
 
     kv = conf(srv)
     need = ["schema", "emoji", "layout", "page", "fuzzy", "theme", "fontsize", "fontweight",
             "cand_bg", "cand_text", "cand_hl", "cand_style", "single_py", "sel_fill", "sym_mid",
-            "bar_auto_hide", "bar_hide_secs", "autostart",
+            "bar_auto_hide", "bar_hide_secs", "bar_hide_fullscreen", "autostart",
             "voice_provider", "voice_base_url", "voice_model", "voice_key_set", "cloud_agree",
             "voice_mode", "learn", "syncdir", "update_url"] + \
         ["hot_%s" % i for i in IDS] + ["hot_%s_key" % i for i in IDS]
@@ -553,6 +553,31 @@ def sec_barhide(r, srv):
             r.check("再次输入后候选窗仍在状态栏之上", zs.index("ZimeCandidateWindow") < zs.index("ZimeStatusBar"), str(zs))
         srv.rq("HIDE")
         time.sleep(0.2)
+
+        # 8) 全屏避让：前台为覆盖整个显示器的全屏窗口时，输入也不显示状态栏；退出全屏后恢复
+        fs_hwnd = None
+        try:
+            srv.rq("SET bar_hide_fullscreen 1")
+            srv.rq("SET bar_hide_secs 5")
+            fs_hwnd = make_fullscreen_window()
+            if fs_hwnd and u.GetForegroundWindow() == fs_hwnd:
+                time.sleep(0.35)
+                srv.rq("CAND %s 0 0 0" % hx("ni"))
+                time.sleep(0.45)
+                r.check("前台全屏窗口时输入也不显示状态栏（全屏避让）", not bar_visible(), "")
+                destroy_fullscreen_window(fs_hwnd)
+                fs_hwnd = None
+                time.sleep(0.35)
+                srv.rq("CAND %s 0 0 0" % hx("ni"))
+                time.sleep(0.45)
+                r.check("退出全屏后再次输入状态栏恢复显示", bar_visible(), "")
+            else:
+                r.check("全屏避让验证（当前环境无法把测试窗置前台，跳过）", True, "skip")
+        finally:
+            if fs_hwnd:
+                destroy_fullscreen_window(fs_hwnd)
+            srv.rq("SET bar_hide_fullscreen %s" % snap.get("bar_hide_fullscreen", "1"))
+            srv.rq("HIDE")
     finally:
         srv.rq("HIDE")
         srv.rq("SET bar_auto_hide %s" % old_auto)
@@ -655,6 +680,13 @@ def sec_set(r, srv):
     r.eq("CONF bar_hide_secs=3600", conf(srv).get("bar_hide_secs"), "3600")
     r.eq("SET bar_hide_secs 60", srv.rq("SET bar_hide_secs 60"), "OK bar_hide_secs 60")
     r.eq("CONF bar_hide_secs=60", conf(srv).get("bar_hide_secs"), "60")
+    # 全屏应用时状态栏避让（只收 0 / 1）
+    r.eq("SET bar_hide_fullscreen 0", srv.rq("SET bar_hide_fullscreen 0"), "OK bar_hide_fullscreen 0")
+    r.eq("CONF bar_hide_fullscreen=0", conf(srv).get("bar_hide_fullscreen"), "0")
+    r.eq("SET bar_hide_fullscreen 1", srv.rq("SET bar_hide_fullscreen 1"), "OK bar_hide_fullscreen 1")
+    r.eq("CONF bar_hide_fullscreen=1", conf(srv).get("bar_hide_fullscreen"), "1")
+    r.eq("SET bar_hide_fullscreen true 拒绝", srv.rq("SET bar_hide_fullscreen true"), "ERR bar_hide_fullscreen")
+    r.eq("非法全屏避让开关不改配置", conf(srv).get("bar_hide_fullscreen"), "1")
 
     # 输入方案
     r.eq("SET schema 不存在拒绝", srv.rq("SET schema nope_schema"), "ERR schema nope_schema")
@@ -1028,7 +1060,7 @@ def sec_check(r, srv):
     for f in ("schema=", "emoji=", "page=", "fuzzy=", "theme=", "autostart=",
               "fontsize=", "fontweight=", "cand_bg=", "cand_text=", "cand_hl=",
               "cand_style=", "single_py=", "sel_fill=", "sym_mid=",
-              "bar_auto_hide=", "bar_hide_secs=",
+              "bar_auto_hide=", "bar_hide_secs=", "bar_hide_fullscreen=",
               "voice_provider=", "voice_key_set=", "cloud_agree=", "voice_mode=", "learn="):
         token = f + kv.get(f[:-1], "")
         r.check("--check %s 与 CONF 一致" % f[:-1], token in out, "期望包含 %r" % token)
@@ -1433,6 +1465,135 @@ def kill_settings():
     time.sleep(0.4)
 
 
+# --- 全屏避让验证用的模拟全屏窗口（无边框、置顶、盖住主显示器） -----------------
+
+_WNDPROC_T = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+
+
+class _WNDCLASSEXW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wt.UINT), ("style", wt.UINT), ("lpfnWndProc", _WNDPROC_T),
+        ("cbClsExtra", ctypes.c_int), ("cbWndExtra", ctypes.c_int),
+        ("hInstance", ctypes.c_void_p), ("hIcon", wt.HICON), ("hCursor", wt.HANDLE),
+        ("hbrBackground", wt.HBRUSH), ("lpszMenuName", wt.LPCWSTR),
+        ("lpszClassName", wt.LPCWSTR), ("hIconSm", wt.HICON),
+    ]
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", wt.RECT), ("rcWork", wt.RECT), ("dwFlags", wt.DWORD)]
+
+
+_FS_CLASS = "ZimeRegressFullscreenSim"
+_FS_PROC = _WNDPROC_T(lambda h, m, w, l: u.DefWindowProcW(h, m, w, l))
+
+
+def make_fullscreen_window():
+    """建一个覆盖主显示器、无边框置顶的模拟全屏窗口并尝试置前台（验证状态栏全屏避让用）。"""
+    k32 = ctypes.windll.kernel32
+    k32.GetModuleHandleW.restype = ctypes.c_void_p
+    k32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
+    k32.GetCurrentThreadId.restype = wt.DWORD
+    hinst = k32.GetModuleHandleW(None)
+    u.DefWindowProcW.restype = ctypes.c_ssize_t
+    u.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+    u.RegisterClassExW.restype = ctypes.c_ushort
+    u.RegisterClassExW.argtypes = [ctypes.c_void_p]
+    u.CreateWindowExW.restype = wt.HWND
+    u.CreateWindowExW.argtypes = [wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD,
+                                  ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                  wt.HWND, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    u.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+    u.UpdateWindow.argtypes = [wt.HWND]
+    u.DestroyWindow.argtypes = [wt.HWND]
+    u.UnregisterClassW.argtypes = [wt.LPCWSTR, ctypes.c_void_p]
+    u.GetForegroundWindow.restype = wt.HWND
+    u.GetWindowThreadProcessId.restype = wt.DWORD
+    u.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+    u.MonitorFromWindow.restype = ctypes.c_void_p
+    u.MonitorFromWindow.argtypes = [wt.HWND, wt.DWORD]
+    u.GetMonitorInfoW.restype = wt.BOOL
+    u.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    u.AttachThreadInput.restype = wt.BOOL
+    u.AttachThreadInput.argtypes = [wt.DWORD, wt.DWORD, wt.BOOL]
+    u.BringWindowToTop.argtypes = [wt.HWND]
+
+    wc = _WNDCLASSEXW()
+    wc.cbSize = ctypes.sizeof(wc)
+    wc.lpfnWndProc = _FS_PROC
+    wc.hInstance = hinst
+    wc.lpszClassName = _FS_CLASS
+    u.RegisterClassExW(ctypes.byref(wc))
+    mon = u.MonitorFromWindow(0, 1)  # MONITOR_DEFAULTTOPRIMARY
+    mi = _MONITORINFO()
+    mi.cbSize = ctypes.sizeof(mi)
+    if mon and u.GetMonitorInfoW(mon, ctypes.byref(mi)):
+        l, t, rr, bb = mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom
+    else:
+        l, t, rr, bb = 0, 0, u.GetSystemMetrics(0), u.GetSystemMetrics(1)
+    hwnd = u.CreateWindowExW(0x00000008 | 0x00000080, _FS_CLASS, "ZimeRegressFS",
+                             0x80000000 | 0x10000000, l, t, rr - l, bb - t,
+                             0, 0, hinst, 0)
+    if not hwnd:
+        return None
+    u.ShowWindow(hwnd, 5)  # SW_SHOW
+    u.UpdateWindow(hwnd)
+    fg = u.GetForegroundWindow()
+    pid = wt.DWORD()
+    tid_fg = u.GetWindowThreadProcessId(fg, ctypes.byref(pid)) if fg else 0
+    tid_me = k32.GetCurrentThreadId()
+    attached = False
+    if tid_fg and tid_fg != tid_me:
+        attached = bool(u.AttachThreadInput(tid_fg, tid_me, True))
+    u.SetForegroundWindow(hwnd)
+    u.BringWindowToTop(hwnd)
+    if attached:
+        u.AttachThreadInput(tid_fg, tid_me, False)
+    return hwnd
+
+
+def destroy_fullscreen_window(hwnd):
+    if not hwnd:
+        return
+    hinst = ctypes.windll.kernel32.GetModuleHandleW(None)
+    u.DestroyWindow(hwnd)
+    u.UnregisterClassW(_FS_CLASS, hinst)
+
+
+# --- 设置界面状态文件 settings-ui.ini：截图段固定态备份 / 还原 -----------------
+
+SETTINGS_UI_INI = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Zime", "settings-ui.ini")
+
+
+def backup_settings_ui_ini():
+    try:
+        with io.open(SETTINGS_UI_INI, "r", encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def restore_settings_ui_ini(raw):
+    try:
+        if raw is None:
+            if os.path.exists(SETTINGS_UI_INI):
+                os.remove(SETTINGS_UI_INI)
+        else:
+            with io.open(SETTINGS_UI_INI, "w", encoding="utf-8") as f:
+                f.write(raw)
+    except OSError as e:
+        print("[ui] 恢复 settings-ui.ini 失败：%s" % e)
+
+
+def preset_settings_ui_ini(seen_version):
+    """压成固定态：已读本版本更新说明、不沿用窗口记忆，保证各标签页画面与尺寸确定。"""
+    d = os.path.dirname(SETTINGS_UI_INI)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    with io.open(SETTINGS_UI_INI, "w", encoding="utf-8") as f:
+        f.write("seen_version=%s\n" % seen_version)
+
+
 def sec_ui(r, srv, update):
     print("\n[ui] UI 截图基线（%s）" % ("重建基线" if update else "对比基线"))
     if update:
@@ -1466,6 +1627,13 @@ def sec_ui(r, srv, update):
 
     snap = conf(srv)
     welcome_old = set_welcome("1")  # 跳过首启欢迎卡片，保证标签栏位置与基线一致
+    # 设置界面状态（settings-ui.ini）先备份再压成固定态（已读本版本更新说明、无窗口记忆）：
+    # 否则升级后首次打开会多出「本次更新」卡片，或沿用上次窗口尺寸/位置导致截图与基线不一致。
+    # 全部截图结束后原样还原（原本不存在则删除）。
+    ui_ini_old = backup_settings_ui_ini()
+    hello_v = srv.rq("HELLO 5")
+    cur_ver = hello_v.split("zime-server-", 1)[1].strip() if "zime-server-" in hello_v else ""
+    preset_settings_ui_ini(cur_ver)
     # 候选窗基线按「横排 9 候选、默认字形与配色」录制：每页候选数、排列方向与外观自定义
     # 全部固定下来（结束时由 restore 还原）
     srv.rq("SET layout horizontal")
@@ -1559,6 +1727,7 @@ def sec_ui(r, srv, update):
     srv.rq("HIDE")
     if welcome_old is not None:
         set_welcome(welcome_old)
+    restore_settings_ui_ini(ui_ini_old)
 
 
 # ---------------------------------------------------------------------------
@@ -1574,7 +1743,7 @@ def restore(srv, snap):
         steps.append("SET emoji %s" % snap.get("emoji", "0"))
     for k in ("emoji", "layout", "page", "theme", "fontsize", "fontweight", "cand_bg", "cand_text",
               "cand_hl", "cand_style", "single_py", "sel_fill", "sym_mid", "bar_auto_hide", "bar_hide_secs",
-              "autostart", "fuzzy", "voice_mode"):
+              "bar_hide_fullscreen", "autostart", "fuzzy", "voice_mode"):
         if cur.get(k) != snap.get(k):
             steps.append("SET %s %s" % (k, snap.get(k, "")))
     # 词库：学习开关（CONF 里是 0/1）与同步目录（CONF 里是 hex 或 `-`，可直接回填）
