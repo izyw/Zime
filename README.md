@@ -12,6 +12,7 @@ Zime 面向 Windows 10/11（64 位）的简体中文输入：输入方案基于 
 - **当前版本**：`V1.6.7`（[更新日志](CHANGELOG.md)）
 - **下载安装包**：[GitHub Releases · 最新版](https://github.com/izyw/zime/releases/latest)（`Zime-1.6.7-setup.exe`，65700774 字节）
 - **问题反馈**：[GitHub Issues](https://github.com/izyw/zime/issues)
+- **官网主页**：[izyw.github.io](https://izyw.github.io/)（产品特性、实机截图与下载）
 
 **目录**：[这是什么](#这是什么) · [核心特性](#核心特性) · [安装与使用](#安装与使用) · [实现方式与原理](#实现方式与原理) · [技术方案与质量](#技术方案与质量) · [开发与构建](#开发与构建) · [版权与致谢](#版权与致谢)
 
