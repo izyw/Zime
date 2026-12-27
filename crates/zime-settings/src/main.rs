@@ -361,28 +361,117 @@ fn hot_act_index(id: &str) -> Option<usize> {
     HOT_ACTS.iter().position(|a| a.id == id)
 }
 
-/// 可自定义的标点键（keysym 即 ASCII 键码；34 对应 Shift+' 的 `"`，39 对应单独的 `'`）。
+/// 可自定义的标点键（keysym 即 ASCII 键码；34 对应 Shift+' 的 `"`，39 对应 `'`）。
+/// 覆盖主键盘全部能打出符号的键：字母区/数字行/标点区的符号键（含 Shift + 数字），
+/// 小键盘 `* + - . /` 的 keysym 与主键盘对应键相同，不另列。按键盘排布排序。
 const PUNCT_KEYS: &[(i32, &str)] = &[
-    (34, "Shift + '（双引号键）"),
-    (39, "'（单引号键）"),
-    (40, "Shift + 9（左圆括号）"),
-    (41, "Shift + 0（右圆括号）"),
-    (44, ",（逗号）"),
-    (46, ".（句号）"),
-    (47, "/（斜杠）"),
-    (58, "Shift + ;（冒号）"),
-    (59, ";（分号）"),
-    (60, "Shift + ,（小于号）"),
-    (62, "Shift + .（大于号）"),
-    (63, "Shift + /（问号）"),
-    (91, "[（左方括号）"),
-    (92, "\\（反斜杠）"),
-    (93, "]（右方括号）"),
+    // 数字排：Shift + 1..0
+    (33, "Shift + 1（!）"),
+    (64, "Shift + 2（@）"),
+    (35, "Shift + 3（#）"),
+    (36, "Shift + 4（$）"),
+    (37, "Shift + 5（%）"),
+    (94, "Shift + 6（^）"),
+    (38, "Shift + 7（&）"),
+    (42, "Shift + 8（*）"),
+    (40, "Shift + 9（(）"),
+    (41, "Shift + 0（)）"),
+    // 上排：` ~ - _ = +
     (96, "`（反引号）"),
-    (123, "Shift + [（左花括号）"),
-    (125, "Shift + ]（右花括号）"),
-    (126, "Shift + `（波浪号）"),
+    (126, "Shift + `（~ 波浪号）"),
+    (45, "-（减号）"),
+    (95, "Shift + -（_ 下划线）"),
+    (61, "=（等号）"),
+    (43, "Shift + =（+ 加号）"),
+    // 中排：[ { ] } \ |
+    (91, "[（左方括号）"),
+    (123, "Shift + [（{ 左花括号）"),
+    (93, "]（右方括号）"),
+    (125, "Shift + ]（} 右花括号）"),
+    (92, "\\（反斜杠）"),
+    (124, "Shift + \\（| 竖线）"),
+    // 下排：; : ' "
+    (59, ";（分号）"),
+    (58, "Shift + ;（: 冒号）"),
+    (39, "'（单引号）"),
+    (34, "Shift + '（\" 双引号）"),
+    // 底排：, < . > / ?
+    (44, ",（逗号）"),
+    (60, "Shift + ,（< 小于号）"),
+    (46, ".（句号）"),
+    (62, "Shift + .（> 大于号）"),
+    (47, "/（斜杠）"),
+    (63, "Shift + /（? 问号）"),
 ];
+
+/// 「自定义标点键」目标符号预设（输出符号，说明）：键盘不能直接按出的常用符号。
+/// 成对（对称）符号在前，其后是单一标点、符号 / 单位与带圈数字。
+const PUNCT_PRESETS: &[(&str, &str)] = &[
+    // 成对（对称）符号
+    ("「」", "直角引号"),
+    ("『』", "双直角引号"),
+    ("“”", "中文双引号"),
+    ("‘’", "中文单引号"),
+    ("【】", "方头括号"),
+    ("〔〕", "六角括号"),
+    ("〖〗", "双线方括号"),
+    ("《》", "书名号"),
+    ("〈〉", "单书名号"),
+    ("（）", "全角圆括号"),
+    ("［］", "全角方括号"),
+    ("｛｝", "全角花括号"),
+    // 单一标点
+    ("、", "顿号"),
+    ("。", "句号"),
+    ("，", "逗号"),
+    ("；", "分号"),
+    ("：", "冒号"),
+    ("？", "问号"),
+    ("！", "感叹号"),
+    ("……", "省略号"),
+    ("——", "破折号"),
+    ("·", "间隔号"),
+    ("～", "全角波浪号"),
+    // 常用符号 / 单位 / 编号
+    ("￥", "人民币符号"),
+    ("¥", "日元符号"),
+    ("℃", "摄氏度"),
+    ("°", "度"),
+    ("±", "正负号"),
+    ("×", "乘号"),
+    ("÷", "除号"),
+    ("≠", "不等于"),
+    ("≤", "小于等于"),
+    ("≥", "大于等于"),
+    ("≈", "约等于"),
+    ("∞", "无穷"),
+    ("√", "根号"),
+    ("→", "右箭头"),
+    ("←", "左箭头"),
+    ("↑", "上箭头"),
+    ("↓", "下箭头"),
+    ("★", "实心星"),
+    ("☆", "空心星"),
+    ("※", "参考号"),
+    ("§", "分节号"),
+    ("©", "版权"),
+    ("®", "注册商标"),
+    ("™", "商标"),
+    ("♪", "音符"),
+    ("①", "带圈数字 1"),
+    ("②", "带圈数字 2"),
+    ("③", "带圈数字 3"),
+    ("④", "带圈数字 4"),
+    ("⑤", "带圈数字 5"),
+    ("⑥", "带圈数字 6"),
+    ("⑦", "带圈数字 7"),
+    ("⑧", "带圈数字 8"),
+    ("⑨", "带圈数字 9"),
+    ("⑩", "带圈数字 10"),
+];
+
+/// 目标符号下拉里「自定义…」选项的哨兵值（不是合法符号，只用于选项识别）。
+const PUNCT_CUSTOM: &str = "__custom__";
 
 /// 解析自定义标点映射文本（与服务端同格式 `34=「」;39=『』`）。
 fn parse_punct_map_ui(s: &str) -> Vec<(i32, String)> {
@@ -792,9 +881,12 @@ struct App {
     color_edit_text: String,
     /// 自定义颜色输入格式提示
     color_edit_err: String,
-    /// 自定义标点键：当前选中的 keysym 与目标符号输入
+    /// 自定义标点键：当前选中的 keysym、目标符号下拉选择（预设符号或 PUNCT_CUSTOM）、自定义输入
     punct_key: i32,
+    punct_pick: Option<String>,
     punct_text: String,
+    /// 「自定义标点键」区域是否展开（默认收起）
+    punct_open: bool,
     service_ok: bool,
     /// 正在后台启动服务（点击「服务未运行 · 点击启动」后置 true，防重复点击）
     starting_service: bool,
@@ -902,8 +994,10 @@ enum Message {
     /// 字体下拉的筛选关键字
     FontFilter(String),
     SymMid(bool),
-    /// 自定义标点键：选择按键、输入目标符号、添加、删除
+    /// 自定义标点键：展开 / 收起、选择按键、选择目标符号、输入自定义符号、添加、删除
+    PunctToggle,
     PunctKey(i32),
+    PunctPick(String),
     PunctText(String),
     PunctMapAdd,
     PunctMapDel(i32),
@@ -1188,7 +1282,9 @@ impl App {
             color_edit_text: String::new(),
             color_edit_err: String::new(),
             punct_key: 34,
+            punct_pick: None,
             punct_text: String::new(),
+            punct_open: false,
             service_ok: false,
             starting_service: false,
             note: String::new(),
@@ -1797,17 +1893,34 @@ impl App {
             Message::FontPy(v) => self.draft.font_py = v,
             Message::FontFilter(v) => self.font_filter = v,
             Message::SymMid(on) => self.draft.sym_mid = on,
+            Message::PunctToggle => self.punct_open = !self.punct_open,
             Message::PunctKey(ks) => self.punct_key = ks,
+            Message::PunctPick(v) => {
+                if v == PUNCT_CUSTOM {
+                    self.punct_text.clear();
+                }
+                self.punct_pick = Some(v);
+                self.note.clear();
+            }
             Message::PunctText(v) => self.punct_text = v,
             Message::PunctMapAdd => {
-                let text = self.punct_text.trim();
-                if text.is_empty() || text.chars().count() > 8 || text.chars().any(|c| c.is_control() || matches!(c, ';' | '=')) {
-                    self.note = "自定义符号：请输入 1–8 个字符，不能含分号、等号或控制字符".into();
+                // 预设直接取选项值；「自定义…」取输入框；未选目标符号则提示
+                let text: String = match self.punct_pick.as_deref() {
+                    Some(v) if v == PUNCT_CUSTOM => self.punct_text.trim().to_string(),
+                    Some(v) => v.to_string(),
+                    None => String::new(),
+                };
+                if text.is_empty()
+                    || text.chars().count() > 8
+                    || text.chars().any(|c| c.is_control() || matches!(c, ';' | '='))
+                {
+                    self.note = "请选择目标符号；自定义符号限 1–8 个字符，不能含分号、等号".into();
                 } else {
                     let mut map = parse_punct_map_ui(&self.draft.punct_map);
                     map.retain(|(k, _)| *k != self.punct_key);
-                    map.push((self.punct_key, text.to_string()));
+                    map.push((self.punct_key, text));
                     self.draft.punct_map = canon_punct_map_ui_from(&map);
+                    self.punct_pick = None;
                     self.punct_text.clear();
                     self.note.clear();
                 }
@@ -4180,7 +4293,7 @@ impl App {
         card(col.into(), u)
     }
 
-    /// 符号输入：成对符号光标居中、自定义标点键映射。
+    /// 符号输入：成对符号光标居中、自定义标点键映射（默认收起，点击标题行展开）。
     fn view_symbols(&self, u: Ui) -> Element<'_, Message> {
         let mut col = column![
             section_title("符号输入", u),
@@ -4191,54 +4304,99 @@ impl App {
             text("开启后按「(」自动补全「（）」并把光标停在中间，再按「)」跳过右括号；引号、书名号同理。输入数字后按句号始终上屏英文「.」。")
                 .size(12)
                 .color(u.muted),
-            text("自定义标点键").size(13).color(u.txt),
-            text("把某个标点键改成你自己的符号。例如选「Shift + '（双引号键）」填「」，之后按 Shift + ' 直接输出「」；只填左半「会自动补成「」并让光标停在中间。自定义优先于全角、中英标点开关。")
-                .size(12)
-                .color(u.muted),
         ]
         .spacing(10);
-        for (ks, val) in parse_punct_map_ui(&self.draft.punct_map) {
-            let key_label = PUNCT_KEYS
+        // 折叠标题行：默认收起；右侧显示已定义条数与展开 / 收起提示
+        let defined = parse_punct_map_ui(&self.draft.punct_map).len();
+        col = col.push(
+            button(
+                row![
+                    text("自定义标点键").size(13).color(u.txt),
+                    text(if defined > 0 { format!("已定义 {} 项", defined) } else { "按需修改标点键的输出符号".to_string() })
+                        .size(12)
+                        .color(u.muted),
+                    Space::new().width(Length::Fill),
+                    text(if self.punct_open { "收起 ▴" } else { "展开 ▾" }).size(12).color(u.accent),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center)
+                .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .padding([7, 10])
+            .style(ghost_button)
+            .on_press(Message::PunctToggle),
+        );
+        if self.punct_open {
+            col = col.push(
+                text("把某个标点键改成你自己的符号。按键列表含主键盘全部能出符号的键（Shift + 数字、标点键与小键盘运算符）；目标符号可从常用符号里选，或选「自定义…」自己输入。例如把 Shift + ' 键改为直角引号「」后，按该键直接输出「」；只填左半「会自动补成一对并让光标停在中间。自定义优先于全角、中英标点开关。")
+                    .size(12)
+                    .color(u.muted),
+            );
+            for (ks, val) in parse_punct_map_ui(&self.draft.punct_map) {
+                let key_label = PUNCT_KEYS
+                    .iter()
+                    .find(|(k, _)| *k == ks)
+                    .map(|(_, l)| *l)
+                    .unwrap_or("标点键");
+                col = col.push(
+                    row![
+                        text(format!("{}  →  {}", key_label, val)).size(13).color(u.txt),
+                        Space::new().width(Length::Fill),
+                        button(text("删除").size(12))
+                            .padding([4, 10])
+                            .style(ghost_button)
+                            .on_press(Message::PunctMapDel(ks)),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Alignment::Center),
+                );
+            }
+            let key_opts: Vec<Opt<i32>> = PUNCT_KEYS
                 .iter()
-                .find(|(k, _)| *k == ks)
-                .map(|(_, l)| *l)
-                .unwrap_or("标点键");
+                .map(|&(k, l)| Opt::new(k, l.to_string()))
+                .collect();
+            let key_sel = key_opts.iter().find(|o| o.value == self.punct_key).cloned();
+            // 目标符号下拉：常用符号预设 + 末尾「自定义…」
+            let mut sym_opts: Vec<Opt<String>> = PUNCT_PRESETS
+                .iter()
+                .map(|&(sym, name)| Opt::new(sym.to_string(), format!("{}  {}", sym, name)))
+                .collect();
+            sym_opts.push(Opt::new(PUNCT_CUSTOM.to_string(), "自定义…".to_string()));
+            let sym_sel = self
+                .punct_pick
+                .as_ref()
+                .and_then(|v| sym_opts.iter().find(|o| &o.value == v).cloned());
             col = col.push(
                 row![
-                    text(format!("{}  →  {}", key_label, val)).size(13).color(u.txt),
-                    Space::new().width(Length::Fill),
-                    button(text("删除").size(12))
-                        .padding([4, 10])
-                        .style(ghost_button)
-                        .on_press(Message::PunctMapDel(ks)),
+                    container(pick(key_opts, key_sel, Message::PunctKey))
+                        .width(Length::FillPortion(3)),
+                    pick_list(sym_opts, sym_sel, |o: Opt<String>| Message::PunctPick(o.value))
+                        .placeholder("选择目标符号")
+                        .width(Length::Fill)
+                        .padding([7, 10])
+                        .text_size(13)
+                        .menu_height(Length::Fixed(300.0))
+                        .style(pick_style)
+                        .menu_style(menu_style),
+                    button(text("添加").size(12))
+                        .padding([7, 12])
+                        .style(primary_button)
+                        .on_press(Message::PunctMapAdd),
                 ]
                 .spacing(8)
                 .align_y(iced::Alignment::Center),
             );
+            if self.punct_pick.as_deref() == Some(PUNCT_CUSTOM) {
+                col = col.push(
+                    text_input("自定义符号（1–8 个字符，如 → 或 「）", &self.punct_text)
+                        .on_input(Message::PunctText)
+                        .padding([7, 10])
+                        .size(13)
+                        .style(text_input_style),
+                );
+            }
         }
-        let key_opts: Vec<Opt<i32>> = PUNCT_KEYS
-            .iter()
-            .map(|&(k, l)| Opt::new(k, l.to_string()))
-            .collect();
-        let key_sel = key_opts.iter().find(|o| o.value == self.punct_key).cloned();
-        col = col.push(
-            row![
-                container(pick(key_opts, key_sel, Message::PunctKey))
-                    .width(Length::FillPortion(2)),
-                text_input("目标符号，如 「」", &self.punct_text)
-                    .on_input(Message::PunctText)
-                    .padding([7, 10])
-                    .size(13)
-                    .width(Length::FillPortion(2))
-                    .style(text_input_style),
-                button(text("添加").size(12))
-                    .padding([7, 12])
-                    .style(primary_button)
-                    .on_press(Message::PunctMapAdd),
-            ]
-            .spacing(8)
-            .align_y(iced::Alignment::Center),
-        );
         card(col.into(), u)
     }
 
@@ -8053,6 +8211,46 @@ mod tests {
         assert_eq!(punct_map_from_config_ui("garbage"), "");
         // 单条明文（偶数 ASCII 字节数）不能因按 hex 解码而 panic / 读空
         assert_eq!(punct_map_from_config_ui("34=「」"), "34=「」");
+    }
+
+    #[test]
+    fn punct_keys_cover_all_keyboard_symbols() {
+        // 按键列表 = ASCII 可打印字符里除字母、数字外的全部键码（主键盘能打出的所有符号键）
+        let want: Vec<i32> = (0x21u8..=0x7E)
+            .filter(|b| !b.is_ascii_alphanumeric())
+            .map(|b| b as i32)
+            .collect();
+        let mut got: Vec<i32> = PUNCT_KEYS.iter().map(|(k, _)| *k).collect();
+        got.sort_unstable();
+        got.dedup();
+        assert_eq!(got, want);
+        assert_eq!(got.len(), PUNCT_KEYS.len(), "按键 keysym 不能重复");
+        for (_, label) in PUNCT_KEYS {
+            assert!(!label.is_empty());
+        }
+    }
+
+    #[test]
+    fn punct_presets_valid_and_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for &(sym, name) in PUNCT_PRESETS {
+            assert!(!name.is_empty());
+            assert!(!sym.is_empty() && sym.chars().count() <= 8, "符号长度非法: {}", sym);
+            assert!(
+                !sym.chars().any(|c| c.is_control() || matches!(c, ';' | '=')),
+                "符号含非法字符: {}",
+                sym
+            );
+            assert_ne!(sym, PUNCT_CUSTOM);
+            assert!(seen.insert(sym), "预设符号重复: {}", sym);
+            let one = format!("34={}", sym);
+            assert_eq!(
+                canon_punct_map_ui_from(&parse_punct_map_ui(&one)),
+                one,
+                "预设应能通过解析: {}",
+                sym
+            );
+        }
     }
 
     #[test]

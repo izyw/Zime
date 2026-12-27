@@ -8447,4 +8447,25 @@ mod tests {
         // 未配置的键返回 None，走默认标点规则
         assert_eq!(custom_punct_text("34=「」", 46, true), None);
     }
+
+    #[test]
+    fn punct_map_accepts_all_keyboard_symbol_keysyms() {
+        // 主键盘可打出的全部符号 keysym（ASCII 0x21..=0x7E 非字母数字）都要能解析，
+        // 设置端下拉新增的按键（Shift + 数字、- = + _ | & ^ 等）不因 keysym 白名单被丢弃
+        for b in 0x21u8..=0x7E {
+            if b.is_ascii_alphanumeric() {
+                continue;
+            }
+            let ks = b as i32;
+            let map = format!("{}=※", ks);
+            assert_eq!(
+                custom_punct_text(&map, ks, false),
+                Some(("※".into(), false)),
+                "keysym {} 应被接受",
+                ks
+            );
+        }
+        // 字母、数字 keysym 仍拒绝（避免与普通输入冲突）
+        assert_eq!(parse_punct_map("65=x;48=y"), Vec::<(i32, String)>::new());
+    }
 }
