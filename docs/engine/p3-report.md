@@ -1,6 +1,6 @@
 # P3 接入报告：Zime 宿主切换、影子运行与无 librime 收口
 
-> 状态：进行中（2026-12-28）。P3-A 宿主原生适配层、P3-B 后端切换/影子运行、P3-C 协议与功能验证、P3-D 默认切换与 Zime 侧基准已完成；剩余 P3-E 移除旧引擎与真机替换安装见 §6。
+> 状态：已完成（2026-12-28）。P3-A 宿主原生适配层、P3-B 后端切换/影子运行、P3-C 协议与功能验证、P3-D 默认切换与 Zime 侧基准、P3-E 移除旧引擎与真机替换安装均已收口；最终 P3 验收全量通过（见 §6 第 5 条）。
 > 关联：`design.md §12`、`acceptance.md §6/§9`、`api-v0.md`、`p2-report.md`。
 
 ## 1. 宿主原生适配层（P3-A）
@@ -30,7 +30,8 @@
    其中「肆/亖」等同时是词典词的符号不占用补位名额（`page_items` 的 `added` 只统计非汉字符号）。
 2. **Emoji 展示项拆分**：引擎 `emoji=true` 会把词条变形成「词 + 空格 + emoji」单个候选；旧界面把表情当独立候选项展示。
    适配层 `render_page`/`split_emoji_candidate` 把这种候选拆成「词」与若干独立表情项（共享同一引擎下标），
-   显示页长度 ≤ `page_size`；选词只上屏原词、选表情只上屏表情且不触发学习（临时关闭 `Learn`，`Persist` 不入用户层）。
+   整页引擎候选**全部展开不截断**（超出 `page_size` 的项由宿主溢出页接住；若按页大小截断，`che` 首页的「砗」会被带表情的「车 🚗」挤掉而永久翻不到）；
+   选词只上屏原词、选表情只上屏表情且不触发学习（临时关闭 `Learn`，`Persist` 不入用户层）。
 3. **短语代码兜底**：引擎不接受含数字的拼写（`on_text` 只收 ASCII 字母/`'`/`;`），自定义短语代码如 `zzphrt6` 走宿主演示兜底分支；
    `engine_candidates` 兜底分支同样注入置顶/自定义/短语并写 `LAST_PAGE/LAST_ITEMS`，保证 `CAND`/`COMMIT` 能命中短语（大小写不敏感由 `inject_words`/`phrase_resolve_by_code` 处理）。
 
@@ -41,11 +42,10 @@
 | 变量 | 取值 | 含义 |
 |---|---|---|
 | `ZIME_ENGINE_BACKEND` | 未设 / `native`（默认） | 新引擎直接出候选并上屏 |
-| | `legacy` / `old` / `0` | 回退旧宿主适配层（需要安装/构建目录带 `rime.dll` 与 `rime\shared`） |
-| | `shadow` | 影子运行：旧宿主照常出候选并上屏，新引擎旁路用同一拼写独立求候选，仅统计/记差异日志 |
+| | ~~`legacy` / `shadow`~~ | 迁移期诊断开关，**P3-E 已随 `legacy.rs`/影子钩子一并删除**；现仅 `native` 一种后端 |
 | `ZIME_ENGINE_DATA` | 目录 | 引擎编译产物目录；未设时默认 `<exe>\engine\data` |
 | `ZIME_USER_DIR` | 目录 | 新引擎用户层目录；未设时默认 `%LOCALAPPDATA%\Zime\user` |
-| `ZIME_RIME_USER` | 目录 | 旧适配层/影子模式下旧引擎用户目录覆盖（仅迁移期保留，P3-E 删除） |
+| ~~`ZIME_RIME_USER`~~ | 目录 | 旧适配层/影子模式用户目录覆盖，**P3-E 已删除** |
 | `ZIME_DATA_DIR` | 目录 | 与设置/注册模块共用的数据根覆盖（测试隔离用） |
 
 ### 2.2 影子运行协议与日志
@@ -110,14 +110,52 @@
 | 工具 | 结果 | 说明 |
 |---|---|---|
 | `zime-bench --trials 100 --md` | 词库强度首候选 **187/203（92.1%）**、前 9 **200/203（98.5%）**；四方案首候选 28/29（全拼）/27/29（双拼×3）；协议延迟 P50：`nihao` 0.064 ms、`jintiantianqihenhao` 0.182 ms、COMMIT 0.535 ms；压力循环 1500 轮 **1.09 s**（旧后端同机 2.22 s）；报告 `[FAIL]` 仅 1 项：压力循环 750 次失败——旧后端同跑亦为 750（基准脚本在单页词上翻下一页取不到结果，既有缺陷非本次回归） | `E:\test\scratch\p3_zime_bench_native.md`；旧后端对照 `p3_zime_bench_legacy.md` |
-| `zime-sim --bench --md` | 逐键/上屏延迟：首键候选可见 P50 **4.75 ms**（基线 4.66）、后续键更新 P50 8.82 ms（基线 7.36）、空格上屏 P50 15.58 ms（基线 11.87）；整句上屏 36/36、快速连打 16/16、长文 24/24、词库首候选 17/20 前 9 20/20；完整性 nihao/shijie/zhongguo `dup=true` 与旧基线完全一致（既有长句补充页重叠问题）；冷启动 FAIL 为隔离环境伪差（探针自动拉起的是安装目录旧 exe，读不到隔离配置/引擎数据，非 native 引擎问题；替换安装后需复测） | `E:\test\scratch\p3_zime_sim_native.md` |
+| `zime-sim --bench --md` | 逐键/上屏延迟：首键候选可见 P50 **4.75 ms**（基线 4.66）、后续键更新 P50 8.82 ms（基线 7.36）、空格上屏 P50 15.58 ms（基线 11.87）；整句上屏 36/36、快速连打 16/16、长文 24/24、词库首候选 17/20 前 9 20/20；隔离环境中 nihao/shijie/zhongguo `dup=true`（长句补充页与引擎页重叠）与冷启动 FAIL（探针拉起安装目录旧 exe 的伪差）均已在 P3-E 修复，见 §6 第 5 条真机复测 | `E:\test\scratch\p3_zime_sim_native.md` |
 | `tools/rare_words_test.py --no-restart` | **120/120 词、378/378 字**逐字上屏成功（100%），平均翻页 5.9 页/字、最深第 19 页 | `E:\test\scratch\p3_rare_native.log` |
 | `cargo test --release --workspace`（宿主） | 141 项全过 | — |
 | `cargo test --release --workspace`（`engine/`） | 全部通过（50 单测 + 20 契约 + compiler 16 + testkit/replay/pipe_replay） | — |
 
-## 6. 待办（P3-E）
+## 6. 移除旧引擎与真机替换（P3-E，已完成）
 
-1. 移除旧引擎：删 `crates/zime-server/src/legacy.rs`、`mod legacy`、旧初始化分支与 `rime` 环境变量、
-   `tools/optimize_rime.py`、`tools/rime_extra/`、影子模式临时钩子；收起 `rime/` 数据依赖（宿主 `correct.rs` 词频源改为随包 `engine/host`）。
-2. `tools/pack.py` 打包 `engine/data`（manifest + 各 bin + lex）；真机 `C:\Program Files\Zime` 替换安装与回退验证。
-3. `accept.py --stage p3`（含无残留检查）；`CHANGELOG.md`；`docs/engine/` 旧引擎字样清理；`memory/` 记录并提交。
+1. **旧引擎代码与依赖移除**：
+   - 删除 `crates/zime-server/src/legacy.rs`（`mod legacy` 与全部 `legacy::*` 调用）、`Backend::Legacy`/影子分支、
+     `ZIME_ENGINE_BACKEND`/`ZIME_RIME_USER`/`SHADOWSTAT`/`shadow_*` 等迁移期钩子；`Backend` 只剩 `Native` 一个变体。
+   - 删除 `tools/optimize_rime.py`、`tools/rime_extra/`、`tools/rime_opencc/` 与 `tools/regress.py`/`rare_words_test.py` 中对它们的引用。
+   - 宿主 `correct.rs` 词频/字表来源改为随包 `engine/host/{base,8105}.dict.yaml`（`correct::init(host_dict_dir)` 后台预热）；
+     `tools/pack.py` 收集 `engine/data/*`（必须含 `manifest.bin`）与 `engine/host/*.dict.yaml`，不再携带任何 rime 数据或运行库。
+   - 安装器 `remove_legacy_engine(dir)` 安装时清理旧 `rime.dll`/`librime.dll`/`rime.exe`/`rime_deployer.exe`、`rime\`、`librime\`、
+     `rime_*` 残留；`accept.py --stage p3` 的 `p3.no_legacy_engine` 门禁检查仓库脚本、`crates/**/*.rs` 源码、crates 产物、
+     安装目录与运行中模块均无旧引擎残留（`rime_ice` 方案 id 与数据来源署名除外）。
+2. **真机替换安装与回退点**：
+   - 替换前整目录备份：`E:\test\backup\zime_install_pre_p3e`（含旧 `rime.dll`、`rime\`）；代码回退点 `c7ecc04`。
+   - `dist\Zime-1.6.7-setup.exe`（72.4 MB）静默覆盖安装到 `C:\Program Files\Zime`：旧 `rime.dll` 与 `rime\` 已被清理，
+     新布局为 `engine\data\`（`manifest.bin`、`pinyin.full.lex`、`abbrev.bin`、`emoji.bin`、`english.bin`、`symbols.bin`、
+     `punct.bin`、`traditional.bin`，约 136 MB）与 `engine\host\`（`base.dict.yaml`、`8105.dict.yaml`）；
+     服务日志 `native: engine ready schema=rime_ice user_entries=0 data=C:\Program Files\Zime\engine\data ms=1`。
+   - 回退方式：停止服务 → 用备份目录覆盖 `C:\Program Files\Zime` → 重新启动 `zime-server.exe`（或检出 `c7ecc04` 重新构建旧包）。
+3. **替换后暴露并修复的问题**：
+   - **`render_page` 不再按页大小截断展开项**：旧实现把「词 + 空格 emoji」展开后按 `page_size` 截断，
+     `che` 首页的「砗」被同样带表情的「车 🚗」挤掉且后续页翻不到（`rare_words_test` 120/120 复测发现）；
+     改为整页全部展开，超出部分由宿主 `arrange_slots`/`page_items` 的溢出页接住，`che` 第 1 页恢复 10 项含「砗」。
+   - **跨页候选去重**（`zime-sim` 完整性由 FAIL 转 PASS 的关键）：
+     - 首页末尾追加的精确符号若已进入溢出页（如 `shi` 的 `🔟`）不再重复追加；溢出页也跳过首页已显示的同文本项（`page_items`/`arrange_slots`）。
+     - 新增 `SHOW_SEEN`（当前拼写更早页面已展示文本：首页 → 溢出页 → 多音节补充字页）：`long_pieces` 接收排除集，
+       补充字页不再重复首页/溢出页的字；引擎后续页（第 2 页起）在 `arrange_slots` 剔除 `SHOW_SEEN` 中的文本。
+     - 新增 `engine_nonempty_page`：被去重过滤成整页空的引擎页自动跳过（前后翻页对称，翻回时落回补充末页/首页）；
+       `long_flip` 与 `flip_page` 均经它取页，避免出现空页。
+   - **回归断言口径适配**（`tools/regress.py` 两处）：`hao` 等字词足够填满首页时首页可以没有符号（符号只在字词之后，允许 `_sym_from == -1`）；
+     `emoji=1` 时 `xiao` 的 emoji 词条集合接受 `😄/😊/😂/🤣/😆`。
+4. **修复后验证**：
+   - 隔离环境（构建版 `zime-server` + `E:\test\engine\data`）：`tools/regress.py --no-ui` **386/386 PASS**；`p3_c_probe.py` **34/34 PASS**；
+     `rare_words_test.py --no-restart` **120/120 词、378/378 字**（平均 6.0 页/字、最深第 20 页）；
+     批量去重检查 443 个拼写 / 2055 页 **0 重复、0 空页**；`nihao/shijie/zhongguo/shi/yi` 正反翻页序列完全一致。
+   - `cargo test --release --workspace` 全过（宿主 202 项、引擎 97 项）；`cargo check --workspace` 无错。
+5. **真机全量验收**（`accept.py --stage p3 --skip-real`，`E:\test\engine\accept-20261228-232625`，退出码 0，结论「通过」）：
+   - `p3.no_legacy_engine` **PASS**；`zime.service` HELLO 5；`zime.bench` `[FAIL]` 0 条；
+   - `zime.regress` **387/387**；`zime.rare_words` **120/120**；`tests.engine` 97 通过、`tests.zime` 202 通过；
+     `fuzz` 100000 步 0 panic/0 不变量；`replay` 会话 220/220、整体 top1 91.85%（C1 93.58%、C2 100%）；
+     `bench` 11/13 项预算内（`PSS 28.69 MB`、用户 1 万词 `PSS 31.21 MB`，2 项超出原始预算但在 1.2× 容差内）；
+   - `zime.sim` **PASS**（失败记录 0）：冷启动首键 → 候选窗可见 498.8 ms；首键候选就绪 P50 4.69 ms、后续键更新 P50 8.93 ms、
+     空格上屏 P50 15.55 ms；整句 36/36、快速连打 16/16、长文 24/24；候选完整性 9/9 拼写 PASS（无重复、无空页、每页 ≤9）；
+     实机词库首候选 80.0%（16/20）、前 9 95.0%（19/20）；句柄/GDI 无泄漏。
+   - 实机报告：`E:\test\engine\accept-20261228-232625\summary.md` 与 `zime\zime-sim.md`。

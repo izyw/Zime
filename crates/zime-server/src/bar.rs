@@ -156,7 +156,7 @@ pub enum Toggle {
     Full,
     Punct,
     Trad,
-    /// 麦克风按钮：点击开始 / 结束语音输入（不是 rime 开关，状态由 voice.rs 经 `set_voice` 同步）
+    /// 麦克风按钮：点击开始 / 结束语音输入（不是引擎开关，状态由 voice.rs 经 `set_voice` 同步）
     Voice,
     /// 相机按钮：点击进入截图（与截图热键同一入口，不是开关）
     Shot,
@@ -1442,7 +1442,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
 
 // ---------------------------------------------------------------- 对外接口
 
-/// 注入命令回调（main 里实现：改 rime option / 配置并落盘，返回新状态）。
+/// 注入命令回调（main 里实现：改引擎 option / 配置并落盘，返回新状态）。
 pub fn set_hook(f: fn(Cmd) -> Option<Status>) {
     if let Ok(mut g) = HOOK.lock() {
         *g = Some(f);

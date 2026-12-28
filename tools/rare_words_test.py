@@ -10,7 +10,7 @@ r"""随机生僻词逐字输入测试（tools/rare_words_test.py）
 2. 逐字实测：对每个词的每个字，单独输入它的拼音（单音节）→ CAND → 必要时 FLIP 翻页找该字 →
    COMMIT 上屏，断言引擎返回文本恰好是该字。词里每个字都成功上屏才算这个词通过。
 3. 不弄脏用户数据：单字上屏只会往 `%LOCALAPPDATA%\Zime\userfreq.tsv` 追加单字计数（单字不写
-   自造词库、不写 librime 用户词典）。脚本开始前把原文件备份到内存和 E 盘备份文件，结束
+   自造词库、不写引擎用户词库）。脚本开始前把原文件备份到内存和 E 盘备份文件，结束
    （含异常/中断）时原样写回，再重启 zime-server 清掉进程内存里的临时计数。
 
 用法
@@ -43,7 +43,9 @@ for _s in (sys.stdout, sys.stderr):
         pass
 
 PIPE = r"\\.\pipe\zime-server"
-DEFAULT_DICT = r"C:\Program Files\Zime\rime\shared\cn_dicts\8105.dict.yaml"
+DEFAULT_DICT = r"C:\Program Files\Zime\engine\host\8105.dict.yaml"
+if not os.path.exists(DEFAULT_DICT):
+    DEFAULT_DICT = r"E:\test\engine\host\8105.dict.yaml"
 DEFAULT_EXE = r"C:\Program Files\Zime\zime-server.exe"
 DEFAULT_DUMP_DIR = r"E:\test\workbuddy"
 

@@ -824,7 +824,7 @@ struct Draft {
     voice_mode: String,
     /// 是否启用用户词典学习（默认 true）
     learn: bool,
-    /// 用户词库同步目录（空串 = 默认 %LOCALAPPDATA%\Zime\rime\sync）
+    /// 用户词库同步目录（空串 = 默认 %LOCALAPPDATA%\Zime\sync）
     syncdir: String,
     /// 输入法管理器：切换到某款输入法的全局热键（输入法标识, 键位）
     im_hot: Vec<(String, String)>,
@@ -864,7 +864,7 @@ struct DictInfo {
     path: String,
     sync: String,
     snap: String,
-    /// 用户词典库名（如 rime_ice）
+    /// 用户词典库名（如 pinyin.full / pinyin.double.ziran）
     dict: String,
 }
 
@@ -2597,7 +2597,7 @@ impl App {
             }
             Message::OpenDictDir => {
                 let dir = if self.dict.path.is_empty() {
-                    rime_user_dir_local()
+                    user_dir_local()
                 } else {
                     PathBuf::from(&self.dict.path)
                 };
@@ -4845,7 +4845,7 @@ impl App {
         .align_y(iced::Alignment::Center);
         let info = column![
             text("许可：GPLv3（GNU General Public License v3.0）").size(12).color(u.muted),
-            text("引擎：librime 1.19 内核 + 内置词库；服务端 / 探针 / 安装器为纯 Rust，设置界面为 iced 0.14。")
+            text("引擎：自研纯 Rust 拼音引擎 + 内置词库；服务端 / 探针 / 安装器为纯 Rust，设置界面为 iced 0.14。")
                 .size(12)
                 .color(u.muted),
             text("仅支持 64 位宿主进程（x64）；32 位程序内由系统输入法接管。")
@@ -7749,9 +7749,9 @@ fn local_zime_dir() -> PathBuf {
         .join("Zime")
 }
 
-/// 用户 Rime 目录（服务端未给值时兜底打开）：%LOCALAPPDATA%\Zime\rime\user
-fn rime_user_dir_local() -> PathBuf {
-    local_zime_dir().join("rime").join("user")
+/// 用户词库目录（服务端未给值时兜底打开）：%LOCALAPPDATA%\Zime\user
+fn user_dir_local() -> PathBuf {
+    local_zime_dir().join("user")
 }
 
 /// 解析服务端 `DICTINFO` 回包。

@@ -1082,7 +1082,7 @@ def t_punct_alpha_then_dot(c):
 
 @case("punct", "中文货币符号（Shift+4 → ¥，按 rime-ice half_shape 配置）")
 def t_punct_yen(c):
-    # rime-ice default.yaml 的 punctuator.half_shape 把 '$' 映射为 '¥'（U+00A5）；
+    # 标点器的 half_shape 把 '$' 映射为 '¥'（U+00A5）；
     # 全角形状 full_shape 才映射 '￥'（U+FFE5）。此处按项目自带配置断言。
     c.seq("$")
     return c.eq("¥")
@@ -1090,7 +1090,7 @@ def t_punct_yen(c):
 
 @case("punct", "数字后按冒号/逗号保持半角（12:30 → 12:30，1,000 → 1,000）")
 def t_punct_digit_colon_comma(c):
-    # rime-ice default.yaml 的 punctuator.digit_separators 是 ",.:"，但数字键由宿主直接
+    # 标点器的数字分隔符虽是 ",.:"，但数字键由宿主直接
     # 输入、Rime 看不到光标前字符；探针需按光标前是否为 ASCII 数字自行保持半角。
     bad = []
     for seq, want in (("12:30", "12:30"), ("1,000", "1,000"), ("3.14", "3.14"), ("12.5%", "12.5%")):
@@ -1104,7 +1104,7 @@ def t_punct_digit_colon_comma(c):
 
 @case("punct", "独立按双引号不出现单个右引号：清空后连按 4 次每次都是成对 “”")
 def t_punct_quote_alone(c):
-    # librime punctuator 的引号配对状态跨会话残留，旧实现交替输出 “” / ” / “” / ”。
+    # 引擎标点器的引号配对状态跨会话残留，旧实现交替输出 “” / ” / “” / ”。
     bad = []
     for i in range(1, 5):
         c.reset()
@@ -1670,12 +1670,17 @@ def t_daily_mixed_sentence(c):
 
 # ===========================================================================
 # 候选精准度（走管道只读 CAND：只查不选，不增加用户词频）
-# 真值集取自 rime-ice base.dict.yaml：每个拼写取权重最高的多字汉字词，
+# 真值集取自宿主词表 base.dict.yaml（engine/host）：每个拼写取权重最高的多字汉字词，
 # 同拼写有次高词权重 ≥ 90% 最高权重的（同音歧义、期望不唯一）跳过。
 # ===========================================================================
-RIME_BASE_DICT = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "vendor", "rime-ice", "rime-ice-main", "cn_dicts", "base.dict.yaml")
+_HERE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_RIME_BASE_DICT_CANDIDATES = [
+    r"C:\Program Files\Zime\engine\host\base.dict.yaml",
+    r"E:\test\engine\host\base.dict.yaml",
+    os.path.join(_HERE_ROOT, "engine", "host", "base.dict.yaml"),
+    os.path.join(_HERE_ROOT, "vendor", "rime-ice", "rime-ice-main", "cn_dicts", "base.dict.yaml"),
+]
+RIME_BASE_DICT = next((p for p in _RIME_BASE_DICT_CANDIDATES if os.path.exists(p)), _RIME_BASE_DICT_CANDIDATES[0])
 
 _DICT_ENTRIES = None
 _ACC_CACHE = {}

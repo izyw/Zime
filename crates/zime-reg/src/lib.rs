@@ -162,7 +162,7 @@ pub fn autostart_command() -> Option<String> {
 }
 
 /// 用户数据目录：`%LOCALAPPDATA%\Zime`；隐藏环境变量 `ZIME_DATA_DIR` 可整体改到隔离目录
-/// （回归 / 日常测试用：config.ini、logs、userfreq、rime\user、rime\sync、voice 等全部跟随，
+/// （回归 / 日常测试用：config.ini、logs、userfreq、user、sync、voice 等全部跟随，
 /// 不再读写真实用户目录）。
 pub fn data_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("ZIME_DATA_DIR") {

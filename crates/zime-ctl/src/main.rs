@@ -171,7 +171,7 @@ fn deploy(src_arg: Option<String>) -> Result<(), String> {
     if server_src.is_file() {
         let _ = stop_server();
         let server_dst = dev_server_path();
-        // librime 退出时要落盘用户词库，进程可能晚几百毫秒才真正释放 exe；重试复制
+        // 引擎退出时要落盘用户词库，进程可能晚几百毫秒才真正释放 exe；重试复制
         let mut copied: std::io::Result<u64> = Ok(0);
         for _ in 0..40 {
             copied = fs::copy(&server_src, &server_dst);

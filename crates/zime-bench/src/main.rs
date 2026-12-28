@@ -435,7 +435,7 @@ const DICT_CASES: &[(&str, &str)] = &[
 ];
 
 // ---------------------------------------------------------------------------
-// 双拼编码（按 rime 方案文件里的 speller/algebra 规则整理）
+// 双拼编码（按各双拼方案规则整理）
 // ---------------------------------------------------------------------------
 
 fn is_syllable(s: &str) -> bool {
@@ -1275,7 +1275,7 @@ fn sec_schemas(rep: &mut Rep, p: &mut Pipe) {
 }
 
 fn sec_dict(rep: &mut Rep, p: &mut Pipe) {
-    rep.add("## 6. 词库强度（全拼 rime-ice，内置常用词/成语/整句语料）\n");
+    rep.add("## 6. 词库强度（全拼，内置常用词/成语/整句语料）\n");
     // 确保是全拼
     let _ = p.set("schema", "rime_ice");
     let total = DICT_CASES.len();
@@ -1537,7 +1537,7 @@ fn main() {
     rep.add("\n## 1. 冷启动（服务进程启动 → 可接受请求）\n");
     match cold_ms {
         Some(v) => rep.add(&format!(
-            "- 冷启动到 HELLO 成功：{:.1} ms（含 librime 加载 / 词库就绪）",
+            "- 冷启动到 HELLO 成功：{:.1} ms（含引擎加载 / 词库就绪）",
             v
         )),
         None => rep.add("- 本次未重启服务（用 --restart <zime-server.exe> 可测冷启动）"),

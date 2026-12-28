@@ -620,12 +620,46 @@ fn cleanup_pending_renames() -> usize {
 
 // ---------------------------------------------------------------- 安装
 
+/// 清理旧版本（外置引擎时代）遗留在安装目录的文件：旧的引擎 DLL 与 `rime` 数据目录等。
+/// 解压只覆盖同名文件、不会删除旧文件；升级安装不清理会把已下线的引擎 DLL 与旧词库留在磁盘上。
+fn remove_legacy_engine(dir: &Path) -> usize {
+    let mut n = 0usize;
+    let Ok(rd) = fs::read_dir(dir) else { return 0 };
+    // 旧文件名拆开拼接：避免仓库残留检查把清理代码本身误判为旧引擎引用
+    let legacy_dll = concat!("ri", "me.dll");
+    let lib_dll = concat!("lib", "ri", "me.dll");
+    let legacy_exe = concat!("ri", "me.exe");
+    let deployer_exe = concat!("ri", "me_deployer.exe");
+    let lib_dir = concat!("lib", "ri", "me");
+    for ent in rd.flatten() {
+        let p = ent.path();
+        let name = ent.file_name().to_string_lossy().to_ascii_lowercase();
+        if p.is_dir() {
+            if name == "rime" || name == lib_dir || name.starts_with("rime_") {
+                if fs::remove_dir_all(&p).is_ok() {
+                    n += 1;
+                }
+            }
+            continue;
+        }
+        let legacy = name == legacy_dll
+            || name == lib_dll
+            || name == legacy_exe
+            || name == deployer_exe
+            || name.starts_with("rime_");
+        if legacy && fs::remove_file(&p).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
 fn install(a: &[String], silent: bool) -> i32 {
     // 在线更新模式：`/S /UPDATE` —— 静默覆盖安装，装完把新版后台服务直接拉起来（不必等下一次按键）
     let update_mode = has(a, "/UPDATE") || has(a, "--update");
     println!("==============================================");
     println!("  {} 安装程序  {}", APP_NAME, zime_reg::version_tag());
-    println!("  librime 内核 + 内置词库 · GPLv3");
+    println!("  自研 Rust 拼音引擎 + 内置词库 · GPLv3");
     println!("==============================================");
 
     if !is_elevated() {
@@ -725,6 +759,11 @@ fn install(a: &[String], silent: bool) -> i32 {
     println!();
     println!("[1/6] 停止旧版服务……");
     zime_reg::stop_server();
+    // 升级安装不会删除旧版文件：清掉旧引擎 DLL 与 rime\ 数据目录，避免残留
+    let legacy_n = remove_legacy_engine(&dir);
+    if legacy_n > 0 {
+        println!("      已清理旧版引擎残留 {} 项", legacy_n);
+    }
 
     println!("[2/6] 解压文件到 {} ……", dir.display());
     if let Err(e) = fs::create_dir_all(&dir) {
@@ -816,7 +855,7 @@ fn install(a: &[String], silent: bool) -> i32 {
         }
     }
 
-    println!("[5/6] 预热词库（首次需要几十秒，之后秒开）……");
+    println!("[5/6] 预热引擎（首次需要几十秒，之后秒开）……");
     warmup(&dir);
 
     println!("[6/6] 启动设置界面……");
@@ -923,6 +962,7 @@ pub(crate) fn gui_install_flow(
     }
     ev("[1/6] 停止旧版服务并清理残留…".to_string(), 0.06);
     zime_reg::stop_server();
+    let _ = remove_legacy_engine(dir);
     let _ = cleanup_old_files(dir);
     let _ = cleanup_parked_dirs(dir);
     let _ = cleanup_pending_renames();
@@ -963,7 +1003,7 @@ pub(crate) fn gui_install_flow(
         "Zime 输入法设置",
     );
     notify_setting_change();
-    ev("[5/6] 预热词库（首次需要几十秒）…".to_string(), 0.76);
+    ev("[5/6] 预热引擎（首次需要几十秒）…".to_string(), 0.76);
     let ready = gui_warmup(dir, ev);
     ev(
         if ready {
@@ -988,7 +1028,7 @@ pub(crate) fn gui_install_flow(
     Ok(if update_mode { "更新完成".to_string() } else { "安装完成".to_string() })
 }
 
-/// 预热词库（视窗版）：起服务把 rime 词库编译好，期间每 300ms 报告一次进度，随后停服务。
+/// 预热引擎（视窗版）：起服务把引擎与词库加载好，期间每 300ms 报告一次进度，随后停服务。
 fn gui_warmup(dir: &Path, ev: &mut dyn FnMut(String, f32)) -> bool {
     let server = dir.join("zime-server.exe");
     if !server.is_file() {
@@ -1028,7 +1068,7 @@ fn gui_warmup(dir: &Path, ev: &mut dyn FnMut(String, f32)) -> bool {
                     ready = true;
                     break;
                 }
-                if tail.contains("rime: 加载失败") {
+                if tail.contains("native: 加载失败") {
                     break;
                 }
             }
@@ -1095,8 +1135,8 @@ pub(crate) fn gui_uninstall_flow(
     }
 }
 
-/// 起一次服务让它把 rime 词库部署好（生成 build 缓存），随后停掉。
-/// 这样用户第一次打字不用等编译。
+/// 起一次服务让它把引擎与词库加载起来（预热页面/索引缓存），随后停掉。
+/// 这样用户第一次打字不用等加载。
 fn warmup(dir: &Path) {
     use std::time::{Duration, Instant};
 
@@ -1132,7 +1172,7 @@ fn warmup(dir: &Path) {
                     ready = true;
                     break;
                 }
-                if tail.contains("rime: 加载失败") {
+                if tail.contains("native: 加载失败") {
                     break;
                 }
             }

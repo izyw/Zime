@@ -1,7 +1,7 @@
 //! Zime 开发服务进程（P0 提前落地的“瘦 DLL + 服务”架构中的服务端）。
 //!
 //! 职责：
-//! - 托管引擎。当前是硬编码词表（与探针原先的 7 词一致），后续替换为 librime + rime-ice；
+//! - 托管引擎：自研 Rust 拼音引擎（`native.rs` 适配层），数据目录 `engine\data`；
 //! - 经命名管道 `\\.\pipe\zime-server` 为 zime_tsf_probe.dll 提供 `COMMIT` 查询；
 //! - 协议带版本握手（`HELLO <ver>`），新旧版本不匹配时拒绝，避免混搭。
 //!
@@ -30,7 +30,6 @@ mod emojitext;
 mod gfx;
 mod hotkey;
 mod im;
-mod legacy;
 mod native;
 mod shapes;
 mod shot;
@@ -91,7 +90,7 @@ static VOICE_CV: Condvar = Condvar::new();
 struct Config {
     schema: String,
     emoji: bool,
-    /// 以下四项对应 rime option：ascii_mode / full_shape / ascii_punct / traditionalization。
+    /// 以下四项对应引擎 option：ascii_mode / full_shape / ascii_punct / traditionalization。
     /// ascii 仅会话态（Shift 切换中英文不落盘）：配置文件里的 ascii= 一律忽略，启动固定中文态。
     ascii: bool,
     full: bool,
@@ -163,7 +162,7 @@ struct Config {
     voice_mode: String,
     /// 用户词典学习开关（默认开）：关闭时在受管 patch 里写 `translator/enable_user_dict: false`
     learn: bool,
-    /// 用户词库同步目录（空 = 默认 `%LOCALAPPDATA%\Zime\rime\sync`；可指到网盘目录做跨机同步）
+    /// 用户词库同步目录（空 = 默认 `%LOCALAPPDATA%\Zime\sync`；可指到网盘目录做跨机同步）
     syncdir: String,
     /// 语音包下载地址（http/https 直链；空 = 用编译期默认 DEFAULT_VPACK_URL）
     vpack_url: String,
@@ -588,18 +587,7 @@ fn data_home() -> std::path::PathBuf {
     zime_reg::data_dir()
 }
 
-/// 用户数据目录：`%LOCALAPPDATA%\Zime\rime\user`（不再用安装目录下的 `rime\user`——
-/// Program Files 不可写且多用户共用；隐藏环境变量 `ZIME_RIME_USER` 可覆盖，供测试隔离）。
-fn default_rime_user() -> std::path::PathBuf {
-    if let Some(d) = std::env::var_os("ZIME_RIME_USER") {
-        if !d.is_empty() {
-            return std::path::PathBuf::from(d);
-        }
-    }
-    data_home().join("rime").join("user")
-}
-
-/// 新引擎用户数据目录：`%LOCALAPPDATA%\Zime\user`（隐藏环境变量 `ZIME_USER_DIR` 可覆盖，供测试隔离）。
+/// 用户数据目录：`%LOCALAPPDATA%\Zime\user`（隐藏环境变量 `ZIME_USER_DIR` 可覆盖，供测试隔离）。
 fn native_user_dir() -> std::path::PathBuf {
     if let Some(d) = std::env::var_os("ZIME_USER_DIR") {
         if !d.is_empty() {
@@ -609,14 +597,9 @@ fn native_user_dir() -> std::path::PathBuf {
     data_home().join("user")
 }
 
-/// 默认同步目录：新引擎为 `%LOCALAPPDATA%\Zime\sync`，旧后端为 `%LOCALAPPDATA%\Zime\rime\sync`
-/// （`syncdir` 配置非空时用配置值）。
+/// 默认同步目录：`%LOCALAPPDATA%\Zime\sync`（`syncdir` 配置非空时用配置值）。
 fn default_sync_dir() -> std::path::PathBuf {
-    if native_backend_enabled() {
-        data_home().join("sync")
-    } else {
-        data_home().join("rime").join("sync")
-    }
+    data_home().join("sync")
 }
 
 fn effective_sync_dir(cfg: &Config) -> std::path::PathBuf {
@@ -626,32 +609,6 @@ fn effective_sync_dir(cfg: &Config) -> std::path::PathBuf {
     } else {
         std::path::PathBuf::from(v)
     }
-}
-
-/// 把目录树从 from 拷到 to（跳过 LevelDB 的 LOCK 文件；已存在的文件不覆盖）。返回拷贝的文件数。
-fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> u32 {
-    fn rec(from: &std::path::Path, to: &std::path::Path, n: &mut u32) {
-        let Ok(rd) = std::fs::read_dir(from) else {
-            return;
-        };
-        let _ = std::fs::create_dir_all(to);
-        for ent in rd.flatten() {
-            let p = ent.path();
-            let Some(name) = p.file_name() else { continue };
-            if name == "LOCK" {
-                continue;
-            }
-            let dst = to.join(name);
-            if p.is_dir() {
-                rec(&p, &dst, n);
-            } else if !dst.exists() && std::fs::copy(&p, &dst).is_ok() {
-                *n += 1;
-            }
-        }
-    }
-    let mut n = 0;
-    rec(from, to, &mut n);
-    n
 }
 
 /// YAML 双引号字符串（路径里的反斜杠要转义）。
@@ -713,140 +670,80 @@ fn ensure_installation_yaml(user: &std::path::Path, sync_dir: &std::path::Path) 
     }
 }
 
-struct RimePaths {
-    shared: std::path::PathBuf,
-    user: std::path::PathBuf,
-    dll: std::path::PathBuf,
-}
-
-/// 解析 Rime 数据目录并保证用户目录可用（首次从 `exe\rime\user` 种子拷贝）。
-fn rime_paths(cfg: &Config) -> RimePaths {
-    let exe = exe_dir();
-    let shared = exe.join("rime").join("shared");
-    let seed = exe.join("rime").join("user");
-    let user = default_rime_user();
-    if !user.exists() && seed.is_dir() {
-        let n = copy_tree(&seed, &user);
-        log(&format!(
-            "rime: 用户目录初始化 {}（从安装目录拷贝 {} 个文件）",
-            user.display(),
-            n
-        ));
-    }
-    let _ = std::fs::create_dir_all(&user);
-    ensure_installation_yaml(&user, &effective_sync_dir(cfg));
-    RimePaths { shared, user, dll: exe.join("rime.dll") }
-}
-
-/// 引擎后端：旧宿主适配层与新引擎适配层二选一（环境变量 `ZIME_ENGINE_BACKEND=legacy` 可回退）。
+/// 引擎后端（自研拼音引擎适配层，`native.rs`）。
 enum Backend {
-    Legacy(legacy::Rime),
     Native(native::Native),
 }
 
 impl Backend {
-    fn current_schema(&mut self) -> String {
-        match self {
-            Backend::Legacy(r) => r.current_schema(),
-            Backend::Native(r) => r.current_schema(),
-        }
-    }
     fn set_option(&mut self, name: &str, on: bool) {
         match self {
-            Backend::Legacy(r) => r.set_option(name, on),
             Backend::Native(r) => r.set_option(name, on),
         }
     }
     fn get_option(&mut self, name: &str) -> bool {
         match self {
-            Backend::Legacy(r) => r.get_option(name),
             Backend::Native(r) => r.get_option(name),
         }
     }
     fn select_schema(&mut self, id: &str) -> bool {
         match self {
-            Backend::Legacy(r) => r.select_schema(id),
             Backend::Native(r) => r.select_schema(id),
         }
     }
     fn candidates(&mut self, spelling: &str) -> native::Candidates {
         match self {
-            Backend::Legacy(r) => r.candidates(spelling),
             Backend::Native(r) => r.candidates(spelling),
         }
     }
     fn flip(&mut self, forward: bool) -> native::Candidates {
         match self {
-            Backend::Legacy(r) => r.flip(forward),
             Backend::Native(r) => r.flip(forward),
         }
     }
     fn commit_ex(&mut self, spelling: &str, index: usize) -> (Option<String>, Option<String>) {
         match self {
-            Backend::Legacy(r) => r.commit_ex(spelling, index),
             Backend::Native(r) => r.commit_ex(spelling, index),
         }
     }
     fn commit_quiet(&mut self, spelling: &str, index: usize) -> (Option<String>, Option<String>) {
         match self {
-            Backend::Legacy(r) => r.commit_quiet(spelling, index),
             Backend::Native(r) => r.commit_quiet(spelling, index),
         }
     }
     fn punct(&mut self, keysym: i32) -> Option<String> {
         match self {
-            Backend::Legacy(r) => r.punct(keysym),
             Backend::Native(r) => r.punct(keysym),
         }
     }
     fn clear(&mut self) {
         match self {
-            Backend::Legacy(r) => r.clear(),
             Backend::Native(r) => r.clear(),
         }
     }
     fn page_size(&mut self) -> i32 {
         match self {
-            Backend::Legacy(r) => r.page_size(),
             Backend::Native(r) => r.page_size(),
-        }
-    }
-    fn effective_page_size(&self, schema: &str) -> Option<i32> {
-        match self {
-            Backend::Legacy(r) => r.effective_page_size(schema),
-            Backend::Native(r) => r.effective_page_size(schema),
         }
     }
     fn set_page_size(&mut self, n: i32, fuzzy: &[String]) -> Result<(), String> {
         match self {
-            Backend::Legacy(r) => r.set_page_size(n, fuzzy),
             Backend::Native(r) => r.set_page_size(n, fuzzy),
         }
     }
     fn set_fuzzy(&mut self, codes: &[String], page: i32) -> Result<(), String> {
         match self {
-            Backend::Legacy(r) => r.set_fuzzy(codes, page),
             Backend::Native(r) => r.set_fuzzy(codes, page),
         }
     }
     fn set_learn(&mut self, learn: bool, page: i32) -> Result<(), String> {
         match self {
-            Backend::Legacy(r) => r.set_learn(learn, page),
             Backend::Native(r) => r.set_learn(learn, page),
-        }
-    }
-    fn with_suspended<T>(
-        &mut self,
-        f: impl FnOnce() -> Result<T, String>,
-    ) -> Result<T, String> {
-        match self {
-            Backend::Legacy(r) => r.with_suspended(f),
-            Backend::Native(r) => r.with_suspended(f),
         }
     }
 }
 
-/// 引擎全局：后端非线程安全，服务主循环（单线程）串行访问。
+/// 引擎全局：适配层非线程安全，服务主循环（单线程）串行访问。
 struct Eng(Option<Backend>);
 unsafe impl Send for Eng {}
 static ENGINE: Mutex<Eng> = Mutex::new(Eng(None));
@@ -856,51 +753,13 @@ fn with_engine<R>(f: impl FnOnce(&mut Backend) -> R) -> Option<R> {
     g.0.as_mut().map(f)
 }
 
-/// 当前生效的后端是否为新引擎（引擎尚未加载时按环境变量默认值判断）。
-fn backend_is_native() -> bool {
-    match ENGINE.lock() {
-        Ok(g) => match g.0.as_ref() {
-            Some(b) => matches!(b, Backend::Native(_)),
-            None => native_backend_enabled(),
-        },
-        Err(_) => native_backend_enabled(),
-    }
-}
-
-/// 仅在当前后端为新引擎时访问其适配层；否则返回 None。
+/// 访问引擎适配层；引擎未加载时返回 None。
 fn with_native<R>(f: impl FnOnce(&mut native::Native) -> R) -> Option<R> {
     let mut g = ENGINE.lock().ok()?;
     match g.0.as_mut() {
         Some(Backend::Native(n)) => Some(f(n)),
         _ => None,
     }
-}
-
-/// 后端运行模式（`ZIME_ENGINE_BACKEND`）：
-/// - `native`（默认）：新引擎直接出候选/上屏；
-/// - `legacy` / `old` / `0`：回退旧宿主适配层（需要 librime）；
-/// - `shadow`：影子运行——旧宿主照常出候选并上屏，新引擎在旁路对同一拼写独立求候选，
-///   只做统计与差异日志，不影响用户可见结果，供切换前核对一致性。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum BackendMode {
-    Native,
-    Legacy,
-    Shadow,
-}
-
-fn engine_backend_mode() -> BackendMode {
-    match std::env::var("ZIME_ENGINE_BACKEND") {
-        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "legacy" | "old" | "0" => BackendMode::Legacy,
-            "shadow" => BackendMode::Shadow,
-            _ => BackendMode::Native,
-        },
-        Err(_) => BackendMode::Native,
-    }
-}
-
-fn native_backend_enabled() -> bool {
-    engine_backend_mode() == BackendMode::Native
 }
 
 fn native_data_dir() -> std::path::PathBuf {
@@ -912,10 +771,28 @@ fn native_data_dir() -> std::path::PathBuf {
     exe_dir().join("engine").join("data")
 }
 
-fn init_native_engine(cfg: &Config) {
+/// 宿主词频/单字表目录：随包 `engine\host`（`base.dict.yaml` + `8105.dict.yaml`），
+/// 隐藏环境变量 `ZIME_HOST_DICT` 可覆盖（测试隔离）。
+fn host_dict_dir() -> std::path::PathBuf {
+    if let Some(d) = std::env::var_os("ZIME_HOST_DICT") {
+        if !d.is_empty() {
+            return std::path::PathBuf::from(d);
+        }
+    }
+    native_data_dir()
+        .parent()
+        .map(|p| p.join("host"))
+        .unwrap_or_else(|| exe_dir().join("engine").join("host"))
+}
+
+/// 加载自研引擎：数据目录 `ZIME_ENGINE_DATA` 或 `exe\engine\data`，用户层 `%LOCALAPPDATA%\Zime\user`。
+fn init_engine() {
+    let cfg = load_config();
     let data_dir = native_data_dir();
     let user = native_user_dir();
     let fuzzy = fuzzy_list(&cfg.fuzzy);
+    // 宿主辅助表（词频/读音/单字表）后台预热，不阻塞引擎加载
+    correct::init(&host_dict_dir());
     let t0 = std::time::Instant::now();
     match native::Native::load(
         &data_dir,
@@ -934,8 +811,6 @@ fn init_native_engine(cfg: &Config) {
             if let Ok(mut g) = ENGINE.lock() {
                 g.0 = Some(Backend::Native(n));
             }
-            // 引擎内置纠错已在会话选项里开启，宿主侧不再做二次纠错/依赖旧词频表
-            CORRECTION_ON.store(false, Ordering::SeqCst);
             log(&format!(
                 "native: engine ready schema={} user_entries={} data={} ms={}",
                 cur,
@@ -955,261 +830,7 @@ fn init_native_engine(cfg: &Config) {
     }
 }
 
-/// 启动时按后端选择加载引擎：默认新引擎（`ZIME_ENGINE_DATA` 或 exe\engine\data）；
-/// `ZIME_ENGINE_BACKEND=legacy` 回退旧宿主适配层（exe\rime.dll + rime\shared）；
-/// `ZIME_ENGINE_BACKEND=shadow` 影子运行：旧宿主出结果，新引擎旁路对比统计。
-fn init_engine() {
-    let cfg = load_config();
-    let mode = engine_backend_mode();
-    if mode == BackendMode::Native {
-        init_native_engine(&cfg);
-        return;
-    }
-    if mode == BackendMode::Shadow {
-        init_shadow_engine(&cfg);
-    }
-    let paths = rime_paths(&cfg);
-    let shared = paths.shared;
-    let user = paths.user;
-    let dll = paths.dll;
-    // 自动纠错依赖词频表（base.dict.yaml + 8105.dict.yaml），后台预热不阻塞引擎加载
-    correct::init(&shared.join("cn_dicts"));
-    // 确保 rime_ice 补丁里启用了旧引擎内置纠错（邻键容错），老用户升级后自动补齐并部署
-    legacy::ensure_correction(&user, &cfg.schema);
-    let have_dll = dll.is_file();
-    let have_build = shared.join("build").is_dir();
-    if !have_dll || !have_build {
-        log(&format!(
-            "rime: 未启用（dll={} build={}），使用演示词表",
-            have_dll, have_build
-        ));
-        return;
-    }
-    let rime_log = rime_log_dir();
-    let t0 = std::time::Instant::now();
-    match legacy::Rime::load(&shared, &user, &rime_log, &dll, &cfg.schema, cfg.emoji, cfg.learn) {
-        Ok(r) => {
-            let load_ms = t0.elapsed().as_millis();
-            let probe = r;
-            if let Ok(mut g) = ENGINE.lock() {
-                g.0 = Some(Backend::Legacy(probe));
-            }
-            let cur = with_engine(|r| r.current_schema()).unwrap_or_default();
-            CORRECTION_ON.store(cur == "rime_ice", Ordering::SeqCst);
-            let emoji_on = with_engine(|r| r.get_option("emoji")).unwrap_or(false);
-            log(&format!(
-                "rime: engine ready schema={} emoji_opt={} cfg={} ms={}",
-                cur, emoji_on as u8, cfg.emoji as u8, load_ms
-            ));
-            // 恢复上次退出时的输入状态（半/全角、标点、简/繁）；中/英一律从中文态开始
-            apply_status(bar::Status {
-                ascii: false,
-                full: cfg.full,
-                punct: cfg.punct,
-                trad: cfg.trad,
-            });
-            bar_set(status_now());
-            // 每页候选数以配置为准并同步到引擎：先读实际生效的部署产物（user\build 优先，
-            // 否则随包 shared\build）。首次安装/隔离测试时 engine 刚由 ensure_correction 建出的
-            // user\build 可能还是默认的 9，与配置里的 7 不一致，此时按配置补写一次 patch+build。
-            // 老用户两边一致（设置改页大小时已同时写 patch 与 build），不会触发重建。
-            let want = cfg.page.clamp(1, 10) as i32;
-            let deployed = with_engine(|r| r.effective_page_size(&cur)).flatten();
-            match deployed {
-                Some(ps) if ps == want => {
-                    log(&format!("rime: page_size={} (与配置一致)", ps));
-                }
-                Some(ps) => {
-                    let fuzzy = fuzzy_list(&cfg.fuzzy);
-                    let res = with_engine(|r| r.set_page_size(want, &fuzzy));
-                    let after = with_engine(|r| r.effective_page_size(&cur)).flatten();
-                    log(&format!(
-                        "rime: 部署产物 page_size={} 与配置 {} 不一致 -> set_page_size {:?}，生效={:?}",
-                        ps, want, res, after
-                    ));
-                }
-                None => {
-                    // 读不到部署产物：退回运行时 page_size；为空且尚无 user\build 时按配置补建
-                    let live = with_engine(|r| r.page_size()).unwrap_or(0);
-                    if live > 0 {
-                        let mut c = load_config();
-                        if c.page as i32 != live {
-                            c.page = live as u32;
-                            let _ = save_config(&c);
-                        }
-                        log(&format!("rime: page_size={} (运行时)", live));
-                    } else if !user.join("build").is_dir() {
-                        let fuzzy = fuzzy_list(&cfg.fuzzy);
-                        let res = with_engine(|r| r.set_page_size(want, &fuzzy));
-                        log(&format!("rime: 首次部署 page={} -> {:?}", want, res));
-                    }
-                }
-            }
-        }
-        Err(e) => log(&format!("rime: 加载失败: {}", e)),
-    }
-}
-
-/// 影子运行累计指标（`SHADOWSTAT` 可查询；进程生命周期内累计）。
-#[derive(Clone, Copy, Default)]
-struct ShadowStats {
-    /// 参与对比的查询数（空拼写不计）
-    total: u64,
-    /// 新旧首页第一项相同
-    top1_same: u64,
-    /// 新引擎首页第一项出现在旧引擎首页前 9 项内
-    native_top1_in_active: u64,
-    /// 旧引擎首页第一项出现在新引擎首页前 9 项内
-    active_top1_in_native: u64,
-    /// 旧引擎无候选
-    active_empty: u64,
-    /// 新引擎无候选
-    native_empty: u64,
-}
-
-struct ShadowState {
-    native: native::Native,
-    stats: ShadowStats,
-    logged_diffs: u32,
-    logged_total_diff: u64,
-}
-
-unsafe impl Send for ShadowState {}
-
-/// 影子运行开关：非 shadow 模式为 false 时 `shadow_compare` 直接返回（常规输入零额外开销）。
-static SHADOW_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static SHADOW: Mutex<Option<ShadowState>> = Mutex::new(None);
-/// 影子运行逐条差异日志上限（超过后只计数与输出汇总，避免刷爆 server.log）。
-const SHADOW_DIFF_LOG_MAX: u32 = 300;
-/// 影子运行每隔多少条查询在日志里输出一次汇总。
-const SHADOW_SUMMARY_EVERY: u64 = 100;
-
-/// 影子运行初始化：加载新引擎旁路会话（用户层只读；学习/上屏仍走旧宿主）。
-fn init_shadow_engine(cfg: &Config) {
-    let data_dir = native_data_dir();
-    let user = native_user_dir();
-    let fuzzy = fuzzy_list(&cfg.fuzzy);
-    match native::Native::load(
-        &data_dir,
-        &user,
-        &cfg.schema,
-        cfg.page.clamp(1, 10) as i32,
-        &fuzzy,
-        cfg.emoji,
-        cfg.learn,
-        cfg.trad,
-    ) {
-        Ok(mut n) => {
-            log(&format!(
-                "shadow: 影子会话就绪 schema={} data={}（上屏仍由旧宿主决定）",
-                n.current_schema(),
-                data_dir.display()
-            ));
-            if let Ok(mut g) = SHADOW.lock() {
-                *g = Some(ShadowState {
-                    native: n,
-                    stats: ShadowStats::default(),
-                    logged_diffs: 0,
-                    logged_total_diff: 0,
-                });
-            }
-            SHADOW_ON.store(true, Ordering::SeqCst);
-        }
-        Err(e) => log(&format!("shadow: 新引擎影子会话加载失败，对比停用: {}", e)),
-    }
-}
-
-fn shadow_summary_line(s: &ShadowStats) -> String {
-    let pct = |a: u64, b: u64| if b == 0 { 0.0 } else { a as f64 * 100.0 / b as f64 };
-    format!(
-        "shadow: summary total={} top1_same={} ({:.1}%) native_top1_in_active={} ({:.1}%) active_top1_in_native={} ({:.1}%) active_empty={} native_empty={}",
-        s.total,
-        s.top1_same,
-        pct(s.top1_same, s.total),
-        s.native_top1_in_active,
-        pct(s.native_top1_in_active, s.total),
-        s.active_top1_in_native,
-        pct(s.active_top1_in_native, s.total),
-        s.active_empty,
-        s.native_empty
-    )
-}
-
-/// 对同一拼写比较当前活动后端（旧宿主）与新引擎的首页候选；只统计与记日志，不改变任何输出。
-fn shadow_compare(spelling: &str, active: Option<&native::Candidates>) {
-    if spelling.is_empty() || !SHADOW_ON.load(Ordering::SeqCst) {
-        return;
-    }
-    let Ok(mut g) = SHADOW.lock() else { return };
-    let Some(sh) = g.as_mut() else { return };
-    let act_items: Vec<String> = active.map(|c| c.items.clone()).unwrap_or_default();
-    let nat = sh.native.candidates(spelling);
-    let nat_items = nat.items;
-    sh.stats.total += 1;
-    if act_items.is_empty() {
-        sh.stats.active_empty += 1;
-    }
-    if nat_items.is_empty() {
-        sh.stats.native_empty += 1;
-    }
-    let same = !act_items.is_empty()
-        && !nat_items.is_empty()
-        && act_items.first() == nat_items.first();
-    if same {
-        sh.stats.top1_same += 1;
-    }
-    if let Some(nt) = nat_items.first() {
-        if act_items.iter().take(9).any(|x| x == nt) {
-            sh.stats.native_top1_in_active += 1;
-        }
-    }
-    if let Some(at) = act_items.first() {
-        if nat_items.iter().take(9).any(|x| x == at) {
-            sh.stats.active_top1_in_native += 1;
-        }
-    }
-    if !same {
-        sh.logged_total_diff += 1;
-        if sh.logged_diffs < SHADOW_DIFF_LOG_MAX {
-            sh.logged_diffs += 1;
-            let a_top = act_items.first().map(|s| s.as_str()).unwrap_or("-");
-            let n_top = nat_items.first().map(|s| s.as_str()).unwrap_or("-");
-            log(&format!(
-                "shadow: diff sp={} active_top1={} native_top1={}",
-                spelling, a_top, n_top
-            ));
-        }
-    }
-    if sh.stats.total % SHADOW_SUMMARY_EVERY == 0 {
-        let line = shadow_summary_line(&sh.stats);
-        log(&line);
-    }
-}
-
-/// `SHADOWSTAT` 协议响应：`OK shadow <total> <top1_same> <native_top1_in_active> <active_top1_in_native> <active_empty> <native_empty> <diff_total>`。
-/// 未启用影子运行时 `total` 等全为 0（`enabled=0`）。
-fn shadow_stat_line() -> String {
-    let (enabled, s, diffs) = match SHADOW.lock() {
-        Ok(g) => match g.as_ref() {
-            Some(sh) => (1u8, sh.stats, sh.logged_total_diff),
-            None => (0u8, ShadowStats::default(), 0),
-        },
-        Err(_) => (0u8, ShadowStats::default(), 0),
-    };
-    format!(
-        "OK shadow enabled={} total={} top1_same={} native_in_active={} active_in_native={} active_empty={} native_empty={} diffs={}\n",
-        enabled,
-        s.total,
-        s.top1_same,
-        s.native_top1_in_active,
-        s.active_top1_in_native,
-        s.active_empty,
-        s.native_empty,
-        diffs
-    )
-}
-
-/// 取候选：优先 librime；不可用或无候选时回退演示词表。
+/// 取候选：来自自研引擎；无候选时回退演示词表。
 /// 返回 (候选, 来源, 页号, 是否末页)。
 /// 首页最多展示的符号候选数（数字/符号/表情）
 const SYMBOL_MAX: usize = 3;
@@ -1348,24 +969,9 @@ fn page_layout(engine: &[String], extra: &[&'static str], page_len: usize, ascii
 static LAST_SPELLING: Mutex<String> = Mutex::new(String::new());
 /// 最近一次候选窗请求的宿主 sink 窗口句柄（探针隐藏窗口；Shift 组合中上屏原文的投递目标）。
 static LAST_SINK: AtomicIsize = AtomicIsize::new(0);
-/// 最近一次 CAND 的（原始拼写, 纠错后实际送进 Rime 的拼写）：COMMIT 的拼写来自探针原文，
-/// 靠这里复用同一次纠错结果，避免提交时再算一遍（也避免会话状态被反复试探）。
+/// 最近一次 CAND 的（原始拼写, 实际送进引擎的拼写）：COMMIT 的拼写来自探针原文，
+/// 非符号面板等直出场景下两者相等（纠错由引擎内部完成，宿主不再改写拼写）。
 static LAST_EFF: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
-/// 仅全拼方案（rime_ice）启用自动纠错。
-static CORRECTION_ON: AtomicBool = AtomicBool::new(true);
-
-fn corrected_spelling(raw: &str, raw_items: &[String]) -> (Option<String>, bool) {
-    if !CORRECTION_ON.load(Ordering::Relaxed) {
-        return (None, false);
-    }
-    let raw_first = raw_items.first().map(|s| s.as_str()).unwrap_or("");
-    correct::correct(raw, raw_first, |alt| {
-        with_engine(|r| r.candidates(alt))
-            .and_then(|c| c.items.first().cloned())
-            .map(|w| correct::freq(&w))
-            .unwrap_or(0)
-    })
-}
 
 /// 用户选词频率表（word → 累计选词次数），用于动态词频：用过的词排前、用得多的最前。
 /// 来源两路：服务端每次 COMMIT 自记 `%LOCALAPPDATA%\Zime\userfreq.tsv`（追加写，读时取最大），
@@ -1397,12 +1003,11 @@ fn freq_map() -> Arc<HashMap<String, u32>> {
             }
         }
     }
-    let c = dict_ctx();
-    if let Some(snap) = dict::read_snapshot(&c.snap_path) {
-        for e in dict::active_entries(&snap) {
-            if is_han_word(&e.word) {
-                let n = e.commits.clamp(0, u32::MAX as i64) as u32;
-                let en = m.entry(e.word.clone()).or_insert(0);
+    // 引擎用户词库里的累计次数（跨设备同步后也并入：取两路最大值）
+    if let Some(rows) = with_native(|n| n.learned_words()) {
+        for (word, _code, n) in rows {
+            if is_han_word(&word) {
+                let en = m.entry(word).or_insert(0);
                 if n > *en {
                     *en = n;
                 }
@@ -1450,14 +1055,14 @@ fn bump_freq(word: &str) {
 
 // ---------------------------------------------------------------- 用户词典收录门槛（防误学）
 //
-// librime 默认「选中即学」：任何一次上屏（含按错候选、打错拼音纠错、单字、部分提交前缀、
+// 引擎 默认「选中即学」：任何一次上屏（含按错候选、打错拼音纠错、单字、部分提交前缀、
 // 组合句）都会立刻写进用户词库，久而久之错词越积越多、还会反过来顶到候选前面。
 // 这里在提交路径上加一道门槛：
 //   - 只考虑「完整上屏的纯汉字多字词」（2~8 字）；单字、英文/符号、表情与部分提交前缀
-//     （rest 非空）不学，走 `legacy::commit_quiet`。
+//     （rest 非空）不学，走引擎的安静提交 `commit_quiet`。
 //   - 首次上屏即放行（旧版要同一个词上屏满 2 次才放行，自造词几乎永远学不进去），
-//     让 librime 真正收录；同时把「词典里没有的自造词」记进 Zime 自己的自造词库
-//     `learned_words.tsv`，下次同一拼写直接注入首页靠前位置（不依赖 librime 认不认识它）。
+//     让 引擎 真正收录；同时把「词典里没有的自造词」记进 Zime 自己的自造词库
+//     `learned_words.tsv`，下次同一拼写直接注入首页靠前位置（不依赖 引擎 认不认识它）。
 //   - 待定记录（旧版兼容）仍存 `%LOCALAPPDATA%\Zime\learn_pending.tsv`，30 天过期。
 
 /// 新词收录门槛：同一(词, 拼写)上屏满 1 次即写入词库（旧版 2 次，自造词基本学不进去）。
@@ -1494,10 +1099,9 @@ impl LearnGate {
             return;
         }
         self.loaded = true;
-        let c = dict_ctx();
-        if let Some(snap) = dict::read_snapshot(&c.snap_path) {
-            for e in dict::active_entries(&snap) {
-                self.known.insert(e.word.clone());
+        if let Some(rows) = with_native(|n| n.learned_words()) {
+            for (word, _code, _count) in rows {
+                self.known.insert(word);
             }
         }
         let now = now_secs();
@@ -1540,7 +1144,7 @@ impl LearnGate {
     }
 }
 
-/// 这次提交能否让 librime 学词（规划阶段，尚未提交）：返回 (是否放行, 是否需要在成功后记账)。
+/// 这次提交能否让 引擎 学词（规划阶段，尚未提交）：返回 (是否放行, 是否需要在成功后记账)。
 /// 放行时为新词第二次上屏（或已收录旧词）；记账表示这次提交成功后要更新待定/已收录状态。
 fn learn_gate_plan(eff: &str, word: &str) -> (bool, bool) {
     // 只学「纯汉字多字词」（2~8 字）：单字、英文/符号/表情不学。
@@ -1583,8 +1187,8 @@ fn learn_gate_commit(eff: &str, word: &str, allowed: bool) {
     if allowed {
         st.known.insert(word.to_string());
         st.pending.remove(&key);
-        // 繁体模式下上屏的词来自 librime 的繁简转换，不是「词典未收录的自造词」：
-        // 只让 librime 自己记，不写入 Zime 自造词库，否则回到简体模式后会被注入到简体词前面
+        // 繁体模式下上屏的词来自 引擎 的繁简转换，不是「词典未收录的自造词」：
+        // 只让 引擎 自己记，不写入 Zime 自造词库，否则回到简体模式后会被注入到简体词前面
         // （例如繁体模式选过「中國」后，简体模式打 zhongguo 首位变成「中國」）。
         if !status_now().trad {
             learned_add(eff, word);
@@ -1615,7 +1219,7 @@ fn learn_gate_invalidate() {
 //
 // 用户完整上屏的「词典未收录的纯汉字多字词」（自造词/长句），学习门槛放行时写进
 // `%LOCALAPPDATA%\Zime\learned_words.tsv`（拼写<Tab>词）。候选阶段：命中的自造词直接
-// 注入首页，并在排序里排在置顶 / 自定义词之后、词频与引擎顺序之前 —— 即使 librime
+// 注入首页，并在排序里排在置顶 / 自定义词之后、词频与引擎顺序之前 —— 即使 引擎
 // 词库没有这个词，下次输入同一拼写也能立刻在候选里看到并排前。
 static LEARNED: Mutex<Option<Arc<Vec<(String, String)>>>> = Mutex::new(None);
 /// 自造词库上限：超出后淘汰最早记入的（先入先出），避免长句误选无限累积。
@@ -2735,8 +2339,8 @@ fn bump_rank_gen() {
 }
 
 /// 排序结果缓存：只存「排序后的下标序列」不存候选文本。
-/// key = (拼写, 候选集合哈希, RANK_GEN, CFG_GEN, 纠错开关)。上限 256 条，满了整体清空。
-static RANK_CACHE: Mutex<Option<HashMap<(String, u64, u64, u64, bool), Arc<Vec<usize>>>>> =
+/// key = (拼写, 候选集合哈希, RANK_GEN, CFG_GEN)。上限 256 条，满了整体清空。
+static RANK_CACHE: Mutex<Option<HashMap<(String, u64, u64, u64), Arc<Vec<usize>>>>> =
     Mutex::new(None);
 const RANK_CACHE_MAX: usize = 256;
 
@@ -2758,9 +2362,8 @@ fn rank_cache_key(
     items: &[String],
     gen: u64,
     cfg_gen: u64,
-    correction: bool,
-) -> (String, u64, u64, u64, bool) {
-    (spelling.to_string(), rank_items_hash(items), gen, cfg_gen, correction)
+) -> (String, u64, u64, u64) {
+    (spelling.to_string(), rank_items_hash(items), gen, cfg_gen)
 }
 
 fn apply_rank_order(items: &[String], orig: &[usize], order: &[usize]) -> (Vec<String>, Vec<usize>) {
@@ -2777,14 +2380,14 @@ fn apply_rank_order(items: &[String], orig: &[usize], order: &[usize]) -> (Vec<S
 /// 全拼方案下，引擎带进来的模糊/邻键纠错候选（拼音与当前拼写不一致，如 moshi 里的「你是」）
 /// 排在精确候选之后，避免它们在别处被选过很多次后靠使用次数顶成首位。
 /// `items` 与 `orig` 同步重排返回。
-/// 结果按 (拼写, 候选集合, RANK_GEN, CFG_GEN, 纠错开关) 缓存排序下标，命中时不再读配置或逐词查读音。
+/// 结果按 (拼写, 候选集合, RANK_GEN, CFG_GEN) 缓存排序下标，命中时不再读配置或逐词查读音。
 fn rank_items(spelling: &str, items: &[String], orig: &[usize]) -> (Vec<String>, Vec<usize>) {
     if items.len() <= 1 {
         return (items.to_vec(), orig.to_vec());
     }
     let gen = RANK_GEN.load(Ordering::SeqCst);
     let cfg_gen = CFG_GEN.load(Ordering::SeqCst);
-    let cache_key = rank_cache_key(spelling, items, gen, cfg_gen, CORRECTION_ON.load(Ordering::Relaxed));
+    let cache_key = rank_cache_key(spelling, items, gen, cfg_gen);
     if let Ok(g) = RANK_CACHE.lock() {
         if let Some(map) = g.as_ref() {
             if let Some(order) = map.get(&cache_key) {
@@ -2801,11 +2404,12 @@ fn rank_items(spelling: &str, items: &[String], orig: &[usize]) -> (Vec<String>,
     let multi_syllable = syllables >= 2;
     let ascii_input = ascii_word_input(spelling);
     let ascii_key = spelling.to_ascii_lowercase();
-    // 拼音匹配校验只在全拼方案启用（双拼的拼写是键位码，不是拼音，不参与校验）。
-    let exact_check = CORRECTION_ON.load(Ordering::Relaxed);
-    // 模糊音感知：模糊开启时把词典读音与拼写都按当前规则折叠后再比，
+    // 只读一次配置：全拼方案启用拼音匹配校验（双拼的拼写是键位码，不参与校验）；
+    // 模糊开启时把词典读音与拼写都按当前规则折叠后再比，
     // 否则 mingming / minmin 这类变体会被「精确匹配位」区别对待，候选顺序完全不同。
-    let fuzzy = correct::FuzzyFold::from_csv(&load_config().fuzzy);
+    let cfg = load_config();
+    let exact_check = cfg.schema == "rime_ice";
+    let fuzzy = correct::FuzzyFold::from_csv(&cfg.fuzzy);
     let folded_want = fuzzy.fold_spelling(spelling);
     let pinyin_match = |w: &str| -> Option<bool> {
         if fuzzy.is_inert() {
@@ -2942,7 +2546,7 @@ impl PSlot {
 }
 
 /// v 键符号面板的分类表：(引擎拼写代码, 面板显示名)。
-/// 键名与 rime-ice 的 symbols_v.yaml 一致（直接送 librime 的 `v` 模式出符号候选）；
+/// 键名沿用符号表 `symbols_v.yaml` 的分类代码（直接送引擎的 `v` 模式出符号候选）；
 /// 顺序按常用程度排：第一页是符号/标点/箭头/数学/圆数字/电脑键盘/表情/天气/音乐。
 const V_SYMBOL_CATS: &[(&str, &str)] = &[
     ("vfh", "符号"),
@@ -3092,23 +2696,23 @@ fn v_sym_show(code: &str, page: usize) -> Option<(Vec<String>, Vec<PSlot>, usize
     Some((items, slots, page, page + 1 >= total))
 }
 
-/// 首页被符号注入/emoji 挤掉、未能显示出来的 librime 首页候选（溢出页）。
-/// 它们原本在 librime 第 0 页里，但首页重排只显示了其中一部分；
-/// librime 自己的下一页从第 10 项开始，被挤掉的项若不顺延就永远翻不到。
+/// 首页被符号注入/emoji 挤掉、未能显示出来的 引擎 首页候选（溢出页）。
+/// 它们原本在 引擎 第 0 页里，但首页重排只显示了其中一部分；
+/// 引擎 自己的下一页从第 10 项开始，被挤掉的项若不顺延就永远翻不到。
 #[derive(Clone)]
 struct OverflowPage {
     /// 实际引擎拼写（纠错后的）
     spelling: String,
     items: Vec<String>,
-    /// 每个位置对应 librime 第 0 页的原始下标（COMMIT 直接选它）
+    /// 每个位置对应 引擎 第 0 页的原始下标（COMMIT 直接选它）
     slots: Vec<PSlot>,
-    /// librime 第 0 页是否已是尾页（决定溢出页是否也是最后一页）
+    /// 引擎 第 0 页是否已是尾页（决定溢出页是否也是最后一页）
     last: bool,
 }
 static OVERFLOW: Mutex<Option<OverflowPage>> = Mutex::new(None);
 
-/// 当前虚拟页状态：(拼写, 页码)。页码 -1 = 正在显示溢出页（librime 实际停在 0 页）；
-/// 0 = 首页；k≥1 = librime 实际第 k 页。翻页时用它判断方向与是否需要回首页/回溢出页。
+/// 当前虚拟页状态：(拼写, 页码)。页码 -1 = 正在显示溢出页（引擎 实际停在 0 页）；
+/// 0 = 首页；k≥1 = 引擎 实际第 k 页。翻页时用它判断方向与是否需要回首页/回溢出页。
 static VPAGE: Mutex<(String, i32)> = Mutex::new((String::new(), 0));
 
 /// 最近一次排好的页面（实际拼写, 每个显示位置的来源）。
@@ -3119,6 +2723,12 @@ static LAST_ITEMS: Mutex<(String, Vec<String>)> = Mutex::new((String::new(), Vec
 
 /// 首页已注入的符号候选（拼写, 文本）：后续页从引擎候选里剔除同项，避免同一条符号翻页后又出现。
 static SHOWN_SYMS: Mutex<(String, Vec<String>)> = Mutex::new((String::new(), Vec::new()));
+
+/// 当前拼写在本轮「更早页面」已展示过的候选文本集合（拼写, 文本）：
+/// 首页（含注入符号）→ 溢出页 → 多音节补充字页，按此顺序累加。
+/// 补充字页按它去重；引擎后续页（第 2 页起）也从候选中剔除这些文本，
+/// 避免首页/符号/补充页与引擎后续单字页重复出现（跨页候选必须互不重复）。
+static SHOW_SEEN: Mutex<(String, Vec<String>)> = Mutex::new((String::new(), Vec::new()));
 
 /// 多音节补充候选的长度阈值：拼写能切成不少于这么多音节时启用（单音节走原引擎候选）。
 /// 2~3 音节的「名字 / 逐字」输入（huxiaowei、xiaowei）同样需要能逐音节选到常用字。
@@ -3135,17 +2745,17 @@ struct LongPiece {
 }
 
 /// 多音节补充模式的一次会话状态：首页之后先显示按音节补充的常用字页（逐字页），
-/// 翻完再接着进入 librime 引擎的后续页（第 2 页起）。
+/// 翻完再接着进入 引擎的后续页（第 2 页起）。
 struct LongState {
     spelling: String,
     syls: Vec<String>,
     pieces: Vec<LongPiece>,
     page_size: usize,
-    /// 当前停留在补充字第几页（None = 在 librime 引擎页里）
+    /// 当前停留在补充字第几页（None = 在 引擎页里）
     extra_page: Option<usize>,
-    /// librime 引擎当前页号（在补充页时引擎已翻回首页 0）
+    /// 引擎当前页号（在补充页时引擎已翻回首页 0）
     cur_engine_page: usize,
-    /// librime 首页是否就是尾页（引擎只有一页：补完字后没有引擎后续页可翻）
+    /// 引擎 首页是否就是尾页（引擎只有一页：补完字后没有引擎后续页可翻）
     engine_tail_on_first: bool,
 }
 
@@ -3156,9 +2766,14 @@ static LONG_STATE: Mutex<Option<LongState>> = Mutex::new(None);
 /// 1) 该音节词频前 LONG_CHARS_PER_SYL 个常用字；
 /// 2) 首页候选词（`words`）中出现过的该音节字——词里刚看到的字必须能以单字选回
 ///    （否则「词里有这个字、翻页却没有这个单字」，生僻词逐字选时卡死）；
-/// 3) 第二个音节起再补该音节全部字表（librime 后续单字页只列第一个音节的单字，
+/// 3) 第二个音节起再补该音节全部字表（引擎 后续单字页只列第一个音节的单字，
 ///    后续音节的生僻字若不补全就永远选不到）。
-fn long_pieces(spelling: &str, words: &[String]) -> Option<(Vec<String>, Vec<LongPiece>)> {
+/// `exclude` 为首页与溢出页已经展示过的候选文本：补充字页不再重复这些项。
+fn long_pieces(
+    spelling: &str,
+    words: &[String],
+    exclude: &[String],
+) -> Option<(Vec<String>, Vec<LongPiece>)> {
     if spelling.is_empty() || !spelling.bytes().all(|b| b.is_ascii_lowercase()) {
         return None;
     }
@@ -3169,7 +2784,7 @@ fn long_pieces(spelling: &str, words: &[String]) -> Option<(Vec<String>, Vec<Lon
     let mut pieces: Vec<LongPiece> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     let mut add = |syl: usize, w: String| {
-        if !w.is_empty() && !seen.contains(&w) {
+        if !w.is_empty() && !seen.contains(&w) && !exclude.iter().any(|x| x == &w) {
             seen.push(w.clone());
             pieces.push(LongPiece { syl, word: w });
         }
@@ -3203,7 +2818,7 @@ fn long_pieces(spelling: &str, words: &[String]) -> Option<(Vec<String>, Vec<Lon
                 }
             }
         }
-        // 后续音节补全量字表（第一音节由 librime 单字页覆盖）
+        // 后续音节补全量字表（第一音节由 引擎 单字页覆盖）
         if i >= 1 {
             for w in correct::syllable_chars(s, usize::MAX) {
                 add(i, w);
@@ -3218,7 +2833,7 @@ fn long_pieces(spelling: &str, words: &[String]) -> Option<(Vec<String>, Vec<Lon
 
 /// 补充候选的第 page 页（从 0 起）：每页 page_size 个常用字，来源记 PSlot::Long。
 /// 补充页排在首页之后（显示页号从 1 起）；返回（本页文本，本页来源，显示页号，是否整体尾页）。
-/// 补充末页只有在 librime 引擎本身只有一页（首页即尾页）时才算整体尾页。
+/// 补充末页只有在 引擎本身只有一页（首页即尾页）时才算整体尾页。
 fn long_extra_page(st: &LongState, page: usize) -> (Vec<String>, Vec<PSlot>, usize, bool) {
     let ps = st.page_size.max(1);
     let total = st.pieces.len().div_ceil(ps).max(1);
@@ -3249,7 +2864,7 @@ fn long_active(spelling: &str) -> bool {
 }
 
 /// 当前拼写是否正停在多音节补充字页上（extra_page 为 Some）。
-/// 此时 VPAGE 仍是 0（librime 停在首页），overflow_flip 不能把这一页当成首页处理。
+/// 此时 VPAGE 仍是 0（引擎 停在首页），overflow_flip 不能把这一页当成首页处理。
 fn long_in_extra(spelling: &str) -> bool {
     LONG_STATE
         .lock()
@@ -3261,10 +2876,51 @@ fn long_in_extra(spelling: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// 多音节补充翻页：翻页顺序为 首页 → 溢出页(若有) → 补充字页 0..N-1 → librime 引擎第 2 页起。
+/// 从首个引擎翻页结果出发，按 `forward` 方向找到第一个「去重后仍有候选显示」的引擎页：
+/// 后续引擎页可能与首页/溢出页/补充字页内容重复，被 SHOW_SEEN 过滤后整页为空时需要继续翻页。
+/// 返回（最终引擎输出、显示候选、槽位、引擎页号）；找不到（已到末尾或中间全为空）返回 None。
+fn engine_nonempty_page(
+    spelling: &str,
+    forward: bool,
+    first: native::Candidates,
+) -> Option<(native::Candidates, Vec<String>, Vec<PSlot>, usize)> {
+    let mut c = first;
+    for _ in 0..256 {
+        let page_no = c.page_no.max(0) as usize;
+        let (items, _) = page_items(spelling, &c);
+        if !items.is_empty() {
+            let slots = LAST_PAGE
+                .lock()
+                .ok()
+                .and_then(|g| if g.0 == spelling { Some(g.1.clone()) } else { None })
+                .unwrap_or_default();
+            return Some((c, items, slots, page_no));
+        }
+        if forward {
+            if c.is_last_page {
+                return None;
+            }
+        } else if page_no <= 1 {
+            // 引擎第 2 页往回找到第 1 页仍为空：交给调用方回退到补充末页/首页
+            return None;
+        }
+        let next = with_engine(|r| r.flip(forward))?;
+        if next.items.is_empty() {
+            return None;
+        }
+        let np = next.page_no.max(0) as usize;
+        if np == page_no || (!forward && np == 0) {
+            return None;
+        }
+        c = next;
+    }
+    None
+}
+
+/// 多音节补充翻页：翻页顺序为 首页 → 溢出页(若有) → 补充字页 0..N-1 → 引擎第 2 页起。
 /// 往回翻对称（引擎第 2 页 → 补充末页 → … → 补充首页 → 溢出页/首页）。
-/// 在补充页时 librime 始终停在首页，离开补充页往引擎方向翻时才让它翻到第 1 页。
-/// 返回（本页文本，本页来源，显示页号，是否尾页）；None 表示不在补充模式或该由 librime 自己翻页。
+/// 在补充页时 引擎 始终停在首页，离开补充页往引擎方向翻时才让它翻到第 1 页。
+/// 返回（本页文本，本页来源，显示页号，是否尾页）；None 表示不在补充模式或该由 引擎 自己翻页。
 /// 显示页号：首页 0；补充页 1..total；引擎第 p 页（p≥1）为 total+p（保持连续不重号）。
 fn long_flip(spelling: &str, forward: bool) -> Option<(Vec<String>, Vec<PSlot>, usize, bool)> {
     let (extra, cur_page, total, tail_on_first) = {
@@ -3299,8 +2955,8 @@ fn long_flip(spelling: &str, forward: bool) -> Option<(Vec<String>, Vec<PSlot>, 
         }
         Some(long_extra_page(st, page))
     };
-    // 把一次 librime 翻页结果整理成对外返回：走 page_items（非首页原样透传＋汉字分区）并取回槽位。
-    let engine_page = |c: &legacy::Candidates, page_no: usize, tail: bool| -> Option<(Vec<String>, Vec<PSlot>, usize, bool)> {
+    // 把一次 引擎 翻页结果整理成对外返回：走 page_items（非首页原样透传＋汉字分区）并取回槽位。
+    let engine_page = |c: &native::Candidates, page_no: usize, tail: bool| -> Option<(Vec<String>, Vec<PSlot>, usize, bool)> {
         let (items, _) = page_items(spelling, c);
         let slots = LAST_PAGE
             .lock()
@@ -3316,27 +2972,37 @@ fn long_flip(spelling: &str, forward: bool) -> Option<(Vec<String>, Vec<PSlot>, 
                     set_state(Some(k + 1), 0, tail_on_first);
                     return extra_result(k + 1);
                 }
-                // 补充末页再往后：进入 librime 引擎第 2 页；引擎只有一页时原地不动（已是整体尾页）
+                // 补充末页再往后：进入 引擎第 2 页；引擎只有一页时原地不动（已是整体尾页）
                 if tail_on_first {
                     return extra_result(k);
                 }
-                let c = with_engine(|r| r.flip(true))?;
-                if c.items.is_empty() {
+                let c0 = with_engine(|r| r.flip(true))?;
+                if c0.items.is_empty() {
                     return None;
                 }
-                let page_no = c.page_no.max(0) as usize;
-                if page_no == 0 {
+                if c0.page_no.max(0) as usize == 0 {
                     // 引擎翻不动（只有首页）：停在补充末页
                     set_state(Some(k), 0, true);
                     return extra_result(k);
                 }
-                set_state(None, page_no, false);
-                engine_page(&c, page_no, c.is_last_page)
+                // 引擎后续页可能整页都与首页/补充字页重复：跳过空页，直到有可显示内容或到引擎尾
+                match engine_nonempty_page(spelling, true, c0) {
+                    Some((c, items, slots, page_no)) => {
+                        set_state(None, page_no, false);
+                        Some((items, slots, total + page_no, c.is_last_page))
+                    }
+                    None => {
+                        // 引擎后续页全部与前面重复：停在补充末页并标为整体尾页
+                        set_state(Some(k), 0, true);
+                        let (items, slots, page, _) = extra_result(k)?;
+                        Some((items, slots, page, true))
+                    }
+                }
             } else if k > 0 {
                 set_state(Some(k - 1), 0, tail_on_first);
                 extra_result(k - 1)
             } else {
-                // 补充首页往回：有溢出页先回溢出页，否则回首页（librime 仍停在首页）
+                // 补充首页往回：有溢出页先回溢出页，否则回首页（引擎 仍停在首页）
                 let over = {
                     let g = OVERFLOW.lock().ok()?;
                     match g.as_ref() {
@@ -3369,7 +3035,7 @@ fn long_flip(spelling: &str, forward: bool) -> Option<(Vec<String>, Vec<PSlot>, 
         None => {
             if forward {
                 if cur_page == 0 {
-                    // 首页 → 补充字页 0（librime 停在首页；顺带把溢出页的 vp=-1 复位为首页）
+                    // 首页 → 补充字页 0（引擎 停在首页；顺带把溢出页的 vp=-1 复位为首页）
                     set_state(Some(0), 0, tail_on_first);
                     if let Ok(mut g) = VPAGE.lock() {
                         if g.0 == spelling {
@@ -3379,23 +3045,29 @@ fn long_flip(spelling: &str, forward: bool) -> Option<(Vec<String>, Vec<PSlot>, 
                     return extra_result(0);
                 }
                 // 引擎第 2 页起：正常往后翻；已在尾页再往后则原地返回同一页
-                let c = with_engine(|r| r.flip(true))?;
-                if c.items.is_empty() {
+                let c0 = with_engine(|r| r.flip(true))?;
+                if c0.items.is_empty() {
                     return None;
                 }
-                let page_no = c.page_no.max(0) as usize;
-                if page_no == cur_page && c.is_last_page {
-                    return engine_page(&c, page_no, true);
-                }
-                if page_no <= cur_page {
+                let p0 = c0.page_no.max(0) as usize;
+                if p0 <= cur_page {
+                    if p0 == cur_page && c0.is_last_page {
+                        return engine_page(&c0, p0, true);
+                    }
                     return None;
                 }
-                set_state(None, page_no, tail_on_first);
-                engine_page(&c, page_no, c.is_last_page)
+                match engine_nonempty_page(spelling, true, c0) {
+                    Some((c, items, slots, page_no)) => {
+                        set_state(None, page_no, tail_on_first);
+                        Some((items, slots, total + page_no, c.is_last_page))
+                    }
+                    // 后续页全部与前面重复：视作已到末尾（返回 None 让协议回 OK，前端按尾页处理）
+                    None => None,
+                }
             } else if cur_page == 0 {
                 None
             } else if cur_page == 1 {
-                // 引擎第 2 页往回 → 补充末页（librime 翻回首页）
+                // 引擎第 2 页往回 → 补充末页（引擎 翻回首页）
                 let _ = with_engine(|r| r.flip(false));
                 set_state(Some(total - 1), 0, tail_on_first);
                 if let Ok(mut g) = VPAGE.lock() {
@@ -3405,25 +3077,46 @@ fn long_flip(spelling: &str, forward: bool) -> Option<(Vec<String>, Vec<PSlot>, 
                 }
                 extra_result(total - 1)
             } else {
-                let c = with_engine(|r| r.flip(false))?;
-                if c.items.is_empty() {
+                let c0 = with_engine(|r| r.flip(false))?;
+                if c0.items.is_empty() {
                     return None;
                 }
-                let page_no = c.page_no.max(0) as usize;
-                if page_no == 0 {
+                let p0 = c0.page_no.max(0) as usize;
+                if p0 == 0 {
                     // 理论上不会（cur_page==1 已单独处理）：保守回到补充末页
                     set_state(Some(total - 1), 0, tail_on_first);
                     return extra_result(total - 1);
                 }
-                set_state(None, page_no, tail_on_first);
-                engine_page(&c, page_no, c.is_last_page)
+                match engine_nonempty_page(spelling, false, c0) {
+                    Some((c, items, slots, page_no)) => {
+                        set_state(None, page_no, tail_on_first);
+                        Some((items, slots, total + page_no, c.is_last_page))
+                    }
+                    None => {
+                        // 中间引擎页全与前面重复：直接回补充末页（补充页期间引擎必须停在首页）
+                        for _ in 0..256 {
+                            match with_engine(|r| r.flip(false)) {
+                                Some(c) if c.page_no.max(0) as usize == 0 => break,
+                                Some(_) => continue,
+                                None => break,
+                            }
+                        }
+                        set_state(Some(total - 1), 0, tail_on_first);
+                        if let Ok(mut g) = VPAGE.lock() {
+                            if g.0 == spelling {
+                                g.1 = 0;
+                            }
+                        }
+                        extra_result(total - 1)
+                    }
+                }
             }
         }
     }
 }
 
 /// 把一页引擎候选按首页规则排列，同时给出每个显示位置对应的引擎原始下标/符号下标。
-fn arrange_slots(spelling: &str, c: &legacy::Candidates) -> (Vec<String>, Vec<PSlot>, bool) {
+fn arrange_slots(spelling: &str, c: &native::Candidates) -> (Vec<String>, Vec<PSlot>, bool) {
     let n = c.items.len();
     if c.page_no.max(0) != 0 {
         // 非首页：剔除首页已注入过的符号项（它们已经在首页出现过），其余候选按「汉字词在前、
@@ -3433,10 +3126,15 @@ fn arrange_slots(spelling: &str, c: &legacy::Candidates) -> (Vec<String>, Vec<PS
             .lock()
             .map(|g| if g.0 == spelling { g.1.clone() } else { Vec::new() })
             .unwrap_or_default();
+        // 前序页（首页 / 溢出页 / 多音节补充字页）已经展示过的文本：引擎后续页不再重复显示
+        let seen_all = SHOW_SEEN
+            .lock()
+            .map(|g| if g.0 == spelling { g.1.clone() } else { Vec::new() })
+            .unwrap_or_default();
         let mut words: Vec<(String, PSlot)> = Vec::with_capacity(n);
         let mut others: Vec<(String, PSlot)> = Vec::with_capacity(n);
         for (i, w) in c.items.iter().enumerate() {
-            if shown.iter().any(|s| s == w) {
+            if shown.iter().any(|s| s == w) || seen_all.iter().any(|s| s == w) {
                 continue;
             }
             if is_word_text(w) {
@@ -3464,7 +3162,7 @@ fn arrange_slots(spelling: &str, c: &legacy::Candidates) -> (Vec<String>, Vec<PS
     // 命中精确符号码时不在 page_layout 的空位补符号，统一交给 page_items 在首页末尾追加，
     // 既保证符号可见，也绝不占用字词槽位或与其他路径重复注入。
     let layout = page_layout(&eng, &extra, c.page_size.max(1) as usize, ascii_word_input(spelling));
-    // 首页没能排进去的 librime 首页候选（被 emoji/符号注入挤掉的尾部项）：
+    // 首页没能排进去的 引擎 首页候选（被 emoji/符号注入挤掉的尾部项）：
     // 按重排后的顺序记下来，下一翻页先显示它们，避免这些字永远翻不到。
     let mut used = vec![false; eng.len()];
     for sl in &layout {
@@ -3478,6 +3176,13 @@ fn arrange_slots(spelling: &str, c: &legacy::Candidates) -> (Vec<String>, Vec<PS
     let mut over_slots: Vec<PSlot> = Vec::new();
     for ei in 0..eng.len() {
         if !used[ei] {
+            // 首页已显示的文本（含被拆成独立项的表情共用项）不再进溢出页，避免同页/跨页重复
+            if eng.iter().enumerate().any(|(k, w)| used[k] && w == &eng[ei]) {
+                continue;
+            }
+            if over_items.iter().any(|x| x == &eng[ei]) {
+                continue;
+            }
             over_items.push(eng[ei].clone());
             over_slots.push(PSlot::Engine(orig.get(ei).copied().unwrap_or(ei)));
         }
@@ -3529,7 +3234,7 @@ fn arrange_slots(spelling: &str, c: &legacy::Candidates) -> (Vec<String>, Vec<PS
 /// 注入词插在已有置顶词之后（保持「置顶 > 自定义 > 词频 > 原顺序」），其余插在页首之前的第一非置顶位置。
 /// 同时记下每个位置的真实来源（LAST_PAGE）供 COMMIT 精确取词。
 /// 返回（最终显示候选, 首页是否含注入的符号类候选）。
-fn page_items(spelling: &str, c: &legacy::Candidates) -> (Vec<String>, bool) {
+fn page_items(spelling: &str, c: &native::Candidates) -> (Vec<String>, bool) {
     let (mut items, mut slots, mut has_sym) = arrange_slots(spelling, c);
     if c.page_no.max(0) == 0 {
         let inj = inject_words(spelling, &items);
@@ -3584,11 +3289,24 @@ fn page_items(spelling: &str, c: &legacy::Candidates) -> (Vec<String>, bool) {
                 .iter()
                 .filter(|w| !is_word_text(w) && items.iter().any(|x| x.as_str() == **w))
                 .count();
+            // 溢出页里即将显示的候选（如被首页字词挤出的表情项）：首页末尾不再重复追加同一符号
+            let over_items: Vec<String> = OVERFLOW
+                .lock()
+                .ok()
+                .and_then(|g| {
+                    g.as_ref()
+                        .filter(|o| o.spelling == spelling)
+                        .map(|o| o.items.clone())
+                })
+                .unwrap_or_default();
             for (si, w) in extra.iter().enumerate() {
                 if added >= EXTRA_SYM_ON_HOME || items.len() >= cap {
                     break;
                 }
-                if items.iter().any(|x| x == w) || shown.iter().any(|x| x == w) {
+                if items.iter().any(|x| x == w)
+                    || shown.iter().any(|x| x == w)
+                    || over_items.iter().any(|x| x == w)
+                {
                     continue;
                 }
                 shown.push((*w).to_string());
@@ -3631,6 +3349,10 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
     if let Ok(mut g) = LONG_STATE.lock() {
         *g = None;
     }
+    // 新的拼写重新累计「已展示候选」，首页算完后再写入首屏内容
+    if let Ok(mut g) = SHOW_SEEN.lock() {
+        *g = (String::new(), Vec::new());
+    }
     // v 键符号面板：单独一个 v 时不问引擎要英文词，改为展示内置符号分类面板；
     // 选中分类后探针会把拼写切成 v<代码>（如 vfh），后续由引擎原生出该分类符号。
     if spelling == "v" {
@@ -3654,7 +3376,7 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
         *g = 0;
     }
     // v 键符号面板的分类内页：拼写命中符号代码（如 vfh、vyy、v1）时直接用内置符号数据分页显示，
-    // 不送 librime（引擎的 v 模式会把同拼写的拼音词/英文词混进符号里，如 vsz 首页出现"吧在"）。
+    // 不送 引擎（引擎的 v 模式会把同拼写的拼音词/英文词混进符号里，如 vsz 首页出现"吧在"）。
     if symbols_v::lookup(spelling).is_some() {
         if let Ok(mut g) = LAST_SPELLING.lock() {
             g.clear();
@@ -3673,60 +3395,65 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
     if let Ok(mut g) = V_SYM.lock() {
         *g = (String::new(), 0);
     }
-    let mut eff = spelling.to_string();
-    let mut queried = with_engine(|r| r.candidates(spelling));
-    // 自动纠错：先看原拼写首候选是否已是常用词；否则尝试重复字母/相邻对调等手误纠正。
-    if let Some(ref c) = queried {
-        if !c.items.is_empty() {
-            let (corr, probed) = corrected_spelling(spelling, &c.items);
-            if let Some(cs) = corr {
-                eff = cs;
-                queried = with_engine(|r| r.candidates(&eff));
-            } else if probed {
-                // 试探过别的拼写：把引擎会话恢复到原拼写
-                queried = with_engine(|r| r.candidates(spelling));
-            }
-        }
-    }
-    if eff != spelling {
-        log(&format!("CORRECT {:?} -> {:?}", spelling, eff));
-    }
+    let eff = spelling.to_string();
+    // 纠错（模糊音/邻键容错）由引擎会话内部完成，宿主只按原拼写查询
+    let queried = with_engine(|r| r.candidates(spelling));
     if let Ok(mut g) = LAST_SPELLING.lock() {
         *g = eff.clone();
     }
     if let Ok(mut g) = LAST_EFF.lock() {
         *g = (spelling.to_string(), eff.clone());
     }
-    // 影子运行：旧宿主结果照常往下走，新引擎在旁路对最终拼写求候选并累计一致性指标
-    if SHADOW_ON.load(Ordering::SeqCst) {
-        shadow_compare(&eff, queried.as_ref());
-    }
     if let Some(c) = queried {
         if !c.items.is_empty() {
             let page_no = c.page_no.max(0) as usize;
             let (items, layout_has_sym) = page_items(&eff, &c);
             // 多音节拼写（音节数 ≥ 2）：准备按音节补充的常用字候选。
-            // 首页仍按原规则排列；翻页顺序为 首页 → 溢出页(若有) → 补充字页 → librime 引擎第 2 页起（见 long_flip）。
+            // 首页仍按原规则排列；翻页顺序为 首页 → 溢出页(若有) → 补充字页 → 引擎第 2 页起（见 long_flip）。
             let mut long_on = false;
             if page_no == 0 {
-                let st = long_pieces(&eff, &c.items).map(|(syls, pieces)| LongState {
-                    spelling: eff.clone(),
-                    syls,
-                    pieces,
-                    page_size: c.page_size.max(1) as usize,
-                    extra_page: None,
-                    cur_engine_page: 0,
-                    engine_tail_on_first: c.is_last_page,
+                // 首屏展示集合：首页最终显示项（含注入符号）+ 溢出页待显示的引擎首页剩余项；
+                // 补充字页与引擎后续页都不得再重复它们（跨页候选互不重复）。
+                let mut shown_now: Vec<String> = items.clone();
+                if let Ok(g) = OVERFLOW.lock() {
+                    if let Some(o) = g.as_ref() {
+                        if o.spelling == eff {
+                            for w in &o.items {
+                                if !shown_now.contains(w) {
+                                    shown_now.push(w.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                let st = long_pieces(&eff, &c.items, &shown_now).map(|(syls, pieces)| {
+                    for p in &pieces {
+                        if !shown_now.contains(&p.word) {
+                            shown_now.push(p.word.clone());
+                        }
+                    }
+                    LongState {
+                        spelling: eff.clone(),
+                        syls,
+                        pieces,
+                        page_size: c.page_size.max(1) as usize,
+                        extra_page: None,
+                        cur_engine_page: 0,
+                        engine_tail_on_first: c.is_last_page,
+                    }
                 });
                 long_on = st.is_some();
                 if let Ok(mut g) = LONG_STATE.lock() {
                     *g = st;
                 }
+                if let Ok(mut g) = SHOW_SEEN.lock() {
+                    *g = (eff.clone(), shown_now);
+                }
             }
             let has_sym = page_no == 0 && (items != c.items || layout_has_sym);
             return (
                 items,
-                if has_sym { "rime+symbols" } else { "rime" },
+                if has_sym { "native+symbols" } else { "native" },
                 page_no,
                 // 有补充字页时首页不是尾页（后面还有补充页可翻）
                 c.is_last_page && !long_on,
@@ -3784,7 +3511,7 @@ struct FlipOut {
 }
 
 /// 首页被符号注入/emoji 挤出的候选（溢出页）翻页。
-/// 返回 Some 表示这一翻由溢出页/首页接管（不调 librime 翻页）；None 表示交给后面的长句补充/librime 翻页。
+/// 返回 Some 表示这一翻由溢出页/首页接管（不调 引擎 翻页）；None 表示交给后面的长句补充/引擎 翻页。
 fn overflow_flip(sp: &str, forward: bool) -> Option<FlipOut> {
     // 正停在多音节补充字页时由 long_flip 接管：此时 VPAGE 仍是 0，不能把这一页当成首页再送回溢出页
     if long_in_extra(sp) {
@@ -3805,7 +3532,7 @@ fn overflow_flip(sp: &str, forward: bool) -> Option<FlipOut> {
         g.1
     };
     if forward && vp == 0 {
-        // 首页 → 溢出页：librime 会话保持在首页，COMMIT 直接按首页下标选词
+        // 首页 → 溢出页：引擎 会话保持在首页，COMMIT 直接按首页下标选词
         if let Ok(mut g) = VPAGE.lock() {
             *g = (sp.to_string(), -1);
         }
@@ -3817,7 +3544,7 @@ fn overflow_flip(sp: &str, forward: bool) -> Option<FlipOut> {
         });
     }
     if !forward && vp == -1 {
-        // 溢出页 → 首页：librime 仍在首页，重新取一次首页上下文并按同规则重排
+        // 溢出页 → 首页：引擎 仍在首页，重新取一次首页上下文并按同规则重排
         let c = with_engine(|r| r.candidates(sp))?;
         if c.items.is_empty() {
             return None;
@@ -3832,7 +3559,7 @@ fn overflow_flip(sp: &str, forward: bool) -> Option<FlipOut> {
         });
     }
     if !forward && vp == 1 && !long_active(sp) {
-        // librime 第 1 页 → 溢出页：先把 librime 翻回首页，再显示溢出页
+        // 引擎 第 1 页 → 溢出页：先把 引擎 翻回首页，再显示溢出页
         let _ = with_engine(|r| r.flip(false));
         if let Ok(mut g) = VPAGE.lock() {
             *g = (sp.to_string(), -1);
@@ -3860,9 +3587,9 @@ fn overflow_flip(sp: &str, forward: bool) -> Option<FlipOut> {
     None
 }
 
-/// 翻页统一入口（协议 FLIP 与候选窗箭头共用）：溢出页 → 长句补充 → librime 翻页。
+/// 翻页统一入口（协议 FLIP 与候选窗箭头共用）：溢出页 → 长句补充 → 引擎 翻页。
 fn flip_page(sp: &str, forward: bool) -> Option<FlipOut> {
-    // v 键符号面板：服务端自己翻分类页，不问 librime
+    // v 键符号面板：服务端自己翻分类页，不问 引擎
     if sp == "v" {
         let cur = V_PANEL.lock().map(|g| *g).unwrap_or(0);
         let next = if forward { cur + 1 } else { cur.saturating_sub(1) };
@@ -3874,7 +3601,7 @@ fn flip_page(sp: &str, forward: bool) -> Option<FlipOut> {
             is_last,
         });
     }
-    // v 键符号面板分类内翻页：按内置符号数据翻页，不问 librime
+    // v 键符号面板分类内翻页：按内置符号数据翻页，不问 引擎
     if symbols_v::lookup(sp).is_some() {
         let cur = V_SYM
             .lock()
@@ -3916,15 +3643,16 @@ fn flip_page(sp: &str, forward: bool) -> Option<FlipOut> {
         });
     }
     match with_engine(|r| r.flip(forward)) {
-        Some(c) if !c.items.is_empty() => {
-            let (items, _) = page_items(sp, &c);
-            let slots = LAST_PAGE.lock().ok().map(|g| g.1.clone()).unwrap_or_default();
-            Some(FlipOut {
-                items,
-                slots,
-                page: c.page_no.max(0) as usize,
-                is_last: c.is_last_page,
-            })
+        Some(c0) if !c0.items.is_empty() => {
+            match engine_nonempty_page(sp, forward, c0) {
+                Some((c, items, slots, page_no)) => Some(FlipOut {
+                    items,
+                    slots,
+                    page: page_no,
+                    is_last: c.is_last_page,
+                }),
+                None => None,
+            }
         }
         _ => None,
     }
@@ -3972,7 +3700,7 @@ fn wide0(s: &str) -> Vec<u16> {
 
 // ---------------------------------------------------------------- 输入状态开关（中/英、半/全角、标点、简/繁）
 
-/// 四个开关的 rime option 名，顺序与 `bar::Status` 字段一致。
+/// 四个开关的引擎 option 名，顺序与 `bar::Status` 字段一致。
 const OPTIONS: [&str; 4] = [
     "ascii_mode",
     "full_shape",
@@ -4258,72 +3986,6 @@ fn set_fuzzy(csv: &str) -> String {
 
 // ---------------------------------------------------------------- 用户词库（词库二期）
 
-static MAIN_DICT_CACHE: Mutex<Option<(String, u64)>> = Mutex::new(None);
-
-fn main_dict_count_cached(shared: &std::path::Path, schema: &str) -> u64 {
-    let key = format!("{}|{}", shared.display(), schema);
-    if let Ok(g) = MAIN_DICT_CACHE.lock() {
-        if let Some((k, n)) = g.as_ref() {
-            if *k == key {
-                return *n;
-            }
-        }
-    }
-    let n = dict::main_dict_count(shared, schema);
-    if let Ok(mut g) = MAIN_DICT_CACHE.lock() {
-        *g = Some((key, n));
-    }
-    n
-}
-
-struct DictCtx {
-    cfg: Config,
-    paths: RimePaths,
-    sync_dir: std::path::PathBuf,
-    dict_name: String,
-    user_id: String,
-    snap_path: std::path::PathBuf,
-    userdb_dir: std::path::PathBuf,
-}
-
-fn dict_ctx() -> DictCtx {
-    let cfg = load_config();
-    let paths = rime_paths(&cfg);
-    let sync_dir = effective_sync_dir(&cfg);
-    let dict_name = dict::translator_dict_name(&paths.shared, &cfg.schema);
-    let user_id = dict::installation_id(&paths.user).unwrap_or_else(|| "unknown".to_string());
-    let snap_path = dict::snapshot_path(&sync_dir, &user_id, &dict_name);
-    let userdb_dir = paths.user.join(format!("{}.userdb", dict_name));
-    DictCtx { cfg, paths, sync_dir, dict_name, user_id, snap_path, userdb_dir }
-}
-
-/// 暂停引擎 → 跑 `--sync` 子进程（备份配置 + 合并/备份用户词库快照）→ 恢复引擎。
-fn run_sync() -> Result<(), String> {
-    let mut g = ENGINE.lock().map_err(|_| "引擎锁不可用".to_string())?;
-    match g.0.as_mut() {
-        Some(r) => r.with_suspended(legacy::sync_in_child),
-        None => legacy::sync_in_child(),
-    }
-}
-
-fn default_snapshot_head(dict_name: &str, user_id: &str) -> Vec<String> {
-    dict::parse_snapshot("")
-        .head
-        .into_iter()
-        .map(|h| {
-            if h.starts_with("#@/db_name\t") {
-                format!("#@/db_name\t{}", dict_name)
-            } else if h.starts_with("#@/user_id\t") {
-                format!("#@/user_id\t{}", user_id)
-            } else {
-                h
-            }
-        })
-        .collect()
-}
-
-// ---------------------------------------------------------------- 新引擎词库/同步
-
 /// 新引擎词库上下文：用户层 `%LOCALAPPDATA%\Zime\user`（`user.tsv` 快照 + `user.log` 学习日志），
 /// 同步快照 `<sync>/<installation_id>/<engine-schema>.user.tsv`。
 struct NativeDictCtx {
@@ -4341,16 +4003,13 @@ fn native_dict_ctx() -> NativeDictCtx {
     let user_dir = native_user_dir();
     let _ = std::fs::create_dir_all(&user_dir);
     ensure_installation_yaml(&user_dir, &sync_dir);
-    let dict_name = with_engine(|b| match b {
-        Backend::Native(n) => n.dict_name(),
-        Backend::Legacy(_) => String::new(),
-    })
-    .filter(|s| !s.is_empty())
-    .unwrap_or_else(|| {
-        native::host_to_engine_schema(&cfg.schema)
-            .unwrap_or("pinyin.full")
-            .to_string()
-    });
+    let dict_name = with_native(|n| n.dict_name())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            native::host_to_engine_schema(&cfg.schema)
+                .unwrap_or("pinyin.full")
+                .to_string()
+        });
     let installation_id = dict::installation_id(&user_dir).unwrap_or_else(|| "unknown".to_string());
     let snap_path = sync_dir
         .join(&installation_id)
@@ -4552,214 +4211,27 @@ fn native_dict_clear() -> String {
 }
 
 fn dict_info_line() -> String {
-    if backend_is_native() {
-        return native_dict_info_line();
-    }
-    let c = dict_ctx();
-    let user_n = dict::user_entry_count(&c.snap_path);
-    let main_n = main_dict_count_cached(&c.paths.shared, &c.cfg.schema);
-    let lastlearn = dict::mtime_secs(&c.userdb_dir);
-    let lastsync = dict::mtime_secs(&c.snap_path);
-    format!(
-        "OK dictinfo main={} user={} learn={} lastlearn={} lastsync={} has_snap={} path={} sync={} snap={} dict={}\n",
-        main_n,
-        user_n,
-        c.cfg.learn as u8,
-        lastlearn,
-        lastsync,
-        c.snap_path.is_file() as u8,
-        hex_or_dash(&c.paths.user.display().to_string()),
-        hex_or_dash(&c.sync_dir.display().to_string()),
-        hex_or_dash(&c.snap_path.display().to_string()),
-        c.dict_name
-    )
+    native_dict_info_line()
 }
 
 fn dict_words_line(limit: usize) -> String {
-    if backend_is_native() {
-        return native_dict_words_line(limit);
-    }
-    let c = dict_ctx();
-    let act = dict::read_snapshot(&c.snap_path)
-        .map(|s| dict::active_entries(&s))
-        .unwrap_or_default();
-    let total = act.len();
-    let cap = limit.clamp(1, 1000);
-    let show = total.min(cap);
-    let mut out = format!("OK dictwords {} {}", total, show);
-    for e in act.iter().take(show) {
-        out.push_str(&format!(
-            " {}:{}:{}:{}",
-            hex_encode(&e.word),
-            hex_encode(&e.code),
-            e.commits,
-            e.tick
-        ));
-    }
-    out.push('\n');
-    out
+    native_dict_words_line(limit)
 }
 
 fn dict_del(word: &str, code: &str) -> String {
-    if backend_is_native() {
-        return native_dict_del(word, code);
-    }
-    let c = dict_ctx();
-    let Some(mut snap) = dict::read_snapshot(&c.snap_path) else {
-        return "ERR dictdel notfound\n".to_string();
-    };
-    if !dict::mark_deleted(&mut snap, word, code) {
-        return "ERR dictdel notfound\n".to_string();
-    }
-    if let Err(e) = dict::write_snapshot(&c.snap_path, &snap) {
-        return format!("ERR dictdel {}\n", hex_or_dash(&e));
-    }
-    if let Err(e) = run_sync() {
-        log(&format!("DICTDEL sync failed: {}", e));
-        return format!("ERR dictdel {}\n", hex_or_dash(&format!("已标记删除但同步失败：{}", e)));
-    }
-    let left = dict::user_entry_count(&c.snap_path);
-    log(&format!("DICTDEL word={:?} left={}", word, left));
-    learn_gate_invalidate();
-    format!("OK dictdel {}\n", left)
+    native_dict_del(word, code)
 }
 
 fn dict_export(path: &str) -> String {
-    if backend_is_native() {
-        return native_dict_export(path);
-    }
-    let c = dict_ctx();
-    // 先把 userdb 里最新学的词刷进快照，导出的才是全量
-    if let Err(e) = run_sync() {
-        log(&format!("DICTEXPORT sync warn: {}", e));
-    }
-    let act = dict::read_snapshot(&c.snap_path)
-        .map(|s| dict::active_entries(&s))
-        .unwrap_or_default();
-    let tsv = dict::to_tsv(&c.cfg.schema, &act);
-    let p = std::path::Path::new(path);
-    if let Some(dir) = p.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    match std::fs::write(p, tsv.as_bytes()) {
-        Ok(()) => {
-            log(&format!("DICTEXPORT n={} bytes={} path={:?}", act.len(), tsv.len(), path));
-            format!("OK dictexport {} {}\n", act.len(), tsv.len())
-        }
-        Err(e) => format!("ERR dictexport {}\n", hex_or_dash(&format!("写文件失败：{}", e))),
-    }
+    native_dict_export(path)
 }
 
 fn dict_import(path: &str) -> String {
-    if backend_is_native() {
-        return native_dict_import(path);
-    }
-    let c = dict_ctx();
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) => return format!("ERR dictimport {}\n", hex_or_dash(&format!("读不到导入文件：{}", e))),
-    };
-    let incoming = match dict::from_tsv(&text) {
-        Ok(v) => v,
-        Err(e) => return format!("ERR dictimport {}\n", hex_or_dash(&e)),
-    };
-    let mut snap = dict::read_snapshot(&c.snap_path).unwrap_or_else(|| dict::Snapshot {
-        head: default_snapshot_head(&c.dict_name, &c.user_id),
-        entries: Vec::new(),
-    });
-    let (added, updated) = dict::merge(&mut snap, &incoming);
-    if let Err(e) = dict::write_snapshot(&c.snap_path, &snap) {
-        return format!("ERR dictimport {}\n", hex_or_dash(&e));
-    }
-    if let Err(e) = run_sync() {
-        log(&format!("DICTIMPORT sync failed: {}", e));
-        return format!(
-            "ERR dictimport {}\n",
-            hex_or_dash(&format!("写入了 {} 条但同步失败：{}", added + updated, e))
-        );
-    }
-    if let Ok(mut g) = LEARN_GATE.lock() {
-        // 导入后按新快照重载 known，避免把刚导入的词当成新词再拦一次
-        *g = None;
-    }
-    let total = dict::user_entry_count(&c.snap_path);
-    log(&format!(
-        "DICTIMPORT in={} added={} updated={} total={}",
-        incoming.len(),
-        added,
-        updated,
-        total
-    ));
-    if let Ok(mut g) = USER_FREQ.lock() {
-        *g = None;
-    }
-    bump_rank_gen();
-    format!("OK dictimport {} {} {}\n", added, updated, total)
-}
-
-fn clear_userdb_files(c: &DictCtx) -> Result<usize, String> {
-    let mut n = 0usize;
-    // 1) 用户目录下所有 *.userdb（rime_ice.userdb 及其他词典库）
-    if let Ok(rd) = std::fs::read_dir(&c.paths.user) {
-        for ent in rd.flatten() {
-            let p = ent.path();
-            let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            if p.is_dir() && name.ends_with(".userdb") {
-                std::fs::remove_dir_all(&p).map_err(|e| format!("删除 {} 失败：{}", name, e))?;
-                n += 1;
-            }
-        }
-    }
-    // 2) 同步目录下所有 <uid>/*.userdb.txt（不删的话下一次同步会把快照合并回来）
-    if let Ok(rd) = std::fs::read_dir(&c.sync_dir) {
-        for ent in rd.flatten() {
-            let p = ent.path();
-            if !p.is_dir() {
-                continue;
-            }
-            if let Ok(inner) = std::fs::read_dir(&p) {
-                for f in inner.flatten() {
-                    let fp = f.path();
-                    let name = fp.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                    if name.ends_with(".userdb.txt") && std::fs::remove_file(&fp).is_ok() {
-                        n += 1;
-                    }
-                }
-            }
-        }
-    }
-    Ok(n)
+    native_dict_import(path)
 }
 
 fn dict_clear() -> String {
-    if backend_is_native() {
-        return native_dict_clear();
-    }
-    let c = dict_ctx();
-    let mut g = match ENGINE.lock() {
-        Ok(g) => g,
-        Err(_) => return "ERR dictclear lock\n".to_string(),
-    };
-    let res = match g.0.as_mut() {
-        Some(r) => r.with_suspended(|| clear_userdb_files(&c)),
-        None => clear_userdb_files(&c),
-    };
-    drop(g);
-    match res {
-        Ok(n) => {
-            // 让 librime 立刻重建一份空快照（否则「上次同步」会停在旧时间）
-            let _ = run_sync();
-            let left = dict::user_entry_count(&c.snap_path);
-            learn_gate_invalidate();
-            log(&format!("DICTCLEAR files={} left={}", n, left));
-            if let Ok(mut g) = USER_FREQ.lock() {
-                *g = None;
-            }
-            bump_rank_gen();
-            format!("OK dictclear {} {}\n", n, left)
-        }
-        Err(e) => format!("ERR dictclear {}\n", hex_or_dash(&e)),
-    }
+    native_dict_clear()
 }
 
 /// 开关用户词典学习：受管 patch + 子进程部署 + 重载引擎；成功才落盘。
@@ -4800,7 +4272,7 @@ fn set_syncdir(dir: &str) -> String {
     c.syncdir = d.clone();
     let _ = save_config(&c);
     let eff = effective_sync_dir(&c);
-    let user = if backend_is_native() { native_user_dir() } else { default_rime_user() };
+    let user = native_user_dir();
     let _ = std::fs::create_dir_all(&user);
     let _ = std::fs::create_dir_all(&eff);
     ensure_installation_yaml(&user, &eff);
@@ -5040,9 +4512,9 @@ fn about_box() {
     let ver = zime_reg::display_version();
     let body = format!(
         "Zime 输入法 {}\n\
-         librime 内核 + 内置词库\n\
+         自研 Rust 拼音引擎 + 内置词库\n\
          全拼 / 双拼（自然码·微软·小鹤）· 蓝色清爽皮肤\n\
-         GPLv3 开源许可 · 纯 Rust 外壳与引擎封装",
+         GPLv3 开源许可 · 纯 Rust 外壳与引擎",
         ver
     );
     let text = HSTRING::from(body);
@@ -5129,13 +4601,6 @@ static LOG: Mutex<Option<LogState>> = Mutex::new(None);
 
 fn logs_dir() -> std::path::PathBuf {
     data_home().join("logs")
-}
-
-/// librime 自己的日志目录：`<数据目录>\logs\rime`（不存在则创建）。
-fn rime_log_dir() -> std::path::PathBuf {
-    let dir = logs_dir().join("rime");
-    let _ = std::fs::create_dir_all(&dir);
-    dir
 }
 
 /// 打开/轮转日志文件（调用方须持有 `LOG` 锁）。
@@ -5239,7 +4704,7 @@ pub(crate) fn log(msg: &str) {
     }
 }
 
-/// 引擎词表（P0 阶段硬编码；后续替换为 librime + rime-ice）。
+/// 引擎无候选时的演示兜底词表（与探针原先的 7 词一致）。
 /// 每条是「拼音（全拼）→ 词」，单字在前、常用词在后；顺序即候选顺序依据之一。
 const DICT: &[(&str, &str)] = &[
     // 单字（按声母分组，常用在前）
@@ -6645,8 +6110,6 @@ fn handle_line(line: &str) -> (String, bool) {
             _ => (format!("ERR version expect {}\n", PROTO_VERSION), false),
         },
         "PING" => ("PONG\n".to_string(), false),
-        // SHADOWSTAT：影子运行一致性统计（未启用影子模式时各项为 0）
-        "SHADOWSTAT" => (shadow_stat_line(), false),
         // HOTCHECK <hex|->：只读探测组合键占用情况（0 空闲 / 1 外部占用 / 2 本服务占用 / 3 非法）
         "HOTCHECK" => match dash_or_hex(it.next().unwrap_or("")) {
             Some(spec) => (format!("OK hotcheck {}\n", hotkey::probe(&spec)), false),
@@ -6919,6 +6382,9 @@ fn handle_line(line: &str) -> (String, bool) {
             window::hide();
             if let Ok(mut g) = LONG_STATE.lock() {
                 *g = None;
+            }
+            if let Ok(mut g) = SHOW_SEEN.lock() {
+                *g = (String::new(), Vec::new());
             }
             if let Ok(mut g) = OVERFLOW.lock() {
                 *g = None;
@@ -7336,18 +6802,11 @@ fn handle_line(line: &str) -> (String, bool) {
             Some(p) if !p.is_empty() => (dict_import(&p), false),
             _ => ("ERR badarg\n".to_string(), false),
         },
-        // DICTCLEAR：清空用户词库（删 userdb 与同步快照后重建空库）→ OK dictclear <删除文件数> <剩余条数>
+        // DICTCLEAR：清空用户词库（清空学习记录与同步快照）→ OK dictclear <删除文件数> <剩余条数>
         "DICTCLEAR" => (dict_clear(), false),
-        // DICTSYNC：立即同步（备份配置 + 合并/备份用户词库快照）→ OK dictsync <用户词条数>
+        // DICTSYNC：立即同步（写出用户词库快照）→ OK dictsync <用户词条数>
         "DICTSYNC" => {
-            let res = if backend_is_native() {
-                native_sync().map(|_| with_native(|n| n.user_count()).unwrap_or(0))
-            } else {
-                run_sync().map(|_| {
-                    let c = dict_ctx();
-                    dict::user_entry_count(&c.snap_path)
-                })
-            };
+            let res = native_sync().map(|_| with_native(|n| n.user_count()).unwrap_or(0));
             match res {
                 Ok(n) => {
                     learn_gate_invalidate();
@@ -7423,7 +6882,7 @@ fn handle_line(line: &str) -> (String, bool) {
             let val = it.next().unwrap_or("");
             match key {
                 "schema" => {
-                    // 只接受内置四套方案：librime 的 RimeSelectSchema 对未知 id 也返回成功，
+                    // 只接受内置四套方案：引擎方案切换对未知 id 也会返回成功，
                     // 不拦住会把坏值写进配置，下次启动就选不到方案。
                     let known = matches!(
                         val,
@@ -7434,7 +6893,6 @@ fn handle_line(line: &str) -> (String, bool) {
                         let mut c = load_config();
                         c.schema = val.to_string();
                         let _ = save_config(&c);
-                        CORRECTION_ON.store(val == "rime_ice", Ordering::SeqCst);
                         // 选方案会重置引擎开关（emoji 等）：按配置把 emoji 与四项输入状态重新灌一遍
                         with_engine(|r| r.set_option("emoji", c.emoji));
                         apply_status(bar::Status {
@@ -7458,7 +6916,7 @@ fn handle_line(line: &str) -> (String, bool) {
                     log(&format!("SET emoji={}", on as u8));
                     (format!("OK emoji {}\n", on as u8), false)
                 }
-                // 中/英、半/全角、标点、简/繁：改 rime option 并落盘
+                // 中/英、半/全角、标点、简/繁：改引擎 option 并落盘
                 "ascii" | "full" | "punct" | "trad" => {
                     let on = truthy(val);
                     let mut st = status_now();
@@ -7965,7 +7423,7 @@ fn handle_line(line: &str) -> (String, bool) {
                         })
                         .unwrap_or_else(|_| spelling.clone());
                     let extra = symbol_slice(&eff, load_config().emoji);
-                    let mut src = "rime";
+                    let mut src = "native";
                     // 按最近一次排好的页面（LAST_PAGE）取词：注入词直接上屏并清组合，
                     // 引擎词按原始下标 commit_ex，符号查符号表。页面缓存缺失时现场按同规则重排一次。
                     let pick = |g: &(String, Vec<PSlot>)| -> Option<PSlot> {
@@ -7986,7 +7444,7 @@ fn handle_line(line: &str) -> (String, bool) {
                     let mut phrase_expanded = false;
                     // v 键符号面板选了某个分类：回复 ENTER <hex代码>，探针把组合拼写切成该代码继续出候选
                     let mut enter: Option<String> = None;
-                    // 学习门槛：真正选词前按本页展示文本判断这次是否允许 librime 学词
+                    // 学习门槛：真正选词前按本页展示文本判断这次是否允许 引擎 学词
                     let learning_on = load_config().learn;
                     let mut gate_word = String::new();
                     let mut gate_allow = false;
@@ -8079,7 +7537,7 @@ fn handle_line(line: &str) -> (String, bool) {
                                 text = t;
                                 rest = r2;
                             } else {
-                                // 门槛不放行：安静提交，不触发 librime 的 commit 事件（不写用户词库）
+                                // 门槛不放行：安静提交，不触发 引擎 的 commit 事件（不写用户词库）
                                 let (t, r2) = with_engine(|r| r.commit_quiet(&eff, oi))
                                     .unwrap_or((None, None));
                                 match (t, r2) {
@@ -8171,13 +7629,13 @@ fn handle_line(line: &str) -> (String, bool) {
                     if learning_on
                         && gate_track
                         && rest.is_none()
-                        && src == "rime"
+                        && src == "native"
                         && !gate_word.is_empty()
                         && text == gate_word
                     {
                         learn_gate_commit(&eff, &gate_word, gate_allow);
                     }
-                    // 全角开关：rime 的 full_shape 只作用于标点映射，字母/数字仍是半角。
+                    // 全角开关：引擎的 full_shape 只作用于标点映射，字母/数字仍是半角。
                     // 这里在上屏前把 ASCII 可打印字符统一换成全角（空格 → 全角空格）；
                     // 自定义短语正文（含展开的日期/时间）保持原样，不被全角化。
                     text = commit_text_fullwidth(text, status_now().full, phrase_expanded);
@@ -8239,7 +7697,7 @@ fn handle_line(line: &str) -> (String, bool) {
                             None => base,
                         }
                     };
-                    // librime punctuator 的引号配对状态会跨会话残留（clear composition 不清它），
+                    // 引擎标点器 的引号配对状态会跨会话残留（clear composition 不清它），
                     // 旧实现下单独连按 " / ' 交替输出 “” / ” / “” / ”。sym_mid 开启时统一按左引号
                     // 输出，开合交给探针：左引号自动补成 “”（光标居中），光标后已有闭引号则跳过。
                     // 成对补全与居中由 sym_mid 开关统一控制，不受全角/中文标点/英文模式影响
@@ -8440,37 +7898,6 @@ fn worker(name: Arc<Vec<u16>>) {
     }
 }
 
-/// `--deploy` 子进程的实现：定位 rime.dll / shared / user，跑一次部署。
-/// 返回进程退出码（0 成功）。
-fn deploy_only(schema: &str) -> i32 {
-    let cfg = load_config();
-    let p = rime_paths(&cfg);
-    let r = legacy::deploy_offline(&p.shared, &p.user, &rime_log_dir(), &p.dll, schema);
-    match r {
-        Ok(()) => 0,
-        Err(e) => {
-            // 子进程没有界面，错误靠退出码 + 服务端日志
-            log(&format!("deploy: 失败 {}", e));
-            1
-        }
-    }
-}
-
-/// `--sync` 子进程的实现：只加载 deployer 模块跑一次 `RimeSyncUserData`（备份配置 + 合并/备份用户词库）。
-/// 返回进程退出码（0 成功）。
-fn sync_only() -> i32 {
-    let cfg = load_config();
-    let p = rime_paths(&cfg);
-    let r = legacy::sync_offline(&p.shared, &p.user, &rime_log_dir(), &p.dll);
-    match r {
-        Ok(()) => 0,
-        Err(e) => {
-            log(&format!("sync: 失败 {}", e));
-            1
-        }
-    }
-}
-
 fn main() {
     // DPI 感知：必须在创建任何窗口之前声明。候选窗/语音胶囊都是按物理像素自绘的 GDI 窗口，
     // 不声明感知时在缩放 125%/150% 的屏幕上会被系统位图拉伸发虚；优先 Per-Monitor V2，
@@ -8494,25 +7921,10 @@ fn main() {
     }
     // 崩溃先落盘到 %LOCALAPPDATA%\Zime\crashes\crash-*.txt，再交给默认输出
     zime_reg::install_panic_hook("zime-server");
-    // 隐藏子命令：`zime-server --deploy <方案>` 只做一次部署就退出。
-    // 部署是重活，也是唯一可能与已建会话互相踩的操作，所以从常驻进程里隔离出去。
     let args: Vec<String> = std::env::args().collect();
     // 隐藏自检：`zime-server --panic-test` 人为 panic，用来验证崩溃报告落盘
     if args.iter().any(|a| a == "--panic-test") {
         panic!("panic-test: 人为触发的崩溃自检");
-    }
-    if args.iter().any(|a| a == "--deploy") {
-        let schema = args
-            .iter()
-            .skip_while(|a| *a != "--deploy")
-            .nth(1)
-            .cloned()
-            .unwrap_or_default();
-        std::process::exit(deploy_only(&schema));
-    }
-    // 隐藏子命令：`zime-server --sync` 跑一次用户词库同步（备份/合并）就退出。
-    if args.iter().any(|a| a == "--sync") {
-        std::process::exit(sync_only());
     }
 
     // 单实例守卫：同一时刻只允许一个常驻服务。
@@ -8594,7 +8006,7 @@ fn main() {
     voice::spawn_idle_watcher();
     voice::spawn_warmup();
     // 多实例并发：每个工作线程保留一个命名管道实例，可同时服务多个客户端。
-    // 引擎访问由 ENGINE 互斥串行化（librime 非线程安全），窗口状态自带锁。
+    // 引擎访问由 ENGINE 互斥串行化（引擎 非线程安全），窗口状态自带锁。
     for i in 0..WORKERS {
         let n = name.clone();
         let _ = std::thread::Builder::new()
@@ -8885,11 +8297,11 @@ mod tests {
     fn long_pieces_rejects_non_lowercase_or_empty() {
         // 只有纯小写字母串才进入多音节补充：空串、大写、空格、数字、汉字一律拒绝
         // （不依赖词典数据，避免单测环境字典未初始化时误判）
-        assert!(long_pieces("", &[]).is_none());
-        assert!(long_pieces("Huxiaowei", &[]).is_none());
-        assert!(long_pieces("hu xiao", &[]).is_none());
-        assert!(long_pieces("hu2", &[]).is_none());
-        assert!(long_pieces("胡小伟", &[]).is_none());
+        assert!(long_pieces("", &[], &[]).is_none());
+        assert!(long_pieces("Huxiaowei", &[], &[]).is_none());
+        assert!(long_pieces("hu xiao", &[], &[]).is_none());
+        assert!(long_pieces("hu2", &[], &[]).is_none());
+        assert!(long_pieces("胡小伟", &[], &[]).is_none());
     }
 
     #[test]
@@ -8897,7 +8309,7 @@ mod tests {
         // 候选词里出现过的字（「遇晗」的「晗」）必须作为单字进对应音节的补充字表，
         // 否则词里有、翻页却没有这个单字（生僻词逐字选的典型卡点）。
         let words = vec!["遇晗".to_string(), "御寒".to_string()];
-        let (syls, pieces) = long_pieces("yuhan", &words).expect("yuhan 应可拆音节");
+        let (syls, pieces) = long_pieces("yuhan", &words, &[]).expect("yuhan 应可拆音节");
         assert_eq!(syls, vec!["yu".to_string(), "han".to_string()]);
         let han = pieces.iter().find(|p| p.word == "晗").expect("晗应进入补充字表");
         assert_eq!(han.syl, 1, "晗属于第二音节 han");
@@ -8906,13 +8318,17 @@ mod tests {
         assert_eq!(pieces.iter().filter(|p| p.word == "遇").count(), 1, "重复字只留一次");
         // 三音节：字数等于音节数的整词按位置归音节
         let words3 = vec!["鞠婧祎".to_string()];
-        let (syls3, pieces3) = long_pieces("jujingyi", &words3).expect("jujingyi 应可拆音节");
+        let (syls3, pieces3) = long_pieces("jujingyi", &words3, &[]).expect("jujingyi 应可拆音节");
+        // 首页/溢出页已展示过的字不得再进补充字表（跨页去重）
+        let (_, pieces_ex) = long_pieces("jujingyi", &words3, &["鞠".to_string()]).expect("jujingyi 应可拆音节");
+        assert!(pieces_ex.iter().all(|p| p.word != "鞠"), "排除集中的字不得重复进入补充页");
+        assert!(pieces_ex.iter().any(|p| p.word == "婧"), "未排除的字仍保留");
         assert_eq!(syls3.len(), 3);
         let jing = pieces3.iter().find(|p| p.word == "婧").expect("婧应进入补充字表");
         assert_eq!(jing.syl, 1, "婧属于第二音节 jing");
         assert!(pieces3.iter().all(|p| p.syl < 3));
         // 词典未加载且候选词里没有可归位的汉字时返回 None（不产生空补充表）
-        assert!(long_pieces("yuhan", &["与".to_string(), "遇han".to_string()]).is_none());
+        assert!(long_pieces("yuhan", &["与".to_string(), "遇han".to_string()], &[]).is_none());
     }
 
     #[test]
@@ -8967,7 +8383,7 @@ mod tests {
     fn arrange_slots_keeps_symbols_after_words_on_later_pages() {
         // 非首页：表情/英文不占汉字位置、也不丢失——汉字词保持原顺序在前，非汉字按原顺序在后，
         // 槽位仍指向引擎原始下标（COMMIT 取词不错位）
-        let c = legacy::Candidates {
+        let c = native::Candidates {
             items: vec!["😄".into(), "中国".into(), "https".into(), "你好".into(), "🇨🇳".into()],
             page_no: 1,
             is_last_page: true,
@@ -8987,7 +8403,7 @@ mod tests {
     fn exact_symbol_codes_append_without_replacing_words() {
         // 精确符号码（si→④、yinhao→“”）追加在首页末尾，不替换任何字词候选
         let words: Vec<String> = ["四", "死", "似", "寺", "伺", "饲", "肆"].iter().map(|s| s.to_string()).collect();
-        let c = legacy::Candidates {
+        let c = native::Candidates {
             items: words.clone(),
             page_no: 0,
             is_last_page: true,
@@ -9004,7 +8420,7 @@ mod tests {
 
         let words2: Vec<String> = ["引号", "一号", "一号店", "音频", "银号", "引好", "音号"]
             .iter().map(|s| s.to_string()).collect();
-        let c2 = legacy::Candidates {
+        let c2 = native::Candidates {
             items: words2.clone(),
             page_no: 0,
             is_last_page: true,
@@ -9117,11 +8533,12 @@ mod tests {
     #[test]
     fn rank_cache_key_tracks_config_gen() {
         let items = vec!["你好".to_string()];
-        let k1 = rank_cache_key("nihao", &items, 1, 1, true);
-        assert_eq!(k1, rank_cache_key("nihao", &items, 1, 1, true));
-        assert_ne!(k1, rank_cache_key("nihao", &items, 1, 2, true));
-        assert_ne!(k1, rank_cache_key("nihao", &items, 2, 1, true));
-        assert_ne!(k1, rank_cache_key("nihao", &items, 1, 1, false));
+        let k1 = rank_cache_key("nihao", &items, 1, 1);
+        assert_eq!(k1, rank_cache_key("nihao", &items, 1, 1));
+        assert_ne!(k1, rank_cache_key("nihao", &items, 1, 2));
+        assert_ne!(k1, rank_cache_key("nihao", &items, 2, 1));
+        assert_ne!(k1, rank_cache_key("nihai", &items, 1, 1));
+        assert_ne!(k1, rank_cache_key("nihao", &["你好吗".to_string()], 1, 1));
     }
 
     #[test]

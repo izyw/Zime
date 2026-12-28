@@ -18,7 +18,7 @@ pack 一次产物不变，数值与包永远对得上。
   python tools/pack.py                 # 默认 release
   python tools/pack.py --profile debug # 用 debug 产物（调试安装流程用）
   python tools/pack.py --no-build
-  python tools/pack.py --rime-dir <目录>   # 指定 rime/{shared,user} 来源
+  python tools/pack.py --engine-data <目录>  # 指定引擎数据目录（含 manifest.bin 等）
 """
 import argparse
 import os
@@ -33,6 +33,10 @@ import zipfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 MAGIC = b"ZIMEPAYLOAD1"
 DIST = ROOT / "dist"
+# 引擎数据默认位置：环境变量 ZIME_ENGINE_DATA，否则开发机固定产物目录
+DEFAULT_ENGINE_DATA = pathlib.Path(os.environ.get("ZIME_ENGINE_DATA") or r"E:\test\engine\data")
+# 宿主词频/单字表（correct.rs 后台加载），从引擎数据同级 host 目录取
+HOST_DICTS = ("base.dict.yaml", "8105.dict.yaml")
 # 载荷 zip 的固定时间戳：让同输入打包出的字节完全一致（可复现），也让补填文档后重打不改变包
 ZIP_DATE = (2026, 1, 1, 0, 0, 0)
 
@@ -110,14 +114,13 @@ def _clean_stage(stage: pathlib.Path):
             time.sleep(0.3)
 
 
-def collect(stage: pathlib.Path, profile: str, rime_dir: pathlib.Path):
+def collect(stage: pathlib.Path, profile: str, engine_data: pathlib.Path):
     tdir = ROOT / "target" / profile
     files = {
         "zime_tsf_probe.dll": tdir / "zime_tsf_probe.dll",
         "zime-server.exe": tdir / "zime-server.exe",
         "zime-settings.exe": tdir / "zime-settings.exe",
         "zime-ctl.exe": tdir / "zime-ctl.exe",
-        "rime.dll": ROOT / "vendor" / "msvc" / "dist" / "bin" / "rime.dll",
     }
     lic = ROOT / "LICENSE"
     if lic.is_file():
@@ -152,26 +155,24 @@ def collect(stage: pathlib.Path, profile: str, rime_dir: pathlib.Path):
         sys.exit(f"缺少 VAD 模型：{vad}")
     shutil.copy2(vad, stage / "silero_vad.onnx")
 
-    # rime 数据（shared 含预编译 build，省掉用户首次编译）
-    shared = rime_dir / "shared"
-    if not shared.is_dir():
-        sys.exit(f"缺少 rime shared 目录：{shared}")
-    dst_shared = stage / "rime" / "shared"
+    # 自研引擎数据（manifest.bin + 词库/符号/表情等二进制），布局与运行时一致：<安装目录>\engine\data
+    if not (engine_data / "manifest.bin").is_file():
+        sys.exit(f"缺少引擎数据目录（没有 manifest.bin）：{engine_data}")
+    dst_data = stage / "engine" / "data"
     shutil.copytree(
-        shared,
-        dst_shared,
-        ignore=shutil.ignore_patterns("AGENTS.md", "*.log", "*.tmp"),
+        engine_data,
+        dst_data,
+        ignore=shutil.ignore_patterns("*.log", "*.tmp", "AGENTS.md"),
     )
-    # 简繁转换（rime_ice traditionalize → s2t.json）：OpenCC 配置与词典随仓库 tools/rime_opencc 提供。
-    # 缺了它们 librime 的 simplifier 会静默不转换（繁体开关看似生效、候选仍全是简体）。
-    ocdir = dst_shared / "opencc"
-    ocdir.mkdir(parents=True, exist_ok=True)
-    src_oc = ROOT / "tools" / "rime_opencc"
-    for f in sorted(src_oc.iterdir()):
-        if f.is_file():
-            shutil.copy2(f, ocdir / f.name)
-    # user 目录给干净的（不带开发期的用户词库）
-    (stage / "rime" / "user").mkdir(parents=True, exist_ok=True)
+    # 宿主词频/读音辅助表：<安装目录>\engine\host\{base,8105}.dict.yaml
+    host_dir = engine_data.parent / "host"
+    dst_host = stage / "engine" / "host"
+    dst_host.mkdir(parents=True, exist_ok=True)
+    for name in HOST_DICTS:
+        src = host_dir / name
+        if not src.is_file():
+            sys.exit(f"缺少宿主词表：{src}")
+        shutil.copy2(src, dst_host / name)
 
 
 def make_zip(stage: pathlib.Path, zpath: pathlib.Path):
@@ -217,7 +218,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--profile", choices=["debug", "release"], default="release")
     ap.add_argument("--no-build", action="store_true")
-    ap.add_argument("--rime-dir", default=None)
+    ap.add_argument("--engine-data", default=None)
     args = ap.parse_args()
 
     ver_raw = workspace_version()
@@ -228,17 +229,9 @@ def main():
     if len(parts) == 3 and parts[2] == "0":
         core = f"{parts[0]}.{parts[1]}"
     ver = core + (f"-{pre}" if pre else "")
-    if args.rime_dir:
-        rime_dir = pathlib.Path(args.rime_dir)
-    else:
-        local = pathlib.Path(os.environ.get("LOCALAPPDATA", pathlib.Path.home() / "AppData/Local"))
-        rime_dir = local / "Zime" / "dev" / "rime"
-        # 开发目录被清理过时，退回本机安装目录自带的 rime（来源相同：rime-ice shared）
-        if not (rime_dir / "shared").is_dir():
-            pf = pathlib.Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Zime" / "rime"
-            if (pf / "shared").is_dir():
-                rime_dir = pf
-                print(f"[rime] 开发目录缺少 shared，改用 {rime_dir}")
+    engine_data = pathlib.Path(args.engine_data) if args.engine_data else DEFAULT_ENGINE_DATA
+    if not (engine_data / "manifest.bin").is_file():
+        sys.exit(f"缺少引擎数据（--engine-data 或 ZIME_ENGINE_DATA）：{engine_data}")
 
     if not args.no_build:
         build(args.profile)
@@ -248,7 +241,7 @@ def main():
     stage.mkdir(parents=True)
 
     print("[stage] 收集文件…")
-    collect(stage, args.profile, rime_dir)
+    collect(stage, args.profile, engine_data)
 
     payload = DIST / f"payload-{ver}.zip"
     print("[zip] 压缩载荷…")

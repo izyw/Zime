@@ -1292,7 +1292,7 @@ fn handle_voice_cmd() {
     let mut chosen: Option<ITfContext> = None;
     for (i, ctx) in cands.iter().enumerate() {
         if op == "commit" {
-            // 两阶段提交（与 rime/weasel 相同的拆法）：先在写文本会话里写入定稿文本并放好光标，
+            // 两阶段提交（与 weasel 相同的拆法）：先在写文本会话里写入定稿文本并放好光标，
             // 再在另一个写会话里结束组合。Word 在同一会话内 SetText + EndComposition 会把组合文本回滚掉。
             let (ran, res) = request_edit_voice(ctx, Action::VoiceCommitWrite(text.clone()));
             if ran {
@@ -1732,7 +1732,7 @@ fn hide_candidates() {
     let _ = server_request("HIDE\n");
 }
 
-/// 翻页：`-`/PageUp 上一页，`=`/PageDown 下一页（Rime 会话在服务端翻页并回传新候选）。
+/// 翻页：`-`/PageUp 上一页，`=`/PageDown 下一页（引擎会话在服务端翻页并回传新候选）。
 fn flip_candidates(forward: bool) {
     let dir = if forward { "1" } else { "-1" };
     match server_request(&format!("FLIP {}\n", dir)) {
@@ -2000,14 +2000,14 @@ fn wants_key(vk: u32) -> bool {
         }
         return true;
     }
-    // 标点键：拼写为空时也要接管（交给 Rime 输出中文/全角标点），不能只放行英文符号
+    // 标点键：拼写为空时也要接管（交给引擎输出中文/全角标点），不能只放行英文符号
     if punct_vk(vk) {
         return true;
     }
     composing
 }
 
-/// 是否为需要走 Rime 标点映射的标点键（主键盘 OEM 标点 + 小键盘运算符）。
+/// 是否为需要走引擎标点映射的标点键（主键盘 OEM 标点 + 小键盘运算符）。
 fn punct_vk(vk: u32) -> bool {
     // 主键盘数字键：只在按住 Shift 时接管（Shift+1..8 → ! @ # $ % ^ & *，Shift+9/0 → ( )），
     // 裸数字留给宿主或组合内数字选词。之前只特判了 Shift+9 / Shift+0，导致 ! ^ $ 等被放行成半角。
@@ -2022,7 +2022,7 @@ fn punct_vk(vk: u32) -> bool {
     )
 }
 
-/// 标点键 + Shift 状态 → ASCII 码（US 布局；Rime punctuator 的 keysym 就是字符码）。
+/// 标点键 + Shift 状态 → ASCII 码（US 布局；引擎标点的 keysym 就是字符码）。
 fn punct_keysym(vk: u32) -> Option<i32> {
     let shift = unsafe { GetKeyState(0x10) } as u16 & 0x8000 != 0;
     let (lo, hi) = match vk {
@@ -2434,8 +2434,8 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
         }
         Action::InsertPunct { text, mid, full } => {
             // 数字/英文字母后紧跟标点：句号/冒号/逗号保持半角（不参与中文标点 / 全角映射）。
-            // rime-ice 的 punctuator.digit_separators 是 ",.:"，但数字键由宿主直接输入，
-            // Rime 看不到光标前字符，只能由探针按光标前是否为 ASCII 数字/字母补上这一步；
+            // 标点器的数字分隔符虽是 ",.:"，但数字键由宿主直接输入，
+            // 引擎看不到光标前字符，只能由探针按光标前是否为 ASCII 数字/字母补上这一步；
             // 英文字母后（含拼音串回车 / Shift 原样上屏后）紧跟句号同样输出英文 `.`；
             // 全角模式（full）下不做替换，保留全角形状。
             let mut out = text.clone();
@@ -2498,7 +2498,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
         }
         Action::CommitKeep(text, rest) => {
             // 部分提交：把已选中的前缀写入文档并结束当前组合，再立刻用剩余拼写开一段新组合，
-            // 候选窗切到剩余拼写对应的候选（Rime 会话已在服务端同步为剩余拼写）。
+            // 候选窗切到剩余拼写对应的候选（引擎会话已在服务端同步为剩余拼写）。
             let orphan = with_host(|host| host.orphan_spelling.clone());
             let w = wide(text);
             log(&format!("  CommitKeep {:?} rest={:?}", text, rest));
@@ -2533,7 +2533,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
             log(&format!("  Commit {:?}", text));
             let prof = prof_on();
             let t0 = std::time::Instant::now();
-            // 先让服务收起候选窗并清掉 Rime 组合（上屏文本已由探针缓存/服务给出，无需再 COMMIT）
+            // 先让服务收起候选窗并清掉引擎组合（上屏文本已由探针缓存/服务给出，无需再 COMMIT）
             hide_candidates();
             let t_hide = std::time::Instant::now();
             let mut t_set = t_hide;
@@ -2797,7 +2797,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 // 首次：从当前选区开始组合并写入整串。
                 // 起始 range 三级回退：
                 //   1) GetSelection（记事本 / Chrome / Typora 等常规宿主）
-                //   2) ITfInsertAtSelection::InsertTextAtSelection(TF_IAS_QUERYONLY)（rime/weasel 同款做法；
+                //   2) ITfInsertAtSelection::InsertTextAtSelection(TF_IAS_QUERYONLY)（weasel 同款做法；
                 //      Word 的 GetSelection 常回 TF_E_NOSELECTION，但 ITfInsertAtSelection 能给出插入点 range）
                 //   3) 文首→文末折叠到文末（兜底；必须 Collapse 成空 range，否则整篇文档会被当组合区间误伤）
                 let mut sel: [TF_SELECTION; 1] = unsafe { zeroed() };
@@ -3189,7 +3189,7 @@ fn request_edit(context: &ITfContext, action: Action) -> bool {
     request_edit_ex(context, action).1
 }
 
-/// 语音通道专用的编辑会话请求：用 `TF_ES_ASYNCDONTCARE | TF_ES_READWRITE`（rime/weasel 同款）。
+/// 语音通道专用的编辑会话请求：用 `TF_ES_ASYNCDONTCARE | TF_ES_READWRITE`（weasel 同款）。
 /// 语音命令由窗口消息触发、不属于按键上下文：Word 对 SYNC 会话会「会话内成功、会话外丢弃」，
 /// 而 ASYNCDONTCARE 让 TSF 按宿主节奏建立会话（优先同步，拿不到同步锁时退化异步）。
 /// 异步时在本线程抽消息直到 DoEditSession 跑完（最多 800ms）。
@@ -3603,7 +3603,7 @@ impl ITfKeyEventSink_Impl for ZimeService_Impl {
         }
 
         if spelling_now.is_empty() {
-            // 标点键：走服务端 Rime punctuator（中文标点 / 英文标点 / 全半角由开关决定）
+            // 标点键：走服务端引擎标点器（中文标点 / 英文标点 / 全半角由开关决定）
             if punct_vk(vk) {
                 if let Some(ks) = punct_keysym(vk) {
                     if let Some((t, mid, full)) = request_punct(ks) {
@@ -3735,7 +3735,7 @@ impl ITfKeyEventSink_Impl for ZimeService_Impl {
                 Ok(BOOL(1))
             }
             _ => {
-                // 组合中按标点：先按首候选上屏当前词，再跟中文/全角标点（Rime punctuator）
+                // 组合中按标点：先按首候选上屏当前词，再跟中文/全角标点（引擎标点器）
                 if punct_vk(vk) {
                     if let Some(ks) = punct_keysym(vk) {
                         if compose_punct_commit(&context, ks) {

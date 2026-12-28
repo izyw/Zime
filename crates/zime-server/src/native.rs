@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use engine_core::{
     punct as engine_punct, syllable_str, CandidateKind, CivilTime, Effect, Event, ExternalContext,
-    FuzzyMask, ImportReport, LearnBatch, OptionChange, PunctContext, SchemaId, Session,
+    FuzzyMask, LearnBatch, OptionChange, PunctContext, SchemaId, Session,
     SessionOptions, StepOutput, UserClear, UserOverlay, Workspace,
 };
 
@@ -39,17 +39,6 @@ pub fn host_to_engine_schema(id: &str) -> Option<&'static str> {
         "double_pinyin" => Some("pinyin.double.ziran"),
         "double_pinyin_mspy" => Some("pinyin.double.ms"),
         "double_pinyin_flypy" => Some("pinyin.double.xiaohe"),
-        _ => None,
-    }
-}
-
-/// 引擎方案 id → 宿主方案 id（未知返回 None）。
-pub fn engine_to_host_schema(id: &str) -> Option<&'static str> {
-    match id {
-        "pinyin.full" => Some("rime_ice"),
-        "pinyin.double.ziran" => Some("double_pinyin"),
-        "pinyin.double.ms" => Some("double_pinyin_mspy"),
-        "pinyin.double.xiaohe" => Some("double_pinyin_flypy"),
         _ => None,
     }
 }
@@ -176,7 +165,6 @@ pub struct Native {
     session: Session,
     /// 与 `session.user()` 共享同一覆盖层的句柄（用于导入导出 / 快照）
     user: UserOverlay,
-    data_dir: PathBuf,
     user_dir: PathBuf,
     /// 会话内当前原始键串（小写）
     last: String,
@@ -238,7 +226,6 @@ impl Native {
             schema_host: schema.to_string(),
             session,
             user,
-            data_dir: data_dir.to_path_buf(),
             user_dir: user_dir.to_path_buf(),
             last: String::new(),
             out: None,
@@ -257,18 +244,6 @@ impl Native {
             ));
         }
         Ok(n)
-    }
-
-    pub fn data_dir(&self) -> &Path {
-        &self.data_dir
-    }
-
-    pub fn user_dir(&self) -> &Path {
-        &self.user_dir
-    }
-
-    pub fn user_overlay(&self) -> UserOverlay {
-        self.user.clone()
     }
 
     pub fn refresh_context(&mut self) {
@@ -298,8 +273,9 @@ impl Native {
     }
 
     /// 把当前引擎输出页展开成宿主显示页，并记录「显示项 → 引擎候选」映射。
-    /// 展示页长度不超过每页候选数（与旧引擎一页候选数口径一致），
-    /// 被拆出的表情项与原词共用同一个引擎候选下标。
+    /// 整页引擎候选全部展开（词 + 拆出的表情项可能多于每页候选数，旧版首页也允许表情额外占位）；
+    /// 不能按页大小截断，否则带表情的候选会挤掉同页末尾字词（如 che 页的「砗」会永久翻不到）。
+    /// 首页超出名额的项由宿主 `arrange_slots`/`page_items` 的溢出页接住；被拆出的表情项与原词共用引擎下标。
     fn render_page(&mut self) -> Candidates {
         let mut c = Candidates::default();
         let mut map: Vec<PageItem> = Vec::new();
@@ -316,12 +292,8 @@ impl Native {
                     .collect::<Vec<_>>()
                     .join(" ");
             }
-            let limit = c.page_size as usize;
-            'outer: for (ei, cand) in out.page.iter().enumerate() {
+            for (ei, cand) in out.page.iter().enumerate() {
                 for (text, is_emoji) in split_emoji_candidate(&cand.text) {
-                    if map.len() >= limit {
-                        break 'outer;
-                    }
                     c.items.push(text.clone());
                     map.push(PageItem {
                         engine_index: ei as u16,
@@ -552,10 +524,6 @@ impl Native {
         self.session.options().page_size as i32
     }
 
-    pub fn effective_page_size(&self, _schema: &str) -> Option<i32> {
-        Some(self.session.options().page_size as i32)
-    }
-
     pub fn set_option(&mut self, name: &str, on: bool) {
         match name {
             "emoji" => {
@@ -618,8 +586,8 @@ impl Native {
     pub fn set_page_size(&mut self, n: i32, fuzzy: &[String]) -> Result<(), String> {
         let n = n.clamp(1, 10) as u16;
         let mask = parse_fuzzy_codes(&filter_fuzzy_codes(fuzzy))?;
-        let mut out = self.session.set_option(OptionChange::PageSize(n));
-        out = self.session.set_option(OptionChange::Fuzzy(mask));
+        let _ = self.session.set_option(OptionChange::PageSize(n));
+        let out = self.session.set_option(OptionChange::Fuzzy(mask));
         self.absorb(out);
         Ok(())
     }
@@ -627,23 +595,18 @@ impl Native {
     pub fn set_fuzzy(&mut self, codes: &[String], page: i32) -> Result<(), String> {
         let mask = parse_fuzzy_codes(codes)?;
         let page = page.clamp(1, 10) as u16;
-        let mut out = self.session.set_option(OptionChange::PageSize(page));
-        out = self.session.set_option(OptionChange::Fuzzy(mask));
+        let _ = self.session.set_option(OptionChange::PageSize(page));
+        let out = self.session.set_option(OptionChange::Fuzzy(mask));
         self.absorb(out);
         Ok(())
     }
 
     pub fn set_learn(&mut self, learn: bool, page: i32) -> Result<(), String> {
         let page = page.clamp(1, 10) as u16;
-        let mut out = self.session.set_option(OptionChange::PageSize(page));
-        out = self.session.set_option(OptionChange::Learn(learn));
+        let _ = self.session.set_option(OptionChange::PageSize(page));
+        let out = self.session.set_option(OptionChange::Learn(learn));
         self.absorb(out);
         Ok(())
-    }
-
-    /// 引擎后端没有外部同步子进程：直接执行回调（保留统一接口给宿主的词库刷新流程）。
-    pub fn with_suspended<T>(&mut self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-        f()
     }
 
     // -- 用户层持久化 -----------------------------------------------------
@@ -705,28 +668,10 @@ impl Native {
         self.journal_lines = 0;
     }
 
-    pub fn export_user_tsv(&self) -> String {
-        self.user.export_tsv()
-    }
-
-    pub fn import_user_tsv(&mut self, tsv: &str) -> Result<ImportReport, String> {
-        let rep = self.user.import_tsv(tsv)?;
-        let out = self.session.user_changed();
-        self.absorb(out);
-        self.save_snapshot();
-        Ok(rep)
-    }
-
     pub fn clear_user(&mut self, target: UserClear) -> StepOutput {
         let out = self.session.clear_user(target);
         self.absorb(out.clone());
         self.save_snapshot();
-        out
-    }
-
-    pub fn user_changed(&mut self) -> StepOutput {
-        let out = self.session.user_changed();
-        self.absorb(out.clone());
         out
     }
 

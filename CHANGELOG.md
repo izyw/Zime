@@ -2,6 +2,15 @@
 
 格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.6.7`，每段 1~9，默认末段 +1、逢 9 进位：1.6.6 → 1.6.7，1.4.9 → 1.5.1），对外显示为 `V1.6.7`。
 
+## [未发布] — 自研拼音引擎（P3 完成，2026-12-28）
+
+P3 收尾记录：**未升版本号、尚未重新出包/发布**（下一版号仍为 `1.6.8`）。输入法引擎整体由 librime 替换为自研纯 Rust 拼音引擎（`engine/`，`engine-core` 仅依赖 `memmap2`），旧引擎彻底移除。
+
+1. **引擎替换**：`crates/zime-server/src/native.rs` 作为宿主原生适配层（`Backend::Native` 为唯一后端），按公共前缀增量喂给 `engine-core::Session`，覆盖候选查询/翻页/选词上屏与部分提交/学习开关/四方案（全拼、自然码、微软、小鹤）/模糊音 8 组/页大小/简繁/Emoji/英文回显/日期/标点/`v` 面板/自定义短语。数据改为随包 `engine\data\`（`manifest.bin`、`pinyin.full.lex`、`abbrev.bin`、`emoji.bin`、`english.bin`、`symbols.bin`、`punct.bin`、`traditional.bin`，约 136 MB）与 `engine\host\`（`base.dict.yaml`、`8105.dict.yaml`，宿主纠错/词频用）；个人词库改存 `%LOCALAPPDATA%\Zime\user`（`user.tsv` + 学习日志 `user.log`），同步快照改 `<dict>.user.tsv`（如 `pinyin.full.user.tsv`）；旧数据由 `engine-compiler migrate` 只读导入。
+2. **旧引擎与 librime 依赖移除**：删除 `crates/zime-server/src/legacy.rs` 与迁移期 `ZIME_ENGINE_BACKEND`/`ZIME_RIME_USER`/`SHADOWSTAT` 等开关；删除 `tools/optimize_rime.py`、`tools/rime_extra/`、`tools/rime_opencc/`；安装器 `remove_legacy_engine` 安装时清理旧 `rime.dll`/`librime.dll`/`rime\` 等残留；`tools/pack.py` 不再打包任何 rime 运行库或数据；`accept.py --stage p3` 以 `p3.no_legacy_engine` 静态检查仓库脚本、`crates/**/*.rs`、crates 产物、安装目录与运行中模块。
+3. **候选与展示修复**：适配层 `render_page` 整页展开不截断（超出 `page_size` 的项由宿主溢出页接住，修复 `che` 首页「砗」被带表情的「车 🚗」挤掉而永久翻不到）；宿主新增跨页候选去重（`SHOW_SEEN` / `long_pieces` 排除集 / `engine_nonempty_page`，首页→溢出页→多音节补充字页→引擎后续页互不重复，被去重成空的引擎页自动跳过、正反翻页对称）；`tools/regress.py` 两处断言按新引擎口径适配（`hao` 等字词填满首页时允许无符号位；`emoji=1` 时 `xiao` 表情集合接受 `😄/😊/😂/🤣/😆`）。
+4. **验证（真机替换安装后）**：`cargo test --workspace --release` **202/202**（宿主）+ 引擎 **97/97**；隔离 `tools/regress.py --no-ui` 386/386、协议探针 34/34、`rare_words_test.py` 120/120 词 378/378 字；批量去重检查 443 拼写/2055 页 0 重复 0 空页；`python engine/scripts/accept.py --stage p3 --skip-real --target-dir E:/test/cargo-target/engine` 退出码 0（`E:\test\engine\accept-20261228-232625`，G1/G2/G3 通过、G4 待用户真机确认）：fuzz 100,000 步零 panic，replay 会话 220/220、`EXPECT_COMMIT` 449/449、整体 top1 91.85%（C1 93.58%、C2 100%），`bench` 11/13 原始预算内（PSS 28.69 MB、用户 1 万词 31.21 MB，2 项在 1.2× 容差内），`zime.bench` `[FAIL]` 0 条，`zime.sim` **0 失败**（冷启动首键→候选窗可见 498.8 ms、首键候选就绪 P50 4.69 ms、后续键更新 P50 8.93 ms、空格上屏 P50 15.55 ms、整句 36/36、快速连打 16/16、长文 24/24、候选完整性 9/9 拼写无重复无空页每页 ≤9、实机词库首候选 80.0% 前 9 95.0%、无句柄/GDI 泄漏），`zime.regress` 387/387，`zime.rare_words` 120/120，`p3.no_legacy_engine` PASS。安装目录 `C:\Program Files\Zime` 实测无 `rime.dll`/`rime\`，日志 `native: engine ready schema=rime_ice ...`；替换前整目录备份 `E:\test\backup\zime_install_pre_p3e`，代码回退点 `c7ecc04`。详见 `docs/engine/p3-report.md §6`。
+
 ## [V1.6.7] — 2026-12-28
 
 版本号 `1.6.6 → 1.6.7`。本版修复升级后候选栏首次透明、单栏首选项居中、右键候选后左键不上屏三处问题，并统一状态栏配色与图标、安装默认值、设置页信息架构（11 项）：

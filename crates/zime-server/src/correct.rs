@@ -1,26 +1,15 @@
-//! 全拼输入自动纠错：识别常见手误（多打一个相邻重复字母、相邻字母颠倒）并给出纠正后的拼写。
+//! 宿主侧拼音辅助表：词频、读音匹配、单字表（按读音查常用字）与拼写切分/模糊音折叠。
 //!
-//! 仅在当前方案为全拼（`rime_ice`）时启用。纠错只针对「原拼写本身不是合法拼音」的明确手误：
-//! 1. 纯规则：消掉相邻重复字母后变成合法拼音（如 `baiidu` → `baidu`），直接纠正，不查询引擎；
-//! 2. 打分：枚举相邻字母对调 / 删一个多余字母得到的合法拼音，用内置词频比较首候选，
-//!    只有纠正后首候选明显比原首候选更常用才纠正（如 `shejih` → `sheji`）。
-//!
-//! 原拼写本身能切分成合法拼音（`jiucuo`、`caijian`、`yinhao`、`kuohao`、`duicheng` 等）时
-//! 一律不做猜测性改写：那类输入本来就有引擎给出的正确候选，换成另一个拼音只会把
-//! 正确词「纠」成别的词（纠错→举措、裁剪→财经、引号→一号）。
-//!
-//! 词频来自 `rime/shared/cn_dicts/base.dict.yaml`（多字词权重）+ `8105.dict.yaml`（单字权重），
-//! 后台线程首次加载后常驻；加载失败时查询一律返回 0，纠错会退化为不生效，不影响正常输入。
+//! 词频来自随包的宿主词表目录 `engine/host`（`base.dict.yaml` 多字词权重 + `8105.dict.yaml`
+//! 单字权重与读音），后台线程首次加载后常驻；加载失败时查询一律返回 0，
+//! 单字表为空，不影响正常输入（排序退化为不按词频/读音校验，长句补充退化为按位置归字）。
+//! 拼写切分、音节计数与模糊音折叠为纯规则算法，不依赖词表。纠错由自研引擎会话内部完成。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
 const FREQ_MIN_WEIGHT: u32 = 500;
-/// 原拼写首候选的词频达到该值就认为输入已经指向一个常用词，不再考虑纠错。
-const RAW_SKIP_SCORE: u32 = 50_000;
-/// 纠正后首候选至少要达到的分数（且高于原分数数倍）才采纳。
-const CORRECT_MIN_SCORE: u32 = 50_000;
 
 static DICT_DIR: OnceLock<PathBuf> = OnceLock::new();
 /// 词典词条信息：权重 + 读音（去空格小写拼音，多音字用逗号分隔）。
@@ -377,30 +366,6 @@ fn is_syllable(s: &str) -> bool {
     SYLLABLES.binary_search(&s).is_ok()
 }
 
-/// 判断整串是否可切分成合法拼音音节（DP，最大音节长度 6）。
-pub fn is_valid_pinyin(s: &str) -> bool {
-    let b = s.as_bytes();
-    if b.is_empty() || !b.iter().all(|c| c.is_ascii_lowercase()) {
-        return false;
-    }
-    let n = b.len();
-    let mut dp = vec![false; n + 1];
-    dp[0] = true;
-    for i in 0..n {
-        if !dp[i] {
-            continue;
-        }
-        let max = (i + 6).min(n);
-        for j in (i + 1)..=max {
-            let slice = std::str::from_utf8(&b[i..j]).unwrap_or("");
-            if is_syllable(slice) {
-                dp[j] = true;
-            }
-        }
-    }
-    dp[n]
-}
-
 /// 把拼写切成合法音节，返回最少音节个数（DP，按音节表可完全切分时）。
 /// 音节边界有歧义时取最少音节数的切分：如 `baoxiangongsi` 是 bao+xian+gong+si（4 音），
 /// 不能按最长匹配切成 bao+xiang+o+n+g+si（× 多出 2 个音）；`xian` 仍算 1 个音。
@@ -447,88 +412,6 @@ pub fn syllable_count(s: &str) -> usize {
     count
 }
 
-/// 消掉相邻重复字母后是否变成合法拼音：仅当原串本身不合法时纠正（如 `baiidu` → `baidu`）。
-/// 原串合法时不动，避免把 `faan`（fa+an）、`benneng`（ben+neng）这类跨音节重复改坏。
-fn dedupe_typo(raw: &str) -> Option<String> {
-    if is_valid_pinyin(raw) {
-        return None;
-    }
-    let mut out = String::with_capacity(raw.len());
-    let mut last: Option<char> = None;
-    for ch in raw.chars() {
-        if Some(ch) == last {
-            continue;
-        }
-        out.push(ch);
-        last = Some(ch);
-    }
-    if out != raw && is_valid_pinyin(&out) {
-        Some(out)
-    } else {
-        None
-    }
-}
-
-/// 给定原拼写和它的首候选，返回 (纠正后的拼写, 是否探测过候选拼写)。
-/// `probe(alt)` 返回候选纠正拼写 `alt` 的首候选词频（由调用方查询 Rime 得到）。
-/// 第二个返回值用于告诉调用方：即使没采纳纠正，Rime 会话也被探测改写过，需要恢复原拼写。
-pub fn correct(raw: &str, raw_first: &str, mut probe: impl FnMut(&str) -> u32) -> (Option<String>, bool) {
-    if raw.len() < 3 || !raw.bytes().all(|b| b.is_ascii_lowercase()) {
-        return (None, false);
-    }
-    if let Some(d) = dedupe_typo(raw) {
-        return (Some(d), false);
-    }
-    // 原拼写本身就是合法拼音：不再猜测换位/删字母（否则 jiucuo→jucuo、caijian→caijin
-    // 这类把正确词改坏的误纠会大量出现）。纠错只服务于非法拼写。
-    if is_valid_pinyin(raw) {
-        return (None, false);
-    }
-    if raw.len() < 4 {
-        return (None, false);
-    }
-    let raw_score = freq(raw_first);
-    if raw_score >= RAW_SKIP_SCORE {
-        return (None, false);
-    }
-    let chars: Vec<char> = raw.chars().collect();
-    let mut alts: Vec<String> = Vec::new();
-    let push_alt = |s: String, alts: &mut Vec<String>| {
-        if s != raw && is_valid_pinyin(&s) && !alts.contains(&s) {
-            alts.push(s);
-        }
-    };
-    // 相邻字母对调（如 badiu → baidu / badui）
-    for i in 0..chars.len().saturating_sub(1) {
-        if chars[i] == chars[i + 1] {
-            continue;
-        }
-        let mut v = chars.clone();
-        v.swap(i, i + 1);
-        push_alt(v.into_iter().collect(), &mut alts);
-    }
-    // 删一个多余字母（如 baidiu → baidu）；长度至少 5 才启用，避免打字中途把前缀纠正掉
-    if chars.len() >= 5 {
-        for i in 0..chars.len() {
-            let mut v = chars.clone();
-            v.remove(i);
-            push_alt(v.into_iter().collect(), &mut alts);
-        }
-    }
-    if alts.is_empty() {
-        return (None, false);
-    }
-    let floor = raw_score.saturating_mul(4).max(CORRECT_MIN_SCORE);
-    let mut best: Option<(String, u32)> = None;
-    for alt in alts.into_iter().take(16) {
-        let score = probe(&alt);
-        if score >= floor && best.as_ref().map_or(true, |(_, b)| score > *b) {
-            best = Some((alt, score));
-        }
-    }
-    (best.map(|(a, _)| a), true)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,24 +421,6 @@ mod tests {
         for w in SYLLABLES.windows(2) {
             assert!(w[0] < w[1], "音节表未排序: {} >= {}", w[0], w[1]);
         }
-    }
-
-    #[test]
-    fn pinyin_validation() {
-        for w in ["baidu", "badiu", "baidiu", "xian", "zhongguo", "faan", "benneng"] {
-            assert!(is_valid_pinyin(w), "{} 应为合法拼音", w);
-        }
-        for w in ["baii", "baiidu", "baiud", "baiduu"] {
-            assert!(!is_valid_pinyin(w), "{} 应为非法拼音", w);
-        }
-    }
-
-    #[test]
-    fn dedupe_only_when_invalid() {
-        assert_eq!(dedupe_typo("baiidu").as_deref(), Some("baidu"));
-        assert_eq!(dedupe_typo("baiduu").as_deref(), Some("baidu"));
-        assert_eq!(dedupe_typo("faan"), None);
-        assert_eq!(dedupe_typo("benneng"), None);
     }
 
     #[test]
@@ -577,50 +442,6 @@ mod tests {
         assert_eq!(syllable_count("fangan"), 2);
         // 非法拼写仍能给出非零计数
         assert!(syllable_count("nihk") >= 1);
-    }
-
-    #[test]
-    fn valid_pinyin_never_corrected() {
-        // 曾经被误纠的合法拼音：无论替代拼写首候选词频多高都不能改
-        for (raw, first) in [
-            ("jiucuo", "纠错"),
-            ("caijian", "裁剪"),
-            ("yinhao", "引号"),
-            ("kuohao", "括号"),
-            ("duicheng", "对称"),
-            ("shejigao", "设计稿"),
-            ("huxian", "弧线"),
-            ("anni", "按你"),
-        ] {
-            let mut probed = false;
-            let (got, _) = correct(raw, first, |_| {
-                probed = true;
-                9_999_999
-            });
-            assert_eq!(got, None, "{} 是合法拼音，不应被纠错", raw);
-            assert!(!probed, "{} 不应进入候选探测", raw);
-        }
-    }
-
-    #[test]
-    fn invalid_pinyin_typo_still_corrected() {
-        // 非法拼写（多打/漏打字母）：仍按词频纠正
-        assert_eq!(
-            correct("baiidu", "白度", |_| 0).0.as_deref(),
-            Some("baidu")
-        );
-        assert_eq!(
-            correct("shejih", "深几", |alt| if alt == "sheji" { 502_372 } else { 0 })
-                .0
-                .as_deref(),
-            Some("sheji")
-        );
-        assert_eq!(
-            correct("zhuangtail", "状太", |alt| if alt == "zhuangtai" { 400_000 } else { 0 })
-                .0
-                .as_deref(),
-            Some("zhuangtai")
-        );
     }
 
     #[test]

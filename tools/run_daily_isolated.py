@@ -4,12 +4,13 @@
 用法：
   python tools\\run_daily_isolated.py                # 隔离目录跑全量日常测试，结束后恢复普通服务
   python tools\\run_daily_isolated.py --only basic   # 透传参数给 daily_use_test.py
-  python tools\\run_daily_isolated.py --fresh        # 跑前清空隔离目录（重部署 Rime 用户目录）
+  python tools\\run_daily_isolated.py --fresh        # 跑前清空隔离目录（清空引擎用户层，重新学习）
+
   python tools\\run_daily_isolated.py --no-restore   # 结束后不重启普通服务
 
 隔离目录默认 `E:\\test\\scratch\\zime_test_data`（E 盘不存在回退 %TEMP%\\zime_test_data）；
 服务进程以 `ZIME_DATA_DIR=<隔离目录>` 启动，config.ini / logs / userfreq / learned /
-rime\\user / rime\\sync 全部落在隔离目录，测试结束后真实用户目录保持不变。
+user / sync 全部落在隔离目录，测试结束后真实用户目录保持不变。
 probe.log 由宿主进程里的探针写，仍在真实 %LOCALAPPDATA%\\Zime\\logs。
 
 安全保证（第 15 项）：

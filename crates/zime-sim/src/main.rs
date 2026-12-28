@@ -562,7 +562,7 @@ fn e2e() -> i32 {
     sleep(Duration::from_millis(450));
     check("连续第二次上屏 → 你好你好", &text(), "你好你好");
 
-    // 真实引擎（rime-ice）：翻页 + 数字键选词
+    // 真实引擎：翻页 + 数字键选词
     e2e_type("shi");
     sleep(Duration::from_millis(400));
     check("预编辑 shi", &text(), "你好你好shi");

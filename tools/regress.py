@@ -273,9 +273,11 @@ def sec_proto(r, srv):
     for sp in ("hao", "yi", "a"):
         cs = cands(srv, sp)
         ci = _sym_from(cs)
-        r.check("候选排位：%s 前四位汉字、其后空位补符号" % sp,
-                len(cs) >= 5 and all(_word(x) for x in cs[:4]) and ci >= 4
-                and all(not _word(x) for x in cs[ci:]), cs)
+        # 新引擎字词候选充足时首页全为汉字（符号只补剩余空位，不挤占字词）；
+        # 出现非汉字后不得再夹汉字。
+        r.check("候选排位：%s 前四位汉字、符号只在汉字之后" % sp,
+                len(cs) >= 5 and all(_word(x) for x in cs[:4])
+                and (ci == -1 or (ci >= 4 and all(not _word(x) for x in cs[ci:]))), cs)
     srv.rq("HIDE")
 
     # 部分提交：多音节词先选其中一段，剩余拼音保留继续输入（telangpu → 特 + langpu）
@@ -711,7 +713,7 @@ def sec_set(r, srv):
         r.check("SET %s 1 → STAT %s=1" % (k, k), s1.get(resp_key) == "1", s1)
         r.check("SET %s 0 → STAT %s=0" % (k, k), s2.get(resp_key) == "0", s2)
 
-    # Emoji 开关：emoji=1 时 rime-ice 会给 xiao 补充 emoji 词条（😄/😊 等）
+    # Emoji 开关：emoji=1 时 xiao 候选增加 emoji 词条（引擎表情/宿主符号表均可）
     emoji0 = conf(srv).get("emoji", "1")
     srv.rq("SET emoji 0")
     c0 = cands(srv, "xiao")
@@ -719,7 +721,7 @@ def sec_set(r, srv):
     r.eq("CONF emoji=1", conf(srv).get("emoji"), "1")
     c1 = cands(srv, "xiao")
     r.check("emoji=1 时 xiao 候选增加 emoji 词条",
-            c1 != c0 and any(c in c1 for c in ("😄", "😊")), c1)
+            c1 != c0 and any(c in c1 for c in ("😄", "😊", "😂", "🤣", "😆")), c1)
     r.eq("SET emoji 0", srv.rq("SET emoji 0"), "OK emoji 0")
     r.eq("CONF emoji=0", conf(srv).get("emoji"), "0")
     c2 = cands(srv, "xiao")
