@@ -62,7 +62,7 @@
 
 - **结论：v1 不提供 C ABI**（维持 `design.md §10` / P0-D5）。
 - 理由：唯一生产集成方 Zime 宿主为 Rust 原生依赖（零 FFI/零拷贝）；所有验收工具也走 Rust 或进程级 CLI；C ABI 需要承担所有权与生命周期、字符串拷贝、panic 边界、`#[non_exhaustive]` 枚举演进、线程模型、跨平台构建等长期兼容成本，当前没有真实非 Rust 集成方支撑。
-- 非 Rust 集成替代路径：批处理/脚本用 `engine-cli batch`（TSV 查询 → JSONL 结果）；进程内低延迟集成用 Rust 嵌入 `engine-core`（`examples/minimal.rs`）。
+- 非 Rust 集成替代路径：批处理/脚本用 `engine-cli batch`（TSV/JSONL 查询或 `.zscript` 播放 → JSONL 结果）；进程内低延迟集成用 Rust 嵌入 `engine-core`（`examples/minimal.rs`）。
 - 重新立项触发条件：≥2 个真实非 Rust 宿主需求，或跨进程基准无法满足预算，或社区有维护者承接。
 - 草案：已给出最小头文件草案（opaque `ze_workspace`/`ze_session`、`ze_options`、`ze_event`、`ze_output_view` 借用视图、错误码 + 线程局部错误串；仅 `Workspace`/`Session`/`step`/选项热更新/用户层最小集），若立项以独立可选 crate 实现，不改动 `engine-core` 的 Rust API 与 `deny(unsafe_code)`。
 
@@ -79,7 +79,8 @@
 
 - **实际拆仓执行**：已执行，见 §8。
 - **同步策略（用户确认）**：宿主仓库 `docs/engine/` 为开发期权威主副本，`prepare_split.py` 单向同步到独立仓库。
-- 可选后续：`engine-cli batch` 支持 JSONL 输入与 `.zscript` 播放模式；C1 17 条 miss 调优；`zime-bench` 压力循环基准脚本缺陷；旧用户数据 `%LOCALAPPDATA%\Zime\rime\user` 迁移/清理决策。
+- 可选后续：C1 17 条 miss 调优；`zime-bench` 压力循环基准脚本缺陷；旧用户数据 `%LOCALAPPDATA%\Zime\rime\user` 迁移/清理决策；旧 `userfreq.tsv` 单字计数迁移降权（§9.3）。
+- 已完成（本轮）：`engine-cli batch` JSONL 输入与 `.zscript` 播放模式，见 §10。
 
 ## 8. 实际拆仓执行（2026-12-29）
 
@@ -129,3 +130,16 @@
 | 独立仓库新克隆离线验证（§8） | `engine-compiler` + `minimal` 通过（「上屏：你好」） |
 | 迁移工具真实旧数据隔离验证（§9.3） | 通过（置顶/墓碑/词典排序正常）；真实用户层不覆盖 |
 | 回退包验证（§9.4） | 通过（旧包可启动输入、恢复后数据一致） |
+
+## 10. `engine-cli batch` 扩展：JSONL 输入与 `.zscript` 播放（2026-12-29，不升版本号）
+
+- **实现**（`engine/crates/engine-cli/src/main.rs`、`Cargo.toml` 增 `engine-testkit`/`serde_json` 依赖）：
+  - `--cases` 自动识别类型：目录或 `.zscript` → 脚本播放；`.jsonl`/`.ndjson` → JSONL 查询；`.tsv` → TSV 查询；未知扩展名按首个非空非注释行是否以 `{`/`[` 开头区分 JSON 与 TSV。
+  - JSONL 查询：逐行对象或整个文件为 JSON 数组；字段 `id`（缺省 `q-<n>`）、`cat`、`schema`（缺省 `pinyin.full`）、`options`、`input`（必填）、`expect`（`a|b` 字符串或字符串数组，`null`/缺省为空）、`require`（缺省 `top7`），其它字段忽略（可直接回灌输出 JSONL）；复用原有查询输出逻辑（`C16` 标点直通 `punct()`、`select0` 独立会话重放、`--max-page`）。
+  - `.zscript` 播放：单文件或目录（目录取 `*.zscript` 排序），复用 `engine-testkit::script::parse_script` + `run_script`（用户层为脚本头 `clean`/`fixture:`/`tsv:` 构造的独立用户层，不触碰真实数据目录）；每脚本输出一行 `{"kind":"script","id","file","schema","options","user","passed","steps","commit_total","commit_ok","error"}`，解析失败也记一行 `passed=false`；stdout `batch 完成：脚本 N 个（通过 X，失败 Y），输出 …`；有失败脚本时返回错误（退出码 1）。
+- **冒烟实测**（`E:/test/engine/data`）：
+  - TSV：`--cases docs/engine/cases/query.tsv` → `batch 完成：1544 例（失败 0）`，输出 1544 行，字段与既有输出一致（`q-c1-0001`/`q-c1-0002` 抽查逐字段一致），退出码 0。
+  - JSONL：4 条覆盖 `expect` 数组 / `a|b` 字符串 / 缺省 `id`/`schema`/`cat`/`options`/`require` / `expect:null` 与 `expect:[]` → 4 行输出、`j1 nihao ["你好"]` 等 4 项；缺 `input` 报错退出码 1（`第 2 条缺少 input`）。
+  - `.zscript`：单脚本 `c13_01_learn_to_front.zscript` → `passed=true steps=20 commit_ok=2/2`；整目录 `docs/engine/cases/session` **220 个脚本全部通过**（5440 步、449 次提交全部成功，退出码 0）；断言失败脚本（`ASSERT_PAGE 根本不存在`）输出 `passed=false` 与失败上下文（期望/实际/最近输出）且退出码 1。
+- **测试**：`engine-cli` 新增 4 个单元测试（JSONL 默认值与 `expect` 两种写法、JSON 数组、错误路径、类型识别/嗅探）；`cargo test --release --offline --workspace` **106 passed / 0 failed**（15 个测试二进制；较 §9.5 的 102 增加 4 个 `engine-cli` 单测，其余套件不变）。
+- **文档**：`api-v0.md §9` 更新命令形态与三种输入说明；`c-abi-eval.md` 同步描述。

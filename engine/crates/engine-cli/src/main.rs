@@ -2,7 +2,7 @@
 //!
 //! ```
 //! engine-cli --data <dir> [--schema pinyin.full] [--options ...]       # 交互
-//! engine-cli batch --data <dir> --cases <query.tsv> --out <out.jsonl> [--max-page 8]
+//! engine-cli batch --data <dir> --cases <query.tsv|query.jsonl|script.zscript> --out <out.jsonl> [--max-page 8]
 //! ```
 
 use std::fs::File;
@@ -45,7 +45,8 @@ fn print_usage() {
     println!(
         "engine-cli {}\n\
          交互：engine-cli --data <dir> [--schema pinyin.full] [--options key=val;...]\n\
-         批处理：engine-cli batch --data <dir> --cases <query.tsv> --out <jsonl> [--max-page 8]\n\
+         批处理：engine-cli batch --data <dir> --cases <query.tsv|query.jsonl|script.zscript|脚本目录> --out <jsonl> [--max-page 8]\n\
+         （.jsonl 每行一个查询对象；.zscript 或脚本目录按会话脚本回放并逐条断言）\n\
          交互指令：t <文本> 输入；b 退格；d 删除后一项；s <i> 选第 i 项；p <±n> 翻页；\n\
                     c 提交；esc 取消；raw 原样提交；opt key=val;... 选项热更新；q 退出。",
         env!("CARGO_PKG_VERSION")
@@ -582,6 +583,226 @@ fn candidate_json(c: &Candidate) -> String {
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CasesKind {
+    Tsv,
+    Jsonl,
+    Scripts,
+}
+
+fn detect_cases_kind(path: &Path) -> Result<CasesKind, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("无法访问 {}：{e}", path.display()))?;
+    if meta.is_dir() {
+        return Ok(CasesKind::Scripts);
+    }
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "jsonl" | "ndjson" => Ok(CasesKind::Jsonl),
+        "zscript" => Ok(CasesKind::Scripts),
+        "tsv" => Ok(CasesKind::Tsv),
+        _ => {
+            // 未知扩展名：按首个非空非注释行猜 JSON（`{`/`[`）还是 TSV
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("读 {} 失败：{e}", path.display()))?;
+            let first = text
+                .lines()
+                .map(|l| l.trim_start_matches('\u{feff}').trim())
+                .find(|l| !l.is_empty() && !l.starts_with('#'));
+            match first {
+                Some(l) if l.starts_with('{') || l.starts_with('[') => Ok(CasesKind::Jsonl),
+                _ => Ok(CasesKind::Tsv),
+            }
+        }
+    }
+}
+
+fn jsonl_case_from_value(v: &serde_json::Value, idx: usize) -> Result<QueryCase, String> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| format!("第 {} 条不是 JSON 对象", idx + 1))?;
+    let get_str = |k: &str| -> Result<Option<String>, String> {
+        match obj.get(k) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(format!("第 {} 条字段 {k} 必须是字符串", idx + 1)),
+        }
+    };
+    let id = get_str("id")?
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("q-{}", idx + 1));
+    let cat = get_str("cat")?.unwrap_or_default();
+    let schema = get_str("schema")?
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "pinyin.full".to_string());
+    let options = get_str("options")?.unwrap_or_default();
+    let input = get_str("input")?.ok_or_else(|| format!("第 {} 条缺少 input", idx + 1))?;
+    let expect = match obj.get("expect") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::String(s)) => {
+            if s.is_empty() {
+                Vec::new()
+            } else {
+                s.split('|').map(|x| x.to_string()).collect()
+            }
+        }
+        Some(serde_json::Value::Array(a)) => {
+            let mut out = Vec::with_capacity(a.len());
+            for it in a {
+                let s = it
+                    .as_str()
+                    .ok_or_else(|| format!("第 {} 条 expect 元素必须是字符串", idx + 1))?;
+                out.push(s.to_string());
+            }
+            out
+        }
+        Some(_) => return Err(format!("第 {} 条 expect 必须是字符串或字符串数组", idx + 1)),
+    };
+    let require = get_str("require")?
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "top7".to_string());
+    Ok(QueryCase {
+        id,
+        cat,
+        schema,
+        options,
+        input,
+        expect,
+        require,
+    })
+}
+
+/// 解析 JSONL 查询用例（每行一个对象，或整个文件为一个 JSON 数组）。
+/// 字段：`id`（缺省 `q-<n>`）、`cat`、`schema`（缺省 `pinyin.full`）、`options`、
+/// `input`（必填）、`expect`（字符串 `a|b` 或字符串数组）、`require`（缺省 `top7`）；
+/// 其它字段（如回放的 `texts`/`candidates`）忽略，可直接作为输出 JSONL 回灌。
+fn parse_cases_jsonl_text(text: &str) -> Result<Vec<QueryCase>, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let trimmed = text.trim_start();
+    let mut cases = Vec::new();
+    if trimmed.starts_with('[') {
+        let arr: serde_json::Value =
+            serde_json::from_str(trimmed).map_err(|e| format!("JSON 数组解析失败：{e}"))?;
+        let items = arr.as_array().ok_or("顶层 JSON 不是数组")?;
+        for (i, v) in items.iter().enumerate() {
+            cases.push(jsonl_case_from_value(v, i)?);
+        }
+        return Ok(cases);
+    }
+    for (ln, raw) in text.lines().enumerate() {
+        let l = raw.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let v: serde_json::Value =
+            serde_json::from_str(l).map_err(|e| format!("JSONL 第 {} 行解析失败：{e}", ln + 1))?;
+        cases.push(jsonl_case_from_value(&v, cases.len())?);
+    }
+    Ok(cases)
+}
+
+fn parse_cases_jsonl(path: &Path) -> Result<Vec<QueryCase>, String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("读 {} 失败：{e}", path.display()))?;
+    parse_cases_jsonl_text(&text).map_err(|e| format!("{}：{e}", path.display()))
+}
+
+fn script_report_json(
+    script: &engine_testkit::script::Script,
+    rep: &engine_testkit::script::ScriptReport,
+) -> String {
+    let err_json = match &rep.error {
+        Some(e) => json_str(e),
+        None => "null".to_string(),
+    };
+    format!(
+        "{{\"kind\":\"script\",\"id\":{},\"file\":{},\"schema\":{},\"options\":{},\"user\":{},\"passed\":{},\"steps\":{},\"commit_total\":{},\"commit_ok\":{},\"error\":{}}}",
+        json_str(&rep.id),
+        json_str(&rep.file),
+        json_str(&script.schema),
+        json_str(&script.options),
+        json_str(&script.user),
+        rep.passed,
+        rep.steps,
+        rep.commit_total,
+        rep.commit_ok,
+        err_json
+    )
+}
+
+/// `.zscript` 播放模式：按会话脚本执行并逐条断言（复用 `engine-testkit::script`），
+/// 每个脚本输出一行 JSONL 结果；有失败脚本时返回错误（退出码 1）。
+fn batch_scripts(ws: &Workspace, path: &Path, out_path: &str) -> Result<(), String> {
+    let files: Vec<std::path::PathBuf> = if path.is_dir() {
+        let mut v: Vec<std::path::PathBuf> = std::fs::read_dir(path)
+            .map_err(|e| format!("读目录 {} 失败：{e}", path.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.eq_ignore_ascii_case("zscript"))
+                        .unwrap_or(false)
+            })
+            .collect();
+        v.sort();
+        v
+    } else {
+        vec![path.to_path_buf()]
+    };
+    if files.is_empty() {
+        return Err(format!("{} 下没有 .zscript 脚本", path.display()));
+    }
+    let out_file = File::create(out_path).map_err(|e| format!("创建 {out_path} 失败：{e}"))?;
+    let mut w = BufWriter::new(out_file);
+    let mut pass = 0usize;
+    let mut fail = 0usize;
+    for f in &files {
+        match engine_testkit::script::parse_script(f) {
+            Ok(script) => {
+                let rep = engine_testkit::script::run_script(ws, &script);
+                if rep.passed {
+                    pass += 1;
+                } else {
+                    fail += 1;
+                }
+                writeln!(w, "{}", script_report_json(&script, &rep))
+                    .map_err(|e| format!("写入输出失败：{e}"))?;
+            }
+            Err(e) => {
+                fail += 1;
+                let id = f
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("script");
+                let rec = format!(
+                    "{{\"kind\":\"script\",\"id\":{},\"file\":{},\"schema\":null,\"options\":null,\"user\":null,\"passed\":false,\"steps\":0,\"commit_total\":0,\"commit_ok\":0,\"error\":{}}}",
+                    json_str(id),
+                    json_str(&f.display().to_string()),
+                    json_str(&e)
+                );
+                writeln!(w, "{rec}").map_err(|e| format!("写入输出失败：{e}"))?;
+            }
+        }
+    }
+    w.flush().map_err(|e| format!("刷新输出失败：{e}"))?;
+    println!(
+        "batch 完成：脚本 {} 个（通过 {}，失败 {}），输出 {}",
+        files.len(),
+        pass,
+        fail,
+        out_path
+    );
+    if fail > 0 {
+        return Err(format!("{fail} 个脚本未通过"));
+    }
+    Ok(())
+}
+
 fn cmd_batch(args: &[String]) -> Result<(), String> {
     let data = flag(args, "--data").ok_or("batch 需要 --data <dir>")?;
     let cases_path = flag(args, "--cases").ok_or("batch 需要 --cases <file>")?;
@@ -590,9 +811,17 @@ fn cmd_batch(args: &[String]) -> Result<(), String> {
         .map(|s| s.parse::<u32>().map_err(|_| format!("非法 --max-page：{s}")))
         .transpose()?
         .unwrap_or(8);
-    let cases = parse_cases(Path::new(cases_path))?;
+    let case_path = Path::new(cases_path);
+    let kind = detect_cases_kind(case_path)?;
     let ws = Workspace::open(Path::new(data)).map_err(|e| format!("打开数据失败：{e}"))?;
-    let out_file = File::create(out_path).map_err(|e| format!("创建 {} 失败：{e}", out_path))?;
+    if kind == CasesKind::Scripts {
+        return batch_scripts(&ws, case_path, out_path);
+    }
+    let cases = match kind {
+        CasesKind::Jsonl => parse_cases_jsonl(case_path)?,
+        _ => parse_cases(case_path)?,
+    };
+    let out_file = File::create(out_path).map_err(|e| format!("创建 {out_path} 失败：{e}"))?;
     let mut w = BufWriter::new(out_file);
     let mut ok = 0usize;
     let mut errs = 0usize;
@@ -741,4 +970,82 @@ fn cmd_batch(args: &[String]) -> Result<(), String> {
         return Err(format!("{} 例处理失败", errs));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_jsonl_cases_defaults_and_expect() {
+        let text = "# 注释\n{\"id\":\"j1\",\"input\":\"nihao\",\"expect\":[\"你好\",\"拟好\"]}\n{\"input\":\"shijie\",\"expect\":\"世界|视界\",\"cat\":\"C1\",\"options\":\"page=5\"}\n\n";
+        let cases = parse_cases_jsonl_text(text).unwrap();
+        assert_eq!(cases.len(), 2);
+        assert_eq!(cases[0].id, "j1");
+        assert_eq!(cases[0].schema, "pinyin.full");
+        assert_eq!(cases[0].require, "top7");
+        assert_eq!(cases[0].expect, vec!["你好", "拟好"]);
+        assert_eq!(cases[1].id, "q-2");
+        assert_eq!(cases[1].cat, "C1");
+        assert_eq!(cases[1].options, "page=5");
+        assert_eq!(cases[1].expect, vec!["世界", "视界"]);
+    }
+
+    #[test]
+    fn parse_json_array_cases() {
+        let text = "[{\"id\":\"a\",\"input\":\"beijing\",\"expect\":null},{\"id\":\"b\",\"input\":\"shanghai\",\"expect\":[]}]";
+        let cases = parse_cases_jsonl_text(text).unwrap();
+        assert_eq!(cases.len(), 2);
+        assert!(cases[0].expect.is_empty());
+        assert!(cases[1].expect.is_empty());
+        assert_eq!(cases[1].id, "b");
+    }
+
+    #[test]
+    fn parse_jsonl_errors() {
+        let e = parse_cases_jsonl_text("{\"id\":\"x\"}\n")
+            .err()
+            .expect("缺 input 应报错");
+        assert!(e.contains("缺少 input"), "{e}");
+        assert!(parse_cases_jsonl_text("{\"input\":\"nihao\",\"expect\":123}").is_err());
+        let e = parse_cases_jsonl_text("[1,2]")
+            .err()
+            .expect("数组元素非对象应报错");
+        assert!(e.contains("不是 JSON 对象"), "{e}");
+        assert!(parse_cases_jsonl_text("not json").is_err());
+    }
+
+    #[test]
+    fn detect_kind_by_extension_and_content() {
+        let dir = std::env::temp_dir().join(format!("engine-cli-kind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = |name: &str, body: &str| {
+            let f = dir.join(name);
+            std::fs::write(&f, body).unwrap();
+            f
+        };
+        assert_eq!(detect_cases_kind(&dir).unwrap(), CasesKind::Scripts);
+        assert_eq!(
+            detect_cases_kind(&p("a.jsonl", "")).unwrap(),
+            CasesKind::Jsonl
+        );
+        assert_eq!(
+            detect_cases_kind(&p("a.ndjson", "")).unwrap(),
+            CasesKind::Jsonl
+        );
+        assert_eq!(
+            detect_cases_kind(&p("a.zscript", "")).unwrap(),
+            CasesKind::Scripts
+        );
+        assert_eq!(detect_cases_kind(&p("a.tsv", "")).unwrap(), CasesKind::Tsv);
+        assert_eq!(
+            detect_cases_kind(&p("sniff_json", "# c\n\n{\"input\":\"x\"}\n")).unwrap(),
+            CasesKind::Jsonl
+        );
+        assert_eq!(
+            detect_cases_kind(&p("sniff_tsv", "# c\nid\tinput\nq1\tnihao\n")).unwrap(),
+            CasesKind::Tsv
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

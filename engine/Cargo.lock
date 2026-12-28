@@ -7,6 +7,8 @@ name = "engine-cli"
 version = "0.0.1"
 dependencies = [
  "engine-core",
+ "engine-testkit",
+ "serde_json",
 ]
 
 [[package]]

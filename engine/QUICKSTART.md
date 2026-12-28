@@ -77,11 +77,16 @@ cargo run --release -p engine-cli -- --data target/minidata
 > q
 ```
 
-批量模式（TSV 用例 → JSONL 结果）：
+批量模式（用例 → JSONL 结果）：
 
 ```sh
 cargo run --release -p engine-cli -- batch --data target/minidata --cases <query.tsv> --out <out.jsonl>
+cargo run --release -p engine-cli -- batch --data target/minidata --cases <query.jsonl> --out <out.jsonl>
+cargo run --release -p engine-cli -- batch --data target/minidata --cases <script.zscript|脚本目录> --out <scripts.jsonl>
 ```
+
+- TSV / `.jsonl`：每例输出一行查询结果（候选、`select0` 等）；JSONL 输入字段 `id/cat/schema/options/input/expect/require`（`input` 必填，`expect` 可为 `a|b` 或数组）。
+- `.zscript` / 脚本目录：按会话脚本逐条断言，每脚本输出一行 `{"kind":"script",…,"passed":…,"error":…}`，有失败脚本时退出码 1。
 
 ## 4. 使用真实词库编译数据
 

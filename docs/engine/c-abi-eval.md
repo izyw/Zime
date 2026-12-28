@@ -15,7 +15,7 @@
 |---|---|---|
 | Zime 输入法宿主（唯一生产集成方） | Rust 原生依赖 `engine-core` 路径 crate，零 FFI、无字符串拷贝、直接消费 `Effect::Persist` | 否 |
 | 非 Rust 桌面 IME / 编辑器 / 浏览器原生层 | 目前没有已确认的集成需求；社区若接入，通常先要 C/C++ 可链接的 `.dll`/`.so` | 潜在，但未发生 |
-| 脚本/批处理/验证工具（任意语言） | `engine-cli batch`（TSV 查询 → JSONL 结果）+ `.zscript` 会话脚本（`engine-testkit`） | 否（跨语言走进程即可） |
+| 脚本/批处理/验证工具（任意语言） | `engine-cli batch`（TSV/JSONL 查询或 `.zscript` 播放 → JSONL 结果）+ `.zscript` 会话脚本（`engine-testkit`） | 否（跨语言走进程即可） |
 | Rust 第三方项目 | 直接依赖 `engine-core`（拆仓后可用 path/git 依赖） | 否 |
 
 关键判断：**C ABI 的收益完全取决于是否存在真实非 Rust 集成方**；当前唯一集成方与所有验收工具都不需要它，先做会形成无人使用的长期兼容负担。
@@ -36,7 +36,7 @@
 ## 4. 结论
 
 1. **v1 不提供 C ABI**，`design.md §10` / P0-D5 维持不变；P4 不新增稳定 FFI 承诺，也不引入 `unsafe` 到 `engine-core`。
-2. 非 Rust 集成的现成路径记入 README/Quickstart：跨语言批处理用 `engine-cli batch`（TSV → JSONL），交互式/低延迟集成用 Rust 嵌入 `engine-core`（示例 `crates/engine-core/examples/minimal.rs`）。
+2. 非 Rust 集成的现成路径记入 README/Quickstart：跨语言批处理用 `engine-cli batch`（TSV/JSONL 查询或 `.zscript` 播放 → JSONL 结果），交互式/低延迟集成用 Rust 嵌入 `engine-core`（示例 `crates/engine-core/examples/minimal.rs`）。
 3. 若将来出现真实需求，按 §5 的触发条件立项，以**独立可选 crate**（如 `engine-c-api`）提供，不改动 `engine-core` 的 Rust API 与 `deny(unsafe_code)` 约束。
 
 ## 5. 重新立项的触发条件（满足其一）

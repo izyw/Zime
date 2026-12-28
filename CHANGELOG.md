@@ -27,6 +27,7 @@ P3 收尾记录：**未升版本号、尚未重新出包/发布**（下一版号
    - **真实旧数据迁移隔离验证**：`engine-compiler migrate --legacy-user %LOCALAPPDATA%\Zime --data E:/test/engine/data` → `OK migrate words=1321 pins=2 erases=99 bad_lines=0 skipped=5002 unmapped=8`（`self_check roundtrip=true`；warning `local-userdb-skipped` 旧 LevelDB）；隔离服务验证 `le/liao` 置顶「了」、`anshi` 墓碑移除「按时」、`nihao/nishi/buhao/zhongguo/buzhengchang` 首项正确。发现旧 `userfreq.tsv` 含 248 条单字计数与测试遗留，整包导入会使长句首项偏移（「今天天气很好」第 1→第 8），故**不覆盖真实用户层**（保留 72 词不变），迁移产物留 `E:/test/scratch/migrate_real/` 可选导入。
    - **G4 第 9 项回退验证**：以 `E:/test/backup/zime_install_pre_p3e` 副本启动旧引擎验证 `HELLO/PING/CONF/CAND/FLIP` 正常（`nihao → 你好,拟好,你是,不好,你还…`），恢复当前服务后 `nihao → 你好,拟好,你,尼,泥,逆,拟`；真实用户数据/配置哈希前后一致。
    - **测试**：宿主 `cargo test --release --workspace` **209/0**；引擎 **102/0**（14 套件）；`tools/regress.py --no-ui` **387/387 PASS**。详见 `docs/engine/p4-report.md §9`。
+9. **`engine-cli batch` 扩展 JSONL 输入与 `.zscript` 播放（2026-12-29，不升版本号）**：`--cases` 自动识别 TSV / `.jsonl`/`.ndjson`（每行对象或 JSON 数组，字段 `id/cat/schema/options/input/expect/require`，`expect` 支持 `a|b` 或数组，其它字段忽略可回灌）/ `.zscript` 单文件或目录（复用 `engine-testkit::script` 逐脚本断言，输出 `{"kind":"script",…}` JSONL，有失败退出码 1）；实测 TSV 1544 例 0 失败、JSONL 冒烟 4/4、会话脚本目录 220/220（5440 步、449 提交全过）、失败路径退出码 1；`engine-cli` 新增 4 个单元测试，引擎测试 **106/0**（15 个测试二进制）。详见 `docs/engine/api-v0.md §9`、`docs/engine/p4-report.md §10`。
 
 ## [V1.6.7] — 2026-12-28
 

@@ -441,11 +441,17 @@ engine-compiler inspect --out <dir>                             # 版本、条�
 engine-compiler verify  --out <dir>                             # 校验 + 可复现性（两次构建字节一致）
 
 engine-cli --data <dir> --schema <id> [--options …]             # 交互打字（参考宿主，PoC 用）
-engine-cli batch --data <dir> --cases <file> --out <jsonl>      # 批量回放（对拍/基准入口）
+engine-cli batch --data <dir> --cases <file|目录> --out <jsonl> [--max-page 8]   # 批量回放（对拍/基准/脚本播放入口）
 engine-bench --data <dir> [--schema …] [--warmup N] --iters N --out <json/md>   # 内核延迟/内存
 ```
 
-`engine-cli batch` 是脚本和 CI 的稳定入口：读 `bench-cases.md` 定义的 TSV（`--cases`），输出每例的候选列表（截断到 `max_page*page_size`）与选择结果为 JSONL（`--out`），供 `engine-replay`/验收脚本 diff。当前实现仅 TSV 输入（含 C16 标点选项与 `select0`）；JSONL 输入与 `.zscript` 脚本播放模式未扩（验收不依赖，脚本由 `engine-testkit`/`engine-replay` 执行）。
+`engine-cli batch` 是脚本和 CI 的稳定入口，按 `--cases` 自动识别三种输入（按扩展名/是否目录判定；未知扩展名按首个非空非注释行是否以 `{`/`[` 开头区分 JSON 与 TSV）：
+
+- **TSV 查询**：`bench-cases.md` §1.1 定义的 `*.tsv`（如 `docs/engine/cases/query.tsv`），含 C16 标点选项与 `select0`；
+- **JSONL 查询**：`*.jsonl`/`*.ndjson`，每行一个查询对象，或整个文件为一个 JSON 数组。字段：`id`（缺省 `q-<n>`）、`cat`、`schema`（缺省 `pinyin.full`）、`options`、`input`（必填）、`expect`（`a|b` 字符串或字符串数组，`null`/缺省为空数组）、`require`（缺省 `top7`）；其它字段（如回放输出的 `texts`/`candidates`）忽略，可直接回灌输出 JSONL；
+- **`.zscript` 播放**：单个 `*.zscript` 文件或脚本目录（按文件名排序取其中 `*.zscript`），复用 `engine-testkit::script` 解析并逐脚本执行断言。每个脚本输出一行 `{"kind":"script","id","file","schema","options","user","passed","steps","commit_total","commit_ok","error"}`（解析失败也记一行 `passed=false`），stdout 打印 `batch 完成：脚本 N 个（通过 X，失败 Y），输出 …`，有失败脚本时退出码 1。
+
+两种查询模式输出每例的候选列表（截断到 `max_page*page_size`）与选择结果为 JSONL（`--out`），有失败例时退出码 1，供 `engine-replay`/验收脚本 diff。
 
 **`engine-compiler migrate`（P2 迁移工具，只读）**
 
