@@ -1,6 +1,6 @@
 # 验收标准与脚本规格
 
-> 状态：P0 草案；**P3 已完成（2026-12-28）**：自研引擎已默认接入 Zime、旧引擎与 librime 依赖已移除、真机替换安装并全量验收通过（`E:\test\engine\accept-20261228-232625`，退出码 0；G4 真机清单待用户确认）　配套：[api-v0.md](api-v0.md)、[bench-cases.md](bench-cases.md)、[design.md](design.md)、[p3-report.md](p3-report.md)
+> 状态：P0 草案；**P3 已完成（2026-12-28）**：自研引擎已默认接入 Zime、旧引擎与 librime 依赖已移除、真机替换安装并全量验收通过（`E:\test\engine\accept-20261228-232625`，退出码 0；G4 真机清单待用户确认）；**P4 已完成（2026-12-29，详见 `p4-report.md`）**：拆仓脚本与独立树自包含验证、README/Quickstart/示例、许可文件、C ABI 再评估（v1 不提供）　配套：[api-v0.md](api-v0.md)、[bench-cases.md](bench-cases.md)、[design.md](design.md)、[p3-report.md](p3-report.md)、[p4-report.md](p4-report.md)、[c-abi-eval.md](c-abi-eval.md)
 > 原则：**候选质量是门槛，性能是硬预算，好用是最终裁决**。任何一项不过，不做默认切换；时间顺延而不是降门槛。
 
 ## 1. 四道门禁
@@ -193,4 +193,4 @@ python engine/scripts/accept.py [--stage p1|p2|p3] [--skip-real] [--out E:\test\
 - 语料库扩充（**已完成**，2026-12-28 P2 收尾）：`query.tsv` **1544 条**（C1 265 / C2 131 / C3 101 / C4 57 / C5 96 / C6 76 / C7 252 / C8 136 / C9 100 / C10 136 / C11 43 / C12 18 / C15 33 / C16 100；其中 1521 条有 expect）＋会话脚本 **220 条**（旧 25 + C13 22 + C8 120 + C14 53），远超“≥1000 查询 + ≥60 脚本”目标。全部由 `cases/gen/` 生成器产出入库：P1 种子 203 条（C1 191 + C2 12）与 25 脚本；P2 新增 `gen_c1_cases.py`（+74）、`gen_c2_cases.py`（+119）、`gen_c3_cases.py`（101）、`gen_c4_cases.py`（57）、`gen_fuzzy_cases.py`（C5 96）、`gen_c6_cases.py`（76）、`gen_c7_cases.py`（252，附独立 Python 双拼编码器 `shuangpin_codec.py`）、`gen_c8_cases.py`（136 查询 + 120 脚本）、`gen_c9_cases.py`（100）、`gen_c10_cases.py`（136）、`gen_c11_cases.py`（43）、`gen_c12_cases.py`（18）、`gen_c13_scripts.py`（22 脚本 + 4 fixture）、`gen_c14_scripts.py`（53 脚本）、`gen_c15_cases.py`（33）、`gen_c16_cases.py`（100）、`gen_migrate_fixtures.py`。契约测试 20 项、engine-core 单测 50 项；详见 `p2-report.md §7–§8`。
 - `punct` 在组字中按键的先后顺序、`v` 面板是否走引擎数据 API，P1 前与 Zime 侧适配方案一起确认（P2 功能范围）。
 - `api-v0.md` §11 的 5 个待评审问题：**P1 已定稿**（MoveCursor 实现；`display` 回显规范拼音、双拼原始键串开关随 P2；`set_context` 独立方法；学习即时生效；越界 Noop/非法 PageSize 返回 error 且不改选项），见该文档 §11/§12。
-- 许可（P0-D1）与拆仓时机（P0-D4）按默认口径记录，发布/拆仓前最终确认。
+- 许可（P0-D1）与拆仓时机（P0-D4）按默认口径记录，发布/拆仓前最终确认。**P4 更新（2026-12-29）**：许可文件已落地（`engine/LICENSE-MIT`、`engine/LICENSE-APACHE`、`engine/NOTICE.md`；代码 MIT OR Apache-2.0，随仓资产 OpenCC 为 Apache-2.0，编译产物为派生数据不随仓分发）；拆仓脚本 `engine/scripts/prepare_split.py` 已在独立树完成离线自包含验证（`E:\test\engine-split-v5` 完整数据、`E:\test\engine-split-v6` minidict，均 14 套件 102 passed / 0 failed、示例与 CLI 冒烟通过）。实际拆仓执行待确认远端仓库（名称/归属/可见性）。

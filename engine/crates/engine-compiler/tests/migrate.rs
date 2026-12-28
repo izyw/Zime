@@ -39,12 +39,23 @@ fn test_root(name: &str) -> PathBuf {
 }
 
 fn fixtures_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    // `CARGO_MANIFEST_DIR` = `<仓库>/crates/engine-compiler`；向上两级为 `engine/`（宿主仓库）或独立仓库根。
+    // 宿主仓库：fixture 在 `<repo>/docs/engine/cases/fixtures/migrate`；
+    // 独立仓库（拆仓后）：fixture 在 `<root>/docs/cases/fixtures/migrate`。两处自动探测。
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
-        .join("..")
+        .join("..");
+    let host = root
         .join("..")
         .join("docs")
         .join("engine")
+        .join("cases")
+        .join("fixtures")
+        .join("migrate");
+    if host.is_dir() {
+        return host;
+    }
+    root.join("docs")
         .join("cases")
         .join("fixtures")
         .join("migrate")

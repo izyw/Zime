@@ -46,9 +46,14 @@ from typing import Dict, List, Optional
 # ---------------------------------------------------------------- 路径与常量
 
 SCRIPT = Path(__file__).resolve()
-ENGINE_DIR = SCRIPT.parent.parent            # zime/engine
-REPO = ENGINE_DIR.parent                     # zime
-DOCS = REPO / "docs" / "engine"
+ENGINE_DIR = SCRIPT.parent.parent            # zime/engine（或独立仓库根目录）
+if (ENGINE_DIR / "docs" / "acceptance.md").is_file():
+    # 独立仓库布局（prepare_split.py 产物）：engine/ 即仓库根，docs/ 在仓库根
+    REPO = ENGINE_DIR
+    DOCS = ENGINE_DIR / "docs"
+else:
+    REPO = ENGINE_DIR.parent                 # zime
+    DOCS = REPO / "docs" / "engine"
 CASES_DIR = DOCS / "cases"
 BASELINE_QUALITY = DOCS / "baseline" / "quality-v1.6.7.json"
 BASELINE_PERF = DOCS / "baseline" / "perf-v1.6.7.json"
@@ -1132,7 +1137,7 @@ def resolve_dirs(args: argparse.Namespace):
     if args.out:
         out_dir = Path(args.out)
     else:
-        base = Path(r"E:\test\engine") if os.path.isdir(r"E:\test") else (REPO / "engine" / ".accept")
+        base = Path(r"E:\test\engine") if os.path.isdir(r"E:\test") else (REPO / "engine" / ".accept" if (REPO / "engine").is_dir() else REPO / ".accept")
         out_dir = base / f"accept-{ts}"
     out_dir = out_dir.resolve()
 

@@ -1,8 +1,8 @@
 # Zime 拼音引擎 · P0 文档
 
-> 阶段：P0 完成（G0 基线冻结，2026-12-28）；**P1 验收通过**（2026-12-28：G1/G3 通过、G2 仅报告通过、G4 待用户真机确认）；**P2 完成**（2026-12-28 收尾：全功能落齐——模糊音 8 组、双拼三方案、标点、日期 C12、符号/Emoji/v 面板 C10、英文与中英混输 C9、简繁 C11、简拼 C4、纠错 C6、生僻字/同音单字 C8、用户层/置顶/删除/自定义短语/TSV C13、迁移 `engine-compiler migrate`、现网对拍 `engine-replay --old pipe`；语料 `query.tsv` **1544 条** + 会话脚本 **220 条**；排序分层调优 `EXACT_WORD_BONUS=3.5`（2–3 音节）/`EXACT_LONG_WORD_BONUS=6.5`（≥4 音节）；`accept.py --stage p2 --repeats 3` 连续两轮全绿（`accept-20261228-200032`/`accept-20261228-200102`）：engine 97 测试、Zime 141、fuzz 10 万步、replay `require` 违规 0 / C1 93.58% / C5 96/96 / 会话 220/220 / 整体同批 94.09% / 全量诊断 91.85%、bench 12/13 原始预算内（PSS 28.13–28.28 MB 容差内、1 万词 30.68–30.88 MB）；G4 待用户真机确认；下一步 P3 宿主接入）；**P3 完成**（2026-12-28：宿主原生适配层 + 默认切换到自研引擎、旧引擎/librime 依赖与 `optimize_rime.py` 补丁代码全部移除、真机替换安装并 `accept.py --stage p3` 全量通过——`E:\test\engine\accept-20261228-232625` 退出码 0，`zime.sim` 0 失败、`zime.regress` 387/387、`zime.rare_words` 120/120、`p3.no_legacy_engine` PASS；详见 [p3-report.md](p3-report.md)；G4 真机清单待用户确认；下一步 P4）　适用范围：只做拼音的自研引擎，已作为 Zime 的默认输入引擎。
+> 阶段：**P4 完成（2026-12-29，详见 [p4-report.md](p4-report.md)）**：拆仓准备脚本与自包含验证（独立树 14 套件 102 测试全过、minimal 示例与 CLI 冒烟 OK）、`engine/` 仓库 README/Quickstart、最小嵌入示例与 minidict、MIT OR Apache-2.0 许可与 NOTICE、C ABI 再评估（v1 不提供）；不升版本号，下一步实际拆仓执行（待用户确认远端）；此前 P3 真机修复（2026-12-29 凌晨，G4 反馈）：不完整拼音前缀补汉字候选、`lue/nue` 别名与扩展区生僻字可达，真机 120/120 含 44 扩展区单字；P3 完成（2026-12-28）；P0 完成（G0 基线冻结，2026-12-28）；**P1 验收通过**（2026-12-28：G1/G3 通过、G2 仅报告通过、G4 待用户真机确认）；**P2 完成**（2026-12-28 收尾：全功能落齐——模糊音 8 组、双拼三方案、标点、日期 C12、符号/Emoji/v 面板 C10、英文与中英混输 C9、简繁 C11、简拼 C4、纠错 C6、生僻字/同音单字 C8、用户层/置顶/删除/自定义短语/TSV C13、迁移 `engine-compiler migrate`、现网对拍 `engine-replay --old pipe`；语料 `query.tsv` **1544 条** + 会话脚本 **220 条**；排序分层调优 `EXACT_WORD_BONUS=3.5`（2–3 音节）/`EXACT_LONG_WORD_BONUS=6.5`（≥4 音节）；`accept.py --stage p2 --repeats 3` 连续两轮全绿（`accept-20261228-200032`/`accept-20261228-200102`）：engine 97 测试、Zime 141、fuzz 10 万步、replay `require` 违规 0 / C1 93.58% / C5 96/96 / 会话 220/220 / 整体同批 94.09% / 全量诊断 91.85%、bench 12/13 原始预算内（PSS 28.13–28.28 MB 容差内、1 万词 30.68–30.88 MB）；G4 待用户真机确认；下一步 P3 宿主接入）；**P3 完成**（2026-12-28：宿主原生适配层 + 默认切换到自研引擎、旧引擎/librime 依赖与 `optimize_rime.py` 补丁代码全部移除、真机替换安装并 `accept.py --stage p3` 全量通过——`E:\test\engine\accept-20261228-232625` 退出码 0，`zime.sim` 0 失败、`zime.regress` 387/387、`zime.rare_words` 120/120、`p3.no_legacy_engine` PASS；详见 [p3-report.md](p3-report.md)；G4 真机清单待用户确认；下一步 P4）　适用范围：只做拼音的自研引擎，已作为 Zime 的默认输入引擎。
 
-本目录是自研拼音引擎的设计、接口与验收文档（P3 完成后 Zime 已默认使用该引擎，旧引擎与 librime 依赖已移除，P4 做拆仓与开源发布准备）。按顺序读：
+本目录是自研拼音引擎的设计、接口与验收文档（P3 完成后 Zime 已默认使用该引擎，旧引擎与 librime 依赖已移除；P4 完成拆仓准备、README/Quickstart、示例与许可，C ABI 再评估结论为 v1 不提供）。按顺序读：
 
 | 文档 | 内容 |
 |---|---|
@@ -12,7 +12,9 @@
 | [bench-cases.md](bench-cases.md) | 基准与对拍用例清单、语料文件格式、指标定义、语料盘点与补充计划 |
 | [p1-report.md](p1-report.md) | P1 验收报告：交付物、G1/G2/G3 实测（测试 21+141、fuzz 10 万步、对拍/脚本 25/25、11/11 预算内）、口径决定与转 P2 缺口 |
 | [p2-report.md](p2-report.md) | P2 完成报告：全部能力实现、语料扩充（1544 查询 + 220 脚本）、排序分层调优、fuzz/去重修复、两轮 `accept.py --stage p2` 实测数据与口径决定（§1–§5 为首批记录，§7 滚动、§8 收尾数据） |
-| [p3-report.md](p3-report.md) | P3 接入报告（已完成）：宿主原生适配层、后端切换与影子运行实测、native 隔离回归、旧引擎移除与真机替换安装、跨页去重修复、最终真机全量验收（§6） |
+| [p3-report.md](p3-report.md) | P3 接入报告（已完成）：宿主原生适配层、后端切换与影子运行实测、native 隔离回归、旧引擎移除与真机替换安装、跨页去重修复、最终真机全量验收（§6）、P3 真机修复（§7） |
+| [p4-report.md](p4-report.md) | P4 完成报告：交付物清单、拆仓脚本与自包含验证、README/Quickstart/示例实测、许可、C ABI 评估结论、回归验证 |
+| [c-abi-eval.md](c-abi-eval.md) | C ABI 再评估：结论 v1 不提供（维持 P0-D5），成本与风险、重新立项触发条件、将来最小 C API 草案 |
 
 ## 已按推荐值记录的默认口径（未反对即按此执行，改动请明示）
 
@@ -88,4 +90,12 @@ P2 收尾（2026-12-28，详见 [p2-report.md §7–§8](p2-report.md)）：语�
 - **P3-D Zime 侧基准**：`zime-bench` 词库首候选 92.1%、前 9 98.5%，协议延迟 P50 0.064 ms（`nihao`）；`zime-sim` 首键候选 P50 4.75 ms、空格上屏 P50 15.58 ms；`engine-bench` 11–12/13 原始预算内。
 - **P3-E 移除旧引擎与真机替换**：删 `legacy.rs`、`tools/optimize_rime.py`、`tools/rime_extra/`、`tools/rime_opencc/`；宿主词频表改随包 `engine/host/{base,8105}.dict.yaml`；安装器 `remove_legacy_engine` 清理旧 rime 残留；`C:\Program Files\Zime` 覆盖安装后布局为 `engine\data`（8 文件约 136 MB）+ `engine\host`（2 文件），无 `rime.dll`/`rime\`（替换前备份 `E:\test\backup\zime_install_pre_p3e`，代码回退点 `c7ecc04`）。替换后修复 `render_page` 截断丢字（`che` 的「砗」）与跨页候选重复（`SHOW_SEEN` + `long_pieces` 排除集 + `engine_nonempty_page`，正反翻页对称）。
 - **最终真机全量验收**：`accept.py --stage p3 --skip-real --target-dir E:/test/cargo-target/engine` 退出码 0（`E:\test\engine\accept-20261228-232625`）：engine 97 测试 + Zime 202 测试、fuzz 10 万步干净、replay 会话 220/220 与 `EXPECT_COMMIT` 449/449、整体 top1 91.85%（C1 93.58% / C2 100%）、`zime.regress` 387/387、`zime.rare_words` 120/120、`zime.sim` 0 失败（冷启动 498.8 ms、首键候选 P50 4.69 ms、空格上屏 P50 15.55 ms、完整性 9/9 拼写、词库首候选 80%/前 9 95%）、`p3.no_legacy_engine` PASS；G4 真机清单待用户确认。
-- **下一步 P4**：拆仓准备（`engine/` 独立仓库）、README/Quickstart、示例（CLI + 最小嵌入）、许可文件（MIT OR Apache-2.0 代码 + 数据随上游许可）、C ABI 再评估。
+- **P3 真机修复**（2026-12-29 凌晨，不升版本号；见 [p3-report.md §7](p3-report.md)）：G4 反馈的「不完整拼音前缀无汉字候选」与「生僻字打不出」已修（`api-v0.md §7.7/§7.8`；契约 `incomplete_pinyin_prefix_rules`、`lue_nue_input_alias_and_ext_rare_chars`）；宿主 209/209、引擎 102/102、`engine-replay` 退出 0 零回退；重打包 `dist\Zime-1.6.7-setup.exe` 75,889,045 B 并覆盖安装，真机 `rare_words_test.py` 120/120 词 378/378 字（44 个扩展区单字）；单栏首选项居中待用户重启宿主后复测。
+
+## P4 完成（2026-12-29，详见 [p4-report.md](p4-report.md)）
+
+- **拆仓准备**：`engine/scripts/prepare_split.py` 组装独立仓库树（`engine/` + `docs/engine/` → `docs/`、路径改写 43 个文件、`.gitignore`），`--verify` 自包含离线验证通过（完整数据 14 套件 102/0、`minidict` 102/0，`E:\test\engine-split-v5/v6`）；`accept.py`、`tests/migrate.rs` 兼容独立仓库布局；`engine/` 内已无旧引擎名称字样残留。
+- **文档与示例**：`engine/README.md`、`engine/QUICKSTART.md`、`engine/crates/engine-core/examples/minimal.rs`（最小嵌入）、`engine/examples/minidict/`（44 键/47 条目演示词库）；实测 `minimal` 输出「上屏：你好」、`engine-cli` 交互输出 `Commit("你好")` + `Persist`。
+- **许可**：`engine/LICENSE-MIT`、`engine/LICENSE-APACHE`（Apache-2.0 官方全文）、`engine/NOTICE.md`（代码 MIT OR Apache-2.0；OpenCC 资产 Apache-2.0；派生数据不随仓分发、随上游词库许可；Zime 宿主 GPL-3.0 独立）。
+- **C ABI 再评估**：结论 **v1 不提供**（维持 P0-D5），依据、成本/风险、触发条件与最小草案见 [c-abi-eval.md](c-abi-eval.md)。
+- **下一步**：实际拆仓执行（新建远端仓库并 push，待用户确认仓库名/归属/可见性）；宿主仓库 `docs/engine/` 仍为开发期主副本。

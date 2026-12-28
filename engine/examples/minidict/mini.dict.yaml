@@ -1,0 +1,7 @@
+# 最小示例词库（仅用于 Quickstart 演示，不是完整词典）
+---
+name: mini
+import_tables:
+  - cn_dicts/8105
+  - cn_dicts/base
+...

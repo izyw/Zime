@@ -1,0 +1,24 @@
+# 最小示例：词组（text / pinyin（音节以空格分隔）/ weight）
+---
+name: base
+columns:
+  - text
+  - pinyin
+  - weight
+...
+你好	ni hao	6000000
+世界	shi jie	5000000
+中国	zhong guo	6000000
+输入法	shu ru fa	5000000
+不正常	bu zheng chang	3000000
+正常	zheng chang	3000000
+我们	wo men	3000000
+今天	jin tian	4000000
+天气	tian qi	4000000
+很好	hen hao	3000000
+公园	gong yuan	3000000
+知道	zhi dao	4000000
+不知道	bu zhi dao	3000000
+步骤	bu zhou	2000000
+略过	lve guo	500000
+虐待	nve dai	500000

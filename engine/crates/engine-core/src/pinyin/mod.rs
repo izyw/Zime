@@ -71,7 +71,7 @@ const SYLLABLE_KEYS: [u32; 414] = [
 ];
 
 /// 输入别名（P3 真机修复）：用户把 `lüe`/`nüe` 常拼作 `lue`/`nue`
-/// （rime 方案亦以 `derive/^([nl])ve$/$1ue/` 兼容这种写法），统一映射到规范音节
+/// （上游方案亦以等价规则兼容这种写法），统一映射到规范音节
 /// `lve`/`nve`。只影响输入侧匹配，规范 id、音节表与词库键保持不变。
 #[inline]
 pub fn canonical_input(s: &str) -> &str {

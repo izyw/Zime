@@ -113,9 +113,9 @@ engine/ 不依赖 Win32、不依赖 zime 其它 crate、不读宿主配置。
 ## 10. 开放策略
 
 - 代码边界：`engine/` 只依赖自身与通用开源 crate，不含 Zime 概念；Zime 通过 `engine-core` 公开 API 接入。
-- 许可：引擎代码 MIT OR Apache-2.0；数据随上游许可（rime-ice 为 GPL-3.0）独立分发；Zime 应用保持 GPL-3.0（P0-D1，发布前最终确认）。
-- v1 开放承诺：源码可读、Rust API 可用、示例（CLI + 最小嵌入示例）可跑；C ABI、daemon、文档站与社区治理在 Zime 切换后评估。
-- 仓库时机：P0–P2 在 `zime/engine/` 独立 workspace；P3 切换完成后决定拆仓（P0-D4）。
+- 许可：引擎代码 MIT OR Apache-2.0（**P4 已落地** `engine/LICENSE-MIT`、`engine/LICENSE-APACHE`、`engine/NOTICE.md`）；数据随上游许可（rime-ice 为 GPL-3.0）独立分发，编译产物 `*.lex`/`*.bin` 为派生数据不随仓分发；Zime 应用保持 GPL-3.0（P0-D1）。
+- v1 开放承诺：源码可读、Rust API 可用、示例（CLI + 最小嵌入示例 `crates/engine-core/examples/minimal.rs` + `examples/minidict`）可跑；**C ABI 再评估完成（`c-abi-eval.md`）：v1 不提供**，维持 P0-D5；daemon、文档站与社区治理留待后续。
+- 仓库时机：P0–P2 在 `zime/engine/` 独立 workspace；P3 切换完成后决定拆仓（P0-D4）。**P4 已完成拆仓准备**：`engine/scripts/prepare_split.py` 生成独立仓库树（含 `LICENSE-*`/`NOTICE.md`/`README.md`/`QUICKSTART.md`/`examples/`/`docs/`），并用 `--verify` 在离线条件下自包含验证通过（完整数据与 minidict 两种场景）；实际拆仓执行待确认远端仓库。
 
 ## 11. 风险与对策
 
@@ -136,6 +136,6 @@ engine/ 不依赖 Win32、不依赖 zime 其它 crate、不读宿主配置。
 | P1 | 3–4 周 | 编译器、全拼、词图整句、基础用户模型、候选流水线（含符号/短语/置顶）、CLI、单步预算达标 | CLI 连续打字；对拍可跑；预算内 |
 | P2 | 3–4 周 | 三套双拼、模糊、简拼、纠错、英文/日期/简繁/Emoji、标点、部分提交、生僻字、迁移工具、回归调优与性能收口 | 回归与对拍达标；fuzz 干净；预算内 |
 | P3 | 2–3 周 | Zime 影子运行 → 默认切换 → 删 librime/`optimize_rime.py`/补丁代码 → 回退验证（**已完成 2026-12-28**，详见 `p3-report.md`） | 真机清单全过；安装包无 librime；可回退 |
-| P4 | 1–2 周 | 拆仓准备、README/Quickstart、示例、许可文件；再评估 C ABI（**下一步**） | 外人可按文档跑示例 |
+| P4 | 1–2 周 | 拆仓准备、README/Quickstart、示例、许可文件；再评估 C ABI（**已完成 2026-12-29**，详见 `p4-report.md`，C ABI 结论见 `c-abi-eval.md`） | 外人可按文档跑示例 |
 
 总计约 9–13 周；若排序对拍不达标，时间顺延而不是降低门槛。
