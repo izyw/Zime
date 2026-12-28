@@ -1,0 +1,15 @@
+# id: c8-049-qingrao
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T qingrao
+P +4
+S 2
+EXPECT_COMMIT 勍
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT rao
+S 4
+EXPECT_COMMIT 桡
+ASSERT_EFFECTS commit
+ASSERT_IDLE

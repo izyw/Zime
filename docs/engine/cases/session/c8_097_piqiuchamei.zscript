@@ -1,0 +1,28 @@
+# id: c8-097-piqiuchamei
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T piqiuchamei
+P +6
+S 6
+EXPECT_COMMIT 嚭
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT qiuchamei
+P +4
+S 4
+EXPECT_COMMIT 鹙
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT chamei
+P +3
+S 6
+EXPECT_COMMIT 侘
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT mei
+P +4
+S 2
+EXPECT_COMMIT 脢
+ASSERT_EFFECTS commit
+ASSERT_IDLE

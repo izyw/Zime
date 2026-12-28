@@ -1,0 +1,17 @@
+# id: c14-17-move-bounds-char
+# schema: pinyin.full
+# options: page=3
+# user: clean
+T nihao
+ASSERT_PAGE 你好|拟好|你
+M -99 c
+ASSERT_CURSOR 0
+M +99 c
+ASSERT_CURSOR 5
+M 0 c
+ASSERT_CURSOR 5
+ASSERT_PAGE 你好|拟好|你
+ASSERT_PREEDIT nihao
+ASSERT_EFFECTS none
+ESC
+ASSERT_IDLE

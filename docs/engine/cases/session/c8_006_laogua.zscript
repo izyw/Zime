@@ -1,0 +1,16 @@
+# id: c8-006-laogua
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T laogua
+P +4
+S 0
+EXPECT_COMMIT 铑
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT gua
+P +2
+S 0
+EXPECT_COMMIT 栝
+ASSERT_EFFECTS commit
+ASSERT_IDLE

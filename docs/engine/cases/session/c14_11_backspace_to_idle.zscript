@@ -1,0 +1,17 @@
+# id: c14-11-backspace-to-idle
+# schema: pinyin.full
+# options: page=3
+# user: clean
+T ni
+ASSERT_PAGE 你|尼|泥
+B
+ASSERT_PREEDIT n
+ASSERT_PAGE NA|NG|no
+B
+ASSERT_IDLE
+ASSERT_PAGE -
+ASSERT_EFFECTS none
+B
+ASSERT_IDLE
+ASSERT_PAGE -
+ASSERT_EFFECTS none

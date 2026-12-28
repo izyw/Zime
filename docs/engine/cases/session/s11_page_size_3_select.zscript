@@ -1,0 +1,16 @@
+# id: s11-page-size-3-select
+# schema: pinyin.full
+# options: page=3
+T nihao
+P +1
+ASSERT_PAGE 尼|泥|逆
+S 2
+EXPECT_COMMIT 逆
+ASSERT_EFFECTS commit+persist
+ASSERT_COMPOSING
+ASSERT_PREEDIT hao
+ASSERT_PAGE 好|号|毫
+ENTER
+EXPECT_COMMIT 好
+ASSERT_EFFECTS commit+persist
+ASSERT_IDLE

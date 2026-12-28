@@ -1,0 +1,34 @@
+# id: c8-103-biaoweitianxiaozhu
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T biaoweitianxiaozhu
+P +11
+S 5
+EXPECT_COMMIT 俵
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT weitianxiaozhu
+P +17
+S 3
+EXPECT_COMMIT 鳚
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT tianxiaozhu
+P +9
+S 6
+EXPECT_COMMIT 黇
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT xiaozhu
+P +9
+S 5
+EXPECT_COMMIT 滧
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT zhu
+P +6
+S 6
+EXPECT_COMMIT 橥
+ASSERT_EFFECTS commit
+ASSERT_IDLE

@@ -1,0 +1,22 @@
+# id: c8-027-chundiedi
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T chundiedi
+P +3
+S 3
+EXPECT_COMMIT 瑃
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT diedi
+P +3
+S 6
+EXPECT_COMMIT 垤
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT di
+P +6
+S 3
+EXPECT_COMMIT 杕
+ASSERT_EFFECTS commit
+ASSERT_IDLE

@@ -1,0 +1,21 @@
+# id: c14-25-page-size-2-select-last
+# schema: pinyin.full
+# options: page=2
+# user: clean
+T nihao
+ASSERT_PAGE 你好|拟好
+P +1
+ASSERT_PAGE 你|尼
+P +99
+ASSERT_PAGE 𫠜
+P -1
+ASSERT_PAGE 𨺙|𫐐
+S 1
+EXPECT_COMMIT 𫐐
+ASSERT_EFFECTS commit+persist
+ASSERT_COMPOSING
+ASSERT_PREEDIT hao
+ASSERT_PAGE 好|号
+ESC
+ASSERT_IDLE
+ASSERT_PAGE -

@@ -1,0 +1,16 @@
+# id: c8-090-guige
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T guige
+P +4
+S 5
+EXPECT_COMMIT 邽
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT ge
+P +4
+S 1
+EXPECT_COMMIT 镉
+ASSERT_EFFECTS commit
+ASSERT_IDLE

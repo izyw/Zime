@@ -1,0 +1,21 @@
+# id: c8-110-loucouchan
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T loucouchan
+P +3
+S 1
+EXPECT_COMMIT 溇
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT couchan
+S 4
+EXPECT_COMMIT 腠
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT chan
+P +5
+S 4
+EXPECT_COMMIT 辿
+ASSERT_EFFECTS commit
+ASSERT_IDLE

@@ -1,0 +1,16 @@
+# id: c8-087-chandeng
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T chandeng
+P +3
+S 3
+EXPECT_COMMIT 镡
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT deng
+P +1
+S 6
+EXPECT_COMMIT 璒
+ASSERT_EFFECTS commit
+ASSERT_IDLE

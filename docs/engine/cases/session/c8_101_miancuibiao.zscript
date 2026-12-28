@@ -1,0 +1,22 @@
+# id: c8-101-miancuibiao
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T miancuibiao
+P +6
+S 5
+EXPECT_COMMIT 愐
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT cuibiao
+P +3
+S 4
+EXPECT_COMMIT 毳
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT biao
+P +4
+S 2
+EXPECT_COMMIT 脿
+ASSERT_EFFECTS commit
+ASSERT_IDLE

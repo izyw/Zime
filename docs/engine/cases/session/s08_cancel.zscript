@@ -1,0 +1,13 @@
+# id: s08-cancel
+# schema: pinyin.full
+# options: page=3
+T nihao
+ASSERT_COMPOSING
+ESC
+ASSERT_IDLE
+ASSERT_PAGE -
+ASSERT_EFFECTS none
+T shijie
+ASSERT_COMPOSING
+ESC
+ASSERT_IDLE

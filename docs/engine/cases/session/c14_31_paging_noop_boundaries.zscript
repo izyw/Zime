@@ -1,0 +1,21 @@
+# id: c14-31-paging-noop-boundaries
+# schema: pinyin.full
+# options: page=3
+# user: clean
+T nihao
+P -1
+ASSERT_PAGE 你好|拟好|你
+P 0
+ASSERT_PAGE 你好|拟好|你
+P +99
+ASSERT_PAGE 𫐐|𫠜
+P +1
+ASSERT_PAGE 𫐐|𫠜
+P 0
+ASSERT_PAGE 𫐐|𫠜
+P -99
+ASSERT_PAGE 你好|拟好|你
+ASSERT_SELECTED 0
+ASSERT_EFFECTS none
+ESC
+ASSERT_IDLE

@@ -1,0 +1,40 @@
+# id: c8-008-tinggaiqiangchantongan
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T tinggaiqiangchantongan
+P +6
+S 0
+EXPECT_COMMIT 颋
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT gaiqiangchantongan
+P +4
+S 1
+EXPECT_COMMIT 陔
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT qiangchantongan
+P +5
+S 1
+EXPECT_COMMIT 蜣
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT chantongan
+P +3
+S 4
+EXPECT_COMMIT 觇
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT tongan
+P +3
+S 3
+EXPECT_COMMIT 曈
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT an
+P +2
+S 3
+EXPECT_COMMIT 埯
+ASSERT_EFFECTS commit
+ASSERT_IDLE

@@ -1,0 +1,11 @@
+# id: c13-22-traditional-phrase
+# schema: pinyin.full
+# options: page=1;traditional=1
+# user: clean
+PHRASE dz 这个地址
+T dz
+ASSERT_PAGE 这个地址
+S 0
+EXPECT_COMMIT 这个地址
+ASSERT_EFFECTS commit
+ASSERT_IDLE

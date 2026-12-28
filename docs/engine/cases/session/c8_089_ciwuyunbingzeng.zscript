@@ -1,0 +1,34 @@
+# id: c8-089-ciwuyunbingzeng
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T ciwuyunbingzeng
+P +4
+S 3
+EXPECT_COMMIT 佽
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT wuyunbingzeng
+P +9
+S 4
+EXPECT_COMMIT 洿
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT yunbingzeng
+P +5
+S 4
+EXPECT_COMMIT 馧
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT bingzeng
+P +2
+S 4
+EXPECT_COMMIT 昺
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT zeng
+P +1
+S 1
+EXPECT_COMMIT 矰
+ASSERT_EFFECTS commit
+ASSERT_IDLE

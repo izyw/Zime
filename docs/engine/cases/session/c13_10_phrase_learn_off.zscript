@@ -1,0 +1,11 @@
+# id: c13-10-phrase-learn-off
+# schema: pinyin.full
+# options: page=1;learn=0
+# user: clean
+PHRASE dz 地址
+T dz
+ASSERT_PAGE 地址
+S 0
+EXPECT_COMMIT 地址
+ASSERT_EFFECTS commit
+ASSERT_IDLE

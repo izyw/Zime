@@ -1,0 +1,12 @@
+# id: c13-12-phrase-over-date
+# schema: pinyin.full
+# options: page=1
+# user: clean
+CTX now=2026-12-28T09:05
+PHRASE rq 今天
+T rq
+ASSERT_PAGE 今天
+S 0
+EXPECT_COMMIT 今天
+ASSERT_EFFECTS commit
+ASSERT_IDLE

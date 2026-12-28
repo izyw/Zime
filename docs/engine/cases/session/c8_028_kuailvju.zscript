@@ -1,0 +1,22 @@
+# id: c8-028-kuailvju
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T kuailvju
+P +3
+S 3
+EXPECT_COMMIT 郐
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT lvju
+P +3
+S 5
+EXPECT_COMMIT 葎
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT ju
+P +7
+S 2
+EXPECT_COMMIT 醵
+ASSERT_EFFECTS commit
+ASSERT_IDLE

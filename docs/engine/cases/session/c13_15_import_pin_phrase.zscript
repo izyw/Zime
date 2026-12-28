@@ -1,0 +1,14 @@
+# id: c13-15-import-pin-phrase
+# schema: pinyin.full
+# options: page=7
+# user: clean
+T nihao
+ASSERT_PAGE 你好|拟好|你|尼|泥|逆|拟
+IMPORT c13_import_pin_phrase.tsv
+ASSERT_PAGE 你号|你好|拟好|你|尼|泥|逆
+ESC
+ASSERT_IDLE
+T dz
+ASSERT_PAGE 测试短语|地址|导致|电子|多种|动作|打造
+ESC
+ASSERT_IDLE

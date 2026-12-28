@@ -1,0 +1,16 @@
+# id: c8-069-zonghui
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T zonghui
+P +2
+S 1
+EXPECT_COMMIT 腙
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT hui
+P +5
+S 4
+EXPECT_COMMIT 蟪
+ASSERT_EFFECTS commit
+ASSERT_IDLE

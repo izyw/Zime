@@ -1,0 +1,16 @@
+# id: c8-116-yicheng
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T yicheng
+P +17
+S 3
+EXPECT_COMMIT 洢
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT cheng
+P +4
+S 1
+EXPECT_COMMIT 枨
+ASSERT_EFFECTS commit
+ASSERT_IDLE

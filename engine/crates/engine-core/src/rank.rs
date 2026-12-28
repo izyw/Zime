@@ -1,0 +1,202 @@
+//! 排序（P1）：定分与全序 tie-break（api-v0 §5）。
+
+use std::cmp::Ordering;
+
+use crate::types::{Candidate, CandidateSource, Score};
+
+/// 词条权重 → 定点对数值（编译期算好存进 .lex，运行期只做整数加法，跨平台逐位一致）。
+pub fn score_from_weight(weight: u32) -> i32 {
+    let w = weight.max(1) as f64;
+    (w.ln() * Score::SCALE as f64).round() as i32
+}
+
+/// 词条边的统一下沉常数（以 4096 为 1.0）：每条词边都扣同样的常数，
+/// 让“少而长的整词/整句路径”能压过“多而碎的拼词路径”（api-v0 §5.2 节点分）。
+pub const WORD_EDGE_PENALTY: i64 = 11 * Score::SCALE;
+
+/// 单字兜底边的基础下沉常数：单字边 = ln(单字权重) - CHAR_EDGE_PENALTY。
+/// 满足两个约束：1) 两个最高频单字拼起来也压不过同音整词（“世界”>“是+级”）；
+/// 2) 整词好过“词 + 单字”（“我爱你”>“我爱+你”）。单字只是兜底边。
+pub const CHAR_EDGE_PENALTY: i64 = 16 * Score::SCALE;
+
+/// 纯单字整句（路径里没有任何多字词边）的额外下沉：整句至少要有词条支撑，
+/// 否则只作为更靠后的兜底候选。
+pub const PURE_CHAR_SENTENCE_PENALTY: i64 = 6 * Score::SCALE;
+
+/// 部分提交候选（未覆盖整个输入）每剩余一个音节的下沉：保证完整覆盖输入的
+/// 候选优先于同分的半截候选，同时保留“选前缀词、余下继续组字”的能力。
+pub const UNCOVERED_SYLLABLE_PENALTY: i64 = 3 * Score::SCALE;
+
+/// 整词精确命中加成（2–3 音节短词）：某条词典词恰好覆盖整个输入
+/// （音节数 = 输入的最小音节数切分）时，在它的节点分上加成。让「整词」优先于
+/// 「由别的词+单字拼成的同音句」——例如“开发者”压过“开发+这”、“输入法”压过“输入+发”。
+/// 短词维持 3.5：不能把精确命中的短词抬得过高，否则会压过热频更高的模糊音命中词
+/// （如 `fazan`+模糊 zh-z 时“发簪”不应压过“发展”）并改变 2–3 音节整词/拆词的页序。
+pub const EXACT_WORD_BONUS: i64 = 7 * Score::SCALE / 2;
+
+/// 长整词（≥ [`EXACT_LONG_WORD_MIN_SYLLABLES`] 音节，成语/专名/多音节词）的精确命中加成：
+/// 长词与“若干高频短词拼接”的同音拆词竞争时，基础加成不足以抵消拆词的词频累积，
+/// 用更强加成保证整词优先——例如“全力以赴”压过“权利+衣服”、“拼音输入法”压过
+/// “拼音输入+发”。只作用于 ≥4 音节整词，不影响短词与模糊音的相对关系。
+pub const EXACT_LONG_WORD_BONUS: i64 = 13 * Score::SCALE / 2;
+
+/// 启用 [`EXACT_LONG_WORD_BONUS`] 的最小音节数。
+pub const EXACT_LONG_WORD_MIN_SYLLABLES: usize = 4;
+
+/// 多音节切分惩罚：切分音节数超过最小音节数（如 `tian` 被拆成 `ti+an`）时，
+/// 每多一个音节下沉。规范拼音层默认偏好最小音节数切分（输入法常见行为）；
+/// 单音节输入（最小音节数为 1）不做此惩罚，保留“西安(xi+an) 压过 先(xian)”这类整词优先。
+pub const EXTRA_SYLLABLE_PENALTY: i64 = 3 * Score::SCALE;
+
+/// 模糊命中惩罚：每模糊替换一个音节扣 2 分（× SCALE）。
+/// 精确命中不扣；同词的精确候选必高于模糊候选；高频模糊词仍可压过低频精确词
+/// （例如 `fuzzy=zh-z` 时 `zongguo` 的“中国”应优先于低频精确词“总过”）。
+pub const FUZZY_SYLLABLE_PENALTY: i64 = 2 * Score::SCALE;
+
+/// 日期/时间触发词的基准分（每条格式递减 1，保持 lua 的产出顺序）。
+/// 取 24×SCALE（高于用户词基础分 20×SCALE 与词典最高分），对应 rime 日期插件的高权重定位。
+pub const DATE_BASE_SCORE: i64 = 24 * Score::SCALE;
+
+/// 精确符号码候选的基准分（每条候选递减 1，保持符号表内顺序）。
+/// 取 18×SCALE：高于词典词边最高分（ln(权重) − 词边惩罚 + 整词加成 ≤ 约 8×SCALE），
+/// 使 `si`→④、`yinhao`→“” 等精确符号稳定出现在首页词条之前；低于用户词基础分 20×SCALE
+/// 与日期 24×SCALE。符号是流内正常项，不替换词条（词条仅顺延到后续页）。
+pub const SYMBOL_BASE_SCORE: i64 = 18 * Score::SCALE;
+
+/// 英文词精确命中的基准分（同 key 多文本按序递减 1）。
+/// 取 −6×SCALE：低于中文常见词（约 5–7×SCALE）与单字兜底边（多在 −8..−2×SCALE），
+/// 保证有拼音候选时中文优先（`women`→我们、`he`→和）；无拼音切分时（`ok`/`github`）
+/// 英文候选是唯一来源，自然成流首位。
+pub const ENGLISH_EXACT_BASE: i64 = -6 * Score::SCALE;
+
+/// 英文前缀补全（仅无拼音切分时启用）的基准分，逐条递减 1；低于精确词。
+pub const ENGLISH_PREFIX_BASE: i64 = -10 * Score::SCALE;
+
+/// 中英混输词（`cn_en` 表，整串精确匹配）基准分，逐条递减 1。
+/// 取 0：高于低频拼音词与单字（如 `agu` 的“阿古”、`oxing` 的“欧星”），
+/// 低于常见整词（如 `nihao` 的“你好”约 5.2×SCALE）。
+pub const MIXED_BASE_SCORE: i64 = 0;
+
+/// 置顶（pin）加成（P2 C13）：置顶词在自身候选分之上加 `PIN_BOOST`，成为最高优先级分组
+/// （组内仍按原候选分排序）。普通候选最高约 15×SCALE（已学整词），自定义短语基准 40×SCALE，
+/// 置顶最小约 4×SCALE（未学单字）+ 56×SCALE = 60×SCALE，恒高于短语与普通候选。
+pub const PIN_BOOST: i64 = 56 * Score::SCALE;
+
+/// 自定义短语（精确代码命中）基准分，逐条递减 1（按短语表内顺序）。
+/// 取 40×SCALE：高于日期 24×SCALE、符号 18×SCALE 与一切普通词条候选（约 ≤15×SCALE），
+/// 低于置顶分组（≥60×SCALE）——对应“置顶 > 自定义短语精确命中 > 其他”。
+pub const PHRASE_BASE_SCORE: i64 = 40 * Score::SCALE;
+
+#[inline]
+pub fn edge_score(entry_score: i32, single_char: bool) -> i64 {
+    entry_score as i64
+        - if single_char {
+            CHAR_EDGE_PENALTY
+        } else {
+            WORD_EDGE_PENALTY
+        }
+}
+
+/// 来源先验类别序（越小越优先；用于同分 tie-break）。
+pub fn source_rank(src: CandidateSource) -> u8 {
+    match src {
+        CandidateSource::BuiltinPhrase => 0,
+        CandidateSource::UserPhrase => 1,
+        CandidateSource::UserLearned => 2,
+        CandidateSource::Dictionary => 3,
+        CandidateSource::EnglishLexicon => 4,
+        CandidateSource::DateRule => 5,
+        CandidateSource::SymbolTable => 6,
+        CandidateSource::EmojiTable => 7,
+    }
+}
+
+#[inline]
+fn source_id(src: CandidateSource) -> u8 {
+    match src {
+        CandidateSource::Dictionary => 0,
+        CandidateSource::UserPhrase => 1,
+        CandidateSource::UserLearned => 2,
+        CandidateSource::BuiltinPhrase => 3,
+        CandidateSource::EnglishLexicon => 4,
+        CandidateSource::DateRule => 5,
+        CandidateSource::SymbolTable => 6,
+        CandidateSource::EmojiTable => 7,
+    }
+}
+
+/// tie-break 全序：分数降序 → 先验类别序 → 词条长度降序 → 词文本字节序升序 → 来源 id 升序。
+pub fn cmp_candidates(a: &Candidate, b: &Candidate) -> Ordering {
+    b.score
+        .0
+        .cmp(&a.score.0)
+        .then_with(|| source_rank(a.source).cmp(&source_rank(b.source)))
+        .then_with(|| {
+            b.text
+                .chars()
+                .count()
+                .cmp(&a.text.chars().count())
+        })
+        .then_with(|| a.text.as_bytes().cmp(b.text.as_bytes()))
+        .then_with(|| source_id(a.source).cmp(&source_id(b.source)))
+}
+
+/// 与 `cmp_candidates` 全序相同，但 `b` 的文本由外部给出（`b.text` 视为空）。
+/// 供候选表以键保存文本、值内文本置空时做比较（避免每次插入都克隆文本）。
+pub(crate) fn cmp_candidate_with_text(a: &Candidate, b: &Candidate, b_text: &str) -> Ordering {
+    b.score
+        .0
+        .cmp(&a.score.0)
+        .then_with(|| source_rank(a.source).cmp(&source_rank(b.source)))
+        .then_with(|| {
+            b_text
+                .chars()
+                .count()
+                .cmp(&a.text.chars().count())
+        })
+        .then_with(|| a.text.as_bytes().cmp(b_text.as_bytes()))
+        .then_with(|| source_id(a.source).cmp(&source_id(b.source)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{CandidateKind, Span};
+
+    fn c(text: &str, score: i64, src: CandidateSource) -> Candidate {
+        Candidate {
+            text: text.to_string(),
+            comment: None,
+            source: src,
+            kind: CandidateKind::Word,
+            span: Span::new(0, 2),
+            score: Score(score),
+        }
+    }
+
+    #[test]
+    fn order_rules() {
+        let mut v = vec![
+            c("乙", 100, CandidateSource::Dictionary),
+            c("甲", 100, CandidateSource::Dictionary),
+            c("甲甲", 100, CandidateSource::Dictionary),
+            c("丙", 200, CandidateSource::Dictionary),
+            c("丁", 100, CandidateSource::UserLearned),
+        ];
+        v.sort_by(cmp_candidates);
+        let texts: Vec<&str> = v.iter().map(|c| c.text.as_str()).collect();
+        // 分数高者先；同分用户来源先；同分同来源长度长者先；同长度按字节序
+        assert_eq!(texts, vec!["丙", "丁", "甲甲", "乙", "甲"]);
+    }
+
+    #[test]
+    fn log_score_sane() {
+        // ln(1)=0，ln(e)≈4096，单调
+        assert_eq!(score_from_weight(1), 0);
+        let s2 = score_from_weight(2);
+        let s10 = score_from_weight(10);
+        let s500k = score_from_weight(500_000);
+        assert!(0 < s2 && s2 < s10 && s10 < s500k);
+        assert!((s500k as f64 / 4096.0 - 13.122).abs() < 0.01);
+    }
+}

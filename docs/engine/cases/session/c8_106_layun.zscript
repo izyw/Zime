@@ -1,0 +1,16 @@
+# id: c8-106-layun
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T layun
+P +2
+S 4
+EXPECT_COMMIT 蝲
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT yun
+P +3
+S 5
+EXPECT_COMMIT 沄
+ASSERT_EFFECTS commit
+ASSERT_IDLE

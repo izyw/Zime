@@ -1,0 +1,17 @@
+# id: c13-14-erase-import-recover
+# schema: pinyin.full
+# options: page=7
+# user: clean
+T nihao
+ERASE 0
+ASSERT_PAGE 拟好|你|尼|泥|逆|拟|腻
+ESC
+ASSERT_IDLE
+T nihao
+ASSERT_PAGE 拟好|你|尼|泥|逆|拟|腻
+IMPORT c13_word_hello.tsv
+ASSERT_PAGE 你好|拟好|你|尼|泥|逆|拟
+S 0
+EXPECT_COMMIT 你好
+ASSERT_EFFECTS commit+persist
+ASSERT_IDLE

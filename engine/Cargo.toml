@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/engine-core",
+    "crates/engine-compiler",
+    "crates/engine-cli",
+    "crates/engine-testkit",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "symbols"

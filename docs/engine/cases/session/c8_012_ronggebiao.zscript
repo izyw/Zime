@@ -1,0 +1,22 @@
+# id: c8-012-ronggebiao
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T ronggebiao
+P +4
+S 1
+EXPECT_COMMIT 狨
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT gebiao
+P +5
+S 3
+EXPECT_COMMIT 袼
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT biao
+P +4
+S 0
+EXPECT_COMMIT 幖
+ASSERT_EFFECTS commit
+ASSERT_IDLE

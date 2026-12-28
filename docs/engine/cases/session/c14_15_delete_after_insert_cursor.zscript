@@ -1,0 +1,19 @@
+# id: c14-15-delete-after-insert-cursor
+# schema: pinyin.full
+# options: page=3
+# user: clean
+T nihao
+M -2 c
+T X
+ASSERT_PREEDIT nihxao
+ASSERT_CURSOR 4
+ASSERT_PAGE 你好|拟好|尼好
+DEL
+ASSERT_PREEDIT nihxo
+ASSERT_CURSOR 4
+B
+ASSERT_PREEDIT niho
+ASSERT_CURSOR 3
+ESC
+ASSERT_IDLE
+ASSERT_PAGE -

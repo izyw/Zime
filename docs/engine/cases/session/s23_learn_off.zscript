@@ -1,0 +1,13 @@
+# id: s23-learn-off
+# schema: pinyin.full
+# options: page=3;learn=0
+T nihao
+S 2
+EXPECT_COMMIT 你
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT hao
+ENTER
+EXPECT_COMMIT 好
+ASSERT_EFFECTS commit
+ASSERT_IDLE

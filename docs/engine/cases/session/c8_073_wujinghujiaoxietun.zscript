@@ -1,0 +1,40 @@
+# id: c8-073-wujinghujiaoxietun
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T wujinghujiaoxietun
+P +18
+S 4
+EXPECT_COMMIT 珸
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT jinghujiaoxietun
+P +14
+S 4
+EXPECT_COMMIT 猄
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT hujiaoxietun
+P +14
+S 6
+EXPECT_COMMIT 縠
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT jiaoxietun
+P +11
+S 1
+EXPECT_COMMIT 敫
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT xietun
+P +5
+S 3
+EXPECT_COMMIT 缬
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT tun
+P +1
+S 4
+EXPECT_COMMIT 氽
+ASSERT_EFFECTS commit
+ASSERT_IDLE

@@ -1,0 +1,16 @@
+# id: c8-043-kuizi
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T kuizi
+P +4
+S 4
+EXPECT_COMMIT 喹
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT zi
+P +4
+S 3
+EXPECT_COMMIT 觜
+ASSERT_EFFECTS commit
+ASSERT_IDLE

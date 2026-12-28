@@ -1,0 +1,14 @@
+# id: c13-21-invalid-ops-noop
+# schema: pinyin.full
+# options: page=7
+# user: clean
+T nihao
+ASSERT_PAGE 你好|拟好|你|尼|泥|逆|拟
+PIN 99
+ASSERT_PAGE 你好|拟好|你|尼|泥|逆|拟
+ERASE 9
+ASSERT_PAGE 你好|拟好|你|尼|泥|逆|拟
+ASSERT_EFFECTS none
+ASSERT_SELECTED 0
+ESC
+ASSERT_IDLE

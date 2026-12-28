@@ -1,0 +1,52 @@
+# 精确符号码表（P2 C10）：由 crates/zime-server/src/symbols.rs 的 SYMBOLS 49 组迁移
+# 由 engine-compiler 编译进 symbols.bin（tag=2）；顺序即候选顺序（首个最常用）
+# 格式：code<TAB>候选1<TAB>候选2...
+yinhao	“”	“	”	〝	〞	″	〃
+shuangyinhao	“”	＂	〝〞	″
+danyinhao	‘’	‘	’	＇	′	`
+guikeyinhao	〔〕	「」	『』	〖〗	【】	《》
+liujiaoyinhao	〔〕	〖〗	「」	『』	【】
+liujiaokuohao	〔〕	〖〗	【】
+kuohao	（）	【】	《》	「」	『』	〔〕	〖〗	〈〉
+yuanhuohao	()	（）	【】	[]
+ling	0️⃣	⓪	⓿	零	〇	㊀
+yi	1️⃣	①	❶	㊀	壹
+er	2️⃣	②	❷	㊁	贰
+san	3️⃣	③	❸	㊂	叁
+si	4️⃣	④	❹	㊃	肆	亖
+wu	5️⃣	⑤	❺	㊄	伍
+liu	6️⃣	⑥	❻	㊅	陆
+qi	7️⃣	⑦	❼	㊆	柒
+ba	8️⃣	⑧	❽	㊇	捌
+jiu	9️⃣	⑨	❾	㊈	玖
+shi	🔟	⑩	❿	㊉	拾
+fuhao	～	＃	￥	…	＆	＊	＠
+jia	＋	∑	⊕
+jian	－	−	⊖
+cheng	×	✕	✖	⊗
+chu	÷	／	∕
+dengyu	＝	≈	≠	≡	≌
+budengyu	≠	≈	≯	≮
+dui	√	✓	✔	☑	对
+cuo	×	✗	✘	✖	错
+jiantou	→	←	↑	↓	↔	⇒	⇐	⇒	⇔
+shang	↑	▲	△	☝
+xia	↓	▼	▽	👇
+zuo	←	◀	◁	👈
+you	→	▶	▷	👉
+xingxing	★	☆	✦	✧	⭐	🌟
+xinyuan	♥	♡	❤	💙	💚
+wenhao	？	?	¿	⁇	？
+tanhao	！	!	¡	‼	！
+shenglve	……	…	⋯	……
+dunhao	、	，	。	；
+du	°	℃	℉	‰	％	°
+zhu	注	丶	．	。
+weixiao	😊	😄	🙂
+kaixin	😄	😁	😆	🥳
+ku	😭	😢	😿
+xiao	😂	🤣	😆
+zan	👍	👍🏻	👏
+ok	👌	🆗	✅
+xa	😅	😓
+ai	💗	❤️	😍

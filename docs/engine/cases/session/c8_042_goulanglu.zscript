@@ -1,0 +1,22 @@
+# id: c8-042-goulanglu
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T goulanglu
+P +3
+S 4
+EXPECT_COMMIT 觏
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT langlu
+P +2
+S 3
+EXPECT_COMMIT 莨
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT lu
+P +6
+S 6
+EXPECT_COMMIT 稑
+ASSERT_EFFECTS commit
+ASSERT_IDLE

@@ -1,0 +1,17 @@
+# id: c14-49-raw-overflow-cap
+# schema: pinyin.full
+# options: page=3
+# user: clean
+T aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+ASSERT_PREEDIT aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+ASSERT_CURSOR 128
+ASSERT_COMPOSING
+ASSERT_EFFECTS beep
+T a
+ASSERT_PREEDIT aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+ASSERT_CURSOR 128
+ASSERT_COMPOSING
+ASSERT_EFFECTS beep
+ESC
+ASSERT_IDLE
+ASSERT_PAGE -

@@ -1,0 +1,14 @@
+# id: c14-23-move-single-syllable
+# schema: pinyin.full
+# options: page=3
+# user: clean
+T ni
+M -1 s
+ASSERT_CURSOR 0
+M +1 s
+ASSERT_CURSOR 2
+M +1 s
+ASSERT_CURSOR 2
+ASSERT_PAGE 你|尼|泥
+ESC
+ASSERT_IDLE

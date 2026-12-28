@@ -1,0 +1,22 @@
+# id: c14-35-select-out-of-range-boundaries
+# schema: pinyin.full
+# options: page=3
+# user: clean
+T nihao
+S 65535
+ASSERT_EFFECTS none
+ASSERT_COMPOSING
+ASSERT_PAGE 你好|拟好|你
+ASSERT_SELECTED 0
+P +99
+ASSERT_PAGE 𫐐|𫠜
+S 2
+ASSERT_EFFECTS none
+ASSERT_PAGE 𫐐|𫠜
+S 1
+EXPECT_COMMIT 𫠜
+ASSERT_EFFECTS commit+persist
+ASSERT_PREEDIT hao
+ASSERT_PAGE 好|号|毫
+ESC
+ASSERT_IDLE

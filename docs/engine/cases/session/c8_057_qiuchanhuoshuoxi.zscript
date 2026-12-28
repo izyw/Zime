@@ -1,0 +1,34 @@
+# id: c8-057-qiuchanhuoshuoxi
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T qiuchanhuoshuoxi
+P +8
+S 2
+EXPECT_COMMIT 訄
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT chanhuoshuoxi
+P +6
+S 6
+EXPECT_COMMIT 蒇
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT huoshuoxi
+P +5
+S 3
+EXPECT_COMMIT 攉
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT shuoxi
+P +2
+S 4
+EXPECT_COMMIT 蒴
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT xi
+P +11
+S 3
+EXPECT_COMMIT 谿
+ASSERT_EFFECTS commit
+ASSERT_IDLE

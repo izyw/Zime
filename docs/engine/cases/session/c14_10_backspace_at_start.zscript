@@ -1,0 +1,19 @@
+# id: c14-10-backspace-at-start
+# schema: pinyin.full
+# options: page=3
+# user: clean
+T nihao
+M -5 c
+ASSERT_CURSOR 0
+B
+ASSERT_PREEDIT nihao
+ASSERT_CURSOR 0
+ASSERT_PAGE 你好|拟好|你
+ASSERT_EFFECTS none
+DEL
+ASSERT_PREEDIT ihao
+ASSERT_CURSOR 0
+ASSERT_EFFECTS none
+ESC
+ASSERT_IDLE
+ASSERT_PAGE -

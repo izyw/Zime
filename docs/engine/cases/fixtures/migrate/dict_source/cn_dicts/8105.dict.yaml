@@ -1,0 +1,27 @@
+---
+name: 8105
+columns:
+  - text
+  - pinyin
+  - weight
+...
+去	qu	5000000
+公	gong	1000000
+园	yuan	900000
+玩	wan	658958
+完	wan	1623350
+万	wan	1201402
+晚	wan	904532
+真	zhen	1000000
+好	hao	2000000
+棒	bang	800000
+中	zhong	3000000
+国	guo	2000000
+总	zong	500000
+过	guo	900000
+上	shang	3000000
+海	hai	2000000
+桑	sang	300000
+心	xin	1500000
+新	xin	2000000
+行	xing	800000

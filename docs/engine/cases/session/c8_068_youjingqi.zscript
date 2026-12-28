@@ -1,0 +1,22 @@
+# id: c8-068-youjingqi
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T youjingqi
+P +6
+S 5
+EXPECT_COMMIT 蚴
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT jingqi
+P +7
+S 1
+EXPECT_COMMIT 肼
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT qi
+P +11
+S 5
+EXPECT_COMMIT 碶
+ASSERT_EFFECTS commit
+ASSERT_IDLE

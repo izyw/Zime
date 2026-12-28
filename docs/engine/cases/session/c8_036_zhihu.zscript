@@ -1,0 +1,16 @@
+# id: c8-036-zhihu
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T zhihu
+P +11
+S 5
+EXPECT_COMMIT 埴
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT hu
+P +6
+S 4
+EXPECT_COMMIT 鹱
+ASSERT_EFFECTS commit
+ASSERT_IDLE

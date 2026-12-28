@@ -1,0 +1,15 @@
+# id: c13-19-fixture-roundtrip
+# schema: pinyin.full
+# options: page=7
+# user: tsv:c13_user_full.tsv
+T nihao
+ASSERT_PAGE 您很好|拟好|你|尼|泥|逆|拟
+ASSERT_EXPORT c13_user_full.tsv
+ESC
+ASSERT_IDLE
+T dz
+ASSERT_PAGE 北京市朝阳区|地址|导致|电子|多种|动作|打造
+S 0
+EXPECT_COMMIT 北京市朝阳区\n100000
+ASSERT_EFFECTS commit
+ASSERT_IDLE

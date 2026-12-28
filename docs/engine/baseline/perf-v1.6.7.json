@@ -1,0 +1,138 @@
+{
+  "schema": "zime-engine-perf-baseline-v1",
+  "version": "1.6.7",
+  "stamp": "2026-12-28",
+  "status": "frozen",
+  "engine_under_test": "Zime V1.6.7 / zime-server.exe (librime + rime-ice, librime 引擎现状)",
+  "tools": {
+    "protocol": "zime-bench --restart <zime-server.exe> --trials 100",
+    "e2e": "zime-sim --bench",
+    "memory": "E:\\test\\engine\\scripts\\proc-pss.exe（QueryWorkingSetEx 逐页统计，一次性脚本，不入库）",
+    "quality": "engine-oracle 0.0.1（docs/engine/baseline/quality-v1.6.7.json）"
+  },
+  "meta": {
+    "os": "Windows 11 家庭版 中文版 10.0.26300",
+    "cpu": "13th Gen Intel(R) Core(TM) i5-13400，10 核 16 线程",
+    "build": "release（lto=thin, strip=symbols）",
+    "server": "OK 5 zime-server-1.6.7",
+    "note": "端到端数据取自 2026-12-28 的 v1.6.7 安装版；协议级数据取自同日加入 --restart 冷启动测量后的重录。同机重复测量存在波动（如 CAND nihao P50 曾在 0.087–0.670 ms 间变化），门槛比较以冻结预算为准，不以单次旧版数字作逐项硬门槛。"
+  },
+  "old": {
+    "protocol": {
+      "cold_start_to_hello_ms": 126.1,
+      "ping_p50_ms": 0.009,
+      "ping_p99_ms": 0.024,
+      "cand_nihao_p50_ms": 0.087,
+      "cand_nihao_p99_ms": 0.232,
+      "cand_jintiantianqihenhao_p50_ms": 0.409,
+      "cand_jintiantianqihenhao_p99_ms": 0.670,
+      "flip_p50_ms": 0.222,
+      "flip_p99_ms": 0.801,
+      "commit_nihao_p50_ms": 0.692,
+      "commit_nihao_p99_ms": 1.109,
+      "cand_plus_commit_roundtrip_p50_ms": 2.032,
+      "cand_plus_commit_roundtrip_p99_ms": 3.186,
+      "schema_switch_to_first_cand_ms": {
+        "pinyin.full": 25.7,
+        "pinyin.double.ziran": 40.3,
+        "pinyin.double.ms": 43.6,
+        "pinyin.double.xiaohe": 37.7
+      },
+      "schema_switch_to_first_cand_ms_prev_run": {
+        "pinyin.full": 82.8,
+        "pinyin.double.ziran": 113.8,
+        "pinyin.double.ms": 93.4,
+        "pinyin.double.xiaohe": 86.8
+      },
+      "dict_cases_203_top1_hit": 187,
+      "dict_cases_203_top7_hit": 202,
+      "stress": {
+        "rounds": 1500,
+        "requests": 6000,
+        "failed_requests": 750,
+        "seconds": 2.82,
+        "note": "现版原有缺陷（压力循环中部分 COMMIT 失败），仅记录，不作为新引擎的行为要求"
+      }
+    },
+    "e2e": {
+      "cold_first_key_to_candidate_window_ms": 449.2,
+      "first_key_to_candidates_ready_p50_ms": 4.526,
+      "next_key_to_candidates_ready_p50_ms": 7.358,
+      "next_key_to_candidates_ready_p99_ms": 29.452,
+      "space_to_text_p50_ms": 11.872,
+      "space_to_text_p99_ms": 32.904,
+      "space_to_window_hide_p50_ms": 93.405,
+      "sample_top1_pct": 85.0,
+      "sample_top9_pct": 100.0,
+      "server_cpu_ms_per_1000_keys": 5946,
+      "server_handles_after_1503_keys": 428,
+      "server_gdi_after_1503_keys": 23,
+      "completeness": "FAIL（nihao / shijie / zhongguo 跨页重复，现版溢出页/补充字项缺陷；新引擎要求无重复）"
+    },
+    "memory_mb": {
+      "idle_after_working_set_trim_pss": 16.8,
+      "idle_after_working_set_trim_ws": 30.2,
+      "idle_after_working_set_trim_private_ws": 0.4,
+      "cold_hello_working_set": 77.6,
+      "cold_hello_private_bytes": 64.6,
+      "after_full_bench_pss": 435.3,
+      "after_full_bench_ws": 450.0,
+      "after_full_bench_private_ws": 406.7,
+      "after_full_bench_shared_ws": 43.3,
+      "after_full_bench_committed": 787.5,
+      "note": "旧版把 rime-ice 词典全量加载进私有堆，常态使用后 PSS 约 435 MB、提交约 788 MB；空闲被系统裁剪工作集后 PSS 约 17 MB。新引擎预算按活跃态 PSS ≤ 25 MB 考核（mmap 共享页按 PSS 计，数据文件共享页可摊薄）。"
+    }
+  },
+  "budgets": {
+    "kernel_step": {
+      "p50_ms": 0.1,
+      "p99_ms": 0.5,
+      "long_input_p99_ms": 1.0,
+      "applies_to": "Session::step 全程（含格式化当前页），不包含宿主渲染与 IPC；B1/B2/B3"
+    },
+    "edit_page_select": {
+      "long_input_p99_ms": 0.5,
+      "applies_to": "长输入下的退格、翻页、选中；B2/B4"
+    },
+    "option_hot_update": {
+      "p99_ms": 1.0,
+      "applies_to": "改每页数 / 模糊音 / 简繁 / Emoji，不重建词典；B5"
+    },
+    "session_new_and_schema_switch": {
+      "p99_ms": 1.0,
+      "applies_to": "Session::new 含首次 step，及切换方案；B6"
+    },
+    "cold_start": {
+      "first_candidate_p99_ms": 10.0,
+      "applies_to": "进程起 → 首候选可用（冷页缓存另记）；B6"
+    },
+    "memory": {
+      "pss_max_mb": 25.0,
+      "user_entries_10k_pss_max_mb": 35.0,
+      "applies_to": "引擎进程（含词典 mmap）活跃态 PSS；B7"
+    },
+    "idle": {
+      "cpu_pct_max": 0.5,
+      "kernel_threads_max": 0,
+      "applies_to": "静置 30 s 的 CPU 增量与线程数；B8"
+    },
+    "e2e": {
+      "not_worse_than_baseline": true,
+      "baseline_ref": "docs/engine/baseline/v1.6.7-e2e.md"
+    }
+  },
+  "gate": {
+    "budget_multiplier_fail": 1.2,
+    "version_regression_pct_fail": 10,
+    "determinism_samples": 3,
+    "note": "engine-bench --gate 对照本文件：超过预算 1.2 倍，或较上一版同机结果恶化 >10% 即失败；机器噪声大时取连续 3 次中位数并标注。"
+  },
+  "freeze_notes": [
+    "冻结日期 2026-12-28（P0 末，G0）；后续如需上调必须写明依据并经用户确认，不得静默放宽。",
+    "旧版协议级 CAND 已含跨进程 IPC 与 hex 编解码，仅作量级参照；新引擎预算按进程内 Session::step 考核，不因旧版较慢而上浮，也不因旧版某些场景更快（如 PING 0.009 ms）而收紧到不可达。",
+    "旧版常态 PSS 435 MB 远高于 25 MB 预算，新引擎目标靠 mmap 共享词典 + 紧凑索引实现；预算数字不随旧版放宽。",
+    "冷启动 10 ms 指引擎进程/工作区打开到首候选可用；旧版冷启动到 HELLO 126.1 ms、端到端首键可见 449.2 ms 作为对照。",
+    "端到端门槛单独用 v1.6.7-e2e.md 对比，不纳入内核预算表。",
+    "质量门槛见 acceptance.md §3 与 baseline/quality-v1.6.7.json（当前种子语料 C1 n=191、C2 n=12；全量语料扩充后由 engine-replay 重新生成同格式基线）。"
+  ]
+}

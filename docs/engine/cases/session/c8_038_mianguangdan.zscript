@@ -1,0 +1,22 @@
+# id: c8-038-mianguangdan
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T mianguangdan
+P +5
+S 4
+EXPECT_COMMIT 愐
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT guangdan
+P +2
+S 2
+EXPECT_COMMIT 珖
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT dan
+P +4
+S 4
+EXPECT_COMMIT 憺
+ASSERT_EFFECTS commit
+ASSERT_IDLE

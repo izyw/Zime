@@ -1,0 +1,16 @@
+# id: c8-111-piaopeng
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T piaopeng
+P +3
+S 4
+EXPECT_COMMIT 蔈
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT peng
+P +2
+S 6
+EXPECT_COMMIT 弸
+ASSERT_EFFECTS commit
+ASSERT_IDLE

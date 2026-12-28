@@ -1,0 +1,16 @@
+# id: c8-056-zaojian
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T zaojian
+P +4
+S 1
+EXPECT_COMMIT 璪
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT jian
+P +10
+S 0
+EXPECT_COMMIT 湔
+ASSERT_EFFECTS commit
+ASSERT_IDLE

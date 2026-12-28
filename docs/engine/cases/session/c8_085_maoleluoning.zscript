@@ -1,0 +1,28 @@
+# id: c8-085-maoleluoning
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T maoleluoning
+P +7
+S 5
+EXPECT_COMMIT 泖
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT leluoning
+P +2
+S 5
+EXPECT_COMMIT 仂
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT luoning
+P +5
+S 3
+EXPECT_COMMIT 蓏
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT ning
+P +1
+S 1
+EXPECT_COMMIT 甯
+ASSERT_EFFECTS commit
+ASSERT_IDLE

@@ -1,0 +1,16 @@
+# id: s18-invalid-char
+# schema: pinyin.full
+# options: page=3
+T 1
+ASSERT_EFFECTS beep
+ASSERT_IDLE
+ASSERT_PAGE -
+T ni
+ASSERT_PAGE 你|尼|泥
+ASSERT_PREEDIT ni
+T 1
+ASSERT_EFFECTS beep
+ASSERT_PREEDIT ni
+ASSERT_PAGE 你|尼|泥
+ESC
+ASSERT_IDLE

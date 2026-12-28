@@ -1,0 +1,28 @@
+# id: c8-112-tumoucongxia
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T tumoucongxia
+P +4
+S 1
+EXPECT_COMMIT 腯
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT moucongxia
+P +2
+S 4
+EXPECT_COMMIT 蛑
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT congxia
+P +3
+S 0
+EXPECT_COMMIT 悰
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT xia
+P +4
+S 0
+EXPECT_COMMIT 叚
+ASSERT_EFFECTS commit
+ASSERT_IDLE

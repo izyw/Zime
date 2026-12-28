@@ -1,0 +1,20 @@
+# id: s03-backspace
+# schema: pinyin.full
+# options: page=3
+T nihao
+ASSERT_PREEDIT nihao
+B
+ASSERT_PREEDIT niha
+ASSERT_COMPOSING
+B
+ASSERT_PREEDIT nih
+ASSERT_PAGE -
+B
+ASSERT_PREEDIT ni
+ASSERT_PAGE 你|尼|泥
+B
+ASSERT_PREEDIT n
+B
+ASSERT_IDLE
+ASSERT_PAGE -
+ASSERT_EFFECTS none

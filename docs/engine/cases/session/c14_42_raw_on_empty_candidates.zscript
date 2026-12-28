@@ -1,0 +1,11 @@
+# id: c14-42-raw-on-empty-candidates
+# schema: pinyin.full
+# options: page=3
+# user: clean
+T zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz
+ASSERT_PAGE -
+RAW
+EXPECT_COMMIT zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz
+ASSERT_EFFECTS commit
+ASSERT_IDLE
+ASSERT_PAGE -

@@ -1,0 +1,11 @@
+# id: c13-05-phrase-multiline
+# schema: pinyin.full
+# options: page=3
+# user: clean
+PHRASE dz 北京市朝阳区\n100000
+T dz
+ASSERT_PAGE 北京市朝阳区|地址|导致
+S 0
+EXPECT_COMMIT 北京市朝阳区\n100000
+ASSERT_EFFECTS commit
+ASSERT_IDLE

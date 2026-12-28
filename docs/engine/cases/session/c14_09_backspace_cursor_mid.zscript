@@ -1,0 +1,17 @@
+# id: c14-09-backspace-cursor-mid
+# schema: pinyin.full
+# options: page=3
+# user: clean
+T nihao
+M -3 c
+ASSERT_CURSOR 2
+B
+ASSERT_PREEDIT nhao
+ASSERT_CURSOR 1
+ASSERT_PAGE -
+ASSERT_EFFECTS none
+ASSERT_COMPOSING
+M +99 c
+ASSERT_CURSOR 4
+ESC
+ASSERT_IDLE

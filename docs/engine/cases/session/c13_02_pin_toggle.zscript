@@ -1,0 +1,14 @@
+# id: c13-02-pin-toggle
+# schema: pinyin.full
+# options: page=7
+# user: clean
+T nihao
+ASSERT_PAGE 你好|拟好|你|尼|泥|逆|拟
+PIN 1
+ASSERT_PAGE 拟好|你好|你|尼|泥|逆|拟
+ASSERT_COMPOSING
+PIN 0
+ASSERT_PAGE 你好|拟好|你|尼|泥|逆|拟
+ASSERT_SELECTED 0
+ESC
+ASSERT_IDLE

@@ -1,0 +1,16 @@
+# id: c8-014-yintang
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T yintang
+P +5
+S 4
+EXPECT_COMMIT 禋
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT tang
+P +3
+S 1
+EXPECT_COMMIT 溏
+ASSERT_EFFECTS commit
+ASSERT_IDLE

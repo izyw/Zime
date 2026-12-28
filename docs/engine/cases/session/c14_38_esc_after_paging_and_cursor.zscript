@@ -1,0 +1,18 @@
+# id: c14-38-esc-after-paging-and-cursor
+# schema: pinyin.full
+# options: page=3
+# user: clean
+T nihao
+P +1
+M -2 c
+ASSERT_CURSOR 3
+ESC
+ASSERT_IDLE
+ASSERT_PAGE -
+ASSERT_EFFECTS none
+T ma
+ASSERT_PAGE 吗|马|妈
+ASSERT_CURSOR 2
+ESC
+ASSERT_IDLE
+ASSERT_PAGE -

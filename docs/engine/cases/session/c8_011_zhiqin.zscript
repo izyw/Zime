@@ -1,0 +1,16 @@
+# id: c8-011-zhiqin
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T zhiqin
+P +11
+S 6
+EXPECT_COMMIT 忮
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT qin
+P +2
+S 3
+EXPECT_COMMIT 吣
+ASSERT_EFFECTS commit
+ASSERT_IDLE

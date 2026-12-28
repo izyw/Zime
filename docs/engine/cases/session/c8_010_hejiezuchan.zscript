@@ -1,0 +1,28 @@
+# id: c8-010-hejiezuchan
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T hejiezuchan
+P +8
+S 0
+EXPECT_COMMIT 翯
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT jiezuchan
+P +8
+S 5
+EXPECT_COMMIT 檞
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT zuchan
+P +2
+S 0
+EXPECT_COMMIT 菹
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT chan
+P +4
+S 0
+EXPECT_COMMIT 刬
+ASSERT_EFFECTS commit
+ASSERT_IDLE

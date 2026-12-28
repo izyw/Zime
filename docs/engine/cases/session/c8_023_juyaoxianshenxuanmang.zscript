@@ -1,0 +1,40 @@
+# id: c8-023-juyaoxianshenxuanmang
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T juyaoxianshenxuanmang
+P +17
+S 4
+EXPECT_COMMIT 澽
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT yaoxianshenxuanmang
+P +14
+S 1
+EXPECT_COMMIT 峣
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT xianshenxuanmang
+P +12
+S 0
+EXPECT_COMMIT 崄
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT shenxuanmang
+P +6
+S 0
+EXPECT_COMMIT 甡
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT xuanmang
+P +5
+S 6
+EXPECT_COMMIT 昡
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT mang
+P +1
+S 3
+EXPECT_COMMIT 硭
+ASSERT_EFFECTS commit
+ASSERT_IDLE

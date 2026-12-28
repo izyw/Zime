@@ -1,0 +1,16 @@
+# id: c8-066-zuanxiang
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T zuanxiang
+P +2
+S 4
+EXPECT_COMMIT 躜
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT xiang
+P +4
+S 3
+EXPECT_COMMIT 葙
+ASSERT_EFFECTS commit
+ASSERT_IDLE

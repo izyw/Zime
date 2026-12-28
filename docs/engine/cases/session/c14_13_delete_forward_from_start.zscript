@@ -1,0 +1,17 @@
+# id: c14-13-delete-forward-from-start
+# schema: pinyin.full
+# options: page=3
+# user: clean
+T nihao
+M -5 c
+DEL
+ASSERT_PREEDIT ihao
+ASSERT_CURSOR 0
+ASSERT_PAGE -
+DEL
+ASSERT_PREEDIT hao
+ASSERT_CURSOR 0
+ASSERT_PAGE 好|号|毫
+ASSERT_EFFECTS none
+ESC
+ASSERT_IDLE

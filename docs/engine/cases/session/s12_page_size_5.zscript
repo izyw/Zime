@@ -1,0 +1,15 @@
+# id: s12-page-size-5
+# schema: pinyin.full
+# options: page=5
+T nihao
+ASSERT_PAGE 你好|拟好|你|尼|泥
+P +1
+ASSERT_PAGE 逆|拟|腻|倪|霓
+S 4
+EXPECT_COMMIT 霓
+ASSERT_EFFECTS commit+persist
+ASSERT_PREEDIT hao
+ENTER
+EXPECT_COMMIT 好
+ASSERT_EFFECTS commit+persist
+ASSERT_IDLE

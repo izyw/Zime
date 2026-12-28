@@ -1,0 +1,19 @@
+# id: c14-27-page-size-5-traversal
+# schema: pinyin.full
+# options: page=5
+# user: clean
+T shi
+ASSERT_PAGE ⑩|㊉|拾|是|时
+P +1
+ASSERT_PAGE 事|实|十|师|使
+P +99
+ASSERT_PAGE 殖|浉|襫|辻|𬤊
+P +1
+ASSERT_PAGE 殖|浉|襫|辻|𬤊
+P -99
+ASSERT_PAGE ⑩|㊉|拾|是|时
+S 3
+EXPECT_COMMIT 是
+ASSERT_EFFECTS commit+persist
+ASSERT_IDLE
+ASSERT_PAGE -

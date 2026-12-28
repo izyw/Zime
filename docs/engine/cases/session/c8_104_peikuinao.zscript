@@ -1,0 +1,22 @@
+# id: c8-104-peikuinao
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T peikuinao
+P +3
+S 5
+EXPECT_COMMIT 衃
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT kuinao
+P +3
+S 4
+EXPECT_COMMIT 蝰
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT nao
+P +2
+S 4
+EXPECT_COMMIT 峱
+ASSERT_EFFECTS commit
+ASSERT_IDLE

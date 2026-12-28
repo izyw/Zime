@@ -1,0 +1,22 @@
+# id: c8-015-yitanbei
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T yitanbei
+P +17
+S 4
+EXPECT_COMMIT 宧
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT tanbei
+P +4
+S 5
+EXPECT_COMMIT 菼
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT bei
+P +3
+S 5
+EXPECT_COMMIT 棓
+ASSERT_EFFECTS commit
+ASSERT_IDLE

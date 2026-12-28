@@ -1,0 +1,22 @@
+# id: c8-026-qianzengpei
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T qianzengpei
+P +7
+S 6
+EXPECT_COMMIT 褰
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT zengpei
+P +1
+S 6
+EXPECT_COMMIT 鄫
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT pei
+P +2
+S 2
+EXPECT_COMMIT 衃
+ASSERT_EFFECTS commit
+ASSERT_IDLE

@@ -1,0 +1,15 @@
+# id: c14-52-quotes-cursor-edit
+# schema: pinyin.full
+# options: page=3
+# user: clean
+T ni''hao
+M -3 c
+ASSERT_CURSOR 4
+B
+ASSERT_PREEDIT ni'hao
+ASSERT_CURSOR 3
+ASSERT_PAGE 你好|拟好|你
+S 0
+EXPECT_COMMIT 你好
+ASSERT_EFFECTS commit+persist
+ASSERT_IDLE

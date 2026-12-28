@@ -1,0 +1,28 @@
+# id: c8-108-nijuchounao
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T nijuchounao
+P +5
+S 0
+EXPECT_COMMIT 鿭
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT juchounao
+P +9
+S 3
+EXPECT_COMMIT 娵
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT chounao
+P +3
+S 4
+EXPECT_COMMIT 侴
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT nao
+P +2
+S 2
+EXPECT_COMMIT 硇
+ASSERT_EFFECTS commit
+ASSERT_IDLE

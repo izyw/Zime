@@ -1,0 +1,20 @@
+# id: c14-41-raw-and-enter-on-empty
+# schema: pinyin.full
+# options: page=3
+# user: clean
+RAW
+ASSERT_IDLE
+ASSERT_EFFECTS none
+ENTER
+ASSERT_IDLE
+ASSERT_EFFECTS none
+ESC
+ASSERT_IDLE
+ASSERT_EFFECTS none
+T zzz
+ASSERT_COMPOSING
+RAW
+EXPECT_COMMIT zzz
+ASSERT_EFFECTS commit
+ASSERT_IDLE
+ASSERT_PAGE -

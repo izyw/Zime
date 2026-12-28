@@ -1,0 +1,28 @@
+# id: c8-041-bianmizhazao
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T bianmizhazao
+P +7
+S 3
+EXPECT_COMMIT 抃
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT mizhazao
+P +4
+S 5
+EXPECT_COMMIT 嘧
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT zhazao
+P +6
+S 1
+EXPECT_COMMIT 鲝
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT zao
+P +2
+S 0
+EXPECT_COMMIT 唣
+ASSERT_EFFECTS commit
+ASSERT_IDLE

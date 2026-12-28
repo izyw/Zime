@@ -1,0 +1,10 @@
+# id: s16-single-letter
+# schema: pinyin.full
+# options: page=3
+T a
+ASSERT_PAGE 啊|阿|吖
+ASSERT_PREEDIT a
+ASSERT_COMPOSING
+B
+ASSERT_IDLE
+ASSERT_PAGE -

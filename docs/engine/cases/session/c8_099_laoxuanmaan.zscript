@@ -1,0 +1,28 @@
+# id: c8-099-laoxuanmaan
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T laoxuanmaan
+P +7
+S 0
+EXPECT_COMMIT 栳
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT xuanmaan
+P +7
+S 0
+EXPECT_COMMIT 愃
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT maan
+P +2
+S 4
+EXPECT_COMMIT 祃
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT an
+P +2
+S 6
+EXPECT_COMMIT 垵
+ASSERT_EFFECTS commit
+ASSERT_IDLE

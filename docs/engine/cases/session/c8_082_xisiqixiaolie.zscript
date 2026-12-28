@@ -1,0 +1,34 @@
+# id: c8-082-xisiqixiaolie
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T xisiqixiaolie
+P +18
+S 2
+EXPECT_COMMIT 恓
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT siqixiaolie
+P +12
+S 3
+EXPECT_COMMIT 楒
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT qixiaolie
+P +17
+S 4
+EXPECT_COMMIT 愭
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT xiaolie
+P +10
+S 2
+EXPECT_COMMIT 咲
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT lie
+P +3
+S 1
+EXPECT_COMMIT 峛
+ASSERT_EFFECTS commit
+ASSERT_IDLE

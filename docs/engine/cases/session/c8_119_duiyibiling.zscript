@@ -1,0 +1,28 @@
+# id: c8-119-duiyibiling
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T duiyibiling
+P +2
+S 4
+EXPECT_COMMIT 祋
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT yibiling
+P +19
+S 1
+EXPECT_COMMIT 勚
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT biling
+P +8
+S 6
+EXPECT_COMMIT 皕
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT ling
+P +5
+S 3
+EXPECT_COMMIT 坽
+ASSERT_EFFECTS commit
+ASSERT_IDLE

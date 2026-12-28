@@ -1,0 +1,28 @@
+# id: c8-030-chituohehuan
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T chituohehuan
+P +8
+S 4
+EXPECT_COMMIT 瘛
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT tuohehuan
+P +6
+S 6
+EXPECT_COMMIT 萚
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT hehuan
+P +6
+S 5
+EXPECT_COMMIT 翯
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT huan
+P +4
+S 0
+EXPECT_COMMIT 鲩
+ASSERT_EFFECTS commit
+ASSERT_IDLE

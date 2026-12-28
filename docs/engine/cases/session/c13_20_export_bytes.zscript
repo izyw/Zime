@@ -1,0 +1,18 @@
+# id: c13-20-export-bytes
+# schema: pinyin.full
+# options: page=7
+# user: clean
+T nihao
+S 1
+EXPECT_COMMIT 拟好
+ASSERT_EFFECTS commit+persist
+ASSERT_IDLE
+T nihao
+ASSERT_PAGE 拟好|你好|你|尼|泥|逆|拟
+ERASE 1
+ASSERT_PAGE 拟好|你|尼|泥|逆|拟|腻
+PIN 0
+PHRASE dz 地址
+ASSERT_EXPORT c13_export_expected.tsv
+ESC
+ASSERT_IDLE

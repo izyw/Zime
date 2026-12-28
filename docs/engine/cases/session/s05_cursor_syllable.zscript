@@ -1,0 +1,20 @@
+# id: s05-cursor-syllable
+# schema: pinyin.full
+# options: page=3
+T nihao
+M -1 s
+ASSERT_CURSOR 2
+ASSERT_PREEDIT nihao
+M -1 s
+ASSERT_CURSOR 0
+M +1 s
+ASSERT_CURSOR 2
+M +5 s
+ASSERT_CURSOR 5
+M -5 s
+ASSERT_CURSOR 0
+M -1 s
+ASSERT_CURSOR 0
+ASSERT_COMPOSING
+ESC
+ASSERT_IDLE

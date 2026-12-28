@@ -1,0 +1,16 @@
+# id: c8-001-fuhan
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T fuhan
+P +11
+S 6
+EXPECT_COMMIT 呋
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT han
+P +5
+S 4
+EXPECT_COMMIT 嵅
+ASSERT_EFFECTS commit
+ASSERT_IDLE

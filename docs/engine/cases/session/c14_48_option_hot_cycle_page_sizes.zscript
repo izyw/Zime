@@ -1,0 +1,18 @@
+# id: c14-48-option-hot-cycle-page-sizes
+# schema: pinyin.full
+# options: page=3
+# user: clean
+T shi
+ASSERT_PAGE ⑩|㊉|拾
+OPT page=7
+ASSERT_PAGE ⑩|㊉|拾|是|时|事|实
+OPT page=9
+ASSERT_PAGE ⑩|㊉|拾|是|时|事|实|十|师
+OPT page=5
+ASSERT_PAGE ⑩|㊉|拾|是|时
+OPT page=3
+ASSERT_PAGE ⑩|㊉|拾
+OPT page=3 page=3
+ASSERT_PAGE ⑩|㊉|拾
+ESC
+ASSERT_IDLE

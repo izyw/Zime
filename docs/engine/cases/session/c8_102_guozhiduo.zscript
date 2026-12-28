@@ -1,0 +1,22 @@
+# id: c8-102-guozhiduo
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T guozhiduo
+P +5
+S 6
+EXPECT_COMMIT 馘
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT zhiduo
+P +14
+S 1
+EXPECT_COMMIT 庤
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT duo
+P +3
+S 4
+EXPECT_COMMIT 亸
+ASSERT_EFFECTS commit
+ASSERT_IDLE

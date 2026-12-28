@@ -1,0 +1,14 @@
+# id: s24-move-cursor-insert
+# schema: pinyin.full
+# options: page=3
+T nihao
+M -2 c
+ASSERT_CURSOR 3
+T X
+ASSERT_PREEDIT nihxao
+ASSERT_CURSOR 4
+B
+ASSERT_PREEDIT nihao
+ASSERT_CURSOR 3
+ESC
+ASSERT_IDLE

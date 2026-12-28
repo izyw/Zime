@@ -1,0 +1,22 @@
+# id: c8-094-jianmiji
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T jianmiji
+P +10
+S 6
+EXPECT_COMMIT 鞬
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT miji
+P +5
+S 2
+EXPECT_COMMIT 蒾
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT ji
+P +14
+S 2
+EXPECT_COMMIT 洎
+ASSERT_EFFECTS commit
+ASSERT_IDLE

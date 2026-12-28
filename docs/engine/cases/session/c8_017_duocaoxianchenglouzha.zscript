@@ -1,0 +1,40 @@
+# id: c8-017-duocaoxianchenglouzha
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T duocaoxianchenglouzha
+P +15
+S 6
+EXPECT_COMMIT 亸
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT caoxianchenglouzha
+P +7
+S 5
+EXPECT_COMMIT 螬
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT xianchenglouzha
+P +10
+S 2
+EXPECT_COMMIT 氙
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT chenglouzha
+P +5
+S 2
+EXPECT_COMMIT 宬
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT louzha
+P +2
+S 2
+EXPECT_COMMIT 瘘
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT zha
+P +3
+S 3
+EXPECT_COMMIT 挓
+ASSERT_EFFECTS commit
+ASSERT_IDLE

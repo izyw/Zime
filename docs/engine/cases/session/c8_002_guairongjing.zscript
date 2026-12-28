@@ -1,0 +1,22 @@
+# id: c8-002-guairongjing
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T guairongjing
+P +2
+S 4
+EXPECT_COMMIT 夬
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT rongjing
+P +2
+S 4
+EXPECT_COMMIT 狨
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT jing
+P +6
+S 4
+EXPECT_COMMIT 鼱
+ASSERT_EFFECTS commit
+ASSERT_IDLE

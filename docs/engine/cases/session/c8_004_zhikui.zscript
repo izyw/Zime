@@ -1,0 +1,16 @@
+# id: c8-004-zhikui
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T zhikui
+P +11
+S 6
+EXPECT_COMMIT 晊
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT kui
+P +4
+S 0
+EXPECT_COMMIT 喹
+ASSERT_EFFECTS commit
+ASSERT_IDLE

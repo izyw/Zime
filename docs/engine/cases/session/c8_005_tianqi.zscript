@@ -1,0 +1,16 @@
+# id: c8-005-tianqi
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T tianqi
+P +5
+S 3
+EXPECT_COMMIT 鿬
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT qi
+P +11
+S 5
+EXPECT_COMMIT 碶
+ASSERT_EFFECTS commit
+ASSERT_IDLE

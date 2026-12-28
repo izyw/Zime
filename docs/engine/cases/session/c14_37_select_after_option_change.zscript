@@ -1,0 +1,18 @@
+# id: c14-37-select-after-option-change
+# schema: pinyin.full
+# options: page=7
+# user: clean
+T nihao
+ASSERT_PAGE 你好|拟好|你|尼|泥|逆|拟
+OPT page=5
+ASSERT_PAGE 你好|拟好|你|尼|泥
+ASSERT_SELECTED 0
+S 4
+EXPECT_COMMIT 泥
+ASSERT_EFFECTS commit+persist
+ASSERT_COMPOSING
+ASSERT_PREEDIT hao
+ASSERT_PAGE 好|号|毫|豪|浩
+ESC
+ASSERT_IDLE
+ASSERT_PAGE -

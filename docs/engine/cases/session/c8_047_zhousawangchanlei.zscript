@@ -1,0 +1,34 @@
+# id: c8-047-zhousawangchanlei
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T zhousawangchanlei
+P +5
+S 3
+EXPECT_COMMIT 婤
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT sawangchanlei
+P +2
+S 2
+EXPECT_COMMIT 潵
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT wangchanlei
+P +3
+S 0
+EXPECT_COMMIT 辋
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT chanlei
+P +5
+S 0
+EXPECT_COMMIT 骣
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT lei
+P +3
+S 0
+EXPECT_COMMIT 罍
+ASSERT_EFFECTS commit
+ASSERT_IDLE

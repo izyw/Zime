@@ -1,0 +1,16 @@
+# id: c8-070-gangyuan
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T gangyuan
+P +3
+S 0
+EXPECT_COMMIT 堽
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT yuan
+P +5
+S 6
+EXPECT_COMMIT 箢
+ASSERT_EFFECTS commit
+ASSERT_IDLE

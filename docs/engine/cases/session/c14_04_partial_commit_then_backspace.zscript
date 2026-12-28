@@ -1,0 +1,21 @@
+# id: c14-04-partial-commit-then-backspace
+# schema: pinyin.full
+# options: page=3
+# user: clean
+T nihaoma
+P +1
+S 0
+EXPECT_COMMIT 你好
+ASSERT_PREEDIT ma
+B
+ASSERT_PREEDIT m
+ASSERT_CURSOR 1
+ASSERT_PAGE me|mu|my
+ASSERT_COMPOSING
+B
+ASSERT_IDLE
+ASSERT_PAGE -
+ASSERT_EFFECTS none
+ESC
+ASSERT_IDLE
+ASSERT_EFFECTS none

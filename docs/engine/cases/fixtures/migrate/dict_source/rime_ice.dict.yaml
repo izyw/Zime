@@ -1,0 +1,8 @@
+---
+name: rime_ice
+import_tables:
+  - cn_dicts/8105
+  - cn_dicts/base
+  - cn_dicts/ext
+  - cn_dicts/tencent
+...

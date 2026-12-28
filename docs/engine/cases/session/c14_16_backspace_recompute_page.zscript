@@ -1,0 +1,13 @@
+# id: c14-16-backspace-recompute-page
+# schema: pinyin.full
+# options: page=5
+# user: clean
+T shi
+ASSERT_PAGE ⑩|㊉|拾|是|时
+B
+ASSERT_PREEDIT sh
+ASSERT_PAGE she|shy|shed|sham|Shaw
+ASSERT_EFFECTS none
+ESC
+ASSERT_IDLE
+ASSERT_PAGE -

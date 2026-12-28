@@ -1,0 +1,22 @@
+# id: c8-091-jingqizhan
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T jingqizhan
+P +7
+S 2
+EXPECT_COMMIT 刭
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT qizhan
+P +12
+S 1
+EXPECT_COMMIT 碶
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT zhan
+P +2
+S 6
+EXPECT_COMMIT 飐
+ASSERT_EFFECTS commit
+ASSERT_IDLE

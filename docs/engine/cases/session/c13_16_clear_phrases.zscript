@@ -1,0 +1,13 @@
+# id: c13-16-clear-phrases
+# schema: pinyin.full
+# options: page=1;abbrev=0
+# user: clean
+PHRASE zz 测试短语
+T zz
+ASSERT_PAGE 测试短语
+CLEAR phrases
+ASSERT_PAGE ZZZ
+CLEAR phrases
+ASSERT_PAGE ZZZ
+ESC
+ASSERT_IDLE

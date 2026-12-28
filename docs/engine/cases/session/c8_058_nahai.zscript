@@ -1,0 +1,16 @@
+# id: c8-058-nahai
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T nahai
+P +2
+S 1
+EXPECT_COMMIT 乸
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT hai
+P +1
+S 5
+EXPECT_COMMIT 胲
+ASSERT_EFFECTS commit
+ASSERT_IDLE

@@ -1,0 +1,28 @@
+# id: c8-048-bikoutuliu
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T bikoutuliu
+P +8
+S 1
+EXPECT_COMMIT 秕
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT koutuliu
+P +2
+S 0
+EXPECT_COMMIT 眍
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT tuliu
+P +2
+S 6
+EXPECT_COMMIT 稌
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT liu
+P +3
+S 6
+EXPECT_COMMIT 珋
+ASSERT_EFFECTS commit
+ASSERT_IDLE

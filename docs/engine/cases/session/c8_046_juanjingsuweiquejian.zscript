@@ -1,0 +1,40 @@
+# id: c8-046-juanjingsuweiquejian
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T juanjingsuweiquejian
+P +10
+S 3
+EXPECT_COMMIT 朘
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT jingsuweiquejian
+P +10
+S 3
+EXPECT_COMMIT 汫
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT suweiquejian
+P +7
+S 2
+EXPECT_COMMIT 蹜
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT weiquejian
+P +11
+S 3
+EXPECT_COMMIT 霨
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT quejian
+P +3
+S 5
+EXPECT_COMMIT 悫
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT jian
+P +11
+S 0
+EXPECT_COMMIT 楗
+ASSERT_EFFECTS commit
+ASSERT_IDLE

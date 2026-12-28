@@ -1,0 +1,496 @@
+# 引擎对宿主 API v0
+
+> 状态：v0 已冻结（P1，2026-12-28；§11 五问定稿；1.0 前允许改，改动记录在文末）
+> 位置：`engine/crates/engine-core`（唯一对外 API）；编译器 CLI 与参考 CLI 见 §9。
+> 约定：带 `#[non_exhaustive]` 的公开枚举不得被宿主穷举匹配；本文字段以 Rust 语义为准，标注“v0 不暴露”的仅供内部实现。
+
+## 1. 宿主与引擎的分工
+
+| 宿主（Zime）负责 | 引擎负责 |
+|---|---|
+| 捕获按键、把键位翻译成 `Event` | 组字状态机、候选生成与排序、分页 |
+| 候选窗/状态栏渲染、字体、主题、主题栏开关 | 预编辑文本、候选文本/注释、来源与分数、当前页/页信息 |
+| 把 `Effect::Commit` 写入宿主文本服务（TSF） | 产生 `Commit` 文本（含符号/Emoji/简繁/日期展开） |
+| 维护全局开关：中/英（ascii_mode）、半角/全角、ASCII 标点；触发 `set_option` 同步引擎关心的项 | 引擎选项：方案（会话级）、每页数、模糊音、简繁、Emoji、学习、简拼、纠错 |
+| 用户词典落盘（`UserStore`）、同步目录、备份、迁移调用 | 学习事件、内存覆盖层、权重计算、产出 `Persist` 批次 |
+| 热键、截图、语音采集与识别、设置界面 | 不给 UI、不弹窗、不读用户配置；会话与 `step` 不做 IO（唯一数据装载入口是 `Workspace::open`：读 `manifest.bin` 并 mmap `.lex`） |
+
+规则：宿主不根据 `source/kind` 改变排序或注入候选（仅可用于诊断显示）；所有影响“谁出现、排第几”的逻辑在引擎内。
+
+## 2. 会话与工作区
+
+```rust
+pub struct Workspace { /* Arc<WorkspaceInner>；Send + Sync */ }
+
+impl Workspace {
+    /// 打开编译产物目录（含 manifest 与各方案的 .schema / .lex 等二进制产物）。
+    /// 只做 map 与校验；不在运行时编译源数据。失败给出结构化原因（版本/缺文件/哈希/损坏）。
+    pub fn open(data_dir: &Path) -> Result<Workspace, OpenError>;
+    pub fn open_with(data_dir: &Path, opts: WorkspaceOptions) -> Result<Workspace, OpenError>;
+
+    /// 已编译方案列表（含展示名、说明、支持的编码层）。
+    pub fn schemas(&self) -> &[SchemaInfo];
+    pub fn schema(&self, id: &SchemaId) -> Result<SchemaRef<'_>, SchemaError>;
+    pub fn data_version(&self) -> &DataVersion;   // 格式版本 + 哈希，用于诊断/测试
+}
+```
+
+```rust
+pub struct Session { /* 非 Sync；单线程使用 */ }
+
+impl Session {
+    /// 创建会话：绑定一个方案 + 选项 + 用户覆盖层（可为空/共享）。
+    /// 预算：≤ 1 ms（只取已 map 的词典引用与轻量分配，不做 IO、不复制词库）。
+    pub fn new(
+        ws: &Workspace,
+        schema: SchemaId,
+        opts: SessionOptions,
+        user: Option<UserOverlay>,
+    ) -> Result<Session, SessionError>;
+
+    /// 唯一的状态推进入口。无 panics；非预期内部错误在 Error 事件/输出中给出。
+    pub fn step(&mut self, ev: Event) -> StepOutput;
+
+    /// 选项热更新：不重置当前组字；不重建词典；只在需要时重算当前候选流并返回新快照。
+    pub fn set_option(&mut self, change: OptionChange) -> StepOutput;
+
+    /// 清空组字回到空闲（保留选项与用户层）。切方案 = 新建 Session。
+    pub fn reset(&mut self) -> ();
+    pub fn options(&self) -> &SessionOptions;
+    pub fn schema_id(&self) -> SchemaId;
+    pub fn is_composing(&self) -> bool;
+
+    /// 仅调试/对拍开启：返回当前候选流前若干项的分数构成与耗时（不分配在正常路径）。
+    pub fn explain(&self) -> Option<Vec<Explanation>>;
+
+    // ── 用户层管理（P2 C13；不依赖宿主落盘，宿主可只读查询或整体覆盖） ──
+    /// 当前会话持有的用户覆盖层（含已学、置顶、删除墓碑、自定义短语）。
+    pub fn user(&self) -> &UserOverlay;
+    /// 宿主在外部修改了可变副本后通知会话刷新（重算当前页并回到第一页/选中 0）。
+    pub fn user_changed(&mut self) -> StepOutput;
+    /// 直接可变访问（仅供测试/工具构造初始用户层；改完须调用 user_changed 刷新）。
+    pub fn user_mut(&mut self) -> &mut UserOverlay;
+
+    /// 切换当前页第 index 项（0 起）的置顶状态；越界、空页、组字为空或该项为自定义短语时 Noop。
+    /// 成功时立即刷新当前页并返回新快照（不产生 Persist，不学习）。
+    pub fn pin_candidate(&mut self, index: u16) -> StepOutput;
+    /// 删除当前页第 index 项的已学/置顶词并写墓碑（同键同词不再出现）；条件同 pin_candidate。
+    pub fn erase_candidate(&mut self, index: u16) -> StepOutput;
+
+    /// 添加自定义短语（代码规范化 + 正文规范化 + 500 条上限丢最旧）；返回是否新增（已存在返回 Ok(false)）。
+    /// 成功新增时立即刷新当前候选流（若短语代码精确命中当前组字则成为候选）。
+    pub fn add_phrase(&mut self, code: &str, text: &str) -> Result<bool, PhraseError>;
+    /// 按类别清空用户层（已学/置顶/墓碑/短语/全部）。
+    pub fn clear_user(&mut self, target: UserClear) -> StepOutput;
+    /// 导入 TSV v1（见 §7.5）；返回导入计数；整体解析失败（如无任何可导入行）返回 Err 且不改动用户层。
+    pub fn import_user_tsv(&mut self, tsv: &str) -> Result<ImportReport, String>;
+    /// 导出 TSV v1（确定性、往返逐字节一致）。
+    pub fn export_user_tsv(&self) -> String;
+}
+```
+
+线程模型：`Workspace: Send + Sync`；`Session` 单线程独占（`Send` 可选，不实现 `Sync`）；`UserOverlay` 克隆句柄共享、内部只读快照 + 原子发布。引擎不创建线程。
+
+## 3. 类型
+
+```rust
+pub struct SchemaId(Arc<str>);        // 如 "pinyin.full" / "pinyin.double.xiaohe"；稳定、小写点分
+pub struct DataVersion { pub format: u32, pub hash: [u8; 32], pub tool: String }
+
+pub struct SessionOptions {
+    pub page_size: u16,               // 1..=10，默认 7
+    pub fuzzy: FuzzyMask,             // 8 组位掩码；默认 0
+    pub learn: bool,                  // 默认 true
+    pub abbrev: bool,                 // 简拼，默认 true
+    pub correction: bool,             // 纠错，默认 true
+    pub traditional: bool,            // 默认 false
+    pub emoji: bool,                  // 默认 false
+    // 宿主开关（ascii_mode / full_shape / ascii_punct）不进引擎；标点只把上下文传给 punct()
+}
+impl Default for SessionOptions { .. }
+
+pub struct FuzzyMask(u16);            // 位：zh-z ch-c sh-s n-l f-h an-ang en-eng in-ing
+impl FuzzyMask {
+    pub const ZH_Z: Self; /* … */ };
+pub enum OptionChange {
+    PageSize(u16),
+    Fuzzy(FuzzyMask),
+    Learn(bool),
+    Abbrev(bool),
+    Correction(bool),
+    Traditional(bool),
+    Emoji(bool),
+}
+
+pub struct Span { pub start: u32, pub end: u32 }   // 规范音节下标（半开区间），v0 候选 start 恒为 0
+pub struct Score(i64);                              // 定点，缩放 1<<12；只保证可比，不承诺数值稳定
+
+#[non_exhaustive]
+pub enum CandidateKind { Word, SingleChar, Phrase, English, Symbol, Emoji, Date, Number, Other }
+
+#[non_exhaustive]
+pub enum CandidateSource { Dictionary, UserPhrase, UserLearned, BuiltinPhrase, EnglishLexicon, DateRule, SymbolTable, EmojiTable, /* 扩展保留 */ }
+
+pub struct Candidate {
+    pub text: String,                      // 上屏文本（已应用简繁/Emoji/展开等转换）
+    pub comment: Option<String>,           // 注释（如拼音提示）；宿主可隐藏
+    pub source: CandidateSource,           // 诊断/测试用；宿主不据此分支
+    pub kind: CandidateKind,
+    pub span: Span,                        // 选中后消耗的规范输入前缀
+    pub score: Score,                      // 排序总分（同序即单调不增）
+}
+
+pub struct PreeditSegment { pub span: Span, pub display: String, pub fixed: bool }
+
+pub struct Preedit {
+    pub raw: String,                       // 尚未上屏的原始输入（用户键串）
+    pub cursor: u16,                       // raw 的字符下标（0..=raw.chars().count()）
+    pub segments: Vec<PreeditSegment>,     // 音节/片段边界与展示（双拼展示规范拼音或原文由方案数据定）
+    pub hint: Option<String>,              // 首候选注释等宿主可选提示（v0 可为 None）
+}
+
+pub struct PageInfo { pub index: u32, pub size: u16, pub has_prev: bool, pub has_next: bool }
+
+// P2 C13 增补（用户层管理，见 §7.5）：
+#[non_exhaustive]
+pub enum PhraseError { InvalidCode, InvalidText }     // 代码不合法 / 正文为空、超长或含 Tab/NUL
+#[non_exhaustive]
+pub enum UserClear { Learned, Pinned, Erased, Phrases, All }
+pub struct ImportReport {                              // 字段为各 kind 被接受的行数（同键合并也算该行被接受）
+    pub words: usize, pub pins: usize, pub erased: usize, pub phrases: usize, pub skipped: usize,
+}
+impl ImportReport { pub fn imported(&self) -> usize; } // words + pins + erased + phrases
+pub fn phrase_title(body: &str) -> String;             // 候选展示标题：首行（≤ PHRASE_TITLE_MAX=24 字符，超长加 `…`）
+pub fn expand_phrase(body: &str, now: Option<&CivilTime>) -> String; // 上屏文本：展开 {date}/{time}/{datetime}（无 now 原样保留）
+```
+
+**候选流与分页**：逻辑上引擎为当前状态定义唯一有序候选流 `C[0..]`（惰性求值）。`StepOutput.page` 只是 `C[(page_index*page_size) ..][..page_size]` 的具体化。`Page{delta}` 移动 `page_index`；`Select{i}` 的 `i` 是当前页可见下标。不存在“溢出页/补充字页”特殊状态：现版这些页面的项在流中有各自位置，顺序由重排规则定义（见 §5）。长输入若候选超过性能允许上限，流截断到最后一条完整候选，并在 `PageInfo.has_next=false` 上体现；`Select` 越界返回 `Noop`。
+
+## 4. 事件与输出
+
+```rust
+#[non_exhaustive]
+pub enum Event {
+    /// 追加可打印文本（已由宿主按 kb layout 转成 ASCII/字符；非拼音字符按规则分段/拒绝）。
+    Text(Arc<str>),
+    Backspace,
+    DeleteForward,
+    /// 选中当前页第 i 项（0 起）；见 §5 提交规则。
+    Select { index: u16 },
+    /// 翻页：delta 通常 ±1；绝对值大于 1 由宿主拆成多次或由实现裁剪到有效范围。
+    Page { delta: i32 },
+    /// 组字内移动光标：按字符（ByChar）或按音节（BySyllable），delta 可负。
+    MoveCursor { delta: i32, unit: MoveUnit },
+    /// 确认：提交当前选中候选（等价 Select(selected)）。
+    Commit,
+    /// 退出组字，不提交（原输入丢弃）。
+    Cancel,
+    /// 原样提交未转换输入（如回车/大写英文场景），并结束组字。
+    CommitRaw,
+}
+
+#[non_exhaustive]
+pub enum Effect {
+    /// 请求宿主把 text 插入当前光标（按产生顺序依次插入）。
+    Commit { text: String, origin: CommitOrigin },
+    /// 学习批次：宿主交给 UserStore 异步落盘，并同步更新 UserOverlay。
+    Persist(LearnBatch),
+    /// 无可上屏/非法操作：宿主可选蜂鸣。
+    Beep,
+}
+
+pub struct StepOutput {
+    pub preedit: Option<Preedit>,          // None = 空闲
+    pub page: Vec<Candidate>,              // 当前页；至多 page_size 项
+    pub page_info: PageInfo,
+    pub selected: u16,                     // 当前页高亮项（0 起；空页为 0）
+    pub effects: Vec<Effect>,              // 无副作用时为空
+    pub error: Option<EngineError>,        // 仅内部不变量/数据损坏等罕见情况；不用于正常流程
+}
+
+pub struct LearnBatch { /* 不透明；由 UserOverlay/UserStore 消费；不含原始未提交输入 */ }
+pub enum CommitOrigin { Candidate, Raw, Punct }
+```
+
+**`step` 语义要点**
+- `Text`：只接受 ASCII 字母、数字（配置允许时）与音节分隔符 `'`；其它字符由宿主过滤，或返回 `Beep` 且不改变状态。
+- `Backspace`：删最后一个原始字符并按需重切分/重算。空输入时为 `Noop`（无效果、`preedit=None`）。
+- `Select(i)`/`Commit`：若候选项 span 覆盖整个剩余输入 → 提交并结束组字；若只覆盖前缀（部分提交）→ `Effect::Commit` 该候选文本，余下输入保留为新的组字态并产出新页；若候选为原样输入候选（如英文/符号）同样按 span 规则。
+- `CommitRaw`：提交 `preedit.raw` 原文并清空。
+- `Cancel`：清空且不学；不产生 `Persist`。
+- 任何改变当前候选集合的操作都会重算 `page/page_info/selected`（`selected` 回到规则位置：字符串追加/删除后为首项或保持规则在验收中固定）。
+- 空输入时除 `Text` 外的事件不产生效果（`Noop`，`preedit=None`）。
+
+**稳定性与确定性**：对同一 `(Workspace, SessionOptions, 初始用户层, Event 序列)` 结果逐位一致；不受时间、线程调度、locale、文件系统顺序影响。时间只允许来自宿主注入（日期规则由宿主传日期上下文，见 §6）。
+
+## 5. 排序与候选项规则（对拍要固定下来的行为）
+
+1. **派生与代价**：拼写先归一化为规范拼音；模糊/简拼/纠错派生为“候选拼写集合”，每项带代价（整数）。合法输入（恰为完整规范音节串或无歧义前缀）代价 0。纠错仅在无代价 0 的完整释义时作为兜底候选拼写参与，不压过正常输入。
+2. **词图**：节点=`(音节 span, 词条, 权重)`；整句=最优路径（多词拼接），路径分数为节点分之和；单字为兜底边。
+3. **来源先验 + 用户层**：词典/短语/英文/日期/符号/Emoji 各有权重先验；用户已学权重为可加项；**置顶 = 最高优先级分组**：命中的词典边/用户记录边/简拼候选与仅存在于置顶表的词条加 `PIN_BOOST = 56×SCALE`（组内仍按分数，置顶词实测 ≥ 60×SCALE，压过普通词与英文）；**自定义短语精确命中次之**：`raw` 整串等于短语代码时出候选 `UserPhrase`/`Phrase`，分数从 `PHRASE_BASE_SCORE = 40×SCALE` 逐条递减 1（同码多条按插入序；列表展示 `phrase_title(body)`，上屏用 `commit_text = expand_phrase(body, now)` 展开正文）；短语候选不学习、不做简繁转换、不做 Emoji 附加；有切分/无切分各分支中短语候选均并入候选流（无切分且无其它规则候选/简拼/纠错时为首选），同文本去重保留分数更高者。**整词精确命中加成（P2 调优定稿）**：词典边恰为整串（`i == 0 && j == k == min_syl`、`k ≥ 2`、非单字）且精确命中（`hit.cost == 0`，模糊命中不给）时，2–3 音节整词加 `EXACT_WORD_BONUS = 3.5×SCALE`，≥4 音节长整词改为 `EXACT_LONG_WORD_BONUS = 6.5×SCALE`（`EXACT_LONG_WORD_MIN_SYLLABLES = 4`）——长成语/专名可压过同音拆词拼接，短整词不压过热频更高的模糊/同音候选。
+4. **tie-break 全序**：分数降序 → 先验类别序 → 词条长度降序 → 词文本字节序升序 → 来源 id 升序。全序保证跨平台一致。
+5. **注入与去重**：符号/Emoji 作为流内正常项在各自分数位置出现（首页不占额、不挤掉词条）；去重按 `text` 精确，保留最高优先项。
+6. **打开转换**：简繁作用于中文词/单字（不动英文/符号/用户短语）；Emoji 附于触发词后（流中项，受选项控制）。
+7. 候选按“显示顺序”即流序；宿主仅渲染 `page`。
+
+## 6. 标点、日期与外部上下文
+
+```rust
+pub struct PunctContext { pub ascii_punct: bool, pub full_shape: bool }
+pub struct PunctOutput { pub text: String, pub caret: Option<u16> }   // caret = 成对符号内居中位置（字符偏移）
+
+/// 纯函数查当前方案标点表；宿主在空闲态把可打印键传进来，命中则插入（不进入组字）。
+/// 组字中按标点键时：宿主先取 step(Commit) 再调用本函数（顺序由宿主决定并写进 Zime 适配）。
+pub fn punct(ws: &Workspace, schema: &SchemaId, key: &str, ctx: &PunctContext) -> Option<PunctOutput>;
+
+/// 日期类动态词条所需上下文由宿主每步设置（不让引擎读系统时钟）：
+pub struct ExternalContext {
+    pub now: Option<CivilTime>,
+    /// 本地时区相对 UTC 的分钟偏移（东区为正；默认 +08:00 = 480）；只影响 `dt` 后缀与 `ts`。
+    pub utc_offset_minutes: i32,
+}   // 见 Session::set_context（v0.1）
+```
+
+日期触发器（`rq`/`sj`/`rqzh`/`rqen`/`dt`/`xq`/`ts`）属于词条源，依赖当前日期；为保证可回放，引擎不直接读时钟：`Session::new` 后由宿主 `set_context` 注入，未注入时不产生日期候选（默认关闭，宿主负责）。`set_context` 与 `set_option` 同级，不重置组字；组字中上下文变化会立即重算候选。`utc_offset_minutes` 仅影响 `dt` 的时区后缀（0 → `Z`）与 `ts` 的 Unix 秒，其余触发词使用 `now` 的本地日历/钟点。
+
+## 7. 符号、Emoji、v 面板、英文 / 中英混输、简繁转换、简拼、纠错、用户层与生僻字
+
+- 精确符号码（如 `si`、`yinhao`）与 Emoji 作为符号/Emoji 词条表进入候选流，属引擎数据与流水线（现版 server 注入逻辑迁入 `pipeline`）。
+- `v` 符号面板是交互模态，不进入拼音组字状态机：引擎提供数据查询（`symbol_panel(category_key) -> categories/entries`，P1 后补，API 见下）与分页纯函数；宿主负责按键进入/退出与网格导航。
+
+```rust
+// v0.1 增补（P1 实现符号时定稿）：
+pub struct SymbolCategory { pub key: String, pub title: String, pub items: Vec<SymbolItem> }
+pub struct SymbolItem { pub text: String, pub code: String }
+pub fn symbol_categories(ws: &Workspace) -> &[SymbolCategory];
+
+// P2（C10）实现补充：
+pub fn symbol_page(items: &[SymbolItem], page_index: u32, page_size: u16) -> &[SymbolItem];  // 越界或 page_size=0 → 空切片
+pub fn symbol_category<'a>(cats: &'a [SymbolCategory], key: &str) -> Option<&'a SymbolCategory>;
+pub fn is_emoji_text(s: &str) -> bool;   // 0x1F000..=0x1FAFF、0x2600..=0x27BF、0x2B50/2B55/2B06/2B07/FE0F/20E3/200D
+```
+
+数据与口径（P2 定稿）：
+
+- 产物：`symbols.bin`（扩展 tag=2，magic `ZSYM` v1）含精确符号码表（49 组，表内顺序即候选顺序）与 v 面板分类表（264 类 / 4826 条目；`title` 取自 `symbols_v.yaml` 的 `vhelp` 索引，无索引的分类 `title == key`）；`emoji.bin`（tag=3，`ZEMJ` v1）含 `opencc/emoji.txt` 的 4857 条「词 → 词 + 空格 + emoji」映射。`symbol_categories()` 首次调用时从 `symbols.bin` 懒解析并缓存（不登记则为空切片）；`emoji` 选项关闭时不构建 Emoji 映射。
+- 候选流：精确符号码与 `raw` **整串匹配**时进入候选流（`CandidateSource::SymbolTable` / `CandidateKind::Symbol`；表情类文本为 `EmojiTable` / `Emoji`），基准分 `18×SCALE` 按表内过滤后顺序递减 1，作为流内正常项参与排序（不替换词典词条，词条顺延）。`SessionOptions.emoji` 默认 `false`：过滤表情类符号项（`is_emoji_text`），且不做词条 Emoji 附加；`emoji=true` 时保留表情项并加入它们，且对词条类候选（词典/学习/用户/内置短语）做「词 + 空格 + emoji」附加变换（`kind` 仍为原词条类别）。附加变换不改变学习语义：学习与用户层记原词（`Effect::Persist` 的 `text` 为原词），关闭 Emoji 后不再带出表情。符号/Emoji 规则源选择不产生 `Effect::Persist`。选项热更新即时作用于当前组字。
+- v 面板不进组字状态机：宿主负责 `v` 按键模态与网格导航；引擎只是数据提供方（`symbol_categories()` / `symbol_category()` / `symbol_page()`）。无拼音切分路径时（如全拼 `ok`），精确符号码（或日期触发词）可直接成流、预编辑回显原键串；若过滤后无候选则为空页。
+
+### 7.1 英文与中英混输（P2 C9）
+
+- 产物 `english.bin`（扩展 tag=4，magic `ZENG` v1，小端；本版 778,089 字节）：
+  - 头 24 字节：`magic(4) | version(4) | n_eng(4) | eng_rec_off(4) | eng_str_off(4) | n_sections(4)`；
+  - 每节 16 字节：`u8 codec_tag | [u8;3] 保留 | u32 n | u32 rec_off | u32 str_off`；
+  - 每条记录 16 字节：`u32 key_off | u32 text_off | u32 weight | u16 key_len | u16 text_len`（偏移为文件内绝对字节偏移；字符串区在全部记录之后）；各节记录按 `(key 字节序升序, weight 降序, text 字节序升序)` 排序，查询端（`engine_core::english`）直接在 mmap 字节上二分：零解析、无常驻索引。
+  - 英文主表：源 `en_dicts/en.dict.yaml` + `en_ext.dict.yaml`，仅保留码非空且全 ASCII 字母的条目（码转小写；同（码, 词）取最大权重，缺权重列按 1）；实测 23,368 条 / 22,899 键 / 418 个多文本键；主表四方案共用、不随方案分节。
+  - 中英混输表：源 `en_dicts/cn_en.txt`、`cn_en_double_pinyin.txt`、`cn_en_mspy.txt`、`cn_en_flypy.txt`，按 `CodecKind::tag()` 分四节（0 全拼、1 自然码、2 微软、3 小鹤；各 513 键 / 1,001 行）。
+- 候选流（`CandidateSource::EnglishLexicon`、`CandidateKind::English`、`span=(0, raw.len())` 字节、`raw_end=raw.len()`）：
+  - 混输：按当前方案 `CodecKind::tag()` 选节，`raw` 整串精确匹配，基准 `MIXED_BASE_SCORE = 0`，同码多文本按存储顺序（文本字节序）逐条递减 1；
+  - 英文精确：`raw`（已小写）整串等于 `key`，同 key 多文本按权重降序（再文本字节序），基准 `ENGLISH_EXACT_BASE = -6×SCALE`，逐条递减 1；
+  - 前缀补全：仅在无拼音切分路径（`paths.is_empty()`）时启用，取 `key` 以 `raw` 开头且更长者，按 `(key 长度升序, 权重降序, key 字节序, text 字节序)` 最多 16 条，基准 `ENGLISH_PREFIX_BASE = -10×SCALE`，逐条递减 1；
+  - 不学习：`EnglishLexicon` 不在可学习源内；选择英文/混输候选不产生 `Effect::Persist`、不写用户层。
+- 排序先验：有拼音切分时中文常见整词（C1 top1 约 1.6–6.4×SCALE）居前（`women→我们`、`he→和`、`beijing→北京`、`ai→爱`）；英文精确 −6×SCALE 随后，高于冷僻单字与低频拼音词（`women` 第 3、`beijing`/`shanghai` 第 9、`he` 第 13）；低频拼音词低于 −6×SCALE 时英文居首（如 `safari`）；混输 0 分高于低频拼音词与单字、低于常见整词（微软 `okma` 第 2、`qqhk`/`qqhc`→`QQ号` 第 3）。无拼音切分时（`ok`/`github`/`hello`/`xguang` 等）英文精确或混输可成流首位，其后接前缀补全（`ok` 共 7 条：`OK, ok, OKX, okay, okey, okra, Oklahoma`）。
+- 与符号/Emoji 的次序：`emoji=true` 时 `ok` 的表情组 `👌 🆗 ✅`（18×SCALE）排在英文 `OK` 之前；`emoji=false` 时过滤表情组，`ok` 仅剩英文候选（不再为空页）。
+
+### 7.2 简繁转换（P2 C11）
+
+- 产物 `traditional.bin`（扩展 tag=5，magic `ZTRD` v1，小端；本版 2,087,652 字节）：
+  - 头 36 字节：`magic(4) | version(4) | n_chars(4) | n_phrases(4) | n_buckets(4) | char_off(4) | phrase_off(4) | bucket_off(4) | str_off(4)`；
+  - 单字记录 12 字节：`u32 cp | u32 val_off | u16 val_len | u16 保留`（按码点升序）；
+  - 短语记录 12 字节：`u32 key_off | u32 val_off | u16 key_len | u16 val_len`（按 `(首码点, 次码点)` 桶序、桶内 `key` 字节序）；
+  - 桶记录 16 字节：`u32 c1 | u32 c2 | u32 start | u32 count`（按 `(c1, c2)` 升序，`start+count ≤ n_phrases`）；
+  - 字符串区：单字值按记录序在前，随后短语 `key`/`val` 按记录序；查询端（`engine_core::traditional`）直接在 mmap 字节上二分（单字按码点、桶按首两码点）与桶内扫描：零解析、无常驻索引。
+  - 源 `engine/assets/opencc/STCharacters.txt`（4,013 条，单字键）与 `STPhrases.txt`（49,313 条，键长 2–12）；每个键取**首个候选值**（多候选仅取首选），两表无重复键且键集无交集；实测 4,013 字 / 49,313 短语 / 32,932 桶。
+- 转换口径（OpenCC `s2t` 最长匹配）：
+  - 仅对可转换字符（码点 `0x3007` 〇、`3400–4DBF`、`4E00–9FFF`、`F900–FAFF`、`20000–3FFFF`）查表；ASCII、标点、符号、Emoji 等表外字符**原样拷贝、不触发查表**；
+  - 当前位置先在短语表找最长前缀键（按首两字符分桶，桶内取 `key.len() > best_len && rest.starts_with(key)` 的最长者），未命中再查单字表，均未命中原样输出；命中后按 `key` 的字符数前进；
+  - 坏数据（magic/版本/越界/截断）回退为原文、返回未变化。
+- 候选流与流水线：
+  - `SessionOptions.traditional`（默认 `false`）开启时，在词条/Emoji 附加变换之后、最终排序之前对候选文本做转换（Emoji 组合文本只转中文部分，如 `开心 😄` → `開心 😄`，`kind` 仍为原词条类别），转换后重新按 §5 排序并去重（同文本保留排序靠前的一条——分数更高/同分 tie-break 在前者）；不改变各候选原有分数与相对次序；
+  - 有拼音切分与无拼音切分两路径都应用转换；表外文本不变（`ok` 首两仍 `OK`/`ok`、`si` 首两仍 `④`/`㊃`、`xguang` → `X光`、`xiebug` → `寫bug`、`dacall` → `打call` 不变）；
+  - 学习记简体原词：转换前文本写入 `learn_text`（若 Emoji 附加已写原词则保留 Emoji 原词），用户层以简体匹配与计数；选 `開心 😄` 后 `Persist` 的 `text` 为 `开心`、`user.count_of_text("开心") == 1`、`("開心") == 0`；
+  - 选项热更新 `OptionChange::Traditional(bool)` 即时作用于当前组字（预编辑 `raw` 不变）；无 `Effect::Persist` 额外产生（转换本身不学习）。
+- 公开函数：`pub fn to_traditional(ws: &Workspace, text: &str) -> String`、`pub fn traditional_stats(ws: &Workspace) -> Option<TraditionalStats>`（`TraditionalStats { chars, phrases, buckets }`）；`traditional.bin` 缺失时转换原样返回、`stats` 为 `None`。
+- 与其它扩展的次序：简繁在 Emoji 附加之后：`emoji=true, traditional=true` 下 `kaixin` 含 `開心 😄` 且不含 `开心`；`zhongguo` → `中國`（`Dictionary`/`Word`），`toufa` → `頭髮`，`ganbei` → `乾杯`，`qianlong` → `乾隆`，`houmian` → `後面`，`lifa` 中 `理髮` 在前 7（`立法` 仍首位，多音/多义）。
+
+### 7.3 简拼（P2 C4）
+
+- 产物 `abbrev.bin`（扩展 tag=6，magic `ZABV` v1，小端；本版 34,683,002 字节）：
+  - 头 32 字节：`magic(4) | version(4) | n_keys(4) | n_entries(4) | key_off(4) | entry_off(4) | str_off(4) | 保留(4)`；
+  - key 记录 16 字节：`u32 str_off（文件内绝对偏移）| u16 key_len | u16 保留 | u32 entry_start | u32 n_entries`（按 key 字节序升序，查询端二分）；
+  - entry 记录 12 字节：`u32 word_id | i32 score | u32 lex_key_idx`（`word_id` 与 `lex_key_idx` 引用 `pinyin.full.lex` 的 `word_id` 与键序号，后者用于取规范音节 id 序列学习）；
+  - 字符串区：全部 key 按记录序拼接；同 key 内条目已按 `(score 降序, 词文本字节序升序, lex_key_idx 升序)` 排好，查询端按存储序直接取前 16 条（`ABBREV_PER_KEY`）；查询模块 `engine_core::abbrev` 直接在 mmap 字节上二分：零解析、无常驻索引；
+  - 编码口径（对齐 rime-ice `speller/algebra` 简拼）：对每个词典键（规范音节序列）取**每音节全拼首字母**拼成缩写码（`zhong guo` → `zg`，`zeng` → `z`，`shi xian` → `sx`）；`z/c/s` 不区分 `zh/ch/sh` 声母（音节首字母本就相同）；`abbrev.bin` 由 `engine-compiler` 在构建词典的同一次构建中产出（随词典始终存在）；实测 567,254 键 / 1,886,090 条目（条目不丢失，与词典条目同数）。
+- 输入展开 `engine_core::abbrev::expand_keys(raw)`：
+  - 输入须为纯小写 ASCII 字母（空串、含大写/数字/空白返回空）——简拼只解释纯字母串；
+  - 枚举 `zh/ch/sh` 的两种解释：合并为声母首字母 `z/c/s`，或拆分保留两字母；其余字母原样保留；如 `zhg` → `{zg, zhg}`、`zsh` → `{zs, zsh}`、`zhsh` → `{zs, zsh, zhs, zhsh}`；
+  - 候选码数量上限 `EXPAND_LIMIT = 64`（病态输入下不再倍增，防御组合爆炸）。
+- 候选流与流水线：
+  - 仅在**无拼音切分（`paths.is_empty()`）且日期/符号/英文候选皆空**时启用（`SessionOptions.abbrev` 默认 `true`），即无切分输入的兜底：有切分走全拼/双拼，英文/符号/日期命中时简拼不介入（`gz` → `Gzip` 英文前缀、`sh` → `she`、`ok` → `OK`、`si` → `④`、`zhongguo` → `中国`、`nihao` → `你好` 行为不变；`z1` 含非字母不由简拼解释）；
+  - 对 `expand_keys(raw)` 的每个码查表，每码最多 16 条；候选 `CandidateSource::Dictionary`、`CandidateKind::Word` / `SingleChar`、`span = (0, raw.len())`（字节长，与 §8 注一致）；
+  - 分数 `edge_score(词条分, 单字?)`（沿用词典词边口径：多字词扣词边惩罚、单字扣单字惩罚），同输入内按词典权重自然排序；
+  - 用户层加成：若用户层已有同读音同词记录（按该词条词典键的规范音节查 `UserOverlay`），加 `user_bonus(count)` 并置 `source = UserLearned`；
+  - 学习：候选携带词典键的完整规范音节序列（如 `kx` 选 `开心` 记 `[kai, xin]`）；`LearnBatch` 只含已选词与规范音节，不含未提交 `raw`（不变量 7）；
+  - 收尾与正常词条路径共用 `finalize_word_candidates`：Emoji 附加 → 简繁 → 排序 → 简繁去重 → 截断 `MAX_STREAM`（`emoji=1 kx` 含 `开心 😄` 且 `科学` 仍首位；`traditional=1 zg` → `這個`/`中國`，`zhrmghg` → `中華人民共和國`）；
+  - 开关热更新 `OptionChange::Abbrev(bool)` 即时作用于当前组字（预编辑 `raw` 不变）；`abbrev=false` 时无切分且无其它命中的输入为空页（`zg`/`zhg`/`bj`/`shh`/`sx`/`zhrmghg`/`xgd` 均空）；`zhongguo` 等全拼不受影响；
+  - 双拼三方案：可被双拼解码的串仍走双拼（自然码/微软/小鹤 `zg` → `增` 居首），不可解码的串落简拼兜底（自然码 `zhg` → `这个`、`zhrmghg` → `中华人民共和国`；小鹤 `zhrmghg` 同）；混输优先（自然码 `xgd` → `X光`）。
+  - 实测样例（全拼默认）：`zg` → 这个/整个/最高/职工/资格/主管/中国/足够…（前 7 含 `中国`）；`zhg` 与 `zg` 同组；`bj` → 北京/比较/编辑…；`shh` → 时候/上海/生活…；`sx` → 实现/生效/实行…；`kx` → 科学/开心/可惜…；`xgd` → 下个单/下个蛋/下工地…；`rmghg` → 人民共和国；`zhrmghg` → 中华人民共和国（唯一）；`rq`（无时间上下文）→ 日期/人气/日前…（简拼兜底普通词，非 `DateRule`）。
+- 公开函数：`pub fn abbrev_stats(ws: &Workspace) -> Option<AbbrevStats>`、`pub fn expand_keys(raw: &str) -> Vec<String>`；`AbbrevStats { keys, entries }`；`abbrev.bin` 缺失时 `abbrev_stats` 为 `None`、简拼不产出任何候选（回退为空页）。
+- 坏数据（magic/版本/越界/截断）一律拒绝：`stats` 返回 `None`、`lookup` 返回空。
+
+### 7.4 全拼自动纠错（P2 C6）
+
+- 口径移植自宿主 `zime-server/src/correct.rs`，纯拼写规则在 `engine_core::correction`（无产物文件、无词典依赖）：
+  - 只对**原拼写本身不是合法拼音**的明确手误纠正：整串须为全小写 ASCII 字母，且不能按音节表完全切分（`baiidu`、`shejih`、`zhuangtail` 等）；`jiucuo`、`caijian`、`badiu`（ba+diu）、`faan`（fa+an）、`benneng`（ben+neng）本身合法，一律不改写；注意 `o`/`e` 本身是合法音节，`zhongguoo`、`shijiee` 这类尾字母重复仍算合法输入，交由正常切分；
+  - 去冗（纯规则）：消掉相邻重复字母后成为合法拼音直接采用（`baiidu` → `baidu`、`zhonggguo` → `zhongguo`、`shoujjii` → `shouji`、`dajjia` → `dajia`；`bii` → `bi`）；只消相邻重复、不插字母（`beijng` 无法纠正）；
+  - 换位 / 删多余字母：相邻字母对调，长度 ≥5 时再枚举删一个字母，保留与原串不同且为合法拼音者（去重、最多 `MAX_ALTERNATIVES = 16` 个），如 `shejih` → `sheji`、`beijign` → `beijing`、`zhuangtail` → `zhuangtai`、`nihkao` → `nihao`、`shenem` → `shenme`、`zaijjian` → `zaijian`、`zhonguguo` → `zhongguo`。
+- 候选流与阈值：
+  - 仅**全拼方案**（`CodecKind::Full`；双拼三方案键位不是拼音，不启用）且 `SessionOptions.correction`（默认 `true`）开启时启用；
+  - 只在无拼音切分的兜底分支、且日期/符号/英文/简拼候选**皆空**时介入（纠错是兜底，不压过正常输入：`zhg` → 这个、`shh` → 时候、`zhrmghg` → 中华人民共和国、`hello/github/ok/dacall/xguang/si/rq` 行为不变）；
+  - 对每个候选纠正拼写，以关闭纠错后的同一流水线生成候选，取**整串覆盖**（`raw_end == alt.len()`）候选的首候选分；须 ≥ `CORRECTION_MIN_SCORE = 4×SCALE`（词典常见词约 5.2–5.6×SCALE，单字兜底为负分）；多个候选取首候选分最高者（同分取枚举序靠前）；
+  - 去冗命中时直接采用该拼写（不再探测其它候选）；若纠正拼写生成结果为空或未达阈值则不产出任何候选（手误输入为空页）。
+- 输出形态：沿用纠正后拼写生成的候选流（`Dictionary`/`Word` 等），`span = (0, raw.len())`（覆盖原手误整串）、`raw_end = raw.len()`；`canonical` 为纠正后拼写的规范音节 id（学习记纠正后的读音：`shejih` 选 `设计` 记 `[she, ji]`，再次输入 `shejih` 时该词置顶且来源 `UserLearned`）；`preedit.raw` 仍回显原手误串，`preedit.segments` 为单段原串（不投 `preedit_path`）；
+  - 与其它变换叠加：简繁在纠错生成内生效（`traditional=1 shejih` → `設計`）；`abbrev=false` 不影响纠错；`correction=false` 时上述手误输入为空页，合法输入与简拼不受影响；
+  - 热更新 `OptionChange::Correction(bool)` 即时作用于当前组字（预编辑 `raw` 不变）。
+- 实测（全拼默认）：`baiidu`/`baiduu` → 百度/拜读/摆渡…；`zhonggguo` → 中国/种过…；`beijjing`/`beijign`/`beijigng` → 北京/背景…；`shejih` → 设计/涉及/射击…；`zhuangtail` → 状态/妆台…；`nihkao` → 你好/拟好…；`shenem`/`shennme` → 什么；`zaijjian`/`zaijiann` → 再见；`zhonggguorenmin` → 中国人民。
+- 契约 `contract.rs::correction_rules`（去冗/换位/合法不改写/优先级/学习/热更新/简繁叠加/`abbrev=false`/双拼三方案）；C6 语料 76 条（`cases/gen/gen_c6_cases.py`）；replay 整体 top1 93.00%（678/729）、C6 top1 97.37%（74/76）/ top7 100%、`require` 违规 0、会话 25/25、门禁全过。
+
+### 7.5 用户层管理、自定义短语与 TSV v1（P2 C13）
+
+- **覆盖层四类**（`engine_core::UserOverlay`，内存态，不落盘；宿主负责按 `Persist` 落盘并用 `import_user_tsv`/`export_user_tsv` 往返）：
+  - `by_code`（已学词：规范音节 id 序列 → `text → count`，`user_bonus(count)=ln(1+count)×2×SCALE` 封顶 6×SCALE，基准 `20×SCALE + bonus`）；
+  - `pins`（置顶：同键 → 词文本列表）；
+  - `erased`（删除墓碑：同键 → 被删词文本集合）；
+  - `phrases`（自定义短语：`(code, body)` 插入序列表，上限 `PHRASE_MAX = 500`，超出丢最旧）。
+  - `is_empty()` 四类皆空才为真；会话共享 `UserOverlay` 克隆/引用时即时可见。
+- **删除墓碑口径**：`erase(key_ids, text)` 从同键已学词与置顶表移除该词并写墓碑；此后同键词典同词、简拼落表词条、单字拼接整句（如 `你`+`好` 拼出 `你好`）、用户记录边均被 `is_erased(key_ids, text)` 过滤；`record`/`merge_record` 与 TSV `word` 导入清除同键同词墓碑（重新学习/导入即恢复）。`clear_learned`/`clear_pins`/`clear_erased`/`clear_phrases`/`clear(UserClear::All)` 分别清空并即时刷新当前组字（`Session::clear_user`）。
+- **置顶**：`pin_candidate(index)` 切换当前页项的置顶状态（键取该候选规范音节序列，`canonical` 优先、否则当前切分 `span`；空 `raw`/越界/`UserPhrase` 为 Noop）；选中置顶词本身不产生学习，但若它只存在于置顶表（未学过）则以 `user_base_score(1)+PIN_BOOST` 生成一条 `UserLearned`/`Word` 候选（`canonical=None`，按当前切分学习）。`erase_candidate(index)` 删除当前页项（已学+置顶+写墓碑）；参与候选的置顶词加 `PIN_BOOST = 56×SCALE`。
+- **自定义短语**：`add_phrase(code, text)` →
+  - 代码规范化 `normalize_phrase_code`：`trim` + 转小写；仅 ASCII 字母数字（`a–z 0–9`）；长度 `1..=PHRASE_CODE_MAX(32)`；否则 `PhraseError::InvalidCode`；
+  - 正文规范化 `normalize_phrase_text`：`trim`；`\r\n`/`\r`/字面两字符 `\n` 统一为换行 `\n`；非空、≤ `PHRASE_TEXT_MAX(1000)` 字符、不含 Tab/NUL；否则 `PhraseError::InvalidText`；
+  - 相同 `(code, body)` 视为已存在返回 `Ok(false)`；达到 500 条丢最旧；同码多条按插入序；
+  - 命中规则：组字 `raw` 与短语代码**整串精确相等**（区分大小写前已由输入小写；`raw` 为小写字母数字时）时产出候选：`CandidateSource::UserPhrase`、`CandidateKind::Phrase`、`span=(0, raw.len())` 字节、`raw_end=raw.len()`、展示文本 `phrase_title(body)`（首行，≤24 字符超长加 `…`；同标题去重保留靠前）、上屏文本 `commit_text = expand_phrase(body, context.now)`（占位符 `{date}`/`{time}`/`{datetime}` 仅在宿主注入 `ExternalContext.now` 时展开，无 `now` 原样保留；日期时区同 §6）；`score = 40×SCALE - 同码序号`；不学习（`Effect::Persist` 不出现，`learn` 开/关均可用，`learn=false` 时仍显示短语）；不做简繁转换；不做 Emoji 附加；`traditional=true` 下短语文本原样。
+- **会话 API**：`user()`/`user_mut()`/`user_changed()`、`pin_candidate`/`erase_candidate`、`add_phrase`、`clear_user`、`import_user_tsv`/`export_user_tsv`（见 §2）。
+- **TSV v1 格式**（`export_user_tsv` / `import_user_tsv`）：
+  - 两行 `#` 注释头 + 表头 `kind\ttext\tcode\tcount\n`；数据行 `kind<TAB>text<TAB>code<TAB>count`；`kind ∈ {word, pin, erase, phrase}`；`word` 的 `code` 为空格分隔的规范音节（如 `ni hao`）、`count` 为已学次数；`pin`/`erase` 的 `code` 为规范音节、`count` 恒 `0`（`erase` 的 `text` 为被删词）；`phrase` 的 `code` 为短语代码、`text` 为正文、`count` 恒 `0`；
+  - 转义：`\`→`\\`、Tab→`\t`、LF→`\n`、CR→`\r`（`tsv_escape`/`tsv_unescape`）；
+  - 导出顺序确定：`word` 按 `(code, text, count)`、`pin`/`erase` 按 `(code, text)`、`phrase` 按插入序；
+  - 导入：去 BOM；跳过空行、`#` 注释行、表头行（`kind`+`text`）；`word` 合并次数 `max(已有, count)`（`count` 缺省或 0 取 1）并清墓碑；`pin` 去重置顶；`erase` 写墓碑并移同键已学/置顶；`phrase` 走规范化（非法或超限计入 `skipped`）；非法音节码、未知 kind、列数不足/坏行计入 `skipped` 不中断；全文件无可导入内容返回 `Err("TSV 为空（没有可导入的内容）")` 且不改用户层；导出-导入-导出逐字节一致、重复导入幂等；
+  - 会话内 `import_user_tsv` 成功即刷新当前候选流；CLI `user import|export|list`、脚本 `IMPORT`/`ASSERT_EXPORT`/`# user: tsv:<file>` 复用同一实现。
+- 契约 `contract.rs::user_management_rules`（置顶/取消置顶/墓碑与恢复/短语标题与展开/上限丢最旧/各类清空/TSV 往返与坏行）；C13 会话脚本 22 条（`cases/gen/gen_c13_scripts.py` 生成 01–22 与 4 个 fixture）；replay 会话 47/47（含旧 25 条）、commit 37/37，整体 top1 93.00%（678/729）零回退。
+
+### 7.6 生僻字 / 同音单字 / 逐字选（P2 C8）
+
+- **能力口径**：单字全量可达——单音节整串（如 `yi`，141 字）与多音节输入的首音节（`i==0 && j==1`）直接列出该音节**全部**词典单字（上限 `DIRECT_SINGLE_SYLLABLE = 160`，覆盖 `yi` 141 字并留余量）；逐字选时首音节之后每个音节仍是正常词典查询（码下命中按分数序全量可翻页），多字词候选与单字并存、由分数决出顺序。
+- **直出与去重**（`pipeline.rs::translate_path`）：
+  - `i == 0` 时直出上限 `direct_limit = if k == 1 || j == 1 { DIRECT_SINGLE_SYLLABLE } else { DIRECT_PREFIX }`（`DIRECT_PREFIX = 8`，多字词前缀/整词直出；否则 0）；仅当整串覆盖（`is_full`）或落在最小音节数切分的合法边界（`aligned_end`）时直出（`need_direct`）；
+  - `i == 0 && j == 1 && k > 1 && (is_full || aligned_end)` 用 `direct_first_done` 按**首音节字节边界**去重：多个切分路径共享同一首音节时只由首个路径全量列出，其余路径只留 DP 边（逐字选可达性不变，避免重复发射）；
+  - 多字词前缀/整词直出不可削减：整词直出使模糊命中的候选带出词典侧规范读音（`zongguo` + `zh-z` 选“中国”学习码 `zhong+guo`），前缀直出保证首段多字词候选进入流（`tianqi` 的 `堤岸`、`hejiezuchan` 的 `何解/何洁`）。
+- **音节分隔 `'`**：拼接生僻词拼音若产生合法合并音节（如 `lv`+`e` → `lve`、`su`+`an` → `suan`），最小音节切分不产生该边界；输入侧用 `'` 显式分隔消歧（如 `danlv'exieyihuan`、`suiyinbeisu'an`），剩余预编辑按真实 raw 回显。
+- **热路径**（输出与原 C8 引擎逐字节一致，`batch` 865 条 cmp `IDENTICAL`）：束文本 arena（`beam_arena`）、`EdgeWord` 借用词典文本（`Cow`）、`add_beam` 有序插入与低分早期拒绝、束已满按分上界剪枝、候选表键存文本零克隆（`rank::cmp_candidate_with_text`）、非首位置跨度词典边表跨路径缓存（内联 `SpanKey`，仅 `i>0 && user.is_none() && !fuzzy.enabled()`）；纠错侧 `SYLLABLE_KEYS` 打包键二分（`pinyin::is_syllable_bytes`）、`is_valid_pinyin` u128 位图 DP 零分配、`typo_alternatives` 复用缓冲（分配 3127→782/781）。
+- **语料与验证**：`cases/gen/gen_c8_cases.py` → `q-c8-0001..0136`（120 词复现 `rare_words_test.py --seed 500734 --pool 2000 --count 120` 的 378 字 + 16 同音单字，`require=top1`）与 120 条逐字选会话脚本 `c8_001..c8_120`（`learn=0`，翻页 + `S` 逐步选字，`EXPECT_COMMIT`）；契约 `contract.rs::rare_chars_and_homophones_reachable`；应用需暴露的 `SymbolCategory` 等符号 API 不变。对拍：整体 top1 94.14%（814/865）/ top7 100%、C8 136/136（100%）、会话 167/167、commit 415/415。
+
+## 8. 错误与不变量
+
+```rust
+#[non_exhaustive]
+pub enum OpenError { NotFound, BadManifest, UnsupportedFormat { found: u32, supported: u32 }, HashMismatch { file: String }, Io(String) }
+#[non_exhaustive]
+pub enum SessionError { UnknownSchema(SchemaId), SchemaNotLoaded(SchemaId), InvalidOption(String) }
+#[non_exhaustive]
+pub enum EngineError { CorruptIndex(String), Invariant(String) }
+```
+
+不变量（testkit 必须覆盖）：
+1. `step` 不 panic；任意事件序列后 `raw` 为合法 UTF-8 前缀状态，`cursor ≤ chars(raw)`。
+2. 每页 `page.len() ≤ page_size`；`selected < page.len()`（非空页）；`page` 内 `span.start == 0`，`span.end > 0` 且 ≤ 当前规范音节数。**注（P2）**：整串匹配的规则候选（日期触发词、精确符号码、英文与中英混输词、简拼落表词条、纠错后的整串词条、自定义短语与仅存在于置顶表的置顶词）没有音节切分，其 `span.end == raw.len()`（字节长），不适用「音节数」上界。
+3. 同一输入下 `page` 严格按分数不增；同分按 §5 tie-break 唯一排序。
+4. `Select` 产出的 `Commit` 文本拼接上剩余输入，重复选择必最终清空输入，不丢不重。
+5. 引擎内无 IO：`engine-core` 不依赖 `std::fs`/`std::net`/`std::process`/Win32（可在 CI 用依赖/allowlist 检查）。
+6. 冷缓存与热缓存结果逐位一致（缓存仅可在 `State` 内作可选加速，不得改变任何输出）。
+7. 隐私：`LearnBatch` 仅含已选词与其码/权重元信息，不含尚未提交的 `raw`。
+
+## 9. 编译器与参考 CLI（宿主不链接，供打包/验收）
+
+```
+engine-compiler build --source <dir> --out <dir> [--schemas …]   # 词库/映射表/方案 → 二进制产物
+engine-compiler migrate --rime-user <dir> [--rime-syncdir <dir>] [--data <dir>] --out <dir>   # 旧数据 → 中间迁移数据
+engine-compiler inspect --out <dir>                             # 版本、条目数、哈希
+engine-compiler verify  --out <dir>                             # 校验 + 可复现性（两次构建字节一致）
+
+engine-cli --data <dir> --schema <id> [--options …]             # 交互打字（参考宿主，PoC 用）
+engine-cli batch --data <dir> --cases <file> --out <jsonl>      # 批量回放（对拍/基准入口）
+engine-bench --data <dir> [--schema …] [--warmup N] --iters N --out <json/md>   # 内核延迟/内存
+```
+
+`engine-cli batch` 是脚本和 CI 的稳定入口：读 `bench-cases.md` 定义的 TSV（`--cases`），输出每例的候选列表（截断到 `max_page*page_size`）与选择结果为 JSONL（`--out`），供 `engine-replay`/验收脚本 diff。当前实现仅 TSV 输入（含 C16 标点选项与 `select0`）；JSONL 输入与 `.zscript` 脚本播放模式未扩（验收不依赖，脚本由 `engine-testkit`/`engine-replay` 执行）。
+
+**`engine-compiler migrate`（P2 迁移工具，只读）**
+
+- 输入：旧 Zime 数据根（`%LOCALAPPDATA%\Zime`，含 `rime/user`、`rime/sync`）或其 `rime/user` 目录——`--rime-user` 两种入口均自动解析布局；`<data_home>` 下读 `userfreq.tsv`/`phrases.tsv`/`pinned.tsv`/`suppressed.tsv`/`custom_words.tsv`/`learned_words.tsv`，`<syncdir>` 下读 `*/*.userdb.txt` 快照（`--rime-syncdir` 缺省 `<data_home>/rime/sync`）。本地 LevelDB `*.userdb` 目录不可直接读，发现时只记 warning `local-userdb-skipped`（请先运行旧版同步生成快照）。`--data <engine-data-dir>` 可选：用 `pinyin.full.lex` 为只有词文本的旧记录建立读音索引（打不开时 warning `data-lex-unavailable`，不致命）。
+- 产物（`--out <dir>`）：
+  - `user.tsv`：TSV v1（§7.5，`status=ok` 时写出，可直接 `Session::import_user_tsv` 导入）；
+  - `userdb-merged.tsv`：旧 `userdb.txt` 多快照合并审计（`code\tword\tcommits\tdee\ttick`，`commits<0` 为旧版删除墓碑；合并规则同旧版 `UserDbMerger`：同键 `|commits|` 大者胜、`dee`（权重）/`tick`（时钟）取较大、非首个快照中新出现的负频忽略、首个非空快照（本地）负频保留）；
+  - `migrate-report.json`：`format=zime-migrate-report-v1`；顶层 `status`（`ok` / `empty` / `error`）、`inputs`、`outputs`、`counts`（`words/pins/erases/phrases/imported/bad_lines/skipped/unmapped/duplicates/words_overridden_by_erase/pins_overridden_by_erase/sources_{total,ok,empty,missing,error}`）、`self_check`（导出 TSV 再经 `UserOverlay::import_tsv` 往返自检：计数相等、`skipped=0`、再导出逐字节一致）、`userdb_merge`（`files/parsed/bad/valid_entries/unique/merged_rows/ignored_new_negative/invalid_code/mapped_words/mapped_erases`）、`sources[]`（每来源 `kind/path/status/parsed/imported/bad/skipped/unmapped/duplicates/errors/bad_lines/bad_lines_truncated` 及 userfreq 专用的 `zero_count/skipped_erased/unique_words/unmapped_samples`、phrases 的 `over_limit`）、`errors[]`、`warnings[]`。坏行明细每来源最多列 200 条并置 `bad_lines_truncated`（`bad` 仍为完整计数）；`parsed = imported + bad`。
+- 语义映射：userdb 正频与 `userfreq` 次数按 `(规范码, 词)` 取较大 → `word`；`pinned.tsv`/`custom_words.tsv` → `pin`；`learned_words.tsv` → `word`（次数 1）；`phrases.tsv` → `phrase`（字面 `\n` 还原换行、`{date}` 等占位符保留、500 条上限丢最旧）；`suppressed.tsv`（`-` 为通配拼写）与 userdb 负 `commits` → `erase` 墓碑。墓碑优先：同 `(码, 词)` 若被删除则移出已学词与置顶（分别计 `words_overridden_by_erase`/`pins_overridden_by_erase`）。整词记录的拼音码来自旧拼写切分（多解时优先与该词已知读音一致者，否则取最小音节数路径）或 `--data` 词典读音；无法映射计 `unmapped`。
+- 结构化错误（不崩溃、不阻塞其他来源）：来源级 `missing` / `empty`（空文件、仅注释、`parsed+bad+skipped+unmapped==0`）/ `corrupt`（`no-valid-entries` 全部坏行、`invalid-utf8`）/ `too_large`（单文件 > 16 MiB，`file-too-large`，不读入）/ `io_error`（`read-failed`），`errors[]` 逐条列 `{code, source, message}`。
+- 退出码：`0` 成功（有可迁移条目，`status=ok`，stdout `OK migrate words=… pins=… erases=… phrases=… bad_lines=… skipped=… unmapped=… out=…`）；`2` 无可迁移条目且无错误（`status=empty`，`empty-input`，不写 `user.tsv`，stdout `EMPTY migrate out=…`）；`3` 有来源错误且无可迁移条目（`status=error`，stdout `ERROR migrate errors=N out=…`）；`1` 参数/路径错误（缺 `--rime-user`/`--out`、输入目录不存在 `rime-user-dir-missing`、输出路径非目录 `out-not-dir`、写文件失败）。
+- 只读与确定性：不修改任何旧数据文件；同输入重复运行产物逐字节一致。
+
+## 10. 版本与兼容
+
+- Rust API：0.x 可破；1.0 起 semver，公开枚举 `#[non_exhaustive]`，只增不改；弃用走 `#[deprecated]` 至少 2 个次版本。
+- 数据格式有独立 `format` 版本号与哈希；引擎只读同主版本数据；不兼容时 `OpenError::UnsupportedFormat`，不静默降级。
+- 方案数据（schema）是数据不是脚本：字段固定、强校验、不支持任意表达式。
+
+## 11. 已冻结问题（P1 定稿，2026-12-28）
+
+1. **`MoveCursor`**：保留并实现。`MoveCursor { delta, unit }` 支持 `ByChar` 与 `BySyllable`；越界按裁剪处理（不改 raw、不报错），插入/删除后光标随文本更新。覆盖：`crates/engine-core/tests/contract.rs`（`cursor_and_editing`）；脚本 `s04_delete_forward_cursor`、`s05_cursor_syllable`、`s24_move_cursor_insert`。
+2. **`preedit.segments[].display`**：v0 默认回显规范拼音（全拼即小写键串；双拼引入时 `display` 仍回显全拼，原始键串只影响内部编码）；“显示原始键串”的开关随 P2 双拼加入 `SessionOptions`，不影响键串与候选。
+3. **日期/外部上下文**：独立方法 `Session::set_context(ExternalContext)`（`now: Option<CivilTime>` + `utc_offset_minutes: i32`，默认 +08:00），不放入 `SessionOptions`，便于测试与脚本注入（脚本指令 `CTX now=YYYY-MM-DDTHH:MM[:SS] [tz=±HH:MM|Z]`；CLI `--options now=…;tz=…`）。时区只影响 `dt` 的时区后缀与 `ts` 的 Unix 秒；`tz=Z` 等价于偏移 0。
+4. **用户覆盖层即时可见**：选词后立即影响当前候选流（同会话下一次重算即生效），并立即产生 `Effect::Persist`（`learn = false` 时跳过）。覆盖：`contract.rs::learn_privacy_and_immediate_effect`；脚本 `s21_fixture_user`、`s22_learn_immediate`、`s23_learn_off`、`s25_learn_toggle_hot`。
+5. **越界语义**：`Select` 越界（`index ≥ page.len()`）与 `Page` 越界（超出首页/末页）一律 `Noop`（不改状态、不 Beep、不产生 error）；非法 `PageSize`（不在 `1..=10`）经 `set_option` 返回 `StepOutput.error = Some(EngineError::Invariant(..))` 且不改变选项、不影响当前组字。覆盖：`contract.rs::select_out_of_range_is_noop`、`contract.rs::option_hot_update_keeps_composition`；脚本 `s07_select_out_of_range`、`s15_option_hot_update`。
+6. **用户层管理的越界/无效操作（C13 增补）**：`pin_candidate`/`erase_candidate` 的 `index` 越界、空页、组字为空或该项为 `UserPhrase` 时 `Noop`（不改用户层、不产生 error）；`add_phrase` 代码/正文不合法返回 `PhraseError` 且不改用户层；`import_user_tsv` 空内容/全坏行返回 `Err` 且不改用户层，缺失 `count` 的 `word` 按 1；短语、置顶与墓碑操作均不产生 `Effect::Persist`（学习只由选择可学习词条触发；`learn=false` 时选择也不产生）。覆盖：`contract.rs::user_management_rules`；脚本 `c13_01..c13_22`。
+
+## 12. 变更记录
+
+- 2026-12-28 P0-draft1：首版；确定候选流/分页模型、Effect、原子选项与 puncture 分离、日期上下文注入。
+- 2026-12-28 P1-v0 定稿：§11 五问按上述结论冻结（MoveCursor 实现、display 回显规范拼音、`set_context` 独立方法、学习即时生效、越界 Noop）；明确 `Workspace::open` 是 engine-core 唯一数据装载入口（`data.rs` 读 manifest 并 mmap `.lex`），会话/step/排序/拼音层不做 IO。
+- 2026-12-28 P2 增补（标点/日期/符号）：
+  - `punct()` 落地，编译器由 `default.yaml` 的 `punctuator` 两表生成 `punct.bin`（tag=1，`ZPNC` v1），`punct_rules` 契约测试与真实表 33/32 条单测锁定；
+  - 日期规则七触发词（含 `rqen`）实现于 `engine_core::date`，`ExternalContext` 增 `utc_offset_minutes`（默认 480），`ExternalContext` 改 `Copy`；候选源 `DateRule`、基准分 `24×SCALE`、无音节切分直接成流；`contract.rs::date_rules` + C12 18 条；
+  - 符号/Emoji/v 面板：`symbols.bin`（tag=2，49 组 + 264 类 / 4826 条目）与 `emoji.bin`（tag=3，4857 条），`symbol_categories()/symbol_page()/symbol_category()/is_emoji_text` 公开；`SessionOptions.emoji` 控制表情项过滤与词条附带变换（学习记原词）；`contract.rs::symbols_and_emoji_rules` + C10 136 条；
+  - 数据格式：manifest v2 扩展产物登记（`ext_tags()` 可见），编译器 `build --assets` 定位引擎资产（`symbols/symbols.tsv`），缺源数据时相应扩展产物不产出、不报错。
+- 2026-12-28 P2 增补（英文与中英混输）：
+  - `english.bin`（tag=4，`ZENG` v1）：英文主表（`en.dict.yaml` + `en_ext.dict.yaml`，23,368 条 / 22,899 键）+ 四节混输表（`cn_en*.txt`，各 513 键），查询模块 `engine_core::english` 在 mmap 字节上二分；§7.1；
+  - 候选：`EnglishLexicon` / `English`，混输基准 0 分、英文精确 −6×SCALE、前缀补全（仅无拼音切分时，≤16 条）−10×SCALE；整串 `span=(0, raw.len())`；不学习、不写用户层；
+  - 契约 `contract.rs::english_and_mixed_input_rules`（同步 `date_rules` 的 `ts` 后随前缀、`symbols_and_emoji_rules` 的 `ok` 首为英文）；C9 语料 100 条（`cases/gen/gen_c9_cases.py`）；replay 整体 top1 93.13%（515/553）≥ 基线 92.12%、9 项门禁全过。
+- 2026-12-28 P2 增补（简繁转换）：
+  - `traditional.bin`（tag=5，`ZTRD` v1，2,087,652 B）：源 `engine/assets/opencc/STCharacters.txt`（4,013 字）与 `STPhrases.txt`（49,313 短语），每键取首个候选值，按 `(首码点,次码点)` 分桶 32,932 个；查询模块 `engine_core::traditional` 在 mmap 字节上二分+桶内扫描，最长短语优先、单字兜底，非中文表外字符不动；§7.2；
+  - 候选：`SessionOptions.traditional` 开启时在 Emoji 附加之后、最终排序前转换文本（Emoji 组合只转中文部分），重新排序并同文本去重（保留排序靠前者）；学习记简体原词（`learn_text`）；`OptionChange::Traditional(bool)` 热更新；
+  - 契约 `contract.rs::traditional_conversion_rules`（含学习记简体、热更新、Emoji+简繁、双拼三方案）；C11 语料 43 条（`cases/gen/gen_c11_cases.py`）；replay 整体 top1 93.12%（555/596）、C11 top1 93.02%（40/43）/ top7 100%、会话 25/25、门禁全过。
+- 2026-12-28 P2 增补（简拼）：
+  - `abbrev.bin`（tag=6，`ZABV` v1，34,683,002 B，567,254 键 / 1,886,090 条目）：由词典键的规范音节序列取每音节全拼首字母生成（`zhong guo` → `zg`），同缩写码内按 `(score 降序, 词文本字节序, lex_key_idx)` 预排；查询模块 `engine_core::abbrev`（`expand_keys` 枚举 `zh/ch/sh` 合并/拆分、`lookup` 二分、`stats`/`abbrev_stats`），坏数据拒绝；§7.3；
+  - 候选：仅无拼音切分且日期/符号/英文皆空时兜底（`SessionOptions.abbrev` 默认 `true`）；`Dictionary`/`Word`/`SingleChar`、`span=(0, raw.len())`、词典词边分数、学习记词典键规范音节、用户层同词加成转 `UserLearned`；收尾走 `finalize_word_candidates`（Emoji 附加→简繁→排序→去重→截断）；
+  - 契约 `contract.rs::abbrev_candidates_rules`（首字母缩写、`zh/ch/sh` 合并、优先级与 `abbrev=false`、热更新 `OptionChange::Abbrev`、简繁/Emoji 叠加、学习记规范音节与置顶、双拼三方案）；C4 语料 57 条（`cases/gen/gen_c4_cases.py`）；replay 整体 top1 92.50%（604/653）、C4 top1 85.96%（49/57）/ top7 100%、`require` 违规 0、会话 25/25、门禁全过；
+  - 同步旧契约测试：`date_rules` 未注入时间改为断言「不出现 `DateRule` 来源」（`rq` 现可由简拼兜底普通词）；`english_and_mixed_input_rules` 的 `zzzz` 改为「简拼兜底且不出现英文候选」，另建 `abbrev=false` 会话断言空页。
+- 2026-12-28 P2 增补（全拼纠错）：
+  - `engine_core::correction` 纯拼写规则（无产物文件）：`is_valid_pinyin`（音节表 DP）、`dedupe_typo`（相邻重复字母去冗，原串非法时才生效）、`typo_alternatives`（相邻换位 + 长度 ≥5 删一字母，仅留合法拼音，上限 16）、`CORRECTION_MIN_SCORE = 4×SCALE`；移植宿主 `correct.rs` 口径但改为引擎内探测（不走词典词频表）；
+  - 流水线：仅 `CodecKind::Full` + `SessionOptions.correction`（默认 `true`）+ 无切分且日期/符号/英文/简拼皆空时兜底；对每个候选拼写走关闭纠错的同一 `generate` 取整串覆盖首候选分，取最高且达阈值者；输出 `span=(0, raw.len())`、`raw_end=raw.len()`、`canonical=纠正后拼写音节`（学习记纠正后读音、再输入置顶 `UserLearned`），`preedit_path=None`；§7.4；
+  - 契约 `contract.rs::correction_rules`（去冗、换位/删字母、合法拼音不改写、优先级、学习、热更新 `OptionChange::Correction`、简繁叠加、`abbrev=false` 不影响、双拼三方案不启用）；C6 语料 76 条（`cases/gen/gen_c6_cases.py`）；replay 整体 top1 93.00%（678/729）、C6 top1 97.37%（74/76）/ top7 100%、`require` 违规 0、会话 25/25、门禁全过。
+- 2026-12-28 P2 增补（用户层管理 / 置顶 / 删除 / 自定义短语 / TSV v1）：
+  - `UserOverlay` 四类（已学、置顶、删除墓碑、自定义短语，`PHRASE_MAX=500/PHRASE_CODE_MAX=32/PHRASE_TEXT_MAX=1000/PHRASE_TITLE_MAX=24`），`import_tsv`/`export_tsv`（TSV v1，两行注释头 + 表头，行 `kind\ttext\tcode\tcount`，转义 `\\ \t \n \r`，顺序确定，导入容错跳过坏行，空内容返回 `Err`）；
+  - 流水线：`ScoredCandidate.commit_text`（异文本上屏）；`phrase_candidates` 整串命中出 `UserPhrase`/`Phrase`、分 `PHRASE_BASE_SCORE - idx`、展示 `phrase_title`、上屏 `expand_phrase(body, now)`、不学习不简繁不 Emoji；置顶与墓碑接入词典边/用户记录边/简拼/beam 拼接/置顶专属边；无切分分支短语与简拼/纠错/日期符号英文候选按文本去重合并（`merge_scored`/`add_scored`）；§7.5；
+  - `Session` 新增 `user/user_mut/user_changed/pin_candidate/erase_candidate/add_phrase/clear_user/import_user_tsv/export_user_tsv`；`select` 用 `commit_text` 上屏且短语不学习；`lib.rs` 导出 `ImportReport/PhraseError/UserClear/UserOverlay/UserRecord/phrase_title/expand_phrase`；
+  - 契约 `contract.rs::user_management_rules`（第 18 项）；testkit 脚本指令 `PIN/ERASE/PHRASE/CLEAR/IMPORT/ASSERT_EXPORT` + `# user: tsv:<file>` + `EXPECT_COMMIT` 反转义；`engine-cli` 交互指令 `pin/erase/phrase/clear/user`；C13 脚本 22 条（`cases/gen/gen_c13_scripts.py`，附 4 个 fixture）；lib 单测 49、契约 18；replay 整体 top1 93.00%（678/729）、top7 100%，会话 47/47、commit 37/37，门禁全过（既有 25 脚本零回退）。
+- 2026-12-28 P2 增补（生僻字 / 热路径优化）：
+  - 流水线：`DIRECT_SINGLE_SYLLABLE=160`、`DIRECT_PREFIX=8`、`direct_first_done` 首音节去重、`'` 分隔消歧；§7.6；
+  - 性能：束 arena、`EdgeWord` `Cow` 借用、`add_beam` 有序插入与低分拒绝、束满上界剪枝、候选表键存文本零克隆、跨度边表缓存（`SpanKey` 内联键）、`SYLLABLE_KEYS`/`is_syllable_bytes`、`is_valid_pinyin` u128 位图 DP、`typo_alternatives` 复用缓冲；输出与优化前逐字节一致；`engine-bench --gate --repeats 3` 全部通过（长输入退格 P99 0.4446 ms ≤ 0.5 预算，PSS 29.71 MB ≤ 1.2× 限值）；
+  - 契约 `contract.rs::rare_chars_and_homophones_reachable`（第 19 项）；lib 单测 50（新增 `pinyin::tests::syllable_keys_match_table`）；C8 查询 136 条 + 逐字选脚本 120 条（`cases/gen/gen_c8_cases.py`）；replay 整体 top1 94.14%（814/865）、top7 100%、C8 136/136、会话 167/167、commit 415/415、`require` 违规 0。
+- 2026-12-28 P2 收尾（语料扩充 / 排序调优 / fuzz 去重修复 / 两轮全绿）：
+  - 排序分层：短整词（2–3 音节）`EXACT_WORD_BONUS = 7×SCALE/2`（3.5）不变，新增 ≥4 音节整词 `EXACT_LONG_WORD_BONUS = 13×SCALE/2`（6.5，`EXACT_LONG_WORD_MIN_SYLLABLES = 4`），条件 `i == 0 && j == k == ctx.min_syl && k ≥ 2 && !single && hit.cost == 0`（见 §5）；C1 长成语命中修复且 C5 96/96、会话 220/220；
+  - 去重缺陷修复：无拼音切分时英文前缀/混输可从不同键与表节产出同一文本（`qb`），`pipeline.rs` 改为**始终**按文本去重（`dedup_by_text`，保留分数/序更优者，简繁转换后再去重一次，§5.5）；
+  - fuzz 不变量口径（`engine-testkit/src/fuzz.rs::check_invariants`）：整串匹配规则候选（`Phrase/English/Symbol/Emoji/Date/Number/Other` 或 `UserPhrase/EnglishLexicon/DateRule/SymbolTable/EmojiTable`，或无拼音切分时的简拼/纠错兜底）按 `span.end == raw.len()` 字节长校验，其余按 `span.end ≤ 规范音节数`（§8 不变量 2 注）；`Persist` 校验按 `learn_text` 口径允许原词经 Emoji/简繁变换后等于本步 `Commit`；契约新增第 20 项 `candidate_span_invariants_match_source_semantics`（四方案 × 11 输入，锁 `h`/`j` `EnglishLexicon` 候选 `span=(0,1)` 与页内文本唯一）；`engine-fuzz` 100,000 步（另多种子/双拼交叉）全过；
+  - 语料：`query.tsv` 1544 条（C1 265 / C2 131 / C3 101 / C4 57 / C5 96 / C6 76 / C7 252 / C8 136 / C9 100 / C10 136 / C11 43 / C12 18 / C15 33 / C16 100）+ 会话脚本 220 条（含 `gen_c1/c2/c3/c7/c14/c15/c16` 等生成器与 `shuangpin_codec.py`），`bench-cases.md` 同步；
+  - 门禁口径：`engine-replay` `quality.overall.top1` 仅比较基线覆盖同批用例（门槛 Δ≥0），全量整体仅诊断；`engine-bench` 新增 B3 独立 `Workspace` 场景与 `b3_short_p99_ms`/`b3_long_input_p99_ms` 门禁，`--repeats N` 每轮独立 `Workspace::open` 且第 2 轮起 `EmptyWorkingSet`；
+  - 收尾验收：`accept.py --stage p2 --repeats 3` 连续两轮全绿（`accept-20261228-200032`/`accept-20261228-200102`；G1/G2/G3 pass，G4 待用户）：engine 97 测试 + Zime 141、fuzz 10 万步、`require` 违规 0、C1 93.58%、C2 100%、C5 96/96、会话 220/220（`EXPECT_COMMIT` 449/449）、整体同批 94.09%（Δ+1.97pp）/全量诊断 91.85%、bench 12/13 原始预算内（PSS 28.13–28.28 MB 容差内、1 万词 30.68–30.88 MB）。

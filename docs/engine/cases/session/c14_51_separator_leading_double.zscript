@@ -1,0 +1,17 @@
+# id: c14-51-separator-leading-double
+# schema: pinyin.full
+# options: page=3
+# user: clean
+T 'ni
+ASSERT_PREEDIT 'ni
+ASSERT_CURSOR 3
+ASSERT_PAGE 你|尼|泥
+ESC
+ASSERT_IDLE
+ASSERT_PAGE -
+T ni''hao
+ASSERT_PREEDIT ni''hao
+ASSERT_CURSOR 7
+ASSERT_PAGE 你好|拟好|你
+ESC
+ASSERT_IDLE

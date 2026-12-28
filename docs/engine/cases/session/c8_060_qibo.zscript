@@ -1,0 +1,16 @@
+# id: c8-060-qibo
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T qibo
+P +10
+S 4
+EXPECT_COMMIT 蛴
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT bo
+P +6
+S 5
+EXPECT_COMMIT 艴
+ASSERT_EFFECTS commit
+ASSERT_IDLE

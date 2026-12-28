@@ -1,0 +1,13 @@
+# Rime user dictionary
+#@/db_name	pinyin.userdb
+#@/db_type	userdb
+#@/rime_version	1.19.0
+#@/tick	120
+#@/user_id	user-a
+ni hao 	你好	c=5 d=10 t=100
+zhong guo 	中国	c=3 d=4 t=200
+guo jia 	国家	c=-2 d=1 t=20
+bad-single-line
+ 	空码	c=1 d=1 t=1
+hao 		c=1 d=1 t=1
+hao 	好	c=0 d=0 t=0

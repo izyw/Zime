@@ -1,0 +1,16 @@
+# id: s09-commit-raw
+# schema: pinyin.full
+# options: page=3
+T ni
+ASSERT_PAGE 你|尼|泥
+RAW
+EXPECT_COMMIT ni
+ASSERT_EFFECTS commit
+ASSERT_IDLE
+ASSERT_PAGE -
+T abcd
+ASSERT_COMPOSING
+RAW
+EXPECT_COMMIT abcd
+ASSERT_EFFECTS commit
+ASSERT_IDLE

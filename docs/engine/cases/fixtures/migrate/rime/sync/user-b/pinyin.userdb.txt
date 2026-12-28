@@ -1,0 +1,11 @@
+# Rime user dictionary
+#@/db_name	pinyin.userdb
+#@/db_type	userdb
+#@/rime_version	1.19.0
+#@/tick	300
+#@/user_id	user-b
+ni hao 	你好	c=8 d=2 t=90
+zhong guo 	中国	c=2 d=9 t=500
+guo jia 	国家	c=-1 d=3 t=30
+xin shi 	新词	c=-5 d=1 t=10
+shang hai 	上海	c=4 d=7 t=300

@@ -1,0 +1,14 @@
+# id: c14-22-move-with-option-change
+# schema: pinyin.full
+# options: page=3
+# user: clean
+T nihao
+M -2 c
+ASSERT_CURSOR 3
+OPT page=5
+ASSERT_CURSOR 3
+ASSERT_PAGE 你好|拟好|你|尼|泥
+ASSERT_PREEDIT nihao
+ASSERT_COMPOSING
+ESC
+ASSERT_IDLE

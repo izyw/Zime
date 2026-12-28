@@ -1,0 +1,16 @@
+# id: c8-071-yechong
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T yechong
+P +3
+S 6
+EXPECT_COMMIT 倻
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT chong
+P +1
+S 5
+EXPECT_COMMIT 茺
+ASSERT_EFFECTS commit
+ASSERT_IDLE

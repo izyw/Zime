@@ -1,0 +1,9 @@
+# id: s10-enter-commit
+# schema: pinyin.full
+# options: page=7
+T nihao
+ENTER
+EXPECT_COMMIT 你好
+ASSERT_EFFECTS commit+persist
+ASSERT_IDLE
+ASSERT_PAGE -

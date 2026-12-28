@@ -1,0 +1,19 @@
+# id: c14-33-paging-single-letter
+# schema: pinyin.full
+# options: page=3
+# user: clean
+T a
+ASSERT_PAGE 啊|阿|吖
+P +1
+ASSERT_PAGE 锕|呵|嗄
+P +1
+ASSERT_PAGE 腌
+P +1
+ASSERT_PAGE 腌
+P -99
+ASSERT_PAGE 啊|阿|吖
+S 2
+EXPECT_COMMIT 吖
+ASSERT_EFFECTS commit+persist
+ASSERT_IDLE
+ASSERT_PAGE -

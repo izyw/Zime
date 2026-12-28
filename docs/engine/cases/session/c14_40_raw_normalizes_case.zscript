@@ -1,0 +1,12 @@
+# id: c14-40-raw-normalizes-case
+# schema: pinyin.full
+# options: page=3
+# user: clean
+T NiHao
+ASSERT_PREEDIT nihao
+ASSERT_PAGE 你好|拟好|你
+RAW
+EXPECT_COMMIT nihao
+ASSERT_EFFECTS commit
+ASSERT_IDLE
+ASSERT_PAGE -

@@ -1,0 +1,28 @@
+# id: c8-045-liangchuoliudun
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T liangchuoliudun
+P +6
+S 2
+EXPECT_COMMIT 悢
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT chuoliudun
+P +3
+S 0
+EXPECT_COMMIT 逴
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT liudun
+P +3
+S 6
+EXPECT_COMMIT 飗
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT dun
+P +2
+S 1
+EXPECT_COMMIT 蹾
+ASSERT_EFFECTS commit
+ASSERT_IDLE

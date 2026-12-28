@@ -1,0 +1,18 @@
+# id: c14-06-partial-commit-traditional
+# schema: pinyin.full
+# options: page=3;traditional=1
+# user: clean
+T nihaoma
+ASSERT_PAGE 你好嘛|你好嗎|你好馬
+P +1
+ASSERT_PAGE 你好|你號碼|擬好嗎
+S 0
+EXPECT_COMMIT 你好
+ASSERT_EFFECTS commit+persist
+ASSERT_PREEDIT ma
+ASSERT_PAGE 嗎|馬|媽
+S 1
+EXPECT_COMMIT 馬
+ASSERT_EFFECTS commit+persist
+ASSERT_IDLE
+ASSERT_PAGE -

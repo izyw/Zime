@@ -1,0 +1,16 @@
+# id: c8-063-wenxu
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T wenxu
+P +3
+S 5
+EXPECT_COMMIT 揾
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT xu
+P +5
+S 1
+EXPECT_COMMIT 昫
+ASSERT_EFFECTS commit
+ASSERT_IDLE

@@ -1,0 +1,13 @@
+# id: c13-03-pin-beats-phrase
+# schema: pinyin.full
+# options: page=7
+# user: clean
+PHRASE nihao 短语正文
+T nihao
+ASSERT_PAGE 短语正文|你好|拟好|你|尼|泥|逆
+PIN 2
+ASSERT_PAGE 拟好|短语正文|你好|你|尼|泥|逆
+S 0
+EXPECT_COMMIT 拟好
+ASSERT_EFFECTS commit+persist
+ASSERT_IDLE

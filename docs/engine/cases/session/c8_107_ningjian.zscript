@@ -1,0 +1,16 @@
+# id: c8-107-ningjian
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T ningjian
+P +2
+S 2
+EXPECT_COMMIT 甯
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT jian
+P +9
+S 1
+EXPECT_COMMIT 鹣
+ASSERT_EFFECTS commit
+ASSERT_IDLE

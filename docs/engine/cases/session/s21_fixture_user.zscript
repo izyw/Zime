@@ -1,0 +1,10 @@
+# id: s21-fixture-user
+# schema: pinyin.full
+# options: page=3
+# user: fixture:user_basic.tsv
+T nihao
+ASSERT_PAGE 您很好|你好|拟好
+S 0
+EXPECT_COMMIT 您很好
+ASSERT_EFFECTS commit+persist
+ASSERT_IDLE

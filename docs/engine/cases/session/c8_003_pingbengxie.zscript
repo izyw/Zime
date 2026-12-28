@@ -1,0 +1,22 @@
+# id: c8-003-pingbengxie
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T pingbengxie
+P +4
+S 0
+EXPECT_COMMIT 涄
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT bengxie
+P +1
+S 6
+EXPECT_COMMIT 琫
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT xie
+P +6
+S 4
+EXPECT_COMMIT 澥
+ASSERT_EFFECTS commit
+ASSERT_IDLE

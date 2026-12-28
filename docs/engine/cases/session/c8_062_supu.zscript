@@ -1,0 +1,16 @@
+# id: c8-062-supu
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T supu
+P +3
+S 5
+EXPECT_COMMIT 骕
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT pu
+P +3
+S 3
+EXPECT_COMMIT 潽
+ASSERT_EFFECTS commit
+ASSERT_IDLE

@@ -1,0 +1,14 @@
+# id: c14-44-traditional-hot-commit
+# schema: pinyin.full
+# options: page=3
+# user: clean
+T shijie
+ASSERT_PAGE 世界|时节|师姐
+OPT traditional=1
+ASSERT_PAGE 世界|時節|師姐
+ASSERT_SELECTED 0
+S 1
+EXPECT_COMMIT 時節
+ASSERT_EFFECTS commit+persist
+ASSERT_IDLE
+ASSERT_PAGE -

@@ -1,0 +1,22 @@
+# id: c8-078-xijiaoping
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T xijiaoping
+P +18
+S 4
+EXPECT_COMMIT 饻
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT jiaoping
+P +8
+S 4
+EXPECT_COMMIT 僬
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT ping
+P +1
+S 5
+EXPECT_COMMIT 鲆
+ASSERT_EFFECTS commit
+ASSERT_IDLE

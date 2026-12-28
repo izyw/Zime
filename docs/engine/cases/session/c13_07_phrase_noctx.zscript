@@ -1,0 +1,11 @@
+# id: c13-07-phrase-noctx
+# schema: pinyin.full
+# options: page=1
+# user: clean
+PHRASE rq 今日 {date} {time}
+T rq
+ASSERT_PAGE 今日 {date} {time}
+S 0
+EXPECT_COMMIT 今日 {date} {time}
+ASSERT_EFFECTS commit
+ASSERT_IDLE

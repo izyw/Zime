@@ -1,0 +1,1550 @@
+# 查询类用例（格式见 docs/engine/bench-cases.md §1.1）
+# 共 1544 条 = C1 265 + C2 131 + C3 101 + C4 57 + C5 96 + C6 76 + C7 252 + C8 136 + C9 100 + C10 136 + C11 43 + C12 18 + C15 33 + C16 100
+# P0 种子：C1/C2 = zime-bench DICT_CASES 203 条；P2 扩充由 cases/gen/*.py 生成；负向期望以 ! 开头，语义见 docs/engine/bench-cases.md §1.1
+# 约定：expect 含 `|`（多期望分隔符）或为空白串时 TSV 留空（仅诊断，精确文本由生成器实跑断言）
+id	cat	schema	options	input	expect	require	note
+q-c1-0001	C1	pinyin.full	default	nihao	你好	top7	zime-bench DICT_CASES 种子
+q-c1-0002	C1	pinyin.full	default	shijie	世界	top7	zime-bench DICT_CASES 种子
+q-c1-0003	C1	pinyin.full	default	zhongguo	中国	top7	zime-bench DICT_CASES 种子
+q-c1-0004	C1	pinyin.full	default	beijing	北京	top7	zime-bench DICT_CASES 种子
+q-c1-0005	C1	pinyin.full	default	shanghai	上海	top7	zime-bench DICT_CASES 种子
+q-c1-0006	C1	pinyin.full	default	guangzhou	广州	top7	zime-bench DICT_CASES 种子
+q-c1-0007	C1	pinyin.full	default	shenzhen	深圳	top7	zime-bench DICT_CASES 种子
+q-c1-0008	C1	pinyin.full	default	women	我们	top7	zime-bench DICT_CASES 种子
+q-c1-0009	C1	pinyin.full	default	nimen	你们	top7	zime-bench DICT_CASES 种子
+q-c1-0010	C1	pinyin.full	default	tamen	他们	top7	zime-bench DICT_CASES 种子
+q-c1-0011	C1	pinyin.full	default	ziji	自己	top7	zime-bench DICT_CASES 种子
+q-c1-0012	C1	pinyin.full	default	shenme	什么	top7	zime-bench DICT_CASES 种子
+q-c1-0013	C1	pinyin.full	default	weishenme	为什么	top7	zime-bench DICT_CASES 种子
+q-c1-0014	C1	pinyin.full	default	zenmeyang	怎么样	top7	zime-bench DICT_CASES 种子
+q-c1-0015	C1	pinyin.full	default	jintian	今天	top7	zime-bench DICT_CASES 种子
+q-c1-0016	C1	pinyin.full	default	mingtian	明天	top7	zime-bench DICT_CASES 种子
+q-c1-0017	C1	pinyin.full	default	zuotian	昨天	top7	zime-bench DICT_CASES 种子
+q-c1-0018	C1	pinyin.full	default	xianzai	现在	top7	zime-bench DICT_CASES 种子
+q-c1-0019	C1	pinyin.full	default	shijian	时间	top7	zime-bench DICT_CASES 种子
+q-c1-0020	C1	pinyin.full	default	difang	地方	top7	zime-bench DICT_CASES 种子
+q-c1-0021	C1	pinyin.full	default	dongxi	东西	top7	zime-bench DICT_CASES 种子
+q-c1-0022	C1	pinyin.full	default	pengyou	朋友	top7	zime-bench DICT_CASES 种子
+q-c1-0023	C1	pinyin.full	default	jiaren	家人	top7	zime-bench DICT_CASES 种子
+q-c1-0024	C1	pinyin.full	default	laoshi	老师	top7	zime-bench DICT_CASES 种子
+q-c1-0025	C1	pinyin.full	default	xuesheng	学生	top7	zime-bench DICT_CASES 种子
+q-c1-0026	C1	pinyin.full	default	xuexiao	学校	top7	zime-bench DICT_CASES 种子
+q-c1-0027	C1	pinyin.full	default	gongzuo	工作	top7	zime-bench DICT_CASES 种子
+q-c1-0028	C1	pinyin.full	default	shenghuo	生活	top7	zime-bench DICT_CASES 种子
+q-c1-0029	C1	pinyin.full	default	shenti	身体	top7	zime-bench DICT_CASES 种子
+q-c1-0030	C1	pinyin.full	default	dianying	电影	top7	zime-bench DICT_CASES 种子
+q-c1-0031	C1	pinyin.full	default	yinyue	音乐	top7	zime-bench DICT_CASES 种子
+q-c1-0032	C1	pinyin.full	default	shouji	手机	top7	zime-bench DICT_CASES 种子
+q-c1-0033	C1	pinyin.full	default	diannao	电脑	top7	zime-bench DICT_CASES 种子
+q-c1-0034	C1	pinyin.full	default	wangluo	网络	top7	zime-bench DICT_CASES 种子
+q-c1-0035	C1	pinyin.full	default	ruanjian	软件	top7	zime-bench DICT_CASES 种子
+q-c1-0036	C1	pinyin.full	default	yingjian	硬件	top7	zime-bench DICT_CASES 种子
+q-c1-0037	C1	pinyin.full	default	chengxu	程序	top7	zime-bench DICT_CASES 种子
+q-c1-0038	C1	pinyin.full	default	shuru	输入	top7	zime-bench DICT_CASES 种子
+q-c1-0039	C1	pinyin.full	default	shurufa	输入法	top7	zime-bench DICT_CASES 种子
+q-c1-0040	C1	pinyin.full	default	jianpan	键盘	top7	zime-bench DICT_CASES 种子
+q-c1-0041	C1	pinyin.full	default	pingmu	屏幕	top7	zime-bench DICT_CASES 种子
+q-c1-0042	C1	pinyin.full	default	wendang	文档	top7	zime-bench DICT_CASES 种子
+q-c1-0043	C1	pinyin.full	default	ziliao	资料	top7	zime-bench DICT_CASES 种子
+q-c1-0044	C1	pinyin.full	default	xinxi	信息	top7	zime-bench DICT_CASES 种子
+q-c1-0045	C1	pinyin.full	default	zhishi	知识	top7	zime-bench DICT_CASES 种子
+q-c1-0046	C1	pinyin.full	default	wenti	问题	top7	zime-bench DICT_CASES 种子
+q-c1-0047	C1	pinyin.full	default	fangfa	方法	top7	zime-bench DICT_CASES 种子
+q-c1-0048	C1	pinyin.full	default	jiegou	结构	top7	zime-bench DICT_CASES 种子
+q-c1-0049	C1	pinyin.full	default	sheji	设计	top7	zime-bench DICT_CASES 种子
+q-c1-0050	C1	pinyin.full	default	shixian	实现	top7	zime-bench DICT_CASES 种子
+q-c1-0051	C1	pinyin.full	default	ceshi	测试	top7	zime-bench DICT_CASES 种子
+q-c1-0052	C1	pinyin.full	default	youhua	优化	top7	zime-bench DICT_CASES 种子
+q-c1-0053	C1	pinyin.full	default	xingneng	性能	top7	zime-bench DICT_CASES 种子
+q-c1-0054	C1	pinyin.full	default	sudu	速度	top7	zime-bench DICT_CASES 种子
+q-c1-0055	C1	pinyin.full	default	xiaolv	效率	top7	zime-bench DICT_CASES 种子
+q-c1-0056	C1	pinyin.full	default	zhiliang	质量	top7	zime-bench DICT_CASES 种子
+q-c1-0057	C1	pinyin.full	default	anquan	安全	top7	zime-bench DICT_CASES 种子
+q-c1-0058	C1	pinyin.full	default	wending	稳定	top7	zime-bench DICT_CASES 种子
+q-c1-0059	C1	pinyin.full	default	kekao	可靠	top7	zime-bench DICT_CASES 种子
+q-c1-0060	C1	pinyin.full	default	jianjie	简洁	top7	zime-bench DICT_CASES 种子
+q-c1-0061	C1	pinyin.full	default	meiguan	美观	top7	zime-bench DICT_CASES 种子
+q-c1-0062	C1	pinyin.full	default	shiyong	实用	top7	zime-bench DICT_CASES 种子
+q-c1-0063	C1	pinyin.full	default	qiangda	强大	top7	zime-bench DICT_CASES 种子
+q-c1-0064	C1	pinyin.full	default	fangbian	方便	top7	zime-bench DICT_CASES 种子
+q-c1-0065	C1	pinyin.full	default	kuaijie	快捷	top7	zime-bench DICT_CASES 种子
+q-c1-0066	C1	pinyin.full	default	zhunque	准确	top7	zime-bench DICT_CASES 种子
+q-c1-0067	C1	pinyin.full	default	liuchang	流畅	top7	zime-bench DICT_CASES 种子
+q-c1-0068	C1	pinyin.full	default	xiangying	响应	top7	zime-bench DICT_CASES 种子
+q-c1-0069	C1	pinyin.full	default	jishu	技术	top7	zime-bench DICT_CASES 种子
+q-c1-0070	C1	pinyin.full	default	kaifa	开发	top7	zime-bench DICT_CASES 种子
+q-c1-0071	C1	pinyin.full	default	kaifazhe	开发者	top7	zime-bench DICT_CASES 种子
+q-c1-0072	C1	pinyin.full	default	yonghu	用户	top7	zime-bench DICT_CASES 种子
+q-c1-0073	C1	pinyin.full	default	chanpin	产品	top7	zime-bench DICT_CASES 种子
+q-c1-0074	C1	pinyin.full	default	gongneng	功能	top7	zime-bench DICT_CASES 种子
+q-c1-0075	C1	pinyin.full	default	jiage	价格	top7	zime-bench DICT_CASES 种子
+q-c1-0076	C1	pinyin.full	default	shichang	市场	top7	zime-bench DICT_CASES 种子
+q-c1-0077	C1	pinyin.full	default	jingji	经济	top7	zime-bench DICT_CASES 种子
+q-c1-0078	C1	pinyin.full	default	lishi	历史	top7	zime-bench DICT_CASES 种子
+q-c1-0079	C1	pinyin.full	default	wenhua	文化	top7	zime-bench DICT_CASES 种子
+q-c1-0080	C1	pinyin.full	default	keji	科技	top7	zime-bench DICT_CASES 种子
+q-c1-0081	C1	pinyin.full	default	jiaoyu	教育	top7	zime-bench DICT_CASES 种子
+q-c1-0082	C1	pinyin.full	default	yiliao	医疗	top7	zime-bench DICT_CASES 种子
+q-c1-0083	C1	pinyin.full	default	lvyou	旅游	top7	zime-bench DICT_CASES 种子
+q-c1-0084	C1	pinyin.full	default	meishi	美食	top7	zime-bench DICT_CASES 种子
+q-c1-0085	C1	pinyin.full	default	yundong	运动	top7	zime-bench DICT_CASES 种子
+q-c1-0086	C1	pinyin.full	default	jiankang	健康	top7	zime-bench DICT_CASES 种子
+q-c1-0087	C1	pinyin.full	default	xingfu	幸福	top7	zime-bench DICT_CASES 种子
+q-c1-0088	C1	pinyin.full	default	kuaile	快乐	top7	zime-bench DICT_CASES 种子
+q-c1-0089	C1	pinyin.full	default	gaoxing	高兴	top7	zime-bench DICT_CASES 种子
+q-c1-0090	C1	pinyin.full	default	xihuan	喜欢	top7	zime-bench DICT_CASES 种子
+q-c1-0091	C1	pinyin.full	default	aiqing	爱情	top7	zime-bench DICT_CASES 种子
+q-c1-0092	C1	pinyin.full	default	jiating	家庭	top7	zime-bench DICT_CASES 种子
+q-c1-0093	C1	pinyin.full	default	haizi	孩子	top7	zime-bench DICT_CASES 种子
+q-c1-0094	C1	pinyin.full	default	fumu	父母	top7	zime-bench DICT_CASES 种子
+q-c1-0095	C1	pinyin.full	default	xiongdi	兄弟	top7	zime-bench DICT_CASES 种子
+q-c1-0096	C1	pinyin.full	default	jiemei	姐妹	top7	zime-bench DICT_CASES 种子
+q-c1-0097	C1	pinyin.full	default	tongxue	同学	top7	zime-bench DICT_CASES 种子
+q-c1-0098	C1	pinyin.full	default	tongshi	同事	top7	zime-bench DICT_CASES 种子
+q-c1-0099	C1	pinyin.full	default	gongsi	公司	top7	zime-bench DICT_CASES 种子
+q-c1-0100	C1	pinyin.full	default	qiye	企业	top7	zime-bench DICT_CASES 种子
+q-c1-0101	C1	pinyin.full	default	jingli	经理	top7	zime-bench DICT_CASES 种子
+q-c1-0102	C1	pinyin.full	default	yuangong	员工	top7	zime-bench DICT_CASES 种子
+q-c1-0103	C1	pinyin.full	default	xiangmu	项目	top7	zime-bench DICT_CASES 种子
+q-c1-0104	C1	pinyin.full	default	renwu	任务	top7	zime-bench DICT_CASES 种子
+q-c1-0105	C1	pinyin.full	default	mubiao	目标	top7	zime-bench DICT_CASES 种子
+q-c1-0106	C1	pinyin.full	default	jihua	计划	top7	zime-bench DICT_CASES 种子
+q-c1-0107	C1	pinyin.full	default	jieguo	结果	top7	zime-bench DICT_CASES 种子
+q-c1-0108	C1	pinyin.full	default	yuanyin	原因	top7	zime-bench DICT_CASES 种子
+q-c1-0109	C1	pinyin.full	default	tiaojian	条件	top7	zime-bench DICT_CASES 种子
+q-c1-0110	C1	pinyin.full	default	huanjing	环境	top7	zime-bench DICT_CASES 种子
+q-c1-0111	C1	pinyin.full	default	ziyuan	资源	top7	zime-bench DICT_CASES 种子
+q-c1-0112	C1	pinyin.full	default	nengli	能力	top7	zime-bench DICT_CASES 种子
+q-c1-0113	C1	pinyin.full	default	jingyan	经验	top7	zime-bench DICT_CASES 种子
+q-c1-0114	C1	pinyin.full	default	jihui	机会	top7	zime-bench DICT_CASES 种子
+q-c1-0115	C1	pinyin.full	default	tiaozhan	挑战	top7	zime-bench DICT_CASES 种子
+q-c1-0116	C1	pinyin.full	default	kunnan	困难	top7	zime-bench DICT_CASES 种子
+q-c1-0117	C1	pinyin.full	default	xiwang	希望	top7	zime-bench DICT_CASES 种子
+q-c1-0118	C1	pinyin.full	default	mengxiang	梦想	top7	zime-bench DICT_CASES 种子
+q-c1-0119	C1	pinyin.full	default	weilai	未来	top7	zime-bench DICT_CASES 种子
+q-c1-0120	C1	pinyin.full	default	guoqu	过去	top7	zime-bench DICT_CASES 种子
+q-c1-0121	C1	pinyin.full	default	kaishi	开始	top7	zime-bench DICT_CASES 种子
+q-c1-0122	C1	pinyin.full	default	jieshu	结束	top7	zime-bench DICT_CASES 种子
+q-c1-0123	C1	pinyin.full	default	jixu	继续	top7	zime-bench DICT_CASES 种子
+q-c1-0124	C1	pinyin.full	default	wancheng	完成	top7	zime-bench DICT_CASES 种子
+q-c1-0125	C1	pinyin.full	default	chenggong	成功	top7	zime-bench DICT_CASES 种子
+q-c1-0126	C1	pinyin.full	default	shibai	失败	top7	zime-bench DICT_CASES 种子
+q-c1-0127	C1	pinyin.full	default	nuli	努力	top7	zime-bench DICT_CASES 种子
+q-c1-0128	C1	pinyin.full	default	jianchi	坚持	top7	zime-bench DICT_CASES 种子
+q-c1-0129	C1	pinyin.full	default	fazhan	发展	top7	zime-bench DICT_CASES 种子
+q-c1-0130	C1	pinyin.full	default	jinbu	进步	top7	zime-bench DICT_CASES 种子
+q-c1-0131	C1	pinyin.full	default	bianhua	变化	top7	zime-bench DICT_CASES 种子
+q-c1-0132	C1	pinyin.full	default	gaibian	改变	top7	zime-bench DICT_CASES 种子
+q-c1-0133	C1	pinyin.full	default	jiejue	解决	top7	zime-bench DICT_CASES 种子
+q-c1-0134	C1	pinyin.full	default	chuli	处理	top7	zime-bench DICT_CASES 种子
+q-c1-0135	C1	pinyin.full	default	fenxi	分析	top7	zime-bench DICT_CASES 种子
+q-c1-0136	C1	pinyin.full	default	zongjie	总结	top7	zime-bench DICT_CASES 种子
+q-c1-0137	C1	pinyin.full	default	xuexi	学习	top7	zime-bench DICT_CASES 种子
+q-c1-0138	C1	pinyin.full	default	yuedu	阅读	top7	zime-bench DICT_CASES 种子
+q-c1-0139	C1	pinyin.full	default	xiezuo	写作	top7	zime-bench DICT_CASES 种子
+q-c1-0140	C1	pinyin.full	default	fanyi	翻译	top7	zime-bench DICT_CASES 种子
+q-c1-0141	C1	pinyin.full	default	lianxi	练习	top7	zime-bench DICT_CASES 种子
+q-c1-0142	C1	pinyin.full	default	fuxi	复习	top7	zime-bench DICT_CASES 种子
+q-c1-0143	C1	pinyin.full	default	kaoshi	考试	top7	zime-bench DICT_CASES 种子
+q-c1-0144	C1	pinyin.full	default	kafei	咖啡	top7	zime-bench DICT_CASES 种子
+q-c1-0145	C1	pinyin.full	default	pingguo	苹果	top7	zime-bench DICT_CASES 种子
+q-c1-0146	C1	pinyin.full	default	xiangjiao	香蕉	top7	zime-bench DICT_CASES 种子
+q-c1-0147	C1	pinyin.full	default	chifan	吃饭	top7	zime-bench DICT_CASES 种子
+q-c1-0148	C1	pinyin.full	default	shuijiao	睡觉	top7	zime-bench DICT_CASES 种子
+q-c1-0149	C1	pinyin.full	default	qichuang	起床	top7	zime-bench DICT_CASES 种子
+q-c1-0150	C1	pinyin.full	default	shuaya	刷牙	top7	zime-bench DICT_CASES 种子
+q-c1-0151	C1	pinyin.full	default	xilian	洗脸	top7	zime-bench DICT_CASES 种子
+q-c1-0152	C1	pinyin.full	default	shangban	上班	top7	zime-bench DICT_CASES 种子
+q-c1-0153	C1	pinyin.full	default	xiaban	下班	top7	zime-bench DICT_CASES 种子
+q-c1-0154	C1	pinyin.full	default	jiaban	加班	top7	zime-bench DICT_CASES 种子
+q-c1-0155	C1	pinyin.full	default	fangjia	放假	top7	zime-bench DICT_CASES 种子
+q-c1-0156	C1	pinyin.full	default	zhoumo	周末	top7	zime-bench DICT_CASES 种子
+q-c1-0157	C1	pinyin.full	default	xingqi	星期	top7	zime-bench DICT_CASES 种子
+q-c1-0158	C1	pinyin.full	default	shengri	生日	top7	zime-bench DICT_CASES 种子
+q-c1-0159	C1	pinyin.full	default	chunjie	春节	top7	zime-bench DICT_CASES 种子
+q-c1-0160	C1	pinyin.full	default	zhongqiu	中秋	top7	zime-bench DICT_CASES 种子
+q-c1-0161	C1	pinyin.full	default	guoqing	国庆	top7	zime-bench DICT_CASES 种子
+q-c1-0162	C1	pinyin.full	default	dianhua	电话	top7	zime-bench DICT_CASES 种子
+q-c1-0163	C1	pinyin.full	default	weixin	微信	top7	zime-bench DICT_CASES 种子
+q-c1-0164	C1	pinyin.full	default	youxiang	邮箱	top7	zime-bench DICT_CASES 种子
+q-c1-0165	C1	pinyin.full	default	mima	密码	top7	zime-bench DICT_CASES 种子
+q-c1-0166	C1	pinyin.full	default	zhanghao	账号	top7	zime-bench DICT_CASES 种子
+q-c1-0167	C1	pinyin.full	default	zhuce	注册	top7	zime-bench DICT_CASES 种子
+q-c1-0168	C1	pinyin.full	default	denglu	登录	top7	zime-bench DICT_CASES 种子
+q-c1-0169	C1	pinyin.full	default	xiazai	下载	top7	zime-bench DICT_CASES 种子
+q-c1-0170	C1	pinyin.full	default	shangchuan	上传	top7	zime-bench DICT_CASES 种子
+q-c1-0171	C1	pinyin.full	default	anzhuang	安装	top7	zime-bench DICT_CASES 种子
+q-c1-0172	C1	pinyin.full	default	xiezai	卸载	top7	zime-bench DICT_CASES 种子
+q-c1-0173	C1	pinyin.full	default	gengxin	更新	top7	zime-bench DICT_CASES 种子
+q-c1-0174	C1	pinyin.full	default	shengji	升级	top7	zime-bench DICT_CASES 种子
+q-c1-0175	C1	pinyin.full	default	beifen	备份	top7	zime-bench DICT_CASES 种子
+q-c1-0176	C1	pinyin.full	default	huifu	恢复	top7	zime-bench DICT_CASES 种子
+q-c1-0177	C1	pinyin.full	default	renminbi	人民币	top7	zime-bench DICT_CASES 种子
+q-c1-0178	C1	pinyin.full	default	gaotie	高铁	top7	zime-bench DICT_CASES 种子
+q-c1-0179	C1	pinyin.full	default	feiji	飞机	top7	zime-bench DICT_CASES 种子
+q-c1-0180	C1	pinyin.full	default	huoche	火车	top7	zime-bench DICT_CASES 种子
+q-c1-0181	C1	pinyin.full	default	qiche	汽车	top7	zime-bench DICT_CASES 种子
+q-c1-0182	C1	pinyin.full	default	zixingche	自行车	top7	zime-bench DICT_CASES 种子
+q-c1-0183	C1	pinyin.full	default	ditie	地铁	top7	zime-bench DICT_CASES 种子
+q-c1-0184	C1	pinyin.full	default	gongjiao	公交	top7	zime-bench DICT_CASES 种子
+q-c1-0185	C1	pinyin.full	default	yifanfengshun	一帆风顺	top7	zime-bench DICT_CASES 种子
+q-c1-0186	C1	pinyin.full	default	wanshiruyi	万事如意	top7	zime-bench DICT_CASES 种子
+q-c1-0187	C1	pinyin.full	default	xinniankuaile	新年快乐	top7	zime-bench DICT_CASES 种子
+q-c1-0188	C1	pinyin.full	default	xinxiangshicheng	心想事成	top7	zime-bench DICT_CASES 种子
+q-c1-0189	C1	pinyin.full	default	wuhuabamen	五花八门	top7	zime-bench DICT_CASES 种子
+q-c1-0190	C1	pinyin.full	default	qianfangbaiji	千方百计	top7	zime-bench DICT_CASES 种子
+q-c1-0191	C1	pinyin.full	default	zhonghuarenmingongheguo	中华人民共和国	top7	zime-bench DICT_CASES 种子
+q-c2-0001	C2	pinyin.full	default	woaini	我爱你	top1	zime-bench DICT_CASES 种子
+q-c2-0002	C2	pinyin.full	default	nizaiganshenme	你在干什么	top1	zime-bench DICT_CASES 种子
+q-c2-0003	C2	pinyin.full	default	wobuzhidao	我不知道	top1	zime-bench DICT_CASES 种子
+q-c2-0004	C2	pinyin.full	default	tashiwodepengyou	他是我的朋友	top1	zime-bench DICT_CASES 种子
+q-c2-0005	C2	pinyin.full	default	womenmingtianjian	我们明天见	top1	zime-bench DICT_CASES 种子
+q-c2-0006	C2	pinyin.full	default	xiexieni	谢谢你	top1	zime-bench DICT_CASES 种子
+q-c2-0007	C2	pinyin.full	default	duibuqi	对不起	top1	zime-bench DICT_CASES 种子
+q-c2-0008	C2	pinyin.full	default	meiguanxi	没关系	top1	zime-bench DICT_CASES 种子
+q-c2-0009	C2	pinyin.full	default	jintiantianqihenhao	今天天气很好	top1	zime-bench DICT_CASES 种子
+q-c2-0010	C2	pinyin.full	default	womenyiqiqugongyuanwan	我们一起去公园玩	top1	zime-bench DICT_CASES 种子
+q-c2-0011	C2	pinyin.full	default	woxiangheniyiqichifan	我想和你一起吃饭	top1	zime-bench DICT_CASES 种子
+q-c2-0012	C2	pinyin.full	default	jintianshiwodeshengri	今天是我的生日	top1	zime-bench DICT_CASES 种子
+# C5 模糊音（gen_fuzzy_cases.py 生成，8 组 × 开/关；正例期望原词、负例 !原词）
+q-c5-0001	C5	pinyin.full	fuzzy=zh-z	zongguo	中国	top1	zh-z 开：zhong→zong（q-c1-0003）
+q-c5-0002	C5	pinyin.full	fuzzy=zh-z	guangzou	广州	top1	zh-z 开：zhou→zou（q-c1-0006）
+q-c5-0003	C5	pinyin.full	fuzzy=zh-z	shenzen	深圳	top1	zh-z 开：zhen→zen（q-c1-0007）
+q-c5-0004	C5	pinyin.full	fuzzy=zh-z	zhuotian	昨天	top1	zh-z 开：zuo→zhuo（q-c1-0017）
+q-c5-0005	C5	pinyin.full	fuzzy=zh-z	xianzhai	现在	top1	zh-z 开：zai→zhai（q-c1-0018）
+q-c5-0006	C5	pinyin.full	fuzzy=zh-z	zunque	准确	top1	zh-z 开：zhun→zun（q-c1-0066）
+q-c5-0007	C5	pinyin.full	fuzzy=zh-z	tiaozan	挑战	top1	zh-z 开：zhan→zan（q-c1-0115）
+q-c5-0008	C5	pinyin.full	fuzzy=zh-z	fazan	发展	top1	zh-z 开：zhan→zan（q-c1-0129）
+q-c5-0009	C5	pinyin.full	default	zongguo	!中国	top1	zh-z 关：不得命中（q-c1-0003）
+q-c5-0010	C5	pinyin.full	default	guangzou	!广州	top1	zh-z 关：不得命中（q-c1-0006）
+q-c5-0011	C5	pinyin.full	default	shenzen	!深圳	top1	zh-z 关：不得命中（q-c1-0007）
+q-c5-0012	C5	pinyin.full	default	zhuotian	!昨天	top1	zh-z 关：不得命中（q-c1-0017）
+q-c5-0013	C5	pinyin.full	fuzzy=ch-c	cengxu	程序	top1	ch-c 开：cheng→ceng（q-c1-0037）
+q-c5-0014	C5	pinyin.full	fuzzy=ch-c	liucang	流畅	top1	ch-c 开：chang→cang（q-c1-0067）
+q-c5-0015	C5	pinyin.full	fuzzy=ch-c	shicang	市场	top1	ch-c 开：chang→cang（q-c1-0076）
+q-c5-0016	C5	pinyin.full	fuzzy=ch-c	wanceng	完成	top1	ch-c 开：cheng→ceng（q-c1-0124）
+q-c5-0017	C5	pinyin.full	fuzzy=ch-c	cenggong	成功	top1	ch-c 开：cheng→ceng（q-c1-0125）
+q-c5-0018	C5	pinyin.full	fuzzy=ch-c	culi	处理	top1	ch-c 开：chu→cu（q-c1-0134）
+q-c5-0019	C5	pinyin.full	fuzzy=ch-c	cunjie	春节	top1	ch-c 开：chun→cun（q-c1-0159）
+q-c5-0020	C5	pinyin.full	fuzzy=ch-c	shangcuan	上传	top1	ch-c 开：chuan→cuan（q-c1-0170）
+q-c5-0021	C5	pinyin.full	default	cengxu	!程序	top1	ch-c 关：不得命中（q-c1-0037）
+q-c5-0022	C5	pinyin.full	default	liucang	!流畅	top1	ch-c 关：不得命中（q-c1-0067）
+q-c5-0023	C5	pinyin.full	default	shicang	!市场	top1	ch-c 关：不得命中（q-c1-0076）
+q-c5-0024	C5	pinyin.full	default	wanceng	!完成	top1	ch-c 关：不得命中（q-c1-0124）
+q-c5-0025	C5	pinyin.full	fuzzy=sh-s	sanghai	上海	top1	sh-s 开：shang→sang（q-c1-0005）
+q-c5-0026	C5	pinyin.full	fuzzy=sh-s	senzhen	深圳	top1	sh-s 开：shen→sen（q-c1-0007）
+q-c5-0027	C5	pinyin.full	fuzzy=sh-s	senme	什么	top1	sh-s 开：shen→sen（q-c1-0012）
+q-c5-0028	C5	pinyin.full	fuzzy=sh-s	xueseng	学生	top1	sh-s 开：sheng→seng（q-c1-0025）
+q-c5-0029	C5	pinyin.full	fuzzy=sh-s	senghuo	生活	top1	sh-s 开：sheng→seng（q-c1-0028）
+q-c5-0030	C5	pinyin.full	fuzzy=sh-s	senti	身体	top1	sh-s 开：shen→sen（q-c1-0029）
+q-c5-0031	C5	pinyin.full	fuzzy=sh-s	seji	设计	top1	sh-s 开：she→se（q-c1-0049）
+q-c5-0032	C5	pinyin.full	fuzzy=sh-s	cesi	测试	top1	sh-s 开：shi→si（q-c1-0051）
+q-c5-0033	C5	pinyin.full	default	sanghai	!上海	top1	sh-s 关：不得命中（q-c1-0005）
+q-c5-0034	C5	pinyin.full	default	senzhen	!深圳	top1	sh-s 关：不得命中（q-c1-0007）
+q-c5-0035	C5	pinyin.full	default	senme	!什么	top1	sh-s 关：不得命中（q-c1-0012）
+q-c5-0036	C5	pinyin.full	default	xueseng	!学生	top1	sh-s 关：不得命中（q-c1-0025）
+q-c5-0037	C5	pinyin.full	fuzzy=n-l	limen	你们	top1	n-l 开：ni→li（q-c1-0009）
+q-c5-0038	C5	pinyin.full	fuzzy=n-l	dianlao	电脑	top1	n-l 开：nao→lao（q-c1-0033）
+q-c5-0039	C5	pinyin.full	fuzzy=n-l	wangnuo	网络	top1	n-l 开：luo→nuo（q-c1-0034）
+q-c5-0040	C5	pinyin.full	fuzzy=n-l	ziniao	资料	top1	n-l 开：liao→niao（q-c1-0043）
+q-c5-0041	C5	pinyin.full	fuzzy=n-l	xingleng	性能	top1	n-l 开：neng→leng（q-c1-0053）
+q-c5-0042	C5	pinyin.full	fuzzy=n-l	zhiniang	质量	top1	n-l 开：liang→niang（q-c1-0056）
+q-c5-0043	C5	pinyin.full	fuzzy=n-l	gongleng	功能	top1	n-l 开：neng→leng（q-c1-0074）
+q-c5-0044	C5	pinyin.full	fuzzy=n-l	kuaine	快乐	top1	n-l 开：le→ne（q-c1-0088）
+q-c5-0045	C5	pinyin.full	default	limen	!你们	top1	n-l 关：不得命中（q-c1-0009）
+q-c5-0046	C5	pinyin.full	default	dianlao	!电脑	top1	n-l 关：不得命中（q-c1-0033）
+q-c5-0047	C5	pinyin.full	default	wangnuo	!网络	top1	n-l 关：不得命中（q-c1-0034）
+q-c5-0048	C5	pinyin.full	default	ziniao	!资料	top1	n-l 关：不得命中（q-c1-0043）
+q-c5-0049	C5	pinyin.full	fuzzy=f-h	dihang	地方	top1	f-h 开：fang→hang（q-c1-0020）
+q-c5-0050	C5	pinyin.full	fuzzy=f-h	hangfa	方法	top1	f-h 开：fang→hang（q-c1-0047）
+q-c5-0051	C5	pinyin.full	fuzzy=f-h	hangbian	方便	top1	f-h 开：fang→hang（q-c1-0064）
+q-c5-0052	C5	pinyin.full	fuzzy=f-h	kaiha	开发	top1	f-h 开：fa→ha（q-c1-0070）
+q-c5-0053	C5	pinyin.full	fuzzy=f-h	humu	父母	top1	f-h 开：fu→hu（q-c1-0094）
+q-c5-0054	C5	pinyin.full	fuzzy=f-h	hazhan	发展	top1	f-h 开：fa→ha（q-c1-0129）
+q-c5-0055	C5	pinyin.full	fuzzy=f-h	kahei	咖啡	top1	f-h 开：fei→hei（q-c1-0144）
+q-c5-0056	C5	pinyin.full	fuzzy=f-h	heiji	飞机	top1	f-h 开：fei→hei（q-c1-0179）
+q-c5-0057	C5	pinyin.full	default	dihang	!地方	top1	f-h 关：不得命中（q-c1-0020）
+q-c5-0058	C5	pinyin.full	default	hangfa	!方法	top1	f-h 关：不得命中（q-c1-0047）
+q-c5-0059	C5	pinyin.full	default	hangbian	!方便	top1	f-h 关：不得命中（q-c1-0064）
+q-c5-0060	C5	pinyin.full	default	kaiha	!开发	top1	f-h 关：不得命中（q-c1-0070）
+q-c5-0061	C5	pinyin.full	fuzzy=an-ang	guanzhou	广州	top1	an-ang 开：guang→guan（q-c1-0006）
+q-c5-0062	C5	pinyin.full	fuzzy=an-ang	difan	地方	top1	an-ang 开：fang→fan（q-c1-0020）
+q-c5-0063	C5	pinyin.full	fuzzy=an-ang	wanluo	网络	top1	an-ang 开：wang→wan（q-c1-0034）
+q-c5-0064	C5	pinyin.full	fuzzy=an-ang	ruanjiang	软件	top1	an-ang 开：jian→jiang（q-c1-0035）
+q-c5-0065	C5	pinyin.full	fuzzy=an-ang	jianpang	键盘	top1	an-ang 开：pan→pang（q-c1-0040）
+q-c5-0066	C5	pinyin.full	fuzzy=an-ang	wendan	文档	top1	an-ang 开：dang→dan（q-c1-0042）
+q-c5-0067	C5	pinyin.full	fuzzy=an-ang	angquan	安全	top1	an-ang 开：an→ang（q-c1-0057）
+q-c5-0068	C5	pinyin.full	fuzzy=an-ang	qianda	强大	top1	an-ang 开：qiang→qian（q-c1-0063）
+q-c5-0069	C5	pinyin.full	default	guanzhou	!广州	top1	an-ang 关：不得命中（q-c1-0006）
+q-c5-0070	C5	pinyin.full	default	difan	!地方	top1	an-ang 关：不得命中（q-c1-0020）
+q-c5-0071	C5	pinyin.full	default	wanluo	!网络	top1	an-ang 关：不得命中（q-c1-0034）
+q-c5-0072	C5	pinyin.full	default	ruanjiang	!软件	top1	an-ang 关：不得命中（q-c1-0035）
+q-c5-0073	C5	pinyin.full	fuzzy=en-eng	shengzhen	深圳	top1	en-eng 开：shen→sheng（q-c1-0007）
+q-c5-0074	C5	pinyin.full	fuzzy=en-eng	nimeng	你们	top1	en-eng 开：men→meng（q-c1-0009）
+q-c5-0075	C5	pinyin.full	fuzzy=en-eng	tameng	他们	top1	en-eng 开：men→meng（q-c1-0010）
+q-c5-0076	C5	pinyin.full	fuzzy=en-eng	shengme	什么	top1	en-eng 开：shen→sheng（q-c1-0012）
+q-c5-0077	C5	pinyin.full	fuzzy=en-eng	jiareng	家人	top1	en-eng 开：ren→reng（q-c1-0023）
+q-c5-0078	C5	pinyin.full	fuzzy=en-eng	chenxu	程序	top1	en-eng 开：cheng→chen（q-c1-0037）
+q-c5-0079	C5	pinyin.full	fuzzy=en-eng	wengdang	文档	top1	en-eng 开：wen→weng（q-c1-0042）
+q-c5-0080	C5	pinyin.full	fuzzy=en-eng	wengti	问题	top1	en-eng 开：wen→weng（q-c1-0046）
+q-c5-0081	C5	pinyin.full	default	shengzhen	!深圳	top1	en-eng 关：不得命中（q-c1-0007）
+q-c5-0082	C5	pinyin.full	default	nimeng	!你们	top1	en-eng 关：不得命中（q-c1-0009）
+q-c5-0083	C5	pinyin.full	default	tameng	!他们	top1	en-eng 关：不得命中（q-c1-0010）
+q-c5-0084	C5	pinyin.full	default	shengme	!什么	top1	en-eng 关：不得命中（q-c1-0012）
+q-c5-0085	C5	pinyin.full	fuzzy=in-ing	xinneng	性能	top1	in-ing 开：xing→xin（q-c1-0053）
+q-c5-0086	C5	pinyin.full	fuzzy=in-ing	yuanying	原因	top1	in-ing 开：yin→ying（q-c1-0108）
+q-c5-0087	C5	pinyin.full	fuzzy=in-ing	huanjin	环境	top1	in-ing 开：jing→jin（q-c1-0110）
+q-c5-0088	C5	pinyin.full	fuzzy=in-ing	pinguo	苹果	top1	in-ing 开：ping→pin（q-c1-0145）
+q-c5-0089	C5	pinyin.full	fuzzy=in-ing	guoqin	国庆	top1	in-ing 开：qing→qin（q-c1-0161）
+q-c5-0090	C5	pinyin.full	fuzzy=in-ing	gengxing	更新	top1	in-ing 开：xin→xing（q-c1-0173）
+q-c5-0091	C5	pinyin.full	fuzzy=in-ing	renmingbi	人民币	top1	in-ing 开：min→ming（q-c1-0177）
+q-c5-0092	C5	pinyin.full	fuzzy=in-ing	xingniankuaile	新年快乐	top1	in-ing 开：xin→xing（q-c1-0187）
+q-c5-0093	C5	pinyin.full	default	xinneng	!性能	top1	in-ing 关：不得命中（q-c1-0053）
+q-c5-0094	C5	pinyin.full	default	yuanying	!原因	top1	in-ing 关：不得命中（q-c1-0108）
+q-c5-0095	C5	pinyin.full	default	huanjin	!环境	top1	in-ing 关：不得命中（q-c1-0110）
+q-c5-0096	C5	pinyin.full	default	pinguo	!苹果	top1	in-ing 关：不得命中（q-c1-0145）
+q-c12-0001	C12	pinyin.full	now=2026-12-28T13:45	rq	2026-12-28	top1	固定时间 2026-12-28T13:45：%Y-%m-%d
+q-c12-0002	C12	pinyin.full	now=2026-12-28T13:45	sj	13:45	top1	固定时间：%H:%M
+q-c12-0003	C12	pinyin.full	now=2026-12-28T13:45	xq	星期一	top1	周一：星期X
+q-c12-0004	C12	pinyin.full	now=2026-12-28T13:45	dt	2026-12-28T13:45:00+08:00	top1	默认 +08:00 时区
+q-c12-0005	C12	pinyin.full	now=2026-12-28T13:45	ts	1798436700	top1	Unix 秒（+08:00 本地 13:45 = UTC 05:45）
+q-c12-0006	C12	pinyin.full	now=2026-12-28T13:45	rqzh	二〇二六年十二月二十八日	top1	〇型年份 + 中文月日
+q-c12-0007	C12	pinyin.full	now=2026-12-28T13:45	rqen	28 December 2026	top1	en_UK：日 月 年
+q-c12-0008	C12	pinyin.full	now=2026-03-05T09:07	rq	2026-03-05	top1	另一日期（3 月 5 日）
+q-c12-0009	C12	pinyin.full	now=2026-03-05T09:07:04	sj	09:07	top1	秒可选：09:07:04 时 %H:%M 仍为 09:07
+q-c12-0010	C12	pinyin.full	now=2026-12-27T23:59	xq	星期日	top1	周日（2026-12-27）
+q-c12-0011	C12	pinyin.full	now=2026-12-27T23:59	sj	23:59	top1	深夜 23:59
+q-c12-0012	C12	pinyin.full	now=2026-12-28T13:45;tz=Z	dt	2026-12-28T13:45:00Z	top1	零时区（tz=Z）后缀为 Z
+q-c12-0013	C12	pinyin.full	now=2026-12-28T13:45;tz=Z	ts	1798465500	top1	零时区 Unix 秒
+q-c12-0014	C12	pinyin.full	now=2026-03-05T09:07	rqzh	2026年3月5日	top7	rqzh 第 3 项：数字年月日去前导零
+q-c12-0015	C12	pinyin.full	now=2026-12-28T13:45	sj	下午 01:45	top7	时段 + 12 小时制（下午）
+q-c12-0016	C12	pinyin.full	now=2026-12-27T23:59	rqen	December 27, 2026	top7	en_US：月 日, 年
+q-c12-0017	C12	pinyin.full	now=2026-12-28T13:45	xq	周一	top7	xq 第 3 项：周X
+q-c12-0018	C12	pinyin.full	now=2026-12-28T13:45	dt	20261228134500	top7	dt 第 3 项：紧凑数字格式
+q-c10-0001	C10	pinyin.full	default	yinhao	“”	top1	symbols-default
+q-c10-0002	C10	pinyin.full	emoji=1	yinhao	“”	top1	symbols-emoji-on
+q-c10-0003	C10	pinyin.full	default	shuangyinhao	“”	top1	symbols-default
+q-c10-0004	C10	pinyin.full	emoji=1	shuangyinhao	“”	top1	symbols-emoji-on
+q-c10-0005	C10	pinyin.full	default	danyinhao	‘’	top1	symbols-default
+q-c10-0006	C10	pinyin.full	emoji=1	danyinhao	‘’	top1	symbols-emoji-on
+q-c10-0007	C10	pinyin.full	default	guikeyinhao	〔〕	top1	symbols-default
+q-c10-0008	C10	pinyin.full	emoji=1	guikeyinhao	〔〕	top1	symbols-emoji-on
+q-c10-0009	C10	pinyin.full	default	liujiaoyinhao	〔〕	top1	symbols-default
+q-c10-0010	C10	pinyin.full	emoji=1	liujiaoyinhao	〔〕	top1	symbols-emoji-on
+q-c10-0011	C10	pinyin.full	default	liujiaokuohao	〔〕	top1	symbols-default
+q-c10-0012	C10	pinyin.full	emoji=1	liujiaokuohao	〔〕	top1	symbols-emoji-on
+q-c10-0013	C10	pinyin.full	default	kuohao	（）	top1	symbols-default
+q-c10-0014	C10	pinyin.full	emoji=1	kuohao	（）	top1	symbols-emoji-on
+q-c10-0015	C10	pinyin.full	default	yuanhuohao	()	top1	symbols-default
+q-c10-0016	C10	pinyin.full	emoji=1	yuanhuohao	()	top1	symbols-emoji-on
+q-c10-0017	C10	pinyin.full	default	ling	⓪	top1	symbols-default
+q-c10-0018	C10	pinyin.full	emoji=1	ling	0️⃣	top1	symbols-emoji-on
+q-c10-0019	C10	pinyin.full	default	yi	①	top1	symbols-default
+q-c10-0020	C10	pinyin.full	emoji=1	yi	1️⃣	top1	symbols-emoji-on
+q-c10-0021	C10	pinyin.full	default	er	②	top1	symbols-default
+q-c10-0022	C10	pinyin.full	emoji=1	er	2️⃣	top1	symbols-emoji-on
+q-c10-0023	C10	pinyin.full	default	san	③	top1	symbols-default
+q-c10-0024	C10	pinyin.full	emoji=1	san	3️⃣	top1	symbols-emoji-on
+q-c10-0025	C10	pinyin.full	default	si	④	top1	symbols-default
+q-c10-0026	C10	pinyin.full	emoji=1	si	4️⃣	top1	symbols-emoji-on
+q-c10-0027	C10	pinyin.full	default	wu	⑤	top1	symbols-default
+q-c10-0028	C10	pinyin.full	emoji=1	wu	5️⃣	top1	symbols-emoji-on
+q-c10-0029	C10	pinyin.full	default	liu	⑥	top1	symbols-default
+q-c10-0030	C10	pinyin.full	emoji=1	liu	6️⃣	top1	symbols-emoji-on
+q-c10-0031	C10	pinyin.full	default	qi	⑦	top1	symbols-default
+q-c10-0032	C10	pinyin.full	emoji=1	qi	7️⃣	top1	symbols-emoji-on
+q-c10-0033	C10	pinyin.full	default	ba	⑧	top1	symbols-default
+q-c10-0034	C10	pinyin.full	emoji=1	ba	8️⃣	top1	symbols-emoji-on
+q-c10-0035	C10	pinyin.full	default	jiu	⑨	top1	symbols-default
+q-c10-0036	C10	pinyin.full	emoji=1	jiu	9️⃣	top1	symbols-emoji-on
+q-c10-0037	C10	pinyin.full	default	shi	⑩	top1	symbols-default
+q-c10-0038	C10	pinyin.full	emoji=1	shi	🔟	top1	symbols-emoji-on
+q-c10-0039	C10	pinyin.full	default	fuhao	～	top1	symbols-default
+q-c10-0040	C10	pinyin.full	emoji=1	fuhao	～	top1	symbols-emoji-on
+q-c10-0041	C10	pinyin.full	default	jia	＋	top1	symbols-default
+q-c10-0042	C10	pinyin.full	emoji=1	jia	＋	top1	symbols-emoji-on
+q-c10-0043	C10	pinyin.full	default	jian	－	top1	symbols-default
+q-c10-0044	C10	pinyin.full	emoji=1	jian	－	top1	symbols-emoji-on
+q-c10-0045	C10	pinyin.full	default	cheng	×	top1	symbols-default
+q-c10-0046	C10	pinyin.full	emoji=1	cheng	×	top1	symbols-emoji-on
+q-c10-0047	C10	pinyin.full	default	chu	÷	top1	symbols-default
+q-c10-0048	C10	pinyin.full	emoji=1	chu	÷	top1	symbols-emoji-on
+q-c10-0049	C10	pinyin.full	default	dengyu	＝	top1	symbols-default
+q-c10-0050	C10	pinyin.full	emoji=1	dengyu	＝	top1	symbols-emoji-on
+q-c10-0051	C10	pinyin.full	default	budengyu	≠	top1	symbols-default
+q-c10-0052	C10	pinyin.full	emoji=1	budengyu	≠	top1	symbols-emoji-on
+q-c10-0053	C10	pinyin.full	default	dui	√	top1	symbols-default
+q-c10-0054	C10	pinyin.full	emoji=1	dui	√	top1	symbols-emoji-on
+q-c10-0055	C10	pinyin.full	default	cuo	×	top1	symbols-default
+q-c10-0056	C10	pinyin.full	emoji=1	cuo	×	top1	symbols-emoji-on
+q-c10-0057	C10	pinyin.full	default	jiantou	→	top1	symbols-default
+q-c10-0058	C10	pinyin.full	emoji=1	jiantou	→	top1	symbols-emoji-on
+q-c10-0059	C10	pinyin.full	default	shang	↑	top1	symbols-default
+q-c10-0060	C10	pinyin.full	emoji=1	shang	↑	top1	symbols-emoji-on
+q-c10-0061	C10	pinyin.full	default	xia	↓	top1	symbols-default
+q-c10-0062	C10	pinyin.full	emoji=1	xia	↓	top1	symbols-emoji-on
+q-c10-0063	C10	pinyin.full	default	zuo	←	top1	symbols-default
+q-c10-0064	C10	pinyin.full	emoji=1	zuo	←	top1	symbols-emoji-on
+q-c10-0065	C10	pinyin.full	default	you	→	top1	symbols-default
+q-c10-0066	C10	pinyin.full	emoji=1	you	→	top1	symbols-emoji-on
+q-c10-0067	C10	pinyin.full	default	xingxing	!★	top7	symbols-default-filter-emoji
+q-c10-0068	C10	pinyin.full	emoji=1	xingxing	★	top1	symbols-emoji-on
+q-c10-0069	C10	pinyin.full	default	xinyuan	!♥	top7	symbols-default-filter-emoji
+q-c10-0070	C10	pinyin.full	emoji=1	xinyuan	♥	top1	symbols-emoji-on
+q-c10-0071	C10	pinyin.full	default	wenhao	？	top1	symbols-default
+q-c10-0072	C10	pinyin.full	emoji=1	wenhao	？	top1	symbols-emoji-on
+q-c10-0073	C10	pinyin.full	default	tanhao	！	top1	symbols-default
+q-c10-0074	C10	pinyin.full	emoji=1	tanhao	！	top1	symbols-emoji-on
+q-c10-0075	C10	pinyin.full	default	shenglve	……	top1	symbols-default
+q-c10-0076	C10	pinyin.full	emoji=1	shenglve	……	top1	symbols-emoji-on
+q-c10-0077	C10	pinyin.full	default	dunhao	、	top1	symbols-default
+q-c10-0078	C10	pinyin.full	emoji=1	dunhao	、	top1	symbols-emoji-on
+q-c10-0079	C10	pinyin.full	default	du	°	top1	symbols-default
+q-c10-0080	C10	pinyin.full	emoji=1	du	°	top1	symbols-emoji-on
+q-c10-0081	C10	pinyin.full	default	zhu	注	top1	symbols-default
+q-c10-0082	C10	pinyin.full	emoji=1	zhu	注	top1	symbols-emoji-on
+q-c10-0083	C10	pinyin.full	default	weixiao	!😊	top7	symbols-default-filter-emoji
+q-c10-0084	C10	pinyin.full	emoji=1	weixiao	😊	top1	symbols-emoji-on
+q-c10-0085	C10	pinyin.full	default	kaixin	!😄	top7	symbols-default-filter-emoji
+q-c10-0086	C10	pinyin.full	emoji=1	kaixin	😄	top1	symbols-emoji-on
+q-c10-0087	C10	pinyin.full	default	ku	!😭	top7	symbols-default-filter-emoji
+q-c10-0088	C10	pinyin.full	emoji=1	ku	😭	top1	symbols-emoji-on
+q-c10-0089	C10	pinyin.full	default	xiao	!😂	top7	symbols-default-filter-emoji
+q-c10-0090	C10	pinyin.full	emoji=1	xiao	😂	top1	symbols-emoji-on
+q-c10-0091	C10	pinyin.full	default	zan	!👍	top7	symbols-default-filter-emoji
+q-c10-0092	C10	pinyin.full	emoji=1	zan	👍	top1	symbols-emoji-on
+q-c10-0093	C10	pinyin.full	default	ok	!👌	top7	symbols-default-filter-emoji
+q-c10-0094	C10	pinyin.full	emoji=1	ok	👌	top1	symbols-emoji-on
+q-c10-0095	C10	pinyin.full	default	xa	!😅	top7	symbols-default-filter-emoji
+q-c10-0096	C10	pinyin.full	emoji=1	xa	😅	top1	symbols-emoji-on
+q-c10-0097	C10	pinyin.full	default	ai	!💗	top7	symbols-default-filter-emoji
+q-c10-0098	C10	pinyin.full	emoji=1	ai	💗	top1	symbols-emoji-on
+q-c10-0099	C10	pinyin.full	emoji=1	weixiao	微笑 😊	top7	emoji-attach
+q-c10-0100	C10	pinyin.full	default	weixiao	微笑	top7	emoji-off-word
+q-c10-0101	C10	pinyin.full	emoji=1	kaixin	开心 😄	top7	emoji-attach
+q-c10-0102	C10	pinyin.full	default	kaixin	开心	top7	emoji-off-word
+q-c10-0103	C10	pinyin.full	emoji=1	haha	哈哈 😄	top7	emoji-attach
+q-c10-0104	C10	pinyin.full	default	haha	哈哈	top7	emoji-off-word
+q-c10-0105	C10	pinyin.full	emoji=1	nihao	你好 👋	top7	emoji-attach
+q-c10-0106	C10	pinyin.full	default	nihao	你好	top7	emoji-off-word
+q-c10-0107	C10	pinyin.full	emoji=1	zaijian	再见 👋	top7	emoji-attach
+q-c10-0108	C10	pinyin.full	default	zaijian	再见	top7	emoji-off-word
+q-c10-0109	C10	pinyin.full	emoji=1	xiexie	谢谢 🙏	top7	emoji-attach
+q-c10-0110	C10	pinyin.full	default	xiexie	谢谢	top7	emoji-off-word
+q-c10-0111	C10	pinyin.full	emoji=1	jiayou	加油 💪 ⛽	top7	emoji-attach
+q-c10-0112	C10	pinyin.full	default	jiayou	加油	top7	emoji-off-word
+q-c10-0113	C10	pinyin.full	emoji=1	aixin	爱心 ❤️ 💖	top7	emoji-attach
+q-c10-0114	C10	pinyin.full	default	aixin	爱心	top7	emoji-off-word
+q-c10-0115	C10	pinyin.full	emoji=1	meigui	玫瑰 🌹	top7	emoji-attach
+q-c10-0116	C10	pinyin.full	default	meigui	玫瑰	top7	emoji-off-word
+q-c10-0117	C10	pinyin.full	emoji=1	taiyang	太阳 ☀️ 🌞	top7	emoji-attach
+q-c10-0118	C10	pinyin.full	default	taiyang	太阳	top7	emoji-off-word
+q-c10-0119	C10	pinyin.full	emoji=1	yueliang	月亮 🌙	top7	emoji-attach
+q-c10-0120	C10	pinyin.full	default	yueliang	月亮	top7	emoji-off-word
+q-c10-0121	C10	pinyin.full	emoji=1	xingxing	星星 ⭐ 🌟 ✨	top7	emoji-attach
+q-c10-0122	C10	pinyin.full	default	xingxing	星星	top7	emoji-off-word
+q-c10-0123	C10	pinyin.full	emoji=1	liwu	礼物 🎁	top7	emoji-attach
+q-c10-0124	C10	pinyin.full	default	liwu	礼物	top7	emoji-off-word
+q-c10-0125	C10	pinyin.full	emoji=1	dangao	蛋糕 🎂 🍰	top7	emoji-attach
+q-c10-0126	C10	pinyin.full	default	dangao	蛋糕	top7	emoji-off-word
+q-c10-0127	C10	pinyin.full	emoji=1	kafei	咖啡 ☕	top7	emoji-attach
+q-c10-0128	C10	pinyin.full	default	kafei	咖啡	top7	emoji-off-word
+q-c10-0129	C10	pinyin.full	emoji=1	pingguo	苹果 🍎 🍏	top7	emoji-attach
+q-c10-0130	C10	pinyin.full	default	pingguo	苹果	top7	emoji-off-word
+q-c10-0131	C10	pinyin.full	emoji=1	feiji	飞机 ✈️	top7	emoji-attach
+q-c10-0132	C10	pinyin.full	default	feiji	飞机	top7	emoji-off-word
+q-c10-0133	C10	pinyin.full	emoji=1	paobu	跑步 🏃‍♂️ 🏃‍♀️	top7	emoji-attach
+q-c10-0134	C10	pinyin.full	default	paobu	跑步	top7	emoji-off-word
+q-c10-0135	C10	pinyin.full	emoji=1	shuijiao	睡觉 😴 💤 🛌	top7	emoji-attach
+q-c10-0136	C10	pinyin.full	default	shuijiao	睡觉	top7	emoji-off-word
+q-c9-0001	C9	pinyin.full	default	ok	OK	top1	英文精确：OK/ok 同键同权，文本字节序 OK 在前
+q-c9-0002	C9	pinyin.full	default	hello	hello	top1	英文精确：无同前缀更长键，唯一候选
+q-c9-0003	C9	pinyin.full	default	github	GitHub	top1	英文精确（en_ext）：GitHub
+q-c9-0004	C9	pinyin.full	default	iphone	iPhone	top1	英文精确多文本：iPhone 权重 999 居首
+q-c9-0005	C9	pinyin.full	default	wifi	WiFi	top1	英文精确：WiFi
+q-c9-0006	C9	pinyin.full	default	qq	QQ	top1	英文精确：QQ
+q-c9-0007	C9	pinyin.full	default	python	python	top1	英文精确：python（前缀 pythonic 随后）
+q-c9-0008	C9	pinyin.full	default	macos	macOS	top1	英文精确多文本：macOS 权重 999 居首
+q-c9-0009	C9	pinyin.full	default	ios	iOS	top1	英文精确：iOS
+q-c9-0010	C9	pinyin.full	default	windows	Windows	top1	英文精确多文本：Windows 权重 999 居首
+q-c9-0011	C9	pinyin.full	default	wechat	WeChat	top1	英文精确（en_ext）：WeChat
+q-c9-0012	C9	pinyin.full	default	excel	excel	top1	英文精确：excel
+q-c9-0013	C9	pinyin.full	default	pdf	PDF	top1	英文精确：PDF
+q-c9-0014	C9	pinyin.full	default	html	HTML	top1	英文精确：HTML
+q-c9-0015	C9	pinyin.full	default	ipad	iPad	top1	英文精确多文本：iPad 居首
+q-c9-0016	C9	pinyin.full	default	imac	iMac	top1	英文精确：iMac
+q-c9-0017	C9	pinyin.full	default	npm	Node Package Manager	top1	英文精确多文本：npm 同权文本序 Node Package Manager 居首
+q-c9-0018	C9	pinyin.full	default	vue	Vue	top1	英文精确：Vue
+q-c9-0019	C9	pinyin.full	default	swift	swift	top1	英文精确：swift
+q-c9-0020	C9	pinyin.full	default	go	Go	top1	英文精确：en_ext 的 Go 与 en.dict 的 go 同权，Go 文本序在前
+q-c9-0021	C9	pinyin.full	default	iphone	iPhone 18 Pro	top7	英文精确多文本第 2：权重 3
+q-c9-0022	C9	pinyin.full	default	iphone	iPhone Duo	top7	英文精确多文本第 4：权重 1
+q-c9-0023	C9	pinyin.full	default	ok	OKX	top7	前缀补全：短键 OKX(3) 先于 okay(4)
+q-c9-0024	C9	pinyin.full	default	ok	okay	top7	前缀补全：ok 无拼音切分故启用
+q-c9-0025	C9	pinyin.full	default	github	GitHub Copilot	top7	前缀补全：GitHub 后接同前缀短语
+q-c9-0026	C9	pinyin.full	default	python	pythonic	top7	前缀补全
+q-c9-0027	C9	pinyin.full	default	macos	macOS Sequoia	top7	前缀/多文本：macOS 系统名系列
+q-c9-0028	C9	pinyin.full	default	app	apple	top7	前缀补全：app 无拼音切分，apple 列前
+q-c9-0029	C9	pinyin.full	default	women	我们	top1	有拼音切分：中文词优先于英文 women
+q-c9-0030	C9	pinyin.full	default	women	women	top7	英文精确沉底仍在第 3 位
+q-c9-0031	C9	pinyin.full	default	he	和	top1	有拼音切分：he 为单音节，中文单字优先
+q-c9-0032	C9	pinyin.full	default	beijing	北京	top1	有拼音切分：北京优先于英文 Beijing
+q-c9-0033	C9	pinyin.full	default	shanghai	上海	top1	有拼音切分：上海优先于英文 shanghai
+q-c9-0034	C9	pinyin.full	default	ai	爱	top1	有拼音切分：爱优先于英文 AI
+q-c9-0035	C9	pinyin.full	default	an	按	top1	有拼音切分：an 单音节，中文优先
+q-c9-0036	C9	pinyin.full	default	fan	翻	top1	有拼音切分：fan 中文词/单字优先
+q-c9-0037	C9	pinyin.full	default	can	参	top1	有拼音切分：参 优先
+q-c9-0038	C9	pinyin.full	default	can	can	top7	英文 can 与拼音词竞争后仍进前 7
+q-c9-0039	C9	pinyin.full	default	min	民	top1	有拼音切分：min 首为 民
+q-c9-0040	C9	pinyin.full	default	min	min	top7	英文 min 第 3 位进前 7
+q-c9-0041	C9	pinyin.full	default	run	润	top1	有拼音切分：run 中文优先
+q-c9-0042	C9	pinyin.full	default	run	run	top7	英文 run 第 2 位
+q-c9-0043	C9	pinyin.full	default	api	API	top7	有拼音切分（a+pi）：API 进前 7
+q-c9-0044	C9	pinyin.full	default	safari	safari	top1	有拼音切分但低频拼音词低于英文精确：safari 居首
+q-c9-0045	C9	pinyin.full	default	ppt	PPT	top7	英文多文本权重：Microsoft PowerPoint 首、PPT 第 2
+q-c9-0046	C9	pinyin.full	default	xguang	X光	top1	混输 cn_en：X光
+q-c9-0047	C9	pinyin.full	default	txu	T恤	top1	混输 cn_en：T恤
+q-c9-0048	C9	pinyin.full	default	dacall	打call	top1	混输 cn_en：打call
+q-c9-0049	C9	pinyin.full	default	okma	OK吗	top1	混输同码多文本：OK吗 居首
+q-c9-0050	C9	pinyin.full	default	okma	OK嘛	top7	混输同码多文本第 2：OK嘛
+q-c9-0051	C9	pinyin.full	default	okle	OK了	top1	混输 cn_en：OK了
+q-c9-0052	C9	pinyin.full	default	okbu	OK不	top1	混输 cn_en：OK不
+q-c9-0053	C9	pinyin.full	default	upan	U盘	top1	混输 cn_en：U盘
+q-c9-0054	C9	pinyin.full	default	xdao	X刀	top1	混输 cn_en：X刀
+q-c9-0055	C9	pinyin.full	default	qbi	Q币	top1	混输 cn_en：Q币
+q-c9-0056	C9	pinyin.full	default	dav	大V	top1	混输 cn_en：大V
+q-c9-0057	C9	pinyin.full	default	weia	维A	top1	混输 cn_en：维A
+q-c9-0058	C9	pinyin.full	default	aiaa	艾AA	top1	混输 cn_en：艾AA
+q-c9-0059	C9	pinyin.full	default	udun	U盾	top1	混输 cn_en：U盾
+q-c9-0060	C9	pinyin.full	default	xiebug	写bug	top1	混输 cn_en：写bug
+q-c9-0061	C9	pinyin.full	default	gaibug	改bug	top1	混输 cn_en：改bug
+q-c9-0062	C9	pinyin.full	default	holdzhu	hold住	top1	混输 cn_en：hold住
+q-c9-0063	C9	pinyin.full	default	kalaok	卡拉OK	top1	混输 cn_en：卡拉OK
+q-c9-0064	C9	pinyin.full	default	simka	SIM卡	top1	混输 cn_en：SIM卡
+q-c9-0065	C9	pinyin.full	default	ipdizhi	IP地址	top1	混输 cn_en：IP地址
+q-c9-0066	C9	pinyin.full	default	aazhi	AA制	top1	混输 cn_en：AA制
+q-c9-0067	C9	pinyin.full	default	duolaameng	哆啦A梦	top1	混输 cn_en：哆啦A梦
+q-c9-0068	C9	pinyin.full	default	qqkongjian	QQ空间	top1	混输 cn_en：QQ空间
+q-c9-0069	C9	pinyin.full	default	qqyouxiang	QQ邮箱	top1	混输 cn_en：QQ邮箱
+q-c9-0070	C9	pinyin.full	default	citybucity	city不city	top1	混输 cn_en：city不city
+q-c9-0071	C9	pinyin.full	default	suishenwifi	随身Wi-Fi	top1	混输 cn_en：随身Wi-Fi
+q-c9-0072	C9	pinyin.full	default	wugwangluo	5G网络	top1	混输 cn_en：5G网络
+q-c9-0073	C9	pinyin.full	default	erddianying	2D电影	top1	混输 cn_en：2D电影
+q-c9-0074	C9	pinyin.full	default	kaiparty	开party	top1	混输 cn_en：开party
+q-c9-0075	C9	pinyin.double.ziran	default	xgd	X光	top1	自然码混输：X光
+q-c9-0076	C9	pinyin.double.ziran	default	txu	T恤	top1	自然码混输：T恤
+q-c9-0077	C9	pinyin.double.ziran	default	dacall	打call	top1	自然码混输：打call（与拼音切分共存仍居首）
+q-c9-0078	C9	pinyin.double.ziran	default	xxbug	写bug	top1	自然码混输：写bug
+q-c9-0079	C9	pinyin.double.ziran	default	holdvu	hold住	top1	自然码混输：hold住
+q-c9-0080	C9	pinyin.double.ziran	default	kalaok	卡拉OK	top1	自然码混输：卡拉OK
+q-c9-0081	C9	pinyin.double.ziran	default	upj	U盘	top1	自然码混输：U盘
+q-c9-0082	C9	pinyin.double.ziran	default	ipdivi	IP地址	top1	自然码混输：IP地址
+q-c9-0083	C9	pinyin.double.ms	default	xgd	X光	top1	微软混输：X光
+q-c9-0084	C9	pinyin.double.ms	default	txu	T恤	top1	微软混输：T恤
+q-c9-0085	C9	pinyin.double.ms	default	dacall	打call	top1	微软混输：打call
+q-c9-0086	C9	pinyin.double.ms	default	xxbug	写bug	top1	微软混输：写bug
+q-c9-0087	C9	pinyin.double.ms	default	holdvu	hold住	top1	微软混输：hold住
+q-c9-0088	C9	pinyin.double.ms	default	kalaok	卡拉OK	top1	微软混输：卡拉OK
+q-c9-0089	C9	pinyin.double.ms	default	aavi	AA制	top1	微软混输：AA制
+q-c9-0090	C9	pinyin.double.ms	default	qqhk	QQ号	top7	微软混输与拼音词竞争：求好/秋毫 后列第 3，仍进前 7
+q-c9-0091	C9	pinyin.double.ms	default	okma	OK吗	top7	微软混输 okma 与熬吗 同码：OK吗 第 2，仍在流内
+q-c9-0092	C9	pinyin.double.xiaohe	default	xgl	X光	top1	小鹤混输：X光
+q-c9-0093	C9	pinyin.double.xiaohe	default	txu	T恤	top1	小鹤混输：T恤
+q-c9-0094	C9	pinyin.double.xiaohe	default	dacall	打call	top1	小鹤混输：打call
+q-c9-0095	C9	pinyin.double.xiaohe	default	okma	OK吗	top1	小鹤混输：OK吗
+q-c9-0096	C9	pinyin.double.xiaohe	default	xpbug	写bug	top1	小鹤混输：写bug
+q-c9-0097	C9	pinyin.double.xiaohe	default	holdvu	hold住	top1	小鹤混输：hold住
+q-c9-0098	C9	pinyin.double.xiaohe	default	ipdivi	IP地址	top1	小鹤混输：IP地址
+q-c9-0099	C9	pinyin.double.xiaohe	default	qqhc	QQ号	top7	小鹤混输与拼音词竞争：第 3，仍进前 7
+q-c9-0100	C9	pinyin.double.xiaohe	default	aavi	AA制	top1	小鹤混输：AA制
+q-c11-0001	C11	pinyin.full	traditional=1	zhongguo	中國	top1	短语「中国」→中國
+q-c11-0002	C11	pinyin.full	traditional=1	toufa	頭髮	top1	短语「头发」→頭髮（单字发→發不参与）
+q-c11-0003	C11	pinyin.full	traditional=1	ganbei	乾杯	top1	短语「干杯」→乾杯
+q-c11-0004	C11	pinyin.full	traditional=1	qianlong	乾隆	top1	短语「乾隆」保持乾隆，不被单字表改写
+q-c11-0005	C11	pinyin.full	traditional=1	houmian	後面	top1	短语「后面」→後面
+q-c11-0006	C11	pinyin.full	traditional=1	diannao	電腦	top1	短语「电脑」→電腦
+q-c11-0007	C11	pinyin.full	traditional=1	shouji	手機	top1	短语「手机」→手機
+q-c11-0008	C11	pinyin.full	traditional=1	ruanjian	軟件	top1	短语「软件」→軟件
+q-c11-0009	C11	pinyin.full	traditional=1	hanyu	漢語	top1	短语「汉语」→漢語
+q-c11-0010	C11	pinyin.full	traditional=1	shurufa	輸入法	top1	短语「输入法」→輸入法
+q-c11-0011	C11	pinyin.full	traditional=1	meiyou	沒有	top1	短语「没有」→沒有
+q-c11-0012	C11	pinyin.full	traditional=1	ganzao	乾燥	top1	短语「干燥」→乾燥
+q-c11-0013	C11	pinyin.full	traditional=1	fajian	發件	top1	短语「发件」→發件
+q-c11-0014	C11	pinyin.full	traditional=1	lifa	理髮	top7	同音竞争：立法居首，「理发」→理髮 仍在 top7
+q-c11-0015	C11	pinyin.full	traditional=1	nihao	你好	top1	「你好」不变化（短语同形）
+q-c11-0016	C11	pinyin.full	traditional=1	womenyiqiqugongyuanwan	我們一起去公園玩	top1	整句逐词/逐字转换
+q-c11-0017	C11	pinyin.full	traditional=1	zhonghuarenmingongheguo	中華人民共和國	top1	长短语「中华人民共和国」→中華人民共和國
+q-c11-0018	C11	pinyin.full	traditional=1	women	我們	top1	「我们」→我們
+q-c11-0019	C11	pinyin.full	traditional=1	nimen	你們	top1	「你们」→你們
+q-c11-0020	C11	pinyin.full	traditional=1	tamen	他們	top1	「他们」→他們
+q-c11-0021	C11	pinyin.full	traditional=1	xuexi	學習	top1	「学习」→學習
+q-c11-0022	C11	pinyin.full	traditional=1	kaixin	開心	top1	「开心」→開心
+q-c11-0023	C11	pinyin.full	traditional=1	gongzuo	工作	top1	「工作」不变化
+q-c11-0024	C11	pinyin.full	traditional=1	ok	OK	top1	英文不转换
+q-c11-0025	C11	pinyin.full	traditional=1	hello	hello	top1	英文不转换
+q-c11-0026	C11	pinyin.full	traditional=1	github	GitHub	top1	英文不转换
+q-c11-0027	C11	pinyin.full	traditional=1	si	④	top1	符号不转换
+q-c11-0028	C11	pinyin.full	traditional=1	xguang	X光	top1	混输「X光」不变化
+q-c11-0029	C11	pinyin.full	traditional=1	xiebug	寫bug	top1	混输「写bug」只转中文→寫bug
+q-c11-0030	C11	pinyin.full	traditional=1	dacall	打call	top1	混输「打call」不变化
+q-c11-0031	C11	pinyin.full	traditional=1	upan	U盤	top1	混输「U盘」→U盤
+q-c11-0032	C11	pinyin.full	traditional=1	qqyouxiang	QQ郵箱	top1	混输「QQ邮箱」→QQ郵箱
+q-c11-0033	C11	pinyin.full	emoji=1;traditional=1	yifu	衣服 👔	top1	短语附 emoji 后转换（衣服不变化）
+q-c11-0034	C11	pinyin.full	emoji=1;traditional=1	kaixin	開心 😄	top7	「开心 😄」→「開心 😄」
+q-c11-0035	C11	pinyin.full	emoji=1;traditional=1	weixiao	微笑 😊	top7	「微笑 😊」不变化
+q-c11-0036	C11	pinyin.full	emoji=1;traditional=1	xinnian	新年	top1	「新年」不变化、首候选为普通词条
+q-c11-0037	C11	pinyin.double.ziran	traditional=1	vsgo	中國	top1	自然码 vsgo → 中國
+q-c11-0038	C11	pinyin.double.ms	traditional=1	vsgo	中國	top1	微软 vsgo → 中國
+q-c11-0039	C11	pinyin.double.xiaohe	traditional=1	vsgo	中國	top1	小鹤 vsgo → 中國
+q-c11-0040	C11	pinyin.double.ziran	traditional=1	xgd	X光	top1	自然码混输 X光 不变化
+q-c11-0041	C11	pinyin.double.xiaohe	traditional=1	xgl	X光	top1	小鹤混输 X光 不变化
+q-c11-0042	C11	pinyin.double.ziran	traditional=1	xxbug	寫bug	top1	自然码混输 写bug → 寫bug
+q-c11-0043	C11	pinyin.double.ms	traditional=1	xxbug	寫bug	top1	微软混输 写bug → 寫bug
+q-c4-0001	C4	pinyin.full	default	zg	这个	top1	z(zhong)+g(guo)：zg 同组首项
+q-c4-0002	C4	pinyin.full	default	zg	中国	top7	zg 码同组含中国
+q-c4-0003	C4	pinyin.full	default	zhg	这个	top1	zh 合并为 z：zhg 与 zg 同组
+q-c4-0004	C4	pinyin.full	default	zhg	中国	top7	zh 合并命中中国
+q-c4-0005	C4	pinyin.full	default	bj	北京	top1	b+j 北京 top1
+q-c4-0006	C4	pinyin.full	default	shh	时候	top1	sh 合并为 s：shh → s+h
+q-c4-0007	C4	pinyin.full	default	shh	上海	top7	shh 含上海
+q-c4-0008	C4	pinyin.full	default	sx	实现	top1	s+x 实现 top1
+q-c4-0009	C4	pinyin.full	default	kx	科学	top1	k+x 科学 top1
+q-c4-0010	C4	pinyin.full	default	kx	开心	top7	kx 含开心
+q-c4-0011	C4	pinyin.full	default	xgd	下个单	top1	三字母三音节
+q-c4-0012	C4	pinyin.full	default	zhrmghg	中华人民共和国	top1	7 字母长串唯一命中
+q-c4-0013	C4	pinyin.full	default	rmghg	人民共和国	top1	5 字母长串
+q-c4-0014	C4	pinyin.full	default	wx	微信	top1	wx 微信 top1
+q-c4-0015	C4	pinyin.full	default	hz	或者	top1	hz 或者 top1
+q-c4-0016	C4	pinyin.full	default	hz	杭州	top7	hz 含杭州
+q-c4-0017	C4	pinyin.full	default	tj	推荐	top1	tj 推荐 top1
+q-c4-0018	C4	pinyin.full	default	tj	天津	top7	tj 含天津
+q-c4-0019	C4	pinyin.full	default	qd	确定	top1	qd 确定 top1
+q-c4-0020	C4	pinyin.full	default	jn	今年	top1	jn 今年 top1
+q-c4-0021	C4	pinyin.full	default	zfb	支付宝	top1	三字母品牌词
+q-c4-0022	C4	pinyin.full	default	wsm	为什么	top1	三字母口语词
+q-c4-0023	C4	pinyin.full	default	zm	怎么	top1	zm 怎么 top1
+q-c4-0024	C4	pinyin.full	default	zgrm	中国人民	top1	四字母
+q-c4-0025	C4	pinyin.full	default	njdx	南京电信	top1	四字母
+q-c4-0026	C4	pinyin.full	default	bzd	不知道	top1	三字母
+q-c4-0027	C4	pinyin.full	default	wmy	万美元	top1	三字母
+q-c4-0028	C4	pinyin.full	default	awsl	安慰失恋	top1	四字母唯一命中
+q-c4-0029	C4	pinyin.full	default	rq	日期	top1	无时间上下文：rq 简拼兜底普通词（非日期规则）
+q-c4-0030	C4	pinyin.full	default	gz	Gzip	top1	英文前缀优先于简拼
+q-c4-0031	C4	pinyin.full	default	gz	!广州	top1	负向：英文拦截时广州不进 top1
+q-c4-0032	C4	pinyin.full	default	sh	she	top1	英文前缀优先于简拼（sh 不落简拼）
+q-c4-0033	C4	pinyin.full	default	ok	OK	top1	英文精确不变
+q-c4-0034	C4	pinyin.full	default	si	④	top1	符号精确不变
+q-c4-0035	C4	pinyin.full	default	zhongguo	中国	top1	全拼切分不变
+q-c4-0036	C4	pinyin.full	default	nihao	你好	top1	全拼切分不变
+q-c4-0037	C4	pinyin.full	default	z1	!这个	top7	含非字母不由简拼解释
+q-c4-0038	C4	pinyin.full	abbrev=0	zg	!这个	top1	关闭简拼：不得命中（空页）
+q-c4-0039	C4	pinyin.full	abbrev=0	zhg	!这个	top7	关闭简拼：zhg 不得命中
+q-c4-0040	C4	pinyin.full	abbrev=0	bj	!北京	top1	关闭简拼：bj 不得命中
+q-c4-0041	C4	pinyin.full	abbrev=0	zhrmghg	!中华人民共和国	top7	关闭简拼：长串不得命中
+q-c4-0042	C4	pinyin.full	abbrev=0	shh	!上海	top7	关闭简拼：shh 不得命中
+q-c4-0043	C4	pinyin.full	abbrev=0	sx	!实现	top7	关闭简拼：sx 不得命中
+q-c4-0044	C4	pinyin.full	abbrev=0	zhongguo	中国	top1	关闭简拼不影响全拼
+q-c4-0045	C4	pinyin.full	traditional=1	zg	這個	top1	简拼+简繁：候选转繁体
+q-c4-0046	C4	pinyin.full	traditional=1	zg	中國	top7	简拼+简繁：同组转换
+q-c4-0047	C4	pinyin.full	traditional=1	zhrmghg	中華人民共和國	top1	简拼+简繁长串
+q-c4-0048	C4	pinyin.full	emoji=1	kx	开心 😄	top7	简拼+Emoji：中文后附 emoji
+q-c4-0049	C4	pinyin.full	emoji=1	kx	科学	top1	简拼+Emoji：排序不变
+q-c4-0050	C4	pinyin.double.ziran	default	zhg	这个	top1	自然码无切分 zhg 落简拼
+q-c4-0051	C4	pinyin.double.ziran	default	zhrmghg	中华人民共和国	top1	自然码长串落简拼
+q-c4-0052	C4	pinyin.double.ziran	default	zg	增	top1	自然码可解码：仍走双拼（非简拼）
+q-c4-0053	C4	pinyin.double.ziran	default	zg	!这个	top7	自然码 zg 不触发简拼
+q-c4-0054	C4	pinyin.double.ziran	default	xgd	X光	top1	混输优先于简拼
+q-c4-0055	C4	pinyin.double.ms	default	zg	增	top1	微软可解码：仍走双拼
+q-c4-0056	C4	pinyin.double.xiaohe	default	zhrmghg	中华人民共和国	top1	小鹤长串落简拼
+q-c4-0057	C4	pinyin.double.xiaohe	default	zg	增	top1	小鹤可解码：仍走双拼
+q-c6-0001	C6	pinyin.full	default	baiidu	百度	top1	去冗：baiidu → baidu
+q-c6-0002	C6	pinyin.full	default	baiidu	拜读	top7	去冗后候选流与 baidu 一致
+q-c6-0003	C6	pinyin.full	default	baiduu	百度	top1	去冗：尾部重复字母
+q-c6-0004	C6	pinyin.full	default	zhonggguo	中国	top1	去冗：g 重复
+q-c6-0005	C6	pinyin.full	default	beijjing	北京	top1	去冗：j 重复
+q-c6-0006	C6	pinyin.full	default	shoujjii	手机	top1	去冗：两处重复
+q-c6-0007	C6	pinyin.full	default	shejjii	设计	top1	去冗：两处重复
+q-c6-0008	C6	pinyin.full	default	renmmin	人民	top1	去冗：m 重复
+q-c6-0009	C6	pinyin.full	default	kaixinn	开心	top1	去冗：n 重复
+q-c6-0010	C6	pinyin.full	default	dajjia	大家	top1	去冗：j 重复
+q-c6-0011	C6	pinyin.full	default	woshii	我是	top1	去冗：i 重复
+q-c6-0012	C6	pinyin.full	default	gongzuuo	工作	top1	去冗：u 重复
+q-c6-0013	C6	pinyin.full	default	laoshii	老师	top1	去冗：i 重复
+q-c6-0014	C6	pinyin.full	default	shoouji	手机	top1	去冗：o 重复
+q-c6-0015	C6	pinyin.full	default	shennme	什么	top1	去冗：n 重复
+q-c6-0016	C6	pinyin.full	default	pengyouu	朋友	top1	去冗：u 重复
+q-c6-0017	C6	pinyin.full	default	xuexii	学习	top1	去冗：i 重复
+q-c6-0018	C6	pinyin.full	default	zaijiann	再见	top1	去冗：n 重复
+q-c6-0019	C6	pinyin.full	default	zhuangtaii	状态	top1	去冗：i 重复
+q-c6-0020	C6	pinyin.full	default	tamenn	他们	top1	去冗：n 重复
+q-c6-0021	C6	pinyin.full	default	shejih	设计	top1	删多余 h：shejih → sheji
+q-c6-0022	C6	pinyin.full	default	shejih	涉及	top7	纠正后候选流与 sheji 一致
+q-c6-0023	C6	pinyin.full	default	zhuangtail	状态	top1	删多余 l：zhuangtail → zhuangtai
+q-c6-0024	C6	pinyin.full	default	beijign	北京	top1	相邻换位：beijign → beijing
+q-c6-0025	C6	pinyin.full	default	beijigng	北京	top1	删多余 g：beijigng → beijing
+q-c6-0026	C6	pinyin.full	default	nihkao	你好	top1	删多余 k：nihkao → nihao
+q-c6-0027	C6	pinyin.full	default	xuexig	学习	top1	删多余 g：xuexig → xuexi
+q-c6-0028	C6	pinyin.full	default	laoshih	老师	top1	删多余 h：laoshih → laoshi
+q-c6-0029	C6	pinyin.full	default	zhonguguo	中国	top1	相邻换位：zhonguguo → zhongguo
+q-c6-0030	C6	pinyin.full	default	shenem	什么	top1	相邻换位：shenem → shenme
+q-c6-0031	C6	pinyin.full	default	zaijjian	再见	top1	删多余 j：zaijjian → zaijian
+q-c6-0032	C6	pinyin.full	default	zhonggguorenmin	中国人民	top1	长串去冗：gg 重复
+q-c6-0033	C6	pinyin.full	default	zhongguorrenmin	中国人民	top1	长串去冗：r 重复
+q-c6-0034	C6	pinyin.full	default	jiucuo	纠错	top1	合法输入 jiucuo 不动
+q-c6-0035	C6	pinyin.full	default	jiucuo	!举措	top7	负向：jiucuo 不得被纠成举措
+q-c6-0036	C6	pinyin.full	default	caijian	裁剪	top1	合法输入 caijian 不动
+q-c6-0037	C6	pinyin.full	default	duicheng	堆成	top1	合法输入 duicheng 不动
+q-c6-0038	C6	pinyin.full	default	shejigao	设计稿	top1	合法输入 shejigao 不动
+q-c6-0039	C6	pinyin.full	default	faan	法案	top1	跨音节重复 fa+an 不当作手误
+q-c6-0040	C6	pinyin.full	default	benneng	本能	top1	跨音节重复 ben+neng 不当作手误
+q-c6-0041	C6	pinyin.full	default	baidu	百度	top1	正确拼写 baidu 正常候选
+q-c6-0042	C6	pinyin.full	default	sheji	设计	top1	正确拼写 sheji 正常候选
+q-c6-0043	C6	pinyin.full	default	zhuangtai	状态	top1	正确拼写 zhuangtai 正常候选
+q-c6-0044	C6	pinyin.full	default	badiu	把	top1	badiu 合法（ba+diu），不纠成百度
+q-c6-0045	C6	pinyin.full	default	badiu	!百度	top1	负向：badiu 前 1 不得是百度
+q-c6-0046	C6	pinyin.full	default	yinhao	“”	top1	符号码优先，不参与纠错
+q-c6-0047	C6	pinyin.full	default	kuohao	（）	top1	符号码优先，不参与纠错
+q-c6-0048	C6	pinyin.full	default	zhg	这个	top1	简拼优先，不参与纠错
+q-c6-0049	C6	pinyin.full	default	zhg	!设计	top1	负向：zhg 前 1 不得被纠成设计
+q-c6-0050	C6	pinyin.full	default	shh	时候	top1	简拼优先，不参与纠错
+q-c6-0051	C6	pinyin.full	default	zhrmghg	中华人民共和国	top1	长串简拼优先
+q-c6-0052	C6	pinyin.full	default	hello	hello	top1	英文精确优先
+q-c6-0053	C6	pinyin.full	default	github	GitHub	top1	英文精确优先
+q-c6-0054	C6	pinyin.full	default	ok	OK	top1	英文精确优先
+q-c6-0055	C6	pinyin.full	default	dacall	打call	top1	中英混输优先
+q-c6-0056	C6	pinyin.full	default	xguang	X光	top1	中英混输优先
+q-c6-0057	C6	pinyin.full	default	si	④	top1	精确符号码优先
+q-c6-0058	C6	pinyin.full	default	rq	日期	top1	无时间上下文简拼兜底普通词（非纠错）
+q-c6-0059	C6	pinyin.full	correction=0	baiidu	!百度	top1	关闭纠错：去冗不生效（空页）
+q-c6-0060	C6	pinyin.full	correction=0	shejih	!设计	top1	关闭纠错：换位/删字母不生效（空页）
+q-c6-0061	C6	pinyin.full	correction=0	zhuangtail	!状态	top1	关闭纠错：空页
+q-c6-0062	C6	pinyin.full	correction=0	beijign	!北京	top1	关闭纠错：空页
+q-c6-0063	C6	pinyin.full	correction=0	kaixinn	!开心	top1	关闭纠错：去冗不生效
+q-c6-0064	C6	pinyin.full	correction=0	baidu	百度	top1	关闭纠错不影响正常拼写
+q-c6-0065	C6	pinyin.full	correction=0	zhg	这个	top1	关闭纠错不影响简拼
+q-c6-0066	C6	pinyin.double.ziran	default	baiidu	!百度	top1	自然码不纠错
+q-c6-0067	C6	pinyin.double.ziran	default	shejih	!设计	top1	自然码 shejih 为空页
+q-c6-0068	C6	pinyin.double.ziran	default	beijign	!北京	top1	自然码不纠错
+q-c6-0069	C6	pinyin.double.ziran	default	zhuangtail	!状态	top1	自然码不纠错
+q-c6-0070	C6	pinyin.double.ziran	default	vsgo	中国	top1	自然码正常输入不受影响
+q-c6-0071	C6	pinyin.double.ms	default	baiidu	!百度	top1	微软不纠错
+q-c6-0072	C6	pinyin.double.ms	default	shejih	!设计	top1	微软 shejih 为空页
+q-c6-0073	C6	pinyin.double.xiaohe	default	baiidu	!百度	top1	小鹤不纠错
+q-c6-0074	C6	pinyin.double.xiaohe	default	beijign	!北京	top1	小鹤不纠错
+q-c6-0075	C6	pinyin.full	traditional=1	shejih	設計	top1	纠错+简繁：设计 → 設計
+q-c6-0076	C6	pinyin.full	correction=1	shejih	设计	top1	显式开启纠错（与默认一致）
+q-c8-0001	C8	pinyin.full	default	fuhan	富含	top1	生僻词逐字选（seed=500734）：fu han → 呋嵅；首候选=整词或整句兜底
+q-c8-0002	C8	pinyin.full	default	guairongjing	怪容	top1	生僻词逐字选（seed=500734）：guai rong jing → 夬狨鼱；首候选=整词或整句兜底
+q-c8-0003	C8	pinyin.full	default	pingbengxie	平	top1	生僻词逐字选（seed=500734）：ping beng xie → 涄琫澥；首候选=整词或整句兜底
+q-c8-0004	C8	pinyin.full	default	zhikui	只	top1	生僻词逐字选（seed=500734）：zhi kui → 晊喹；首候选=整词或整句兜底
+q-c8-0005	C8	pinyin.full	default	tianqi	天气	top1	生僻词逐字选（seed=500734）：tian qi → 鿬碶；首候选=整词或整句兜底
+q-c8-0006	C8	pinyin.full	default	laogua	老鸹	top1	生僻词逐字选（seed=500734）：lao gua → 铑栝；首候选=整词或整句兜底
+q-c8-0007	C8	pinyin.full	default	xulu	许	top1	生僻词逐字选（seed=500734）：xu lu → 昫氇；首候选=整词或整句兜底
+q-c8-0008	C8	pinyin.full	default	tinggaiqiangchantongan	听该强产同安	top1	生僻词逐字选（seed=500734）：ting gai qiang chan tong an → 颋陔蜣觇曈埯；首候选=整词或整句兜底
+q-c8-0009	C8	pinyin.full	default	qiujianghuan	求江湖按	top1	生僻词逐字选（seed=500734）：qiu jiang huan → 訄茳鲩；首候选=整词或整句兜底
+q-c8-0010	C8	pinyin.full	default	hejiezuchan	和解祖产	top1	生僻词逐字选（seed=500734）：he jie zu chan → 翯檞菹刬；首候选=整词或整句兜底
+q-c8-0011	C8	pinyin.full	default	zhiqin	执勤	top1	生僻词逐字选（seed=500734）：zhi qin → 忮吣；首候选=整词或整句兜底
+q-c8-0012	C8	pinyin.full	default	ronggebiao	容个	top1	生僻词逐字选（seed=500734）：rong ge biao → 狨袼幖；首候选=整词或整句兜底
+q-c8-0013	C8	pinyin.full	default	jibo	鸡脖	top1	生僻词逐字选（seed=500734）：ji bo → 穄僰；首候选=整词或整句兜底
+q-c8-0014	C8	pinyin.full	default	yintang	饮汤	top1	生僻词逐字选（seed=500734）：yin tang → 禋溏；首候选=整词或整句兜底
+q-c8-0015	C8	pinyin.full	default	yitanbei	一贪杯	top1	生僻词逐字选（seed=500734）：yi tan bei → 宧菼棓；首候选=整词或整句兜底
+q-c8-0016	C8	pinyin.full	default	queguzao	却鼓噪	top1	生僻词逐字选（seed=500734）：que gu zao → 埆觚唣；首候选=整词或整句兜底
+q-c8-0017	C8	pinyin.full	default	duocaoxianchenglouzha	多曹县城楼	top1	生僻词逐字选（seed=500734）：duo cao xian cheng lou zha → 亸螬氙宬瘘挓；首候选=整词或整句兜底
+q-c8-0018	C8	pinyin.full	default	jijian	几件	top1	生僻词逐字选（seed=500734）：ji jian → 蕺鲣；首候选=整词或整句兜底
+q-c8-0019	C8	pinyin.full	default	nichihan	逆痴汉	top1	生僻词逐字选（seed=500734）：ni chi han → 铌漦蔊；首候选=整词或整句兜底
+q-c8-0020	C8	pinyin.full	default	quanpanjiedimo	全盘姐弟魔	top1	生僻词逐字选（seed=500734）：quan pan jie di mo → 佺襻劼鞮麿；首候选=整词或整句兜底
+q-c8-0021	C8	pinyin.full	default	fuyuan	复原	top1	生僻词逐字选（seed=500734）：fu yuan → 洑螈；首候选=整词或整句兜底
+q-c8-0022	C8	pinyin.full	default	beiyazhongganmijie	被压中感密接	top1	生僻词逐字选（seed=500734）：bei ya zhong gan mi jie → 琲揠螽旰洣疖；首候选=整词或整句兜底
+q-c8-0023	C8	pinyin.full	default	juyaoxianshenxuanmang	巨要先慎选忙	top1	生僻词逐字选（seed=500734）：ju yao xian shen xuan mang → 澽峣崄甡昡硭；首候选=整词或整句兜底
+q-c8-0024	C8	pinyin.full	default	yafubei	呀父辈	top1	生僻词逐字选（seed=500734）：ya fu bei → 蚜鄜鞁；首候选=整词或整句兜底
+q-c8-0025	C8	pinyin.full	default	chengheduozhi	成和多只	top1	生僻词逐字选（seed=500734）：cheng he duo zhi → 憕翯剟跱；首候选=整词或整句兜底
+q-c8-0026	C8	pinyin.full	default	qianzengpei	前增配	top1	生僻词逐字选（seed=500734）：qian zeng pei → 褰鄫衃；首候选=整词或整句兜底
+q-c8-0027	C8	pinyin.full	default	chundiedi	春爹地	top1	生僻词逐字选（seed=500734）：chun die di → 瑃垤杕；首候选=整词或整句兜底
+q-c8-0028	C8	pinyin.full	default	kuailvju	快旅居	top1	生僻词逐字选（seed=500734）：kuai lv ju → 郐葎醵；首候选=整词或整句兜底
+q-c8-0029	C8	pinyin.full	default	xiwei	细微	top1	生僻词逐字选（seed=500734）：xi wei → 釐涠；首候选=整词或整句兜底
+q-c8-0030	C8	pinyin.full	default	chituohehuan	吃拖合欢	top1	生僻词逐字选（seed=500734）：chi tuo he huan → 瘛萚翯鲩；首候选=整词或整句兜底
+q-c8-0031	C8	pinyin.full	default	gujushuang	故居双	top1	生僻词逐字选（seed=500734）：gu ju shuang → 堌蒟鹴；首候选=整词或整句兜底
+q-c8-0032	C8	pinyin.full	default	jiangjuehaikuaisa	将觉还快	top1	生僻词逐字选（seed=500734）：jiang jue hai kuai sa → 膙桷胲鲙靸；首候选=整词或整句兜底
+q-c8-0033	C8	pinyin.full	default	bifan	必反	top1	生僻词逐字选（seed=500734）：bi fan → 觱燔；首候选=整词或整句兜底
+q-c8-0034	C8	pinyin.full	default	souliguo	搜立国	top1	生僻词逐字选（seed=500734）：sou li guo → 廋跞腘；首候选=整词或整句兜底
+q-c8-0035	C8	pinyin.full	default	diaocheng	雕成	top1	生僻词逐字选（seed=500734）：diao cheng → 铞枨；首候选=整词或整句兜底
+q-c8-0036	C8	pinyin.full	default	zhihu	直呼	top1	生僻词逐字选（seed=500734）：zhi hu → 埴鹱；首候选=整词或整句兜底
+q-c8-0037	C8	pinyin.full	default	mengxiaojipaotian	梦消极跑天	top1	生僻词逐字选（seed=500734）：meng xiao ji pao tian → 瞢猇嵴脬瑱；首候选=整词或整句兜底
+q-c8-0038	C8	pinyin.full	default	mianguangdan	面广但	top1	生僻词逐字选（seed=500734）：mian guang dan → 愐珖憺；首候选=整词或整句兜底
+q-c8-0039	C8	pinyin.full	default	echan	饿	top1	生僻词逐字选（seed=500734）：e chan → 轭镡；首候选=整词或整句兜底
+q-c8-0040	C8	pinyin.full	default	cangganqi	藏干起	top1	生僻词逐字选（seed=500734）：cang gan qi → 鸧虷碶；首候选=整词或整句兜底
+q-c8-0041	C8	pinyin.full	default	bianmizhazao	便秘扎早	top1	生僻词逐字选（seed=500734）：bian mi zha zao → 抃嘧鲝唣；首候选=整词或整句兜底
+q-c8-0042	C8	pinyin.full	default	goulanglu	够	top1	生僻词逐字选（seed=500734）：gou lang lu → 觏莨稑；首候选=整词或整句兜底
+q-c8-0043	C8	pinyin.full	default	kuizi	盔子	top1	生僻词逐字选（seed=500734）：kui zi → 喹觜；首候选=整词或整句兜底
+q-c8-0044	C8	pinyin.full	default	fanghu	防护	top1	生僻词逐字选（seed=500734）：fang hu → 钫鄠；首候选=整词或整句兜底
+q-c8-0045	C8	pinyin.full	default	liangchuoliudun	两处哦流顿	top1	生僻词逐字选（seed=500734）：liang chuo liu dun → 悢逴飗蹾；首候选=整词或整句兜底
+q-c8-0046	C8	pinyin.full	default	juanjingsuweiquejian	卷竞速为却见	top1	生僻词逐字选（seed=500734）：juan jing su wei que jian → 朘汫蹜霨悫楗；首候选=整词或整句兜底
+q-c8-0047	C8	pinyin.full	default	zhousawangchanlei	周撒网产雷	top1	生僻词逐字选（seed=500734）：zhou sa wang chan lei → 婤潵辋骣罍；首候选=整词或整句兜底
+q-c8-0048	C8	pinyin.full	default	bikoutuliu	闭口图六	top1	生僻词逐字选（seed=500734）：bi kou tu liu → 秕眍稌珋；首候选=整词或整句兜底
+q-c8-0049	C8	pinyin.full	default	qingrao	轻饶	top1	生僻词逐字选（seed=500734）：qing rao → 勍桡；首候选=整词或整句兜底
+q-c8-0050	C8	pinyin.full	default	yannangqiaofen	眼	top1	生僻词逐字选（seed=500734）：yan nang qiao fen → 渰齉硚豮；首候选=整词或整句兜底
+q-c8-0051	C8	pinyin.full	default	jingsong	惊悚	top1	生僻词逐字选（seed=500734）：jing song → 腈凇；首候选=整词或整句兜底
+q-c8-0052	C8	pinyin.full	default	qianyanqianhuochui	前眼前或	top1	生僻词逐字选（seed=500734）：qian yan qian huo chui → 墘漹岍劐圌；首候选=整词或整句兜底
+q-c8-0053	C8	pinyin.full	default	gudiyunzhi	谷底运至	top1	生僻词逐字选（seed=500734）：gu di yun zhi → 蛄骶馧榰；首候选=整词或整句兜底
+q-c8-0054	C8	pinyin.full	default	danlvexieyihuan	胆略协议换	top1	生僻词逐字选（seed=500734）：dan lv e xie yi huan → 疍垏崿澥钇郇；首候选=整词或整句兜底；脚本用 ' 消歧：danlv'exieyihuan
+q-c8-0055	C8	pinyin.full	default	yinteng	因	top1	生僻词逐字选（seed=500734）：yin teng → 珢螣；首候选=整词或整句兜底
+q-c8-0056	C8	pinyin.full	default	zaojian	早间	top1	生僻词逐字选（seed=500734）：zao jian → 璪湔；首候选=整词或整句兜底
+q-c8-0057	C8	pinyin.full	default	qiuchanhuoshuoxi	秋蝉或说洗	top1	生僻词逐字选（seed=500734）：qiu chan huo shuo xi → 訄蒇攉蒴谿；首候选=整词或整句兜底
+q-c8-0058	C8	pinyin.full	default	nahai	那还	top1	生僻词逐字选（seed=500734）：na hai → 乸胲；首候选=整词或整句兜底
+q-c8-0059	C8	pinyin.full	default	dunkuikunliandanbin	顿亏困脸蛋	top1	生僻词逐字选（seed=500734）：dun kui kun lian dan bin → 楯蝰悃蠊萏豳；首候选=整词或整句兜底
+q-c8-0060	C8	pinyin.full	default	qibo	起搏	top1	生僻词逐字选（seed=500734）：qi bo → 蛴艴；首候选=整词或整句兜底
+q-c8-0061	C8	pinyin.full	default	yipanggeyin	一旁隔音	top1	生僻词逐字选（seed=500734）：yi pang ge yin → 扅鳑哿珢；首候选=整词或整句兜底
+q-c8-0062	C8	pinyin.full	default	supu	素朴	top1	生僻词逐字选（seed=500734）：su pu → 骕潽；首候选=整词或整句兜底
+q-c8-0063	C8	pinyin.full	default	wenxu	温煦	top1	生僻词逐字选（seed=500734）：wen xu → 揾昫；首候选=整词或整句兜底
+q-c8-0064	C8	pinyin.full	default	xiediaosi	些屌丝	top1	生僻词逐字选（seed=500734）：xie diao si → 渫汈亖；首候选=整词或整句兜底
+q-c8-0065	C8	pinyin.full	default	jiaolang	叫	top1	生僻词逐字选（seed=500734）：jiao lang → 皦埌；首候选=整词或整句兜底
+q-c8-0066	C8	pinyin.full	default	zuanxiang	祖安想	top1	生僻词逐字选（seed=500734）：zuan xiang → 躜葙；首候选=整词或整句兜底
+q-c8-0067	C8	pinyin.full	default	danta	但他	top1	生僻词逐字选（seed=500734）：dan ta → 憺铊；首候选=整词或整句兜底
+q-c8-0068	C8	pinyin.full	default	youjingqi	有惊奇	top1	生僻词逐字选（seed=500734）：you jing qi → 蚴肼碶；首候选=整词或整句兜底
+q-c8-0069	C8	pinyin.full	default	zonghui	总会	top1	生僻词逐字选（seed=500734）：zong hui → 腙蟪；首候选=整词或整句兜底
+q-c8-0070	C8	pinyin.full	default	gangyuan	港元	top1	生僻词逐字选（seed=500734）：gang yuan → 堽箢；首候选=整词或整句兜底
+q-c8-0071	C8	pinyin.full	default	yechong	也	top1	生僻词逐字选（seed=500734）：ye chong → 倻茺；首候选=整词或整句兜底
+q-c8-0072	C8	pinyin.full	default	lielengzhi	列冷	top1	生僻词逐字选（seed=500734）：lie leng zhi → 躐崚泜；首候选=整词或整句兜底
+q-c8-0073	C8	pinyin.full	default	wujinghujiaoxietun	吴京呼叫些	top1	生僻词逐字选（seed=500734）：wu jing hu jiao xie tun → 珸猄縠敫缬氽；首候选=整词或整句兜底
+q-c8-0074	C8	pinyin.full	default	bantang	半糖	top1	生僻词逐字选（seed=500734）：ban tang → 靽铴；首候选=整词或整句兜底
+q-c8-0075	C8	pinyin.full	default	yanzhushuyu	眼珠属于	top1	生僻词逐字选（seed=500734）：yan zhu shu yu → 嬿疰毹伛；首候选=整词或整句兜底
+q-c8-0076	C8	pinyin.full	default	cuochan	错	top1	生僻词逐字选（seed=500734）：cuo chan → 棤羼；首候选=整词或整句兜底
+q-c8-0077	C8	pinyin.full	default	manzha	满	top1	生僻词逐字选（seed=500734）：man zha → 螨鲊；首候选=整词或整句兜底
+q-c8-0078	C8	pinyin.full	default	xijiaoping	洗脚平	top1	生僻词逐字选（seed=500734）：xi jiao ping → 饻僬鲆；首候选=整词或整句兜底
+q-c8-0079	C8	pinyin.full	default	ququanqian	去圈钱	top1	生僻词逐字选（seed=500734）：qu quan qian → 坥棬汧；首候选=整词或整句兜底
+q-c8-0080	C8	pinyin.full	default	qianfanpi	前翻皮	top1	生僻词逐字选（seed=500734）：qian fan pi → 慊燔蚍；首候选=整词或整句兜底
+q-c8-0081	C8	pinyin.full	default	suiyinbeisuan	碎银悲酸	top1	生僻词逐字选（seed=500734）：sui yin bei su an → 璲歅椑觫揞；首候选=整词或整句兜底；脚本用 ' 消歧：suiyinbeisu'an
+q-c8-0082	C8	pinyin.full	default	xisiqixiaolie	细丝起小	top1	生僻词逐字选（seed=500734）：xi si qi xiao lie → 恓楒愭咲峛；首候选=整词或整句兜底
+q-c8-0083	C8	pinyin.full	default	lijuejiaoqi	里绝交起	top1	生僻词逐字选（seed=500734）：li jue jiao qi → 凓觖恔槭；首候选=整词或整句兜底
+q-c8-0084	C8	pinyin.full	default	lvyu	绿玉	top1	生僻词逐字选（seed=500734）：lv yu → 稆潏；首候选=整词或整句兜底
+q-c8-0085	C8	pinyin.full	default	maoleluoning	冒了洛宁	top1	生僻词逐字选（seed=500734）：mao le luo ning → 泖仂蓏甯；首候选=整词或整句兜底
+q-c8-0086	C8	pinyin.full	default	bihou	壁厚	top1	生僻词逐字选（seed=500734）：bi hou → 皕垕；首候选=整词或整句兜底
+q-c8-0087	C8	pinyin.full	default	chandeng	产	top1	生僻词逐字选（seed=500734）：chan deng → 镡璒；首候选=整词或整句兜底
+q-c8-0088	C8	pinyin.full	default	langkaosouliu	狼靠	top1	生僻词逐字选（seed=500734）：lang kao sou liu → 稂洘螋飗；首候选=整词或整句兜底
+q-c8-0089	C8	pinyin.full	default	ciwuyunbingzeng	此乌云并	top1	生僻词逐字选（seed=500734）：ci wu yun bing zeng → 佽洿馧昺矰；首候选=整词或整句兜底
+q-c8-0090	C8	pinyin.full	default	guige	规格	top1	生僻词逐字选（seed=500734）：gui ge → 邽镉；首候选=整词或整句兜底
+q-c8-0091	C8	pinyin.full	default	jingqizhan	惊奇站	top1	生僻词逐字选（seed=500734）：jing qi zhan → 刭碶飐；首候选=整词或整句兜底
+q-c8-0092	C8	pinyin.full	default	banqiupie	半球	top1	生僻词逐字选（seed=500734）：ban qiu pie → 柈鼽苤；首候选=整词或整句兜底
+q-c8-0093	C8	pinyin.full	default	zhique	只缺	top1	生僻词逐字选（seed=500734）：zhi que → 觯碏；首候选=整词或整句兜底
+q-c8-0094	C8	pinyin.full	default	jianmiji	见密集	top1	生僻词逐字选（seed=500734）：jian mi ji → 鞬蒾洎；首候选=整词或整句兜底
+q-c8-0095	C8	pinyin.full	default	tianjiesui	天界虽	top1	生僻词逐字选（seed=500734）：tian jie sui → 黇劼穟；首候选=整词或整句兜底
+q-c8-0096	C8	pinyin.full	default	xiawu	下午	top1	生僻词逐字选（seed=500734）：xia wu → 柙峿；首候选=整词或整句兜底
+q-c8-0097	C8	pinyin.full	default	piqiuchamei	皮球差没	top1	生僻词逐字选（seed=500734）：pi qiu cha mei → 嚭鹙侘脢；首候选=整词或整句兜底
+q-c8-0098	C8	pinyin.full	default	jianhunqi	见婚期	top1	生僻词逐字选（seed=500734）：jian hun qi → 湔惛埼；首候选=整词或整句兜底
+q-c8-0099	C8	pinyin.full	default	laoxuanmaan	老选马鞍	top1	生僻词逐字选（seed=500734）：lao xuan ma an → 栳愃祃垵；首候选=整词或整句兜底
+q-c8-0100	C8	pinyin.full	default	lianpeng	莲蓬	top1	生僻词逐字选（seed=500734）：lian peng → 鲢弸；首候选=整词或整句兜底
+q-c8-0101	C8	pinyin.full	default	miancuibiao	面	top1	生僻词逐字选（seed=500734）：mian cui biao → 愐毳脿；首候选=整词或整句兜底
+q-c8-0102	C8	pinyin.full	default	guozhiduo	果汁多	top1	生僻词逐字选（seed=500734）：guo zhi duo → 馘庤亸；首候选=整词或整句兜底
+q-c8-0103	C8	pinyin.full	default	biaoweitianxiaozhu	表未填小猪	top1	生僻词逐字选（seed=500734）：biao wei tian xiao zhu → 俵鳚黇滧橥；首候选=整词或整句兜底
+q-c8-0104	C8	pinyin.full	default	peikuinao	陪	top1	生僻词逐字选（seed=500734）：pei kui nao → 衃蝰峱；首候选=整词或整句兜底
+q-c8-0105	C8	pinyin.full	default	zhuyi	注意	top1	生僻词逐字选（seed=500734）：zhu yi → 蠋浥；首候选=整词或整句兜底
+q-c8-0106	C8	pinyin.full	default	layun	啦	top1	生僻词逐字选（seed=500734）：la yun → 蝲沄；首候选=整词或整句兜底
+q-c8-0107	C8	pinyin.full	default	ningjian	凝集按	top1	生僻词逐字选（seed=500734）：ning jian → 甯鹣；首候选=整词或整句兜底
+q-c8-0108	C8	pinyin.full	default	nijuchounao	你巨丑脑	top1	生僻词逐字选（seed=500734）：ni ju chou nao → 鿭娵侴硇；首候选=整词或整句兜底
+q-c8-0109	C8	pinyin.full	default	xiehuoxusu	些或许诉	top1	生僻词逐字选（seed=500734）：xie huo xu su → 渫漷珝嗉；首候选=整词或整句兜底
+q-c8-0110	C8	pinyin.full	default	loucouchan	楼	top1	生僻词逐字选（seed=500734）：lou cou chan → 溇腠辿；首候选=整词或整句兜底
+q-c8-0111	C8	pinyin.full	default	piaopeng	飘	top1	生僻词逐字选（seed=500734）：piao peng → 蔈弸；首候选=整词或整句兜底
+q-c8-0112	C8	pinyin.full	default	tumoucongxia	图谋从下	top1	生僻词逐字选（seed=500734）：tu mou cong xia → 腯蛑悰叚；首候选=整词或整句兜底
+q-c8-0113	C8	pinyin.full	default	epichan	恶癖产	top1	生僻词逐字选（seed=500734）：e pi chan → 轭蜱辿；首候选=整词或整句兜底
+q-c8-0114	C8	pinyin.full	default	jiaozongqin	叫宗亲	top1	生僻词逐字选（seed=500734）：jiao zong qin → 藠疭嵚；首候选=整词或整句兜底
+q-c8-0115	C8	pinyin.full	default	kanyanhouhun	看咽喉	top1	生僻词逐字选（seed=500734）：kan yan hou hun → 墈罨垕碈；首候选=整词或整句兜底
+q-c8-0116	C8	pinyin.full	default	yicheng	已成	top1	生僻词逐字选（seed=500734）：yi cheng → 洢枨；首候选=整词或整句兜底
+q-c8-0117	C8	pinyin.full	default	xingsunai	姓孙爱	top1	生僻词逐字选（seed=500734）：xing su nai → 骍甦迺；首候选=整词或整句兜底
+q-c8-0118	C8	pinyin.full	default	lingyunlu	凌云路	top1	生僻词逐字选（seed=500734）：ling yun lu → 舲馧簏；首候选=整词或整句兜底
+q-c8-0119	C8	pinyin.full	default	duiyibiling	对一比零	top1	生僻词逐字选（seed=500734）：dui yi bi ling → 祋勚皕坽；首候选=整词或整句兜底
+q-c8-0120	C8	pinyin.full	default	mangbeicheng	忙北城	top1	生僻词逐字选（seed=500734）：mang bei cheng → 硭鞴珹；首候选=整词或整句兜底
+q-c8-0121	C8	pinyin.full	default	yu	与	top1	同音单字（8105 该音 115 字）：首候选稳定
+q-c8-0122	C8	pinyin.full	default	ji	级	top1	同音单字（8105 该音 124 字）：首候选稳定
+q-c8-0123	C8	pinyin.full	default	xi	洗	top1	同音单字（8105 该音 103 字）：首候选稳定
+q-c8-0124	C8	pinyin.full	default	zhi	只	top1	同音单字（8105 该音 98 字）：首候选稳定
+q-c8-0125	C8	pinyin.full	default	fu	服	top1	同音单字（8105 该音 95 字）：首候选稳定
+q-c8-0126	C8	pinyin.full	default	li	里	top1	同音单字（8105 该音 84 字）：首候选稳定
+q-c8-0127	C8	pinyin.full	default	yan	眼	top1	同音单字（8105 该音 82 字）：首候选稳定
+q-c8-0128	C8	pinyin.full	default	wei	为	top1	同音单字（8105 该音 74 字）：首候选稳定
+q-c8-0129	C8	pinyin.full	default	bi	比	top1	同音单字（8105 该音 72 字）：首候选稳定
+q-c8-0130	C8	pinyin.full	default	ju	巨	top1	同音单字（8105 该音 68 字）：首候选稳定
+q-c8-0131	C8	pinyin.full	default	ni	你	top1	同音单字（8105 该音 24 字）：首候选稳定
+q-c8-0132	C8	pinyin.full	default	hao	好	top1	同音单字（8105 该音 24 字）：首候选稳定
+q-c8-0133	C8	pinyin.full	default	zhong	中	top1	同音单字（8105 该音 19 字）：首候选稳定
+q-c8-0134	C8	pinyin.full	default	guo	过	top1	同音单字（8105 该音 21 字）：首候选稳定
+q-c8-0135	C8	pinyin.full	default	ren	人	top1	同音单字（8105 该音 19 字）：首候选稳定
+q-c8-0136	C8	pinyin.full	default	min	民	top1	同音单字（8105 该音 19 字）：首候选稳定
+q-c7-0001	C7	pinyin.double.ziran	default	nihk	你好	top1	自然码 ni hao：常用词
+q-c7-0002	C7	pinyin.double.ziran	default	vsgo	中国	top1	自然码 zhong guo：常用词
+q-c7-0003	C7	pinyin.double.ziran	default	bzjy	北京	top1	自然码 bei jing：常用词
+q-c7-0004	C7	pinyin.double.ziran	default	uhhl	上海	top1	自然码 shang hai：常用词
+q-c7-0005	C7	pinyin.double.ziran	default	womf	我们	top1	自然码 wo men：常用词
+q-c7-0006	C7	pinyin.double.ziran	default	nimf	你们	top1	自然码 ni men：常用词
+q-c7-0007	C7	pinyin.double.ziran	default	tamf	他们	top1	自然码 ta men：常用词
+q-c7-0008	C7	pinyin.double.ziran	default	ziji	自己	top1	自然码 zi ji：常用词
+q-c7-0009	C7	pinyin.double.ziran	default	ufme	什么	top1	自然码 shen me：常用词
+q-c7-0010	C7	pinyin.double.ziran	default	wzufme	为什么	top1	自然码 wei shen me：常用词
+q-c7-0011	C7	pinyin.double.ziran	default	zfmeyh	怎么样	top1	自然码 zen me yang：常用词
+q-c7-0012	C7	pinyin.double.ziran	default	jntm	今天	top1	自然码 jin tian：常用词
+q-c7-0013	C7	pinyin.double.ziran	default	mytm	明天	top1	自然码 ming tian：常用词
+q-c7-0014	C7	pinyin.double.ziran	default	xmzl	现在	top1	自然码 xian zai：常用词
+q-c7-0015	C7	pinyin.double.ziran	default	uijm	时间	top1	自然码 shi jian：常用词
+q-c7-0016	C7	pinyin.double.ziran	default	pgyb	朋友	top1	自然码 peng you：常用词
+q-c7-0017	C7	pinyin.double.ziran	default	lkui	老师	top1	自然码 lao shi：常用词
+q-c7-0018	C7	pinyin.double.ziran	default	xtug	学生	top1	自然码 xue sheng：常用词
+q-c7-0019	C7	pinyin.double.ziran	default	xtxc	学校	top1	自然码 xue xiao：常用词
+q-c7-0020	C7	pinyin.double.ziran	default	gszo	工作	top1	自然码 gong zuo：常用词
+q-c7-0021	C7	pinyin.double.ziran	default	ugho	生活	top1	自然码 sheng huo：常用词
+q-c7-0022	C7	pinyin.double.ziran	default	dmyy	电影	top1	自然码 dian ying：常用词
+q-c7-0023	C7	pinyin.double.ziran	default	ynyt	音乐	top1	自然码 yin yue：常用词
+q-c7-0024	C7	pinyin.double.ziran	default	ubji	手机	top1	自然码 shou ji：常用词
+q-c7-0025	C7	pinyin.double.ziran	default	dmnk	电脑	top1	自然码 dian nao：常用词
+q-c7-0026	C7	pinyin.double.ziran	default	whlo	网络	top1	自然码 wang luo：常用词
+q-c7-0027	C7	pinyin.double.ziran	default	rrjm	软件	top1	自然码 ruan jian：常用词
+q-c7-0028	C7	pinyin.double.ziran	default	igxv	程序	top1	自然码 cheng xu：常用词
+q-c7-0029	C7	pinyin.double.ziran	default	wfti	问题	top1	自然码 wen ti：常用词
+q-c7-0030	C7	pinyin.double.ziran	default	fhfa	方法	top1	自然码 fang fa：常用词
+q-c7-0031	C7	pinyin.double.ziran	default	jxgo	结果	top1	自然码 jie guo：常用词
+q-c7-0032	C7	pinyin.double.ziran	default	yryn	原因	top1	自然码 yuan yin：常用词
+q-c7-0033	C7	pinyin.double.ziran	default	xvyk	需要	top1	自然码 xu yao：常用词
+q-c7-0034	C7	pinyin.double.ziran	default	keng	可能	top1	自然码 ke neng：常用词
+q-c7-0035	C7	pinyin.double.ziran	default	yygl	应该	top1	自然码 ying gai：常用词
+q-c7-0036	C7	pinyin.double.ziran	default	vidk	知道	top1	自然码 zhi dao：常用词
+q-c7-0037	C7	pinyin.double.ziran	default	xihr	喜欢	top1	自然码 xi huan：常用词
+q-c7-0038	C7	pinyin.double.ziran	default	xiwh	希望	top1	自然码 xi wang：常用词
+q-c7-0039	C7	pinyin.double.ziran	default	jtdy	决定	top1	自然码 jue ding：常用词
+q-c7-0040	C7	pinyin.double.ziran	default	klui	开始	top1	自然码 kai shi：常用词
+q-c7-0041	C7	pinyin.double.ziran	default	jxuu	结束	top1	自然码 jie shu：常用词
+q-c7-0042	C7	pinyin.double.ziran	default	bhvu	帮助	top1	自然码 bang zhu：常用词
+q-c7-0043	C7	pinyin.double.ziran	default	viii	支持	top1	自然码 zhi chi：常用词
+q-c7-0044	C7	pinyin.double.ziran	default	xrze	选择	top1	自然码 xuan ze：常用词
+q-c7-0045	C7	pinyin.double.ziran	default	uijx	世界	top1	自然码 shi jie：常用词
+q-c7-0046	C7	pinyin.double.ziran	default	gojw	国家	top1	自然码 guo jia：常用词
+q-c7-0047	C7	pinyin.double.ziran	default	jyji	经济	top1	自然码 jing ji：常用词
+q-c7-0048	C7	pinyin.double.ziran	default	vgfu	政府	top1	自然码 zheng fu：常用词
+q-c7-0049	C7	pinyin.double.ziran	default	woalni	我爱你	top1	自然码 wo ai ni：整句
+q-c7-0050	C7	pinyin.double.ziran	default	nizlgjufme	你在干什么	top1	自然码 ni zai gan shen me：整句
+q-c7-0051	C7	pinyin.double.ziran	default	wobuvidk	我不知道	top1	自然码 wo bu zhi dao：整句
+q-c7-0052	C7	pinyin.double.ziran	default	tauiwodepgyb	他是我的朋友	top1	自然码 ta shi wo de peng you：整句
+q-c7-0053	C7	pinyin.double.ziran	default	womfmytmjm	我们明天见	top1	自然码 wo men ming tian jian：整句
+q-c7-0054	C7	pinyin.double.ziran	default	xxxxni	谢谢你	top1	自然码 xie xie ni：整句
+q-c7-0055	C7	pinyin.double.ziran	default	dvbuqi	对不起	top1	自然码 dui bu qi：整句
+q-c7-0056	C7	pinyin.double.ziran	default	mzgrxi	没关系	top1	自然码 mei guan xi：整句
+q-c7-0057	C7	pinyin.double.ziran	default	jntmtmqihfhk	今天天气很好	top1	自然码 jin tian tian qi hen hao：整句
+q-c7-0058	C7	pinyin.double.ziran	default	womfyiqiqvgsyrwj	我们一起去公园玩	top1	自然码 wo men yi qi qu gong yuan wan：整句
+q-c7-0059	C7	pinyin.double.ziran	default	woxdheniyiqiiifj	我想和你一起吃饭	top1	自然码 wo xiang he ni yi qi chi fan：整句
+q-c7-0060	C7	pinyin.double.ziran	default	jntmuiwodeugri	今天是我的生日	top1	自然码 jin tian shi wo de sheng ri：整句
+q-c7-0061	C7	pinyin.double.ziran	default	qynibhwoyixw	请你帮我一下	top1	自然码 qing ni bang wo yi xia：整句
+q-c7-0062	C7	pinyin.double.ziran	default	vegewftihfvsyk	这个问题很重要	top1	自然码 zhe ge wen ti hen zhong yao：整句
+q-c7-0063	C7	pinyin.double.ziran	default	womfykvpbzkkui	我们要准备考试	top1	自然码 wo men yao zhun bei kao shi：整句
+q-c7-0064	C7	pinyin.double.ziran	default	tamytmykiuil	他明天要出差	top1	自然码 ta ming tian yao chu chai：整句
+q-c7-0065	C7	pinyin.double.ziran	default	alqy	爱情	top1	自然码 ai qing：零声母 ai
+q-c7-0066	C7	pinyin.double.ziran	default	ajqr	安全	top1	自然码 an quan：零声母 an
+q-c7-0067	C7	pinyin.double.ziran	default	ahgv	昂贵	top7	自然码 ang gui：零声母 ang
+q-c7-0068	C7	pinyin.double.ziran	default	akmi	奥秘	top7	自然码 ao mi：零声母 ao
+q-c7-0069	C7	pinyin.double.ziran	default	efrf	恩人	top7	自然码 en ren：零声母 en
+q-c7-0070	C7	pinyin.double.ziran	default	erzi	儿子	top1	自然码 er zi：零声母 er
+q-c7-0071	C7	pinyin.double.ziran	default	obvb	欧洲	top1	自然码 ou zhou：零声母 ou
+q-c7-0072	C7	pinyin.double.ziran	default	alhk	爱好	top1	自然码 ai hao：零声母 ai
+q-c7-0073	C7	pinyin.double.ziran	default	lvxy	旅行	top1	自然码 lv xing：ü 音节 lv
+q-c7-0074	C7	pinyin.double.ziran	default	nver	女儿	top7	自然码 nv er：ü 音节 nv + 零声母 er
+q-c7-0075	C7	pinyin.double.ziran	default	ltgo	略过	top7	自然码 lve guo：ü 音节 lve
+q-c7-0076	C7	pinyin.double.ziran	default	jtwh	绝望	top7	自然码 jue wang：ü 音节 jue
+q-c7-0077	C7	pinyin.double.ziran	default	qtdy	确定	top1	自然码 que ding：ü 音节 que
+q-c7-0078	C7	pinyin.double.ziran	default	xtxi	学习	top1	自然码 xue xi：ü 音节 xue
+q-c7-0079	C7	pinyin.double.ziran	default	ytdy	约定	top1	自然码 yue ding：ü 音节 yue
+q-c7-0080	C7	pinyin.double.ziran	default	jpui	军事	top1	自然码 jun shi：ü 音节 jun
+q-c7-0081	C7	pinyin.double.ziran	default	zhg	这个	top1	自然码 zhg：简拼兜底 zhg
+q-c7-0082	C7	pinyin.double.ziran	default	zhrmghg	中华人民共和国	top1	自然码 zhrmghg：简拼兜底长串
+q-c7-0083	C7	pinyin.double.ziran	default	bzd	不知道	top1	自然码 bzd：简拼兜底 bzd
+q-c7-0084	C7	pinyin.double.ziran	default	wsm	为什么	top1	自然码 wsm：简拼兜底 wsm
+q-c7-0085	C7	pinyin.double.ms	default	nihk	你好	top1	微软 ni hao：常用词
+q-c7-0086	C7	pinyin.double.ms	default	vsgo	中国	top1	微软 zhong guo：常用词
+q-c7-0087	C7	pinyin.double.ms	default	bzj;	北京	top1	微软 bei jing：常用词
+q-c7-0088	C7	pinyin.double.ms	default	uhhl	上海	top1	微软 shang hai：常用词
+q-c7-0089	C7	pinyin.double.ms	default	womf	我们	top1	微软 wo men：常用词
+q-c7-0090	C7	pinyin.double.ms	default	nimf	你们	top1	微软 ni men：常用词
+q-c7-0091	C7	pinyin.double.ms	default	tamf	他们	top1	微软 ta men：常用词
+q-c7-0092	C7	pinyin.double.ms	default	ziji	自己	top1	微软 zi ji：常用词
+q-c7-0093	C7	pinyin.double.ms	default	ufme	什么	top1	微软 shen me：常用词
+q-c7-0094	C7	pinyin.double.ms	default	wzufme	为什么	top1	微软 wei shen me：常用词
+q-c7-0095	C7	pinyin.double.ms	default	zfmeyh	怎么样	top1	微软 zen me yang：常用词
+q-c7-0096	C7	pinyin.double.ms	default	jntm	今天	top1	微软 jin tian：常用词
+q-c7-0097	C7	pinyin.double.ms	default	m;tm	明天	top1	微软 ming tian：常用词
+q-c7-0098	C7	pinyin.double.ms	default	xmzl	现在	top1	微软 xian zai：常用词
+q-c7-0099	C7	pinyin.double.ms	default	uijm	时间	top1	微软 shi jian：常用词
+q-c7-0100	C7	pinyin.double.ms	default	pgyb	朋友	top1	微软 peng you：常用词
+q-c7-0101	C7	pinyin.double.ms	default	lkui	老师	top1	微软 lao shi：常用词
+q-c7-0102	C7	pinyin.double.ms	default	xtug	学生	top1	微软 xue sheng：常用词
+q-c7-0103	C7	pinyin.double.ms	default	xtxc	学校	top1	微软 xue xiao：常用词
+q-c7-0104	C7	pinyin.double.ms	default	gszo	工作	top1	微软 gong zuo：常用词
+q-c7-0105	C7	pinyin.double.ms	default	ugho	生活	top1	微软 sheng huo：常用词
+q-c7-0106	C7	pinyin.double.ms	default	dmy;	电影	top1	微软 dian ying：常用词
+q-c7-0107	C7	pinyin.double.ms	default	ynyt	音乐	top1	微软 yin yue：常用词
+q-c7-0108	C7	pinyin.double.ms	default	ubji	手机	top1	微软 shou ji：常用词
+q-c7-0109	C7	pinyin.double.ms	default	dmnk	电脑	top1	微软 dian nao：常用词
+q-c7-0110	C7	pinyin.double.ms	default	whlo	网络	top1	微软 wang luo：常用词
+q-c7-0111	C7	pinyin.double.ms	default	rrjm	软件	top1	微软 ruan jian：常用词
+q-c7-0112	C7	pinyin.double.ms	default	igxy	程序	top1	微软 cheng xu：常用词
+q-c7-0113	C7	pinyin.double.ms	default	wfti	问题	top1	微软 wen ti：常用词
+q-c7-0114	C7	pinyin.double.ms	default	fhfa	方法	top1	微软 fang fa：常用词
+q-c7-0115	C7	pinyin.double.ms	default	jxgo	结果	top1	微软 jie guo：常用词
+q-c7-0116	C7	pinyin.double.ms	default	yryn	原因	top1	微软 yuan yin：常用词
+q-c7-0117	C7	pinyin.double.ms	default	xyyk	需要	top1	微软 xu yao：常用词
+q-c7-0118	C7	pinyin.double.ms	default	keng	可能	top1	微软 ke neng：常用词
+q-c7-0119	C7	pinyin.double.ms	default	y;gl	应该	top1	微软 ying gai：常用词
+q-c7-0120	C7	pinyin.double.ms	default	vidk	知道	top1	微软 zhi dao：常用词
+q-c7-0121	C7	pinyin.double.ms	default	xihr	喜欢	top1	微软 xi huan：常用词
+q-c7-0122	C7	pinyin.double.ms	default	xiwh	希望	top1	微软 xi wang：常用词
+q-c7-0123	C7	pinyin.double.ms	default	jtd;	决定	top1	微软 jue ding：常用词
+q-c7-0124	C7	pinyin.double.ms	default	klui	开始	top1	微软 kai shi：常用词
+q-c7-0125	C7	pinyin.double.ms	default	jxuu	结束	top1	微软 jie shu：常用词
+q-c7-0126	C7	pinyin.double.ms	default	bhvu	帮助	top1	微软 bang zhu：常用词
+q-c7-0127	C7	pinyin.double.ms	default	viii	支持	top1	微软 zhi chi：常用词
+q-c7-0128	C7	pinyin.double.ms	default	xrze	选择	top1	微软 xuan ze：常用词
+q-c7-0129	C7	pinyin.double.ms	default	uijx	世界	top1	微软 shi jie：常用词
+q-c7-0130	C7	pinyin.double.ms	default	gojw	国家	top1	微软 guo jia：常用词
+q-c7-0131	C7	pinyin.double.ms	default	j;ji	经济	top1	微软 jing ji：常用词
+q-c7-0132	C7	pinyin.double.ms	default	vgfu	政府	top1	微软 zheng fu：常用词
+q-c7-0133	C7	pinyin.double.ms	default	woolni	我爱你	top1	微软 wo ai ni：整句
+q-c7-0134	C7	pinyin.double.ms	default	nizlgjufme	你在干什么	top1	微软 ni zai gan shen me：整句
+q-c7-0135	C7	pinyin.double.ms	default	wobuvidk	我不知道	top1	微软 wo bu zhi dao：整句
+q-c7-0136	C7	pinyin.double.ms	default	tauiwodepgyb	他是我的朋友	top1	微软 ta shi wo de peng you：整句
+q-c7-0137	C7	pinyin.double.ms	default	womfm;tmjm	我们明天见	top1	微软 wo men ming tian jian：整句
+q-c7-0138	C7	pinyin.double.ms	default	xxxxni	谢谢你	top1	微软 xie xie ni：整句
+q-c7-0139	C7	pinyin.double.ms	default	dvbuqi	对不起	top1	微软 dui bu qi：整句
+q-c7-0140	C7	pinyin.double.ms	default	mzgrxi	没关系	top1	微软 mei guan xi：整句
+q-c7-0141	C7	pinyin.double.ms	default	jntmtmqihfhk	今天天气很好	top1	微软 jin tian tian qi hen hao：整句
+q-c7-0142	C7	pinyin.double.ms	default	womfyiqiqygsyrwj	我们一起去公园玩	top1	微软 wo men yi qi qu gong yuan wan：整句
+q-c7-0143	C7	pinyin.double.ms	default	woxdheniyiqiiifj	我想和你一起吃饭	top1	微软 wo xiang he ni yi qi chi fan：整句
+q-c7-0144	C7	pinyin.double.ms	default	jntmuiwodeugri	今天是我的生日	top1	微软 jin tian shi wo de sheng ri：整句
+q-c7-0145	C7	pinyin.double.ms	default	q;nibhwoyixw	请你帮我一下	top1	微软 qing ni bang wo yi xia：整句
+q-c7-0146	C7	pinyin.double.ms	default	vegewftihfvsyk	这个问题很重要	top1	微软 zhe ge wen ti hen zhong yao：整句
+q-c7-0147	C7	pinyin.double.ms	default	womfykvpbzkkui	我们要准备考试	top1	微软 wo men yao zhun bei kao shi：整句
+q-c7-0148	C7	pinyin.double.ms	default	tam;tmykiuil	他明天要出差	top1	微软 ta ming tian yao chu chai：整句
+q-c7-0149	C7	pinyin.double.ms	default	olq;	爱情	top1	微软 ai qing：零声母 ai
+q-c7-0150	C7	pinyin.double.ms	default	ojqr	安全	top1	微软 an quan：零声母 an
+q-c7-0151	C7	pinyin.double.ms	default	ohgv	昂贵	top7	微软 ang gui：零声母 ang
+q-c7-0152	C7	pinyin.double.ms	default	okmi	奥秘	top7	微软 ao mi：零声母 ao
+q-c7-0153	C7	pinyin.double.ms	default	ofrf	恩人	top7	微软 en ren：零声母 en
+q-c7-0154	C7	pinyin.double.ms	default	orzi	儿子	top1	微软 er zi：零声母 er
+q-c7-0155	C7	pinyin.double.ms	default	obvb	欧洲	top1	微软 ou zhou：零声母 ou
+q-c7-0156	C7	pinyin.double.ms	default	olhk	爱好	top1	微软 ai hao：零声母 ai
+q-c7-0157	C7	pinyin.double.ms	default	lyx;	旅行	top1	微软 lv xing：ü 音节 lv
+q-c7-0158	C7	pinyin.double.ms	default	nyor	女儿	top7	微软 nv er：ü 音节 nv + 零声母 er
+q-c7-0159	C7	pinyin.double.ms	default	ltgo	略过	top7	微软 lve guo：ü 音节 lve
+q-c7-0160	C7	pinyin.double.ms	default	jtwh	绝望	top7	微软 jue wang：ü 音节 jue
+q-c7-0161	C7	pinyin.double.ms	default	qtd;	确定	top1	微软 que ding：ü 音节 que
+q-c7-0162	C7	pinyin.double.ms	default	xtxi	学习	top1	微软 xue xi：ü 音节 xue
+q-c7-0163	C7	pinyin.double.ms	default	ytd;	约定	top1	微软 yue ding：ü 音节 yue
+q-c7-0164	C7	pinyin.double.ms	default	jpui	军事	top1	微软 jun shi：ü 音节 jun
+q-c7-0165	C7	pinyin.double.ms	default	zhg	这个	top1	微软 zhg：简拼兜底 zhg
+q-c7-0166	C7	pinyin.double.ms	default	zhrmghg	中华人民共和国	top1	微软 zhrmghg：简拼兜底长串
+q-c7-0167	C7	pinyin.double.ms	default	bzd	不知道	top1	微软 bzd：简拼兜底 bzd
+q-c7-0168	C7	pinyin.double.ms	default	wsm	为什么	top1	微软 wsm：简拼兜底 wsm
+q-c7-0169	C7	pinyin.double.xiaohe	default	nihc	你好	top1	小鹤 ni hao：常用词
+q-c7-0170	C7	pinyin.double.xiaohe	default	vsgo	中国	top1	小鹤 zhong guo：常用词
+q-c7-0171	C7	pinyin.double.xiaohe	default	bwjk	北京	top1	小鹤 bei jing：常用词
+q-c7-0172	C7	pinyin.double.xiaohe	default	uhhd	上海	top1	小鹤 shang hai：常用词
+q-c7-0173	C7	pinyin.double.xiaohe	default	womf	我们	top1	小鹤 wo men：常用词
+q-c7-0174	C7	pinyin.double.xiaohe	default	nimf	你们	top1	小鹤 ni men：常用词
+q-c7-0175	C7	pinyin.double.xiaohe	default	tamf	他们	top1	小鹤 ta men：常用词
+q-c7-0176	C7	pinyin.double.xiaohe	default	ziji	自己	top1	小鹤 zi ji：常用词
+q-c7-0177	C7	pinyin.double.xiaohe	default	ufme	什么	top1	小鹤 shen me：常用词
+q-c7-0178	C7	pinyin.double.xiaohe	default	wwufme	为什么	top1	小鹤 wei shen me：常用词
+q-c7-0179	C7	pinyin.double.xiaohe	default	zfmeyh	怎么样	top1	小鹤 zen me yang：常用词
+q-c7-0180	C7	pinyin.double.xiaohe	default	jbtm	今天	top1	小鹤 jin tian：常用词
+q-c7-0181	C7	pinyin.double.xiaohe	default	mktm	明天	top1	小鹤 ming tian：常用词
+q-c7-0182	C7	pinyin.double.xiaohe	default	xmzd	现在	top1	小鹤 xian zai：常用词
+q-c7-0183	C7	pinyin.double.xiaohe	default	uijm	时间	top1	小鹤 shi jian：常用词
+q-c7-0184	C7	pinyin.double.xiaohe	default	pgyz	朋友	top1	小鹤 peng you：常用词
+q-c7-0185	C7	pinyin.double.xiaohe	default	lcui	老师	top1	小鹤 lao shi：常用词
+q-c7-0186	C7	pinyin.double.xiaohe	default	xtug	学生	top1	小鹤 xue sheng：常用词
+q-c7-0187	C7	pinyin.double.xiaohe	default	xtxn	学校	top1	小鹤 xue xiao：常用词
+q-c7-0188	C7	pinyin.double.xiaohe	default	gszo	工作	top1	小鹤 gong zuo：常用词
+q-c7-0189	C7	pinyin.double.xiaohe	default	ugho	生活	top1	小鹤 sheng huo：常用词
+q-c7-0190	C7	pinyin.double.xiaohe	default	dmyk	电影	top1	小鹤 dian ying：常用词
+q-c7-0191	C7	pinyin.double.xiaohe	default	ybyt	音乐	top1	小鹤 yin yue：常用词
+q-c7-0192	C7	pinyin.double.xiaohe	default	uzji	手机	top1	小鹤 shou ji：常用词
+q-c7-0193	C7	pinyin.double.xiaohe	default	dmnc	电脑	top1	小鹤 dian nao：常用词
+q-c7-0194	C7	pinyin.double.xiaohe	default	whlo	网络	top1	小鹤 wang luo：常用词
+q-c7-0195	C7	pinyin.double.xiaohe	default	rrjm	软件	top1	小鹤 ruan jian：常用词
+q-c7-0196	C7	pinyin.double.xiaohe	default	igxv	程序	top1	小鹤 cheng xu：常用词
+q-c7-0197	C7	pinyin.double.xiaohe	default	wfti	问题	top1	小鹤 wen ti：常用词
+q-c7-0198	C7	pinyin.double.xiaohe	default	fhfa	方法	top1	小鹤 fang fa：常用词
+q-c7-0199	C7	pinyin.double.xiaohe	default	jpgo	结果	top1	小鹤 jie guo：常用词
+q-c7-0200	C7	pinyin.double.xiaohe	default	yryb	原因	top1	小鹤 yuan yin：常用词
+q-c7-0201	C7	pinyin.double.xiaohe	default	xvyc	需要	top1	小鹤 xu yao：常用词
+q-c7-0202	C7	pinyin.double.xiaohe	default	keng	可能	top1	小鹤 ke neng：常用词
+q-c7-0203	C7	pinyin.double.xiaohe	default	ykgd	应该	top1	小鹤 ying gai：常用词
+q-c7-0204	C7	pinyin.double.xiaohe	default	vidc	知道	top1	小鹤 zhi dao：常用词
+q-c7-0205	C7	pinyin.double.xiaohe	default	xihr	喜欢	top1	小鹤 xi huan：常用词
+q-c7-0206	C7	pinyin.double.xiaohe	default	xiwh	希望	top1	小鹤 xi wang：常用词
+q-c7-0207	C7	pinyin.double.xiaohe	default	jtdk	决定	top1	小鹤 jue ding：常用词
+q-c7-0208	C7	pinyin.double.xiaohe	default	kdui	开始	top1	小鹤 kai shi：常用词
+q-c7-0209	C7	pinyin.double.xiaohe	default	jpuu	结束	top1	小鹤 jie shu：常用词
+q-c7-0210	C7	pinyin.double.xiaohe	default	bhvu	帮助	top1	小鹤 bang zhu：常用词
+q-c7-0211	C7	pinyin.double.xiaohe	default	viii	支持	top1	小鹤 zhi chi：常用词
+q-c7-0212	C7	pinyin.double.xiaohe	default	xrze	选择	top1	小鹤 xuan ze：常用词
+q-c7-0213	C7	pinyin.double.xiaohe	default	uijp	世界	top1	小鹤 shi jie：常用词
+q-c7-0214	C7	pinyin.double.xiaohe	default	gojx	国家	top1	小鹤 guo jia：常用词
+q-c7-0215	C7	pinyin.double.xiaohe	default	jkji	经济	top1	小鹤 jing ji：常用词
+q-c7-0216	C7	pinyin.double.xiaohe	default	vgfu	政府	top1	小鹤 zheng fu：常用词
+q-c7-0217	C7	pinyin.double.xiaohe	default	woadni	我爱你	top1	小鹤 wo ai ni：整句
+q-c7-0218	C7	pinyin.double.xiaohe	default	nizdgjufme	你在干什么	top1	小鹤 ni zai gan shen me：整句
+q-c7-0219	C7	pinyin.double.xiaohe	default	wobuvidc	我不知道	top1	小鹤 wo bu zhi dao：整句
+q-c7-0220	C7	pinyin.double.xiaohe	default	tauiwodepgyz	他是我的朋友	top1	小鹤 ta shi wo de peng you：整句
+q-c7-0221	C7	pinyin.double.xiaohe	default	womfmktmjm	我们明天见	top1	小鹤 wo men ming tian jian：整句
+q-c7-0222	C7	pinyin.double.xiaohe	default	xpxpni	谢谢你	top1	小鹤 xie xie ni：整句
+q-c7-0223	C7	pinyin.double.xiaohe	default	dvbuqi	对不起	top1	小鹤 dui bu qi：整句
+q-c7-0224	C7	pinyin.double.xiaohe	default	mwgrxi	没关系	top1	小鹤 mei guan xi：整句
+q-c7-0225	C7	pinyin.double.xiaohe	default	jbtmtmqihfhc	今天天气很好	top1	小鹤 jin tian tian qi hen hao：整句
+q-c7-0226	C7	pinyin.double.xiaohe	default	womfyiqiqvgsyrwj	我们一起去公园玩	top1	小鹤 wo men yi qi qu gong yuan wan：整句
+q-c7-0227	C7	pinyin.double.xiaohe	default	woxlheniyiqiiifj	我想和你一起吃饭	top1	小鹤 wo xiang he ni yi qi chi fan：整句
+q-c7-0228	C7	pinyin.double.xiaohe	default	jbtmuiwodeugri	今天是我的生日	top1	小鹤 jin tian shi wo de sheng ri：整句
+q-c7-0229	C7	pinyin.double.xiaohe	default	qknibhwoyixx	请你帮我一下	top1	小鹤 qing ni bang wo yi xia：整句
+q-c7-0230	C7	pinyin.double.xiaohe	default	vegewftihfvsyc	这个问题很重要	top1	小鹤 zhe ge wen ti hen zhong yao：整句
+q-c7-0231	C7	pinyin.double.xiaohe	default	womfycvybwkcui	我们要准备考试	top1	小鹤 wo men yao zhun bei kao shi：整句
+q-c7-0232	C7	pinyin.double.xiaohe	default	tamktmyciuid	他明天要出差	top1	小鹤 ta ming tian yao chu chai：整句
+q-c7-0233	C7	pinyin.double.xiaohe	default	adqk	爱情	top1	小鹤 ai qing：零声母 ai
+q-c7-0234	C7	pinyin.double.xiaohe	default	ajqr	安全	top1	小鹤 an quan：零声母 an
+q-c7-0235	C7	pinyin.double.xiaohe	default	ahgv	昂贵	top7	小鹤 ang gui：零声母 ang
+q-c7-0236	C7	pinyin.double.xiaohe	default	acmi	奥秘	top7	小鹤 ao mi：零声母 ao
+q-c7-0237	C7	pinyin.double.xiaohe	default	efrf	恩人	top7	小鹤 en ren：零声母 en
+q-c7-0238	C7	pinyin.double.xiaohe	default	erzi	儿子	top1	小鹤 er zi：零声母 er
+q-c7-0239	C7	pinyin.double.xiaohe	default	ozvz	欧洲	top1	小鹤 ou zhou：零声母 ou
+q-c7-0240	C7	pinyin.double.xiaohe	default	adhc	爱好	top1	小鹤 ai hao：零声母 ai
+q-c7-0241	C7	pinyin.double.xiaohe	default	lvxk	旅行	top1	小鹤 lv xing：ü 音节 lv
+q-c7-0242	C7	pinyin.double.xiaohe	default	nver	女儿	top7	小鹤 nv er：ü 音节 nv + 零声母 er
+q-c7-0243	C7	pinyin.double.xiaohe	default	ltgo	略过	top7	小鹤 lve guo：ü 音节 lve
+q-c7-0244	C7	pinyin.double.xiaohe	default	jtwh	绝望	top7	小鹤 jue wang：ü 音节 jue
+q-c7-0245	C7	pinyin.double.xiaohe	default	qtdk	确定	top1	小鹤 que ding：ü 音节 que
+q-c7-0246	C7	pinyin.double.xiaohe	default	xtxi	学习	top1	小鹤 xue xi：ü 音节 xue
+q-c7-0247	C7	pinyin.double.xiaohe	default	ytdk	约定	top1	小鹤 yue ding：ü 音节 yue
+q-c7-0248	C7	pinyin.double.xiaohe	default	jyui	军事	top1	小鹤 jun shi：ü 音节 jun
+q-c7-0249	C7	pinyin.double.xiaohe	default	zhg	这个	top1	小鹤 zhg：简拼兜底 zhg
+q-c7-0250	C7	pinyin.double.xiaohe	default	zhrmghg	中华人民共和国	top1	小鹤 zhrmghg：简拼兜底长串
+q-c7-0251	C7	pinyin.double.xiaohe	default	bzd	不知道	top1	小鹤 bzd：简拼兜底 bzd
+q-c7-0252	C7	pinyin.double.xiaohe	default	wsm	为什么	top1	小鹤 wsm：简拼兜底 wsm
+q-c1-0192	C1	pinyin.full	default	yijianzhongqing	一见钟情	top7	成语
+q-c1-0193	C1	pinyin.full	default	shishiqiushi	实事求是	top7	成语
+q-c1-0194	C1	pinyin.full	default	quanliyifu	全力以赴	top7	成语
+q-c1-0195	C1	pinyin.full	default	yijuliangde	一举两得	top7	成语
+q-c1-0196	C1	pinyin.full	default	zhongsuozhouzhi	众所周知	top7	成语
+q-c1-0197	C1	pinyin.full	default	jingjingyeye	兢兢业业	top7	成语
+q-c1-0198	C1	pinyin.full	default	zhengzhengrishang	蒸蒸日上	top7	成语
+q-c1-0199	C1	pinyin.full	default	qianjunwanma	千军万马	top7	成语
+q-c1-0200	C1	pinyin.full	default	wanziqianhong	万紫千红	top7	成语
+q-c1-0201	C1	pinyin.full	default	xinggaocailie	兴高采烈	top7	成语
+q-c1-0202	C1	pinyin.full	default	yiyibushe	依依不舍	top7	成语
+q-c1-0203	C1	pinyin.full	default	lianlianbushe	恋恋不舍	top7	成语
+q-c1-0204	C1	pinyin.full	default	xiangrufeifei	想入非非	top7	成语
+q-c1-0205	C1	pinyin.full	default	quanxinquanyi	全心全意	top7	成语
+q-c1-0206	C1	pinyin.full	default	ziqiangbuxi	自强不息	top7	成语
+q-c1-0207	C1	pinyin.full	default	jingyiqiujing	精益求精	top7	成语
+q-c1-0208	C1	pinyin.full	default	jingjingyoutiao	井井有条	top7	成语
+q-c1-0209	C1	pinyin.full	default	jinjinyouwei	津津有味	top7	成语
+q-c1-0210	C1	pinyin.full	default	luoyibujue	络绎不绝	top7	成语
+q-c1-0211	C1	pinyin.full	default	lizhengshangyou	力争上游	top7	成语
+q-c1-0212	C1	pinyin.full	default	dushuyizhi	独树一帜	top7	成语
+q-c1-0213	C1	pinyin.full	default	bantuerfei	半途而废	top7	成语
+q-c1-0214	C1	pinyin.full	default	buyueertong	不约而同	top7	成语
+q-c1-0215	C1	pinyin.full	default	chuleibacui	出类拔萃	top7	成语
+q-c1-0216	C1	pinyin.full	default	detianduhou	得天独厚	top7	成语
+q-c1-0217	C1	pinyin.full	default	duyiwuer	独一无二	top7	成语
+q-c1-0218	C1	pinyin.full	default	gaozhenwuyou	高枕无忧	top7	成语
+q-c1-0219	C1	pinyin.full	default	shunqiziran	顺其自然	top7	成语
+q-c1-0220	C1	pinyin.full	default	zhangshangmingzhu	掌上明珠	top7	短语
+q-c1-0221	C1	pinyin.full	default	fengpinglangjing	风平浪静	top7	成语
+q-c1-0222	C1	pinyin.full	default	rengongzhineng	人工智能	top7	科技短语
+q-c1-0223	C1	pinyin.full	default	jiqixuexi	机器学习	top7	科技短语
+q-c1-0224	C1	pinyin.full	default	shenduxuexi	深度学习	top7	科技短语
+q-c1-0225	C1	pinyin.full	default	yunjisuan	云计算	top7	科技短语
+q-c1-0226	C1	pinyin.full	default	dashuju	大数据	top7	科技短语
+q-c1-0227	C1	pinyin.full	default	hulianwang	互联网	top7	科技短语
+q-c1-0228	C1	pinyin.full	default	wulianwang	物联网	top7	科技短语
+q-c1-0229	C1	pinyin.full	default	qukuailian	区块链	top7	科技短语
+q-c1-0230	C1	pinyin.full	default	zhinengshouji	智能手机	top7	科技短语
+q-c1-0231	C1	pinyin.full	default	caozuoxitong	操作系统	top7	科技短语
+q-c1-0232	C1	pinyin.full	default	shujuku	数据库	top7	科技短语
+q-c1-0233	C1	pinyin.full	default	fuwuqi	服务器	top7	常用词
+q-c1-0234	C1	pinyin.full	default	pinyinshurufa	拼音输入法	top7	常用词
+q-c1-0235	C1	pinyin.full	default	wubishurufa	五笔输入法	top7	常用词
+q-c1-0236	C1	pinyin.full	default	jisuanji	计算机	top7	常用词
+q-c1-0237	C1	pinyin.full	default	shuzishidai	数字时代	top7	常用词
+q-c1-0238	C1	pinyin.full	default	xinpian	芯片	top7	常用词
+q-c1-0239	C1	pinyin.full	default	chuliqi	处理器	top7	常用词
+q-c1-0240	C1	pinyin.full	default	cunchuqi	存储器	top7	常用词
+q-c1-0241	C1	pinyin.full	default	zhineng	智能	top7	常用词
+q-c1-0242	C1	pinyin.full	default	tiananmen	天安门	top7	地名
+q-c1-0243	C1	pinyin.full	default	changcheng	长城	top7	地名
+q-c1-0244	C1	pinyin.full	default	gugong	故宫	top7	地名
+q-c1-0245	C1	pinyin.full	default	xihu	西湖	top7	地名
+q-c1-0246	C1	pinyin.full	default	huangshan	黄山	top7	地名
+q-c1-0247	C1	pinyin.full	default	changjiang	长江	top7	地名
+q-c1-0248	C1	pinyin.full	default	huanghe	黄河	top7	地名
+q-c1-0249	C1	pinyin.full	default	nanjing	南京	top7	地名
+q-c1-0250	C1	pinyin.full	default	chengdu	成都	top7	地名
+q-c1-0251	C1	pinyin.full	default	wuhan	武汉	top7	地名
+q-c1-0252	C1	pinyin.full	default	chongqing	重庆	top7	地名
+q-c1-0253	C1	pinyin.full	default	tianjin	天津	top7	地名
+q-c1-0254	C1	pinyin.full	default	suzhou	苏州	top7	地名
+q-c1-0255	C1	pinyin.full	default	qingdao	青岛	top7	地名
+q-c1-0256	C1	pinyin.full	default	lanzhou	兰州	top7	地名
+q-c1-0257	C1	pinyin.full	default	haerbin	哈尔滨	top7	地名
+q-c1-0258	C1	pinyin.full	default	xiaoming	小明	top7	人名
+q-c1-0259	C1	pinyin.full	default	xiaohong	小红	top7	人名
+q-c1-0260	C1	pinyin.full	default	laowang	老王	top7	称呼
+q-c1-0261	C1	pinyin.full	default	zhangsan	张三	top7	人名
+q-c1-0262	C1	pinyin.full	default	lisi	李四	top7	人名
+q-c1-0263	C1	pinyin.full	default	wangwu	王五	top7	人名
+q-c1-0264	C1	pinyin.full	default	xiaowang	小王	top7	人名
+q-c1-0265	C1	pinyin.full	default	baobao	宝宝	top7	称呼
+q-c3-0001	C3	pinyin.full	default	xian	西安	top1	xi+an 切分优先于单音节 xian
+q-c3-0002	C3	pinyin.full	default	xian	先	top7	同一串含单音节 xian
+q-c3-0003	C3	pinyin.full	default	xian	线	top7	单音节 xian 同音
+q-c3-0004	C3	pinyin.full	default	fangan	方案	top1	fang+an 优先
+q-c3-0005	C3	pinyin.full	default	fangan	反感	top7	fan+gan 同串异切分
+q-c3-0006	C3	pinyin.full	default	fangan	房	top7	fang 单字兜底
+q-c3-0007	C3	pinyin.full	default	dangan	档案	top1	dang+an 优先
+q-c3-0008	C3	pinyin.full	default	dangan	胆敢	top7	dan+gan 同串异切分
+q-c3-0009	C3	pinyin.full	default	dangan	单干	top7	dan+gan 同串异切分
+q-c3-0010	C3	pinyin.full	default	changan	长安	top1	chang+an 优先
+q-c3-0011	C3	pinyin.full	default	changan	长按	top7	chang+an 同音异义
+q-c3-0012	C3	pinyin.full	default	changan	长案	top7	chang+an 同音异义
+q-c3-0013	C3	pinyin.full	default	jianshe	建设	top1	jian+she 优先
+q-c3-0014	C3	pinyin.full	default	jianshe	溅射	top7	jian+she 同音异义
+q-c3-0015	C3	pinyin.full	default	jianshe	建社	top7	jian+she 同音异义
+q-c3-0016	C3	pinyin.full	default	piao	皮袄	top1	pi+ao 切分优先于单音节 piao
+q-c3-0017	C3	pinyin.full	default	piao	票	top7	单音节 piao 切分
+q-c3-0018	C3	pinyin.full	default	piao	飘	top7	单音节同音
+q-c3-0019	C3	pinyin.full	default	piao	漂	top7	单音节同音
+q-c3-0020	C3	pinyin.full	default	shijian	时间	top1	shi+jian 优先
+q-c3-0021	C3	pinyin.full	default	shijian	事件	top7	同音异义
+q-c3-0022	C3	pinyin.full	default	shijian	实践	top7	同音异义
+q-c3-0023	C3	pinyin.full	default	shijian	世间	top7	同音异义
+q-c3-0024	C3	pinyin.full	default	shouji	手机	top1	shou+ji 优先
+q-c3-0025	C3	pinyin.full	default	shouji	收集	top7	同音异义
+q-c3-0026	C3	pinyin.full	default	shouji	手记	top7	同音异义
+q-c3-0027	C3	pinyin.full	default	dianxin	电信	top1	dian+xin 优先
+q-c3-0028	C3	pinyin.full	default	dianxin	点心	top7	同音异义
+q-c3-0029	C3	pinyin.full	default	dianxin	电芯	top7	同音异义
+q-c3-0030	C3	pinyin.full	default	yijian	意见	top1	yi+jian 优先
+q-c3-0031	C3	pinyin.full	default	yijian	一件	top7	同音异义
+q-c3-0032	C3	pinyin.full	default	yijian	一见	top7	同音异义
+q-c3-0033	C3	pinyin.full	default	fadian	发电	top1	fa+dian 优先
+q-c3-0034	C3	pinyin.full	default	fadian	法典	top7	同音异义
+q-c3-0035	C3	pinyin.full	default	fadian	发点	top7	同音异义
+q-c3-0036	C3	pinyin.full	default	jiaoshi	教师	top1	jiao+shi 优先
+q-c3-0037	C3	pinyin.full	default	jiaoshi	教室	top7	同音异义
+q-c3-0038	C3	pinyin.full	default	jiaoshi	礁石	top7	同音异义
+q-c3-0039	C3	pinyin.full	default	gongyuan	公园	top1	gong+yuan 优先
+q-c3-0040	C3	pinyin.full	default	gongyuan	公元	top7	同音异义
+q-c3-0041	C3	pinyin.full	default	gongyuan	贡院	top7	同音异义
+q-c3-0042	C3	pinyin.full	default	xinan	西南	top1	xi+nan 优先
+q-c3-0043	C3	pinyin.full	default	xinan	心安	top7	xin+an 同串异切分
+q-c3-0044	C3	pinyin.full	default	xinan	信安	top7	xin+an 同串异切分
+q-c3-0045	C3	pinyin.full	default	henan	河南	top1	he+nan 优先
+q-c3-0046	C3	pinyin.full	default	henan	很暗	top7	hen+an 同串异切分
+q-c3-0047	C3	pinyin.full	default	henan	何难	top7	he+nan 同音异义
+q-c3-0048	C3	pinyin.full	default	jianan	建安	top1	jian+an 优先
+q-c3-0049	C3	pinyin.full	default	jianan	迦南	top7	同音异义
+q-c3-0050	C3	pinyin.full	default	jianan	渐暗	top7	同音异义
+q-c3-0051	C3	pinyin.full	default	shian	是按	top1	shi+an 切分
+q-c3-0052	C3	pinyin.full	default	qingnian	青年	top1	qing+nian 优先
+q-c3-0053	C3	pinyin.full	default	qingnian	请你按	top7	qing+ni+an 三音节切分
+q-c3-0054	C3	pinyin.full	default	youxi	游戏	top1	you+xi 优先
+q-c3-0055	C3	pinyin.full	default	youxi	有喜	top7	同音异义
+q-c3-0056	C3	pinyin.full	default	youxi	右膝	top7	同音异义
+q-c3-0057	C3	pinyin.full	default	jingji	经济	top1	jing+ji 优先
+q-c3-0058	C3	pinyin.full	default	jingji	竞技	top7	同音异义
+q-c3-0059	C3	pinyin.full	default	jingji	荆棘	top7	同音异义
+q-c3-0060	C3	pinyin.full	default	gushi	故事	top1	gu+shi 优先
+q-c3-0061	C3	pinyin.full	default	gushi	股市	top7	同音异义
+q-c3-0062	C3	pinyin.full	default	gushi	古诗	top7	同音异义
+q-c3-0063	C3	pinyin.full	default	gongshi	公示	top1	gong+shi 优先
+q-c3-0064	C3	pinyin.full	default	gongshi	公式	top7	同音异义
+q-c3-0065	C3	pinyin.full	default	gongshi	共识	top7	同音异义
+q-c3-0066	C3	pinyin.full	default	kaoshi	考试	top1	kao+shi 优先
+q-c3-0067	C3	pinyin.full	default	kaoshi	考释	top7	同音异义
+q-c3-0068	C3	pinyin.full	default	fangshi	方式	top1	fang+shi 优先
+q-c3-0069	C3	pinyin.full	default	fangshi	房市	top7	同音异义
+q-c3-0070	C3	pinyin.full	default	fangshi	房室	top7	同音异义
+q-c3-0071	C3	pinyin.full	default	jiedao	街道	top1	jie+dao 优先
+q-c3-0072	C3	pinyin.full	default	jiedao	接到	top7	同音异义
+q-c3-0073	C3	pinyin.full	default	jiedao	解到	top7	同音异义
+q-c3-0074	C3	pinyin.full	default	baoan	保安	top1	bao+an 优先
+q-c3-0075	C3	pinyin.full	default	baoan	宝安	top7	同音异义
+q-c3-0076	C3	pinyin.full	default	baoan	报案	top7	同音异义
+q-c3-0077	C3	pinyin.full	default	faan	法案	top1	fa+an 优先
+q-c3-0078	C3	pinyin.full	default	faan	发案	top7	同音异义
+q-c3-0079	C3	pinyin.full	default	faan	发暗	top7	同音异义
+q-c3-0080	C3	pinyin.full	default	tianqi	天气	top1	tian+qi 优先
+q-c3-0081	C3	pinyin.full	default	tianqi	天启	top7	同音异义
+q-c3-0082	C3	pinyin.full	default	tianqi	田七	top7	同音异义
+q-c3-0083	C3	pinyin.full	default	dianli	电力	top1	dian+li 优先
+q-c3-0084	C3	pinyin.full	default	dianli	典礼	top7	同音异义
+q-c3-0085	C3	pinyin.full	default	dianli	店里	top7	同音异义
+q-c3-0086	C3	pinyin.full	default	jianshi	监视	top1	jian+shi 优先
+q-c3-0087	C3	pinyin.full	default	jianshi	见识	top7	同音异义
+q-c3-0088	C3	pinyin.full	default	jianshi	检视	top7	同音异义
+q-c3-0089	C3	pinyin.full	default	jiushi	就是	top1	jiu+shi 优先
+q-c3-0090	C3	pinyin.full	default	jiushi	旧时	top7	同音异义
+q-c3-0091	C3	pinyin.full	default	jiushi	九十	top7	同音异义
+q-c3-0092	C3	pinyin.full	default	jiuyi	就医	top7	jiu+yi 同音异义
+q-c3-0093	C3	pinyin.full	default	jiuyi	酒意	top7	jiu+yi 同音异义
+q-c3-0094	C3	pinyin.full	default	dang'an	档案	top1	' 分隔消歧：dang+an
+q-c3-0095	C3	pinyin.full	default	di'an	堤岸	top1	' 分隔两音节 di+an
+q-c3-0096	C3	pinyin.full	default	ti'an	提案	top1	' 分隔两音节 ti+an
+q-c3-0097	C3	pinyin.full	default	zhongguo	中国	top1	zhong+guo 优先
+q-c3-0098	C3	pinyin.full	default	zhongguo	种过	top7	zhong+guo 同音异义
+q-c3-0099	C3	pinyin.full	default	shijie	世界	top1	shi+jie 优先
+q-c3-0100	C3	pinyin.full	default	shijie	时节	top7	shi+jie 同音异义
+q-c3-0101	C3	pinyin.full	default	rengong	人工	top1	ren+gong 优先
+q-c2-0013	C2	pinyin.full	default	woxihuanni	我喜欢你	top1	整句 4 音节
+q-c2-0014	C2	pinyin.full	default	jintianhenleng	今天很冷	top1	整句 4 音节
+q-c2-0015	C2	pinyin.full	default	mingtianhuixiayu	明天会下雨	top1	整句 5 音节
+q-c2-0016	C2	pinyin.full	default	tazaijiama	他在家吗	top1	整句 4 音节
+q-c2-0017	C2	pinyin.full	default	womenquchifan	我们去吃饭	top1	整句 5 音节
+q-c2-0018	C2	pinyin.full	default	nizaishenmedifang	你在什么地方	top1	整句 6 音节
+q-c2-0019	C2	pinyin.full	default	womashangdao	我马上到	top1	整句 4 音节
+q-c2-0020	C2	pinyin.full	default	xiexienibangmang	谢谢你帮忙	top1	整句 5 音节
+q-c2-0021	C2	pinyin.full	default	zhegewentihennan	这个问题很难	top1	整句 6 音节
+q-c2-0022	C2	pinyin.full	default	shijianbuzaole	时间不早了	top1	整句 5 音节
+q-c2-0023	C2	pinyin.full	default	woyoudianleile	我有点累了	top1	整句 5 音节
+q-c2-0024	C2	pinyin.full	default	tianqizhenhao	天气真好	top1	整句 4 音节
+q-c2-0025	C2	pinyin.full	default	qingshaodengyixia	请稍等一下	top1	整句 5 音节
+q-c2-0026	C2	pinyin.full	default	womashanghuilai	我马上回来	top1	整句 5 音节
+q-c2-0027	C2	pinyin.full	default	tashiwopengyou	他是我朋友	top1	整句 5 音节
+q-c2-0028	C2	pinyin.full	default	zheshiwodeshu	这是我的书	top1	整句 5 音节
+q-c2-0029	C2	pinyin.full	default	nixihuanshenme	你喜欢什么	top1	整句 5 音节
+q-c2-0030	C2	pinyin.full	default	wobuzhidaoa	我不知道啊	top1	整句 5 音节
+q-c2-0031	C2	pinyin.full	default	nizaizuoshenme	你在做什么	top1	整句 5 音节
+q-c2-0032	C2	pinyin.full	default	woxiangqubeijing	我想去北京	top1	整句 5 音节
+q-c2-0033	C2	pinyin.full	default	womenyiqiqu	我们一起去	top1	整句 5 音节
+q-c2-0034	C2	pinyin.full	default	womaileshuiguo	我买了水果	top1	整句 5 音节
+q-c2-0035	C2	pinyin.full	default	taxihuankanshu	他喜欢看书	top1	整句 5 音节
+q-c2-0036	C2	pinyin.full	default	jintianhenmang	今天很忙	top1	整句 4 音节
+q-c2-0037	C2	pinyin.full	default	mingtianyaoshangban	明天要上班	top1	整句 5 音节
+q-c2-0038	C2	pinyin.full	default	jidedaisan	记得带伞	top1	整句 4 音节
+q-c2-0039	C2	pinyin.full	default	shoujikuaimeidianle	手机快没电了	top1	整句 6 音节
+q-c2-0040	C2	pinyin.full	default	zhelifengjinghenhao	这里风景很好	top1	整句 6 音节
+q-c2-0041	C2	pinyin.full	default	womenqugongyuanwan	我们去公园玩	top1	整句 6 音节
+q-c2-0042	C2	pinyin.full	default	qinggeiwocaidan	请给我菜单	top1	整句 5 音节
+q-c2-0043	C2	pinyin.full	default	zhedaocaizhenhaochi	这道菜真好吃	top1	整句 6 音节
+q-c2-0044	C2	pinyin.full	default	wozaixuexizhongwen	我在学习中文	top1	整句 6 音节
+q-c2-0045	C2	pinyin.full	default	tashiwodelaoshi	他是我的老师	top1	整句 6 音节
+q-c2-0046	C2	pinyin.full	default	woxihuantingyinyue	我喜欢听音乐	top1	整句 6 音节
+q-c2-0047	C2	pinyin.full	default	wozaikandianying	我在看电影	top1	整句 5 音节
+q-c2-0048	C2	pinyin.full	default	tazhengzaishuijiao	他正在睡觉	top1	整句 5 音节
+q-c2-0049	C2	pinyin.full	default	womenmingtianchufa	我们明天出发	top1	整句 6 音节
+q-c2-0050	C2	pinyin.full	default	lushangzhuyianquan	路上注意安全	top1	整句 6 音节
+q-c2-0051	C2	pinyin.full	default	wojintianhenlei	我今天很累	top1	整句 5 音节
+q-c2-0052	C2	pinyin.full	default	mingtianzaoshangbadianjian	明天早上八点见	top1	整句 7 音节
+q-c2-0053	C2	pinyin.full	default	tagongzuohennuli	他工作很努力	top1	整句 6 音节
+q-c2-0054	C2	pinyin.full	default	womenxiawukaihui	我们下午开会	top1	整句 6 音节
+q-c2-0055	C2	pinyin.full	default	nishenmeshihouhuilai	你什么时候回来	top1	整句 7 音节
+q-c2-0056	C2	pinyin.full	default	wodengnihenjiule	我等你很久了	top1	整句 6 音节
+q-c2-0057	C2	pinyin.full	default	zheshishenmedongxi	这是什么东西	top1	整句 6 音节
+q-c2-0058	C2	pinyin.full	default	tapaobuhenkuai	他跑步很快	top1	整句 5 音节
+q-c2-0059	C2	pinyin.full	default	woxihuanchipingguo	我喜欢吃苹果	top1	整句 6 音节
+q-c2-0060	C2	pinyin.full	default	nizaikaiwanxiaoma	你在开玩笑吗	top1	整句 6 音节
+q-c2-0061	C2	pinyin.full	default	womenhuijiaba	我们回家吧	top1	整句 5 音节
+q-c2-0062	C2	pinyin.full	default	jintianzuoyehenduo	今天作业很多	top1	整句 6 音节
+q-c2-0063	C2	pinyin.full	default	laoshishuoleshenme	老师说了什么	top1	整句 6 音节
+q-c2-0064	C2	pinyin.full	default	qingdajiaanjing	请大家安静	top1	整句 5 音节
+q-c2-0065	C2	pinyin.full	default	wolaibangni	我来帮你	top1	整句 4 音节
+q-c2-0066	C2	pinyin.full	default	jintiantianqifeichanghao	今天天气非常好	top1	整句 7 音节
+q-c2-0067	C2	pinyin.full	default	womenmingtianqushanghai	我们明天去上海	top1	整句 7 音节
+q-c2-0068	C2	pinyin.full	default	woxiangheniyiqiqukandianying	我想和你一起去看电影	top1	整句 10 音节
+q-c2-0069	C2	pinyin.full	default	tameitianzaoshangpaobu	他每天早上跑步	top1	整句 7 音节
+q-c2-0070	C2	pinyin.full	default	qingnibamenguanshang	请你把门关上	top1	整句 6 音节
+q-c2-0071	C2	pinyin.full	default	wofeichangxihuanchizhongguocai	我非常喜欢吃中国菜	top1	整句 9 音节
+q-c2-0072	C2	pinyin.full	default	xianzaishixiawusandian	现在是下午三点	top1	整句 7 音节
+q-c2-0073	C2	pinyin.full	default	ninengbangwoyigemangma	你能帮我一个忙吗	top1	整句 8 音节
+q-c2-0074	C2	pinyin.full	default	tayijingzailushangle	他已经在路上了	top1	整句 7 音节
+q-c2-0075	C2	pinyin.full	default	zhegewentiwoxianglehenjiu	这个问题我想了很久	top1	整句 9 音节
+q-c2-0076	C2	pinyin.full	default	womendasuanzhoumoqupashan	我们打算周末去爬山	top1	整句 9 音节
+q-c2-0077	C2	pinyin.full	default	qingbachuanghudakai	请把窗户打开	top1	整句 6 音节
+q-c2-0078	C2	pinyin.full	default	tazuotianmeiyoulaishangban	他昨天没有来上班	top1	整句 8 音节
+q-c2-0079	C2	pinyin.full	default	shoujishangyouhenduoxinxi	手机上有很多信息	top1	整句 8 音节
+q-c2-0080	C2	pinyin.full	default	nizhunbeihaolema	你准备好了吗	top1	整句 6 音节
+q-c2-0081	C2	pinyin.full	default	womenzoubatiankuaiheile	我们走吧天快黑了	top1	整句 8 音节
+q-c2-0082	C2	pinyin.full	default	zhegezhoumoniyoukongma	这个周末你有空吗	top1	整句 8 音节
+q-c2-0083	C2	pinyin.full	default	woxiangmaixinyifu	我想买新衣服	top1	整句 6 音节
+q-c2-0084	C2	pinyin.full	default	tazhuzaixuexiaofujin	他住在学校附近	top1	整句 7 音节
+q-c2-0085	C2	pinyin.full	default	jintianzhongwuchishenme	今天中午吃什么	top1	整句 7 音节
+q-c2-0086	C2	pinyin.full	default	ninengzaishuoyicima	你能再说一次吗	top1	整句 7 音节
+q-c2-0087	C2	pinyin.full	default	wobazuoyexiewanle	我把作业写完了	top1	整句 7 音节
+q-c2-0088	C2	pinyin.full	default	taduidiannaohenganxingqu	他对电脑很感兴趣	top1	整句 8 音节
+q-c2-0089	C2	pinyin.full	default	qingbangwodakaidiannao	请帮我打开电脑	top1	整句 7 音节
+q-c2-0090	C2	pinyin.full	default	zhegepingguohenhaochi	这个苹果很好吃	top1	整句 7 音节
+q-c2-0091	C2	pinyin.full	default	tazhengzaichifan	他正在吃饭	top1	整句 5 音节
+q-c2-0092	C2	pinyin.full	default	mingtianshangwushangke	明天上午上课	top1	整句 6 音节
+q-c2-0093	C2	pinyin.full	default	wodeshoujizhaobudaole	我的手机找不到了	top1	整句 8 音节
+q-c2-0094	C2	pinyin.full	default	zhegeshiqinghenzhongyao	这个事情很重要	top1	整句 7 音节
+q-c2-0095	C2	pinyin.full	default	nichiwufanlema	你吃午饭了吗	top1	整句 6 音节
+q-c2-0096	C2	pinyin.full	default	qingdajiapaihaodui	请大家排好队	top1	整句 6 音节
+q-c2-0097	C2	pinyin.full	default	womencongzhelichufa	我们从这里出发	top1	整句 7 音节
+q-c2-0098	C2	pinyin.full	default	tazuijingongzuohenmang	他最近工作很忙	top1	整句 7 音节
+q-c2-0099	C2	pinyin.full	default	woxiangquguowailvyou	我想去国外旅游	top1	整句 7 音节
+q-c2-0100	C2	pinyin.full	default	zhegewentitaifuzale	这个问题太复杂了	top1	整句 8 音节
+q-c2-0101	C2	pinyin.full	default	woyijingdenglebangexiaoshi	我已经等了半个小时	top1	整句 9 音节
+q-c2-0102	C2	pinyin.full	default	womenjintiandehuiyiquxiaole	我们今天的会议取消了	top1	整句 10 音节
+q-c2-0103	C2	pinyin.full	default	qingbazhefenwenjianfageiwo	请把这份文件发给我	top1	整句 9 音节
+q-c2-0104	C2	pinyin.full	default	tabiwogaoyidiandian	他比我高一点点	top1	整句 7 音节
+q-c2-0105	C2	pinyin.full	default	wobuxiaoxinbabeizidasuile	我不小心把杯子打碎了	top1	整句 10 音节
+q-c2-0106	C2	pinyin.full	default	womenmingtianzaoshangbadianchufa	我们明天早上八点出发	top1	整句 10 音节
+q-c2-0107	C2	pinyin.full	default	nishenmeshihounengwanchengzhegerenwu	你什么时候能完成这个任务	top1	整句 12 音节
+q-c2-0108	C2	pinyin.full	default	womenyidingyaozhunshidaoda	我们一定要准时到达	top1	整句 9 音节
+q-c2-0109	C2	pinyin.full	default	taconglaibuhuichidao	他从来不会迟到	top1	整句 7 音节
+q-c2-0110	C2	pinyin.full	default	jinniandongtiantebieleng	今年冬天特别冷	top1	整句 7 音节
+q-c2-0111	C2	pinyin.full	default	womeixiangdaozaizhelijiandaoni	我没想到在这里见到你	top1	整句 10 音节
+q-c2-0112	C2	pinyin.full	default	womenlaitaolunyixiazhegewenti	我们来讨论一下这个问题	top1	整句 11 音节
+q-c2-0113	C2	pinyin.full	default	qinggaosuwozhegexiaoxishibushizhende	请告诉我这个消息是不是真的	top1	整句 13 音节
+q-c2-0114	C2	pinyin.full	default	woxiwangnimeitiandouhenkaixin	我希望你每天都很开心	top1	整句 10 音节
+q-c2-0115	C2	pinyin.full	default	womenyiqinulibagongzuozuohao	我们一起努力把工作做好	top1	整句 11 音节
+q-c2-0116	C2	pinyin.full	default	zhejiafandiandecaihenhaochi	这家饭店的菜很好吃	top1	整句 9 音节
+q-c2-0117	C2	pinyin.full	default	wojintianxinqinghenhao	我今天心情很好	top1	整句 7 音节
+q-c2-0118	C2	pinyin.full	default	zhejiashangdiandongxihenpianyi	这家商店东西很便宜	top1	整句 9 音节
+q-c2-0119	C2	pinyin.full	default	womenzuohuochequbeijing	我们坐火车去北京	top1	整句 8 音节
+q-c2-0120	C2	pinyin.full	default	qingbashoujigeiwo	请把手机给我	top1	整句 6 音节
+q-c2-0121	C2	pinyin.full	default	tahenxihuankandianying	他很喜欢看电影	top1	整句 7 音节
+q-c2-0122	C2	pinyin.full	default	wodejiaxiangzainanfang	我的家乡在南方	top1	整句 7 音节
+q-c2-0123	C2	pinyin.full	default	wohuishuoyidianzhongwen	我会说一点中文	top1	整句 7 音节
+q-c2-0124	C2	pinyin.full	default	tazuotianmaileyibenshu	他昨天买了一本书	top1	整句 8 音节
+q-c2-0125	C2	pinyin.full	default	woxihuanzaigongyuansanbu	我喜欢在公园散步	top1	整句 8 音节
+q-c2-0126	C2	pinyin.full	default	waimiantianqihenbucuo	外面天气很不错	top1	整句 7 音节
+q-c2-0127	C2	pinyin.full	default	nimeitiandouduanlianshentima	你每天都锻炼身体吗	top1	整句 9 音节
+q-c2-0128	C2	pinyin.full	default	ruguomingtiantianqihaowomenjiuqugongyuan	如果明天天气好我们就去公园	top1	整句 13 音节
+q-c2-0129	C2	pinyin.full	default	tameitianzaoshangdouhuiqugongyuanpaobu	他每天早上都会去公园跑步	top1	整句 12 音节
+q-c2-0130	C2	pinyin.full	default	womendasuanxiageyuequyunnanlvxing	我们打算下个月去云南旅行	top1	整句 12 音节
+q-c2-0131	C2	pinyin.full	default	zhegewentiwomenhaiyaotaolunyixia	这个问题我们还要讨论一下	top1	整句 12 音节
+q-c15-0001	C15	pinyin.full	default				空输入：空页无错
+q-c15-0002	C15	pinyin.full	default	a	啊	top1	单字母 a → 啊
+q-c15-0003	C15	pinyin.full	default	b			单字母 b：英文候选/无错
+q-c15-0004	C15	pinyin.full	default	z			单字母 z：英文候选/无错
+q-c15-0005	C15	pinyin.full	default	12345			纯数字：无候选无错
+q-c15-0006	C15	pinyin.full	default	2026			数字串：无候选无错
+q-c15-0007	C15	pinyin.full	default	ni!	你	top7	尾随标点：按 ni 解析
+q-c15-0008	C15	pinyin.full	default	ni@hao	你好	top7	内嵌 @：仍解析为 ni+hao
+q-c15-0009	C15	pinyin.full	default	你好			直接中文输入：空页无错
+q-c15-0010	C15	pinyin.full	default	ni hao	你好	top7	空格分隔：仍解析
+q-c15-0011	C15	pinyin.full	default	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa	啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊	top1	70 键同字母长串
+q-c15-0012	C15	pinyin.full	default	nihaonihaonihaonihaonihaonihaonihaonihaonihaonihaonihaonihaonihao	你好你好你好你好你好你好你好你好你好你好你好你好你好	top1	65 键重复 nihao（截断/拼接稳定）
+q-c15-0013	C15	pinyin.full	default	xianxianxianxianxianxianxianxianxianxianxianxianxianxianxianxian	显现显现显现显现显现显现显现显现	top1	64 键重复 xian
+q-c15-0014	C15	pinyin.full	default	zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz			65 键无解串：空页无错
+q-c15-0015	C15	pinyin.full	default	xi'an	西安	top1	' 分隔 xi+an
+q-c15-0016	C15	pinyin.full	default	ni'hao	你好	top1	' 分隔 ni+hao
+q-c15-0017	C15	pinyin.full	default	ni''hao	你好	top1	重复分隔符 ni''hao
+q-c15-0018	C15	pinyin.full	default	'nihao	你好	top1	前导分隔符
+q-c15-0019	C15	pinyin.full	default	nihao'	你好	top1	尾随分隔符
+q-c15-0020	C15	pinyin.full	default	''			仅两个分隔符：空页
+q-c15-0021	C15	pinyin.full	default	'			仅一个分隔符：空页
+q-c15-0022	C15	pinyin.full	default	ni'hao'	你好	top7	首尾多余分隔符
+q-c15-0023	C15	pinyin.full	default	xi'an'	西安	top1	分隔符后尾随 '
+q-c15-0024	C15	pinyin.full	default	'xian	西安	top1	前导 ' 后 xian
+q-c15-0025	C15	pinyin.full	default	NiHao	你好	top1	大小写混合 NiHao
+q-c15-0026	C15	pinyin.full	default	NIHAO	你好	top1	全大写 NIHAO
+q-c15-0027	C15	pinyin.full	default	nihAo	你好	top1	大小写混合 nihAo
+q-c15-0028	C15	pinyin.full	default	ni#hao	你好	top7	内嵌 #
+q-c15-0029	C15	pinyin.full	default	nihao1	你好	top7	尾随数字
+q-c15-0030	C15	pinyin.full	default	nihao?	你好	top7	尾随问号
+q-c15-0031	C15	pinyin.full	default	xian!	西安	top7	尾随感叹号
+q-c15-0032	C15	pinyin.full	default	../../			路径样非法串：空页无错
+q-c15-0033	C15	pinyin.full	default	ni'hao'ma	你好吗	top7	' 分隔三音节
+q-c16-0001	C16	pinyin.full	default	,	，	top1	半角逗号 → 全角
+q-c16-0002	C16	pinyin.full	default	.	。	top1	半角句点 → 全角
+q-c16-0003	C16	pinyin.full	default	?	？	top1	半角问号 → 全角
+q-c16-0004	C16	pinyin.full	default	;	；	top1	半角分号 → 全角
+q-c16-0005	C16	pinyin.full	default	:	：	top1	半角冒号 → 全角
+q-c16-0006	C16	pinyin.full	default	!	！	top1	半角叹号 → 全角
+q-c16-0007	C16	pinyin.full	default	\	、	top1	反斜杠 → 顿号
+q-c16-0008	C16	pinyin.full	default	$	¥	top1	默认表 $ → U+00A5 半角日元
+q-c16-0009	C16	pinyin.full	default	^	……	top1	^ → 省略号
+q-c16-0010	C16	pinyin.full	default	_	——	top1	_ → 破折号
+q-c16-0011	C16	pinyin.full	default	-	-	top1	连字符原样
+q-c16-0012	C16	pinyin.full	default	~	~	top1	波浪号原样
+q-c16-0013	C16	pinyin.full	default	@	@	top1	@ 原样
+q-c16-0014	C16	pinyin.full	default	#	#	top1	# 原样
+q-c16-0015	C16	pinyin.full	default	%	%	top1	% 原样
+q-c16-0016	C16	pinyin.full	default	/	/	top1	斜杠原样
+q-c16-0017	C16	pinyin.full	default	*	*	top1	* 默认原样
+q-c16-0018	C16	pinyin.full	default	&	&	top1	& 原样
+q-c16-0019	C16	pinyin.full	default	+	+	top1	+ 原样
+q-c16-0020	C16	pinyin.full	default	=	=	top1	= 原样
+q-c16-0021	C16	pinyin.full	default	<	《》	top1	< → 《》成对补全，caret=1
+q-c16-0022	C16	pinyin.full	default	>	》	top1	> → 右书名号单字符
+q-c16-0023	C16	pinyin.full	default	(	（）	top1	( → （）成对补全
+q-c16-0024	C16	pinyin.full	default	)	）	top1	) → 右圆括号单字符
+q-c16-0025	C16	pinyin.full	default	[	【】	top1	[ → 【】成对补全（默认表非宿主 punct_map）
+q-c16-0026	C16	pinyin.full	default	]	】	top1	] → 右方头括号单字符
+q-c16-0027	C16	pinyin.full	default	{	「」	top1	{ → 「」成对补全
+q-c16-0028	C16	pinyin.full	default	}	」	top1	} → 右直角引号单字符
+q-c16-0029	C16	pinyin.full	default	'	‘’	top1	' 单引号成对（pair），caret=1
+q-c16-0030	C16	pinyin.full	default	"	“”	top1	" 双引号成对（pair），caret=1
+q-c16-0031	C16	pinyin.full	default	`	·	top1	反引号 → 中点
+q-c16-0032	C16	pinyin.full	default	|			竖线默认原样
+q-c16-0033	C16	pinyin.full	default	 			空格不在半角表：返回 None
+q-c16-0034	C16	pinyin.full	default	a			半角字母不在表：返回 None
+q-c16-0035	C16	pinyin.full	default	Z			大写字母不在表：返回 None
+q-c16-0036	C16	pinyin.full	default	1			半角数字不在表：返回 None
+q-c16-0037	C16	pinyin.full	default	你			非 ASCII 单字符不在表：返回 None
+q-c16-0038	C16	pinyin.full	default	ab			多字符键：直接返回 None
+q-c16-0039	C16	pinyin.full	full_shape=1	,	，	top1	全角表逗号
+q-c16-0040	C16	pinyin.full	full_shape=1	<	《》	top1	全角表 < 首候选《 → 成对补全
+q-c16-0041	C16	pinyin.full	full_shape=1	>	》	top1	全角表 > 首候选《》右半单字符
+q-c16-0042	C16	pinyin.full	full_shape=1	(	（）	top1	全角表 ( 成对补全
+q-c16-0043	C16	pinyin.full	full_shape=1	)	）	top1	全角表 ) 右半单字符
+q-c16-0044	C16	pinyin.full	full_shape=1	[	「」	top1	全角表 [ 首候选「 → 成对补全
+q-c16-0045	C16	pinyin.full	full_shape=1	]	」	top1	全角表 ] 右半单字符
+q-c16-0046	C16	pinyin.full	full_shape=1	{	『』	top1	全角表 { 首候选『 → 成对补全
+q-c16-0047	C16	pinyin.full	full_shape=1	}	』	top1	全角表 } 右半单字符
+q-c16-0048	C16	pinyin.full	full_shape=1	'	‘’	top1	全角表单引号成对
+q-c16-0049	C16	pinyin.full	full_shape=1	"	“”	top1	全角表双引号成对
+q-c16-0050	C16	pinyin.full	full_shape=1	$	￥	top1	全角表 $ → U+FFE5 全角日元
+q-c16-0051	C16	pinyin.full	full_shape=1	@	＠	top1	全角表 @ → 全角
+q-c16-0052	C16	pinyin.full	full_shape=1	#	＃	top1	全角表 # → 全角
+q-c16-0053	C16	pinyin.full	full_shape=1	%	％	top1	全角表 % → 全角
+q-c16-0054	C16	pinyin.full	full_shape=1	*	＊	top1	全角表 * → 全角
+q-c16-0055	C16	pinyin.full	full_shape=1	&	＆	top1	全角表 & → 全角
+q-c16-0056	C16	pinyin.full	full_shape=1	-	－	top1	全角表 - → 全角
+q-c16-0057	C16	pinyin.full	full_shape=1	+	＋	top1	全角表 + → 全角
+q-c16-0058	C16	pinyin.full	full_shape=1	=	＝	top1	全角表 = → 全角
+q-c16-0059	C16	pinyin.full	full_shape=1	~	～	top1	全角表 ~ → 全角
+q-c16-0060	C16	pinyin.full	full_shape=1	`	｀	top1	全角表 ` → 全角
+q-c16-0061	C16	pinyin.full	full_shape=1	|	·	top1	全角表 | → 中点
+q-c16-0062	C16	pinyin.full	full_shape=1	/	／	top1	全角表 / → 全角
+q-c16-0063	C16	pinyin.full	full_shape=1	\	、	top1	全角表反斜杠 → 顿号
+q-c16-0064	C16	pinyin.full	full_shape=1	^	……	top1	全角表 ^ → 省略号
+q-c16-0065	C16	pinyin.full	full_shape=1	_	——	top1	全角表 _ → 破折号
+q-c16-0066	C16	pinyin.full	full_shape=1	a	ａ	top1	全角回落：字母 a + 0xFEE0
+q-c16-0067	C16	pinyin.full	full_shape=1	Z	Ｚ	top1	全角回落：大写字母 Z
+q-c16-0068	C16	pinyin.full	full_shape=1	1	１	top1	全角回落：数字 1
+q-c16-0069	C16	pinyin.full	full_shape=1	你	你	top1	全角回落：非 ASCII 原样
+q-c16-0070	C16	pinyin.full	full_shape=1	 			全角回落：空格 → U+3000（空白期望不计门槛，生成器精确断言）
+q-c16-0071	C16	pinyin.full	full_shape=1	ab			多字符键：全角下仍返回 None
+q-c16-0072	C16	pinyin.full	ascii_punct=1	,	,	top1	ASCII 标点：逗号直通
+q-c16-0073	C16	pinyin.full	ascii_punct=1	.	.	top1	ASCII 标点：句点直通
+q-c16-0074	C16	pinyin.full	ascii_punct=1	?	?	top1	ASCII 标点：问号直通
+q-c16-0075	C16	pinyin.full	ascii_punct=1	;	;	top1	ASCII 标点：分号直通
+q-c16-0076	C16	pinyin.full	ascii_punct=1	:	:	top1	ASCII 标点：冒号直通
+q-c16-0077	C16	pinyin.full	ascii_punct=1	<	<	top1	ASCII 标点：< 不补全
+q-c16-0078	C16	pinyin.full	ascii_punct=1	[	[	top1	ASCII 标点：[ 不补全
+q-c16-0079	C16	pinyin.full	ascii_punct=1	{	{	top1	ASCII 标点：{ 不补全
+q-c16-0080	C16	pinyin.full	ascii_punct=1	(	(	top1	ASCII 标点：( 不补全
+q-c16-0081	C16	pinyin.full	ascii_punct=1	'	'	top1	ASCII 标点：单引号直通
+q-c16-0082	C16	pinyin.full	ascii_punct=1	"	"	top1	ASCII 标点：双引号直通
+q-c16-0083	C16	pinyin.full	ascii_punct=1	\	\	top1	ASCII 标点：反斜杠直通
+q-c16-0084	C16	pinyin.full	ascii_punct=1	$	$	top1	ASCII 标点：$ 直通（非 ¥）
+q-c16-0085	C16	pinyin.full	ascii_punct=1	^	^	top1	ASCII 标点：^ 直通
+q-c16-0086	C16	pinyin.full	ascii_punct=1	_	_	top1	ASCII 标点：_ 直通
+q-c16-0087	C16	pinyin.full	ascii_punct=1	@	@	top1	@ 直通
+q-c16-0088	C16	pinyin.full	ascii_punct=1	#	#	top1	# 直通
+q-c16-0089	C16	pinyin.full	ascii_punct=1	|			| 直通
+q-c16-0090	C16	pinyin.full	ascii_punct=1	~	~	top1	~ 直通
+q-c16-0091	C16	pinyin.full	ascii_punct=1	a	a	top1	字母 a 直通
+q-c16-0092	C16	pinyin.full	ascii_punct=1	1	1	top1	数字 1 直通
+q-c16-0093	C16	pinyin.full	ascii_punct=1	你	你	top1	单字符非 ASCII 也按原样返回
+q-c16-0094	C16	pinyin.full	ascii_punct=1	 			空格直通为半角空格（空白期望不计门槛，生成器精确断言）
+q-c16-0095	C16	pinyin.full	ascii_punct=1	ab			多字符键在 ascii 判定前已拒绝
+q-c16-0096	C16	pinyin.full	full_shape=1;ascii_punct=1	,	,	top1	ascii 优先于 full_shape：逗号直通
+q-c16-0097	C16	pinyin.full	full_shape=1;ascii_punct=1	a	a	top1	ascii 优先：字母不全角化
+q-c16-0098	C16	pinyin.full	full_shape=1;ascii_punct=1	<	<	top1	ascii 优先：< 不补全
+q-c16-0099	C16	pinyin.full	full_shape=1;ascii_punct=1	'	'	top1	ascii 优先：单引号不成对
+q-c16-0100	C16	pinyin.full	full_shape=1;ascii_punct=1	 			ascii 优先：空格直通半角（空白期望不计门槛）

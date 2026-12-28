@@ -1,0 +1,16 @@
+# id: c8-039-echan
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T echan
+P +4
+S 6
+EXPECT_COMMIT 轭
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT chan
+P +3
+S 0
+EXPECT_COMMIT 镡
+ASSERT_EFFECTS commit
+ASSERT_IDLE

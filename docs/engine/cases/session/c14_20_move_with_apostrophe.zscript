@@ -1,0 +1,19 @@
+# id: c14-20-move-with-apostrophe
+# schema: pinyin.full
+# options: page=3
+# user: clean
+T xi'an
+ASSERT_CURSOR 5
+ASSERT_PAGE 西安|西岸|锡安
+M -1 s
+ASSERT_CURSOR 2
+M -1 c
+ASSERT_CURSOR 1
+M +99 c
+ASSERT_CURSOR 5
+M +99 s
+ASSERT_CURSOR 5
+ASSERT_PREEDIT xi'an
+ASSERT_PAGE 西安|西岸|锡安
+ESC
+ASSERT_IDLE

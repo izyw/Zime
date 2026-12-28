@@ -1,0 +1,17 @@
+# id: c14-32-paging-empty-candidates
+# schema: pinyin.full
+# options: page=3
+# user: clean
+T zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz
+ASSERT_PAGE -
+ASSERT_PREEDIT zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz
+P +1
+ASSERT_PAGE -
+ASSERT_EFFECTS none
+P -1
+ASSERT_PAGE -
+P 0
+ASSERT_PAGE -
+ESC
+ASSERT_IDLE
+ASSERT_PAGE -

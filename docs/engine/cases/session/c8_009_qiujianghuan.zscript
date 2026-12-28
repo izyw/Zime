@@ -1,0 +1,22 @@
+# id: c8-009-qiujianghuan
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T qiujianghuan
+P +6
+S 6
+EXPECT_COMMIT 訄
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT jianghuan
+P +4
+S 6
+EXPECT_COMMIT 茳
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT huan
+P +4
+S 0
+EXPECT_COMMIT 鲩
+ASSERT_EFFECTS commit
+ASSERT_IDLE

@@ -1,0 +1,21 @@
+# id: s07-select-out-of-range
+# schema: pinyin.full
+# options: page=3
+T nihao
+S 9
+ASSERT_EFFECTS none
+ASSERT_COMPOSING
+ASSERT_PAGE 你好|拟好|你
+ASSERT_SELECTED 0
+P +1
+ASSERT_PAGE 尼|泥|逆
+S 99
+ASSERT_EFFECTS none
+ASSERT_PAGE 尼|泥|逆
+P +99
+ASSERT_PAGE 𫐐|𫠜
+S 2
+ASSERT_EFFECTS none
+ASSERT_PAGE 𫐐|𫠜
+ESC
+ASSERT_IDLE

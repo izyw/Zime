@@ -1,0 +1,13 @@
+# id: c14-39-raw-after-cursor-and-paging
+# schema: pinyin.full
+# options: page=3
+# user: clean
+T nihao
+P +1
+ASSERT_PAGE 尼|泥|逆
+M -2 c
+RAW
+EXPECT_COMMIT nihao
+ASSERT_EFFECTS commit
+ASSERT_IDLE
+ASSERT_PAGE -

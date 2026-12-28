@@ -1,0 +1,16 @@
+# id: c8-093-zhique
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T zhique
+P +11
+S 3
+EXPECT_COMMIT 觯
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT que
+P +2
+S 1
+EXPECT_COMMIT 碏
+ASSERT_EFFECTS commit
+ASSERT_IDLE

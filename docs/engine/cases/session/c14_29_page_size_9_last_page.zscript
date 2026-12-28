@@ -1,0 +1,15 @@
+# id: c14-29-page-size-9-last-page
+# schema: pinyin.full
+# options: page=9
+# user: clean
+T shi
+ASSERT_PAGE ⑩|㊉|拾|是|时|事|实|十|师
+P +1
+ASSERT_PAGE 使|屎|世|始|失|士|湿|石|识
+P +99
+ASSERT_PAGE 浉|襫|辻|𬤊
+S 3
+EXPECT_COMMIT 𬤊
+ASSERT_EFFECTS commit+persist
+ASSERT_IDLE
+ASSERT_PAGE -

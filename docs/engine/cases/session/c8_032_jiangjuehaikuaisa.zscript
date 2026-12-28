@@ -1,0 +1,33 @@
+# id: c8-032-jiangjuehaikuaisa
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T jiangjuehaikuaisa
+P +12
+S 4
+EXPECT_COMMIT 膙
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT juehaikuaisa
+P +8
+S 0
+EXPECT_COMMIT 桷
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT haikuaisa
+P +3
+S 3
+EXPECT_COMMIT 胲
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT kuaisa
+P +2
+S 6
+EXPECT_COMMIT 鲙
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT sa
+S 6
+EXPECT_COMMIT 靸
+ASSERT_EFFECTS commit
+ASSERT_IDLE

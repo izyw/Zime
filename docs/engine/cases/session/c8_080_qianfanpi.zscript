@@ -1,0 +1,22 @@
+# id: c8-080-qianfanpi
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T qianfanpi
+P +8
+S 2
+EXPECT_COMMIT 慊
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT fanpi
+P +3
+S 5
+EXPECT_COMMIT 燔
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT pi
+P +4
+S 5
+EXPECT_COMMIT 蚍
+ASSERT_EFFECTS commit
+ASSERT_IDLE

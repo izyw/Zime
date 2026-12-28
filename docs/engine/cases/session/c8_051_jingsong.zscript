@@ -1,0 +1,16 @@
+# id: c8-051-jingsong
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T jingsong
+P +6
+S 3
+EXPECT_COMMIT 腈
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT song
+P +2
+S 2
+EXPECT_COMMIT 凇
+ASSERT_EFFECTS commit
+ASSERT_IDLE

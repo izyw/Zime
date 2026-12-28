@@ -1,0 +1,13 @@
+# id: s22-learn-immediate
+# schema: pinyin.full
+# options: page=7
+T nihao
+S 1
+EXPECT_COMMIT 拟好
+ASSERT_EFFECTS commit+persist
+ASSERT_IDLE
+T nihao
+S 0
+EXPECT_COMMIT 拟好
+ASSERT_EFFECTS commit+persist
+ASSERT_IDLE

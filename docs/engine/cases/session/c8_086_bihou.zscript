@@ -1,0 +1,16 @@
+# id: c8-086-bihou
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T bihou
+P +8
+S 5
+EXPECT_COMMIT 皕
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT hou
+P +1
+S 5
+EXPECT_COMMIT 垕
+ASSERT_EFFECTS commit
+ASSERT_IDLE

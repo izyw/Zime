@@ -1,0 +1,16 @@
+# id: c8-067-danta
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T danta
+P +5
+S 2
+EXPECT_COMMIT 憺
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT ta
+P +2
+S 3
+EXPECT_COMMIT 铊
+ASSERT_EFFECTS commit
+ASSERT_IDLE

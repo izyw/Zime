@@ -1,0 +1,12 @@
+# id: s19-long-64-keys
+# schema: pinyin.full
+# options: page=3
+T aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+ASSERT_PREEDIT aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+ASSERT_CURSOR 64
+ASSERT_COMPOSING
+B
+ASSERT_PREEDIT aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+ASSERT_CURSOR 63
+ESC
+ASSERT_IDLE

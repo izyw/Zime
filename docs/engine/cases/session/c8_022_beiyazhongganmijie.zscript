@@ -1,0 +1,40 @@
+# id: c8-022-beiyazhongganmijie
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T beiyazhongganmijie
+P +6
+S 4
+EXPECT_COMMIT 琲
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT yazhongganmijie
+P +6
+S 0
+EXPECT_COMMIT 揠
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT zhongganmijie
+P +3
+S 6
+EXPECT_COMMIT 螽
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT ganmijie
+P +4
+S 3
+EXPECT_COMMIT 旰
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT mijie
+P +5
+S 3
+EXPECT_COMMIT 洣
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT jie
+P +6
+S 6
+EXPECT_COMMIT 疖
+ASSERT_EFFECTS commit
+ASSERT_IDLE

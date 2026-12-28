@@ -1,0 +1,22 @@
+# id: c8-072-lielengzhi
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T lielengzhi
+P +3
+S 6
+EXPECT_COMMIT 躐
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT lengzhi
+P +1
+S 2
+EXPECT_COMMIT 崚
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT zhi
+P +12
+S 5
+EXPECT_COMMIT 泜
+ASSERT_EFFECTS commit
+ASSERT_IDLE

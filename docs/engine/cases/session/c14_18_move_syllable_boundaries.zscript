@@ -1,0 +1,20 @@
+# id: c14-18-move-syllable-boundaries
+# schema: pinyin.full
+# options: page=3
+# user: clean
+T nihao
+M -1 s
+ASSERT_CURSOR 2
+M +1 s
+ASSERT_CURSOR 5
+M -2 s
+ASSERT_CURSOR 0
+M +2 s
+ASSERT_CURSOR 5
+M +1 s
+ASSERT_CURSOR 5
+M -2 s
+ASSERT_CURSOR 0
+ASSERT_PAGE 你好|拟好|你
+ESC
+ASSERT_IDLE

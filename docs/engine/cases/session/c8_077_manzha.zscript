@@ -1,0 +1,16 @@
+# id: c8-077-manzha
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T manzha
+P +2
+S 5
+EXPECT_COMMIT 螨
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT zha
+P +2
+S 3
+EXPECT_COMMIT 鲊
+ASSERT_EFFECTS commit
+ASSERT_IDLE

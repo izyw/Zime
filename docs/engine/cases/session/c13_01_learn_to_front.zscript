@@ -1,0 +1,16 @@
+# id: c13-01-learn-to-front
+# schema: pinyin.full
+# options: page=7
+# user: clean
+T nihao
+ASSERT_PAGE 你好|拟好|你|尼|泥|逆|拟
+S 1
+EXPECT_COMMIT 拟好
+ASSERT_EFFECTS commit+persist
+ASSERT_IDLE
+T nihao
+ASSERT_PAGE 拟好|你好|你|尼|泥|逆|拟
+S 0
+EXPECT_COMMIT 拟好
+ASSERT_EFFECTS commit+persist
+ASSERT_IDLE

@@ -1,0 +1,17 @@
+# id: c14-43-enter-on-empty-page-noop
+# schema: pinyin.full
+# options: page=3
+# user: clean
+T zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz
+ASSERT_PAGE -
+ENTER
+ASSERT_COMPOSING
+ASSERT_PAGE -
+ASSERT_EFFECTS none
+S 0
+ASSERT_COMPOSING
+ASSERT_PAGE -
+ASSERT_EFFECTS none
+ESC
+ASSERT_IDLE
+ASSERT_PAGE -

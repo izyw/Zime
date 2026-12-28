@@ -1,0 +1,21 @@
+# id: s15-option-hot-update
+# schema: pinyin.full
+# options: page=7
+T nihao
+ASSERT_PAGE 你好|拟好|你|尼|泥|逆|拟
+ASSERT_PREEDIT nihao
+OPT page=3
+ASSERT_PAGE 你好|拟好|你
+ASSERT_PREEDIT nihao
+ASSERT_COMPOSING
+OPT fuzzy=zh-z,ch-c,sh-s
+ASSERT_PREEDIT nihao
+OPT fuzzy=none page=7
+ASSERT_PAGE 你好|拟好|你|尼|泥|逆|拟
+OPT traditional=1
+ASSERT_PREEDIT nihao
+OPT traditional=0 emoji=1 emoji=0
+ASSERT_PAGE 你好|拟好|你|尼|泥|逆|拟
+ASSERT_PREEDIT nihao
+ESC
+ASSERT_IDLE

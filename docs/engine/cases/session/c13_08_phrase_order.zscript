@@ -1,0 +1,12 @@
+# id: c13-08-phrase-order
+# schema: pinyin.full
+# options: page=2
+# user: clean
+PHRASE dm 一条
+PHRASE dm 二条
+T dm
+ASSERT_PAGE 一条|二条
+S 1
+EXPECT_COMMIT 二条
+ASSERT_EFFECTS commit
+ASSERT_IDLE

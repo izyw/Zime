@@ -1,0 +1,11 @@
+# id: s25-learn-toggle-hot
+# schema: pinyin.full
+# options: page=3
+T nihao
+OPT learn=0
+ASSERT_PREEDIT nihao
+ASSERT_COMPOSING
+S 0
+EXPECT_COMMIT 你好
+ASSERT_EFFECTS commit
+ASSERT_IDLE

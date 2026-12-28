@@ -1,0 +1,1572 @@
+//! 候选流水线（P1：主词典 — 全拼切分 — 词图整句 — 前缀词/句 — 用户覆盖层；
+//! P2 起：模糊音派生 — 查等价音节码）。
+//!
+//! 后续将在此顺序上追加：简拼/纠错派生 → 英文/日期/短语/符号/Emoji → 简繁/置顶/过滤。
+//! `SessionOptions` 中尚未实现的开关先保留接口。
+//!
+//! 排序口径（api-v0 §5）：词图节点分之和，单字为兜底边。
+//! - 词条边：`edge_score = ln(权重) - WORD_EDGE_PENALTY`；
+//! - 单字边：`edge_score = ln(单字权重) - CHAR_EDGE_PENALTY`（单字只是兜底，远低于词边）；
+//! - 纯单字整句（路径中没有任何多字词边）再扣 `PURE_CHAR_SENTENCE_PENALTY`；
+//! - 部分提交候选（只覆盖输入前缀）每剩余一个音节扣 `UNCOVERED_SYLLABLE_PENALTY`，
+//!   并且只允许落在“最小音节数切分”的音节边界上（避免把 `shijie` 切成 `shi+ji+e`
+//!   后把 `实际` 当成合法前缀候选）；
+//! - 模糊命中（每条词边最多替换 1 个音节，见 `pinyin::fuzzy`）每替换一个音节扣
+//!   `FUZZY_SYLLABLE_PENALTY`，且不享受整词精确命中加成；
+//! - 整词精确命中（词典边恰覆盖整串且 `hit.cost == 0`）：2–3 音节加 `EXACT_WORD_BONUS`，
+//!   ≥4 音节长词加 `EXACT_LONG_WORD_BONUS`（`EXACT_LONG_WORD_MIN_SYLLABLES`）。
+
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+
+use crate::data::{Lex, Lookup, Schema, Workspace};
+use crate::pinyin;
+use crate::pinyin::fuzzy::FuzzyTable;
+use crate::rank::{
+    cmp_candidates, edge_score, ENGLISH_EXACT_BASE, ENGLISH_PREFIX_BASE, EXACT_LONG_WORD_BONUS,
+    EXACT_LONG_WORD_MIN_SYLLABLES, EXACT_WORD_BONUS, EXTRA_SYLLABLE_PENALTY, FUZZY_SYLLABLE_PENALTY,
+    MIXED_BASE_SCORE, PHRASE_BASE_SCORE, PIN_BOOST, PURE_CHAR_SENTENCE_PENALTY,
+    UNCOVERED_SYLLABLE_PENALTY,
+};
+use crate::types::{
+    Candidate, CandidateKind, CandidateSource, CodecKind, ExternalContext, Score, SessionOptions,
+    Span,
+};
+use crate::user::{user_base_score, user_bonus, UserOverlay, UserRecord};
+
+/// 候选流上限（超过后流截断，分页自然表现为 has_next=false）。
+pub const MAX_STREAM: usize = 256;
+/// 单条词边允许的最大音节数（长词覆盖足够；避免长输入下 O(k*L) 查询太宽）。
+pub const MAX_WORD_SYLLABLES: usize = 12;
+/// 每个前缀保留的整句候选束宽。
+const BEAM_WIDTH: usize = 8;
+/// 每条切分路径在每个位置保留的路径数。
+const SYLLABLE_PATHS: usize = 8;
+/// 单音节输入直接列出的词典条目上限（P2 C8：覆盖 8105 字表同音字数最多的音节，
+/// 最大为 `yi` 141 字，留余量 160；单音节输入因此可翻页选到该音节全部单字）。
+/// 多音节输入的首音节（`j == 1` 单字前缀）同样按此上限全量列出
+/// （P2 C8 逐字选：任意 ≥2 音节输入都能先选首音节的任意单字，消耗首音节后递归下一音节）；
+/// 多音节输入前缀（`j > 1`）直接在输入流里列出的词典条目数（含整词与前缀多字词：
+/// 整词直出可带出模糊命中的词典侧规范读音，前缀直出保证首段多字词候选进入流）。
+const DIRECT_PREFIX: usize = 8;
+const DIRECT_SINGLE_SYLLABLE: usize = 160;
+/// 完整覆盖输入时，每个切分路径额外列出的整句候选束数量。
+const FULL_BEAM_EMIT: usize = 4;
+/// 部分覆盖（前缀）时，每个切分路径列出的候选束数量。
+const PARTIAL_BEAM_EMIT: usize = 2;
+/// 英文前缀补全（仅无拼音切分时启用）最多列出的条数。
+const ENGLISH_PREFIX_LIMIT: usize = 16;
+/// 简拼（P2 C4）每个缩写码最多取出的词条数（按索引内已排好的词典顺序）。
+const ABBREV_PER_KEY: usize = 16;
+
+#[derive(Clone, Debug)]
+pub(crate) struct ScoredCandidate {
+    pub cand: Candidate,
+    /// 该候选消耗的原始输入结束字节偏移（仅本 crate 用于部分提交）。
+    pub raw_end: u32,
+    /// 模糊命中的规范音节 id（词典侧读音）；精确命中为 None（学习时按输入切分取码）。
+    pub canonical: Option<Vec<u16>>,
+    /// Emoji 附加上屏时的原词（学习记录用；无变换为 None，学习时回退到 `cand.text`）。
+    pub learn_text: Option<String>,
+    /// 上屏文本（与展示文本不同的候选使用，如自定义短语展示标题、上屏展开后的完整正文）；
+    /// 为 None 时上屏文本等于 `cand.text`。
+    pub commit_text: Option<String>,
+}
+
+/// 精确命中的词典条目用 `NO_VARIANT` 标记；其余为 `FuzzyHits.variants` 的下标。
+const NO_VARIANT: u16 = u16::MAX;
+
+#[derive(Clone, Copy)]
+struct FuzzyHit {
+    word_id: u32,
+    base: i32,
+    cost: u8,
+    variant: u16,
+}
+
+struct FuzzyHits {
+    hits: Vec<FuzzyHit>,
+    variants: Vec<Vec<u16>>,
+}
+
+/// 词典查询命中的统一视图（精确命中 `canonical = None`）。
+struct HitView<'a> {
+    word_id: u32,
+    base: i32,
+    cost: u8,
+    canonical: Option<&'a [u16]>,
+}
+
+enum Hits<'a> {
+    Exact(Lookup<'a>),
+    Fuzzy(FuzzyHits),
+}
+
+impl<'a> Hits<'a> {
+    fn len(&self) -> usize {
+        match self {
+            Hits::Exact(l) => l.len() as usize,
+            Hits::Fuzzy(f) => f.hits.len(),
+        }
+    }
+
+    fn get(&self, idx: usize) -> Option<HitView<'_>> {
+        match self {
+            Hits::Exact(l) => l.get(idx as u32).map(|(word_id, base)| HitView {
+                word_id,
+                base,
+                cost: 0,
+                canonical: None,
+            }),
+            Hits::Fuzzy(f) => f.hits.get(idx).map(|h| HitView {
+                word_id: h.word_id,
+                base: h.base,
+                cost: h.cost,
+                canonical: if h.variant == NO_VARIANT {
+                    None
+                } else {
+                    f.variants
+                        .get(h.variant as usize)
+                        .map(|v| v.as_slice())
+                },
+            }),
+        }
+    }
+}
+
+/// 用户层命中的一条记录（模糊开启时可来自等价码）。
+struct UserHit {
+    rec: UserRecord,
+    cost: u8,
+    variant: u16,
+}
+
+/// 生成 `span` 的模糊变体：每个位置最多替换 1 个音节（`cost = 1`），不含原样。
+fn fuzzy_variants(span_ids: &[u16], table: &FuzzyTable) -> Vec<Vec<u16>> {
+    let mut out = Vec::new();
+    if span_ids.len() > MAX_WORD_SYLLABLES {
+        return out;
+    }
+    for pos in 0..span_ids.len() {
+        let class = table.class(span_ids[pos]);
+        if class.len() <= 1 {
+            continue;
+        }
+        for &alt in class {
+            if alt == span_ids[pos] {
+                continue;
+            }
+            let mut v = span_ids.to_vec();
+            v[pos] = alt;
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// 合并精确查询与模糊变体查询的结果，按“基础分 − 模糊惩罚”降序取前 `want` 条。
+fn build_fuzzy_hits(
+    lex: &Lex,
+    span_ids: &[u16],
+    variants: Vec<Vec<u16>>,
+    want: usize,
+) -> FuzzyHits {
+    let mut hits: Vec<FuzzyHit> = Vec::with_capacity(want.saturating_mul(1 + variants.len()).min(256));
+    let collect = |l: Lookup<'_>, cost: u8, variant: u16, hits: &mut Vec<FuzzyHit>| {
+        let n = (l.len() as usize).min(want);
+        for idx in 0..n {
+            if let Some((word_id, base)) = l.get(idx as u32) {
+                hits.push(FuzzyHit {
+                    word_id,
+                    base,
+                    cost,
+                    variant,
+                });
+            }
+        }
+    };
+    collect(lex.lookup_exact(span_ids), 0, NO_VARIANT, &mut hits);
+    for (vi, v) in variants.iter().enumerate() {
+        // 变体下标受 u16 限制：每码变体数 ≤ 12 * 7，远小于 u16::MAX
+        collect(lex.lookup_exact(v), 1, vi as u16, &mut hits);
+    }
+    hits.sort_by(|a, b| {
+        let ea = a.base as i64 - FUZZY_SYLLABLE_PENALTY * a.cost as i64;
+        let eb = b.base as i64 - FUZZY_SYLLABLE_PENALTY * b.cost as i64;
+        eb.cmp(&ea)
+            .then_with(|| a.cost.cmp(&b.cost))
+            .then_with(|| a.word_id.cmp(&b.word_id))
+    });
+    hits.truncate(want);
+    FuzzyHits { hits, variants }
+}
+
+fn user_canonical<'a>(hits: &'a Hits<'_>, uh: &UserHit) -> Option<&'a [u16]> {
+    if uh.variant == NO_VARIANT {
+        return None;
+    }
+    match hits {
+        Hits::Fuzzy(f) => f.variants.get(uh.variant as usize).map(|v| v.as_slice()),
+        Hits::Exact(_) => None,
+    }
+}
+
+struct PathCtx<'a> {
+    /// 该输入所有合法切分里最少的音节数。
+    min_syl: usize,
+    /// 允许作为“部分提交”落点的字节偏移（最小音节数切分的音节边界）。
+    aligned: &'a [u32],
+}
+
+/// 一次候选生成的结果：候选流 + 预编辑展示用的规范切分（避免 Session 再切分一次）。
+pub(crate) struct Generated {
+    pub candidates: Vec<ScoredCandidate>,
+    pub preedit_path: Option<pinyin::SyllablePath>,
+}
+
+/// 日期/时间候选：同一触发词下按产出顺序递减 1 分（保持 lua 格式顺序）。
+fn date_candidate(text: &str, index: usize, raw: &str) -> Candidate {
+    Candidate {
+        text: text.to_string(),
+        comment: None,
+        source: CandidateSource::DateRule,
+        kind: CandidateKind::Date,
+        span: Span::new(0, raw.len() as u32),
+        score: Score(crate::rank::DATE_BASE_SCORE - index as i64),
+    }
+}
+
+/// 精确符号码候选（api-v0 §5/§7）：`symbols.bin` 中整串精确命中 `raw` 的那一组按表内顺序产出。
+/// 表情类文本（`is_emoji_text`）仅在 `SessionOptions.emoji` 打开时加入；关闭时过滤掉。
+/// 每项分数 `SYMBOL_BASE_SCORE - 表内过滤后序号`，作为流内正常项参与排序与分页。
+fn symbol_candidates(ws: &Workspace, raw: &str, emoji: bool) -> Vec<Candidate> {
+    let Some(data) = ws.symbols_data() else {
+        return Vec::new();
+    };
+    let Some(texts) = crate::symbols::lookup_group(data, raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(texts.len());
+    for text in texts {
+        let is_emoji = crate::symbols::is_emoji_text(text);
+        if is_emoji && !emoji {
+            continue;
+        }
+        let idx = out.len();
+        out.push(Candidate {
+            text: text.to_string(),
+            comment: None,
+            source: if is_emoji {
+                CandidateSource::EmojiTable
+            } else {
+                CandidateSource::SymbolTable
+            },
+            kind: if is_emoji {
+                CandidateKind::Emoji
+            } else {
+                CandidateKind::Symbol
+            },
+            span: Span::new(0, raw.len() as u32),
+            score: Score(crate::rank::SYMBOL_BASE_SCORE - idx as i64),
+        });
+    }
+    out
+}
+
+/// 英文词与中英混输候选（api-v0 §7，P2 C9）：
+/// - 混输表（按方案编码层分节）与英文主表都只做 `raw` 整串精确匹配（raw 已小写）；
+/// - 英文前缀补全仅在无拼音切分路径时启用（`prefix_allowed`，最多 `ENGLISH_PREFIX_LIMIT` 条）；
+/// - 混输基准 `MIXED_BASE_SCORE`、英文精确 `ENGLISH_EXACT_BASE`、前缀 `ENGLISH_PREFIX_BASE`，
+///   各自按枚举序号递减 1；源 `EnglishLexicon`、类 `English`，选择不学习、不写用户层。
+fn english_candidates(
+    ws: &Workspace,
+    codec_tag: u8,
+    raw: &str,
+    prefix_allowed: bool,
+) -> Vec<Candidate> {
+    let Some(data) = ws.english_data() else {
+        return Vec::new();
+    };
+    let end = raw.len() as u32;
+    let mut out: Vec<Candidate> = Vec::new();
+    let push = |out: &mut Vec<Candidate>, text: &str, score: i64| {
+        out.push(Candidate {
+            text: text.to_string(),
+            comment: None,
+            source: CandidateSource::EnglishLexicon,
+            kind: CandidateKind::English,
+            span: Span::new(0, end),
+            score: Score(score),
+        });
+    };
+    for (i, text) in crate::english::lookup_mix(data, codec_tag, raw).into_iter().enumerate() {
+        push(&mut out, text, MIXED_BASE_SCORE - i as i64);
+    }
+    for (i, text) in crate::english::lookup_exact(data, raw).into_iter().enumerate() {
+        push(&mut out, text, ENGLISH_EXACT_BASE - i as i64);
+    }
+    if prefix_allowed {
+        for (i, (_key, text, _w)) in
+            crate::english::lookup_prefix(data, raw, ENGLISH_PREFIX_LIMIT).into_iter().enumerate()
+        {
+            push(&mut out, text, ENGLISH_PREFIX_BASE - i as i64);
+        }
+    }
+    out
+}
+
+/// 简拼候选（P2 C4）：`abbrev.bin` 按每音节首字母缩写码查词典词条。
+/// - 输入先经 `expand_keys` 枚举 `zh/ch/sh` 合并/拆分两种解释；
+/// - 每个命中词条的分数沿用词典词边口径（`edge_score`：多字词扣词边惩罚、单字扣单字惩罚），
+///   同输入内按词典权重自然排序；若用户层已有同读音同词记录则加用户加成并改源为 `UserLearned`；
+/// - `span = (0, raw.len())`（无音节切分整串候选）、`canonical = 词典键的规范音节 id 序列`
+///   （学习时按规范读音记码）、可学习/可 Emoji 附加/可简繁转换（均走词条收尾）。
+fn abbrev_candidates(
+    ws: &Workspace,
+    lex: &Lex,
+    raw: &str,
+    user: Option<&UserOverlay>,
+) -> Vec<ScoredCandidate> {
+    let Some(data) = ws.abbrev_data() else {
+        return Vec::new();
+    };
+    let keys = crate::abbrev::expand_keys(raw);
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    let end = raw.len() as u32;
+    let mut map: HashMap<String, ScoredCandidate> = HashMap::new();
+    for k in &keys {
+        for hit in crate::abbrev::lookup(data, k, ABBREV_PER_KEY) {
+            let text = lex.word_text(hit.word_id);
+            if text.is_empty() {
+                continue;
+            }
+            let single = lex.word_is_single(hit.word_id);
+            let ids = lex.key_ids(hit.lex_key_idx as usize);
+            let mut score = edge_score(hit.score, single);
+            let mut used_user = false;
+            if let (Some(u), Some(ids_slice)) = (user, ids.as_deref()) {
+                // 删除墓碑：词典同键同词不再出现（重学或导入 word 清墓碑后恢复）。
+                if u.is_erased(ids_slice, text) {
+                    continue;
+                }
+                if let Some(rec) = u.lookup(ids_slice).into_iter().find(|r| r.text == text) {
+                    score += user_bonus(rec.count);
+                    used_user = true;
+                }
+                // 置顶：最高优先级分组（组内仍按原分）。
+                if u.is_pinned(ids_slice, text) {
+                    score += PIN_BOOST;
+                }
+            }
+            add_candidate(
+                &mut map,
+                Candidate {
+                    text: text.to_string(),
+                    comment: None,
+                    source: if used_user {
+                        CandidateSource::UserLearned
+                    } else {
+                        CandidateSource::Dictionary
+                    },
+                    kind: if single {
+                        CandidateKind::SingleChar
+                    } else {
+                        CandidateKind::Word
+                    },
+                    span: Span::new(0, end),
+                    score: Score(score),
+                },
+                end,
+                ids,
+            );
+        }
+    }
+    drain_scored(map)
+}
+
+/// 纠错候选（P2 C6）：仅全拼方案、原串为全小写字母且不是合法拼音时启用（无切分兜底）。
+/// - 先去冗：`dedupe_typo` 命中（`baiidu` → `baidu`）直接采用该纠正拼写；
+/// - 否则枚举换位/删字母得到的合法拼音（`shejih` → `sheji`），逐个以关闭纠错的选项走同一
+///   流水线取整串覆盖候选的首候选分，取最高且 ≥ `CORRECTION_MIN_SCORE` 的一个；
+/// - 输出保留纠正后拼写生成的候选流（`span = (0, raw.len())`、`raw_end = raw.len()`），
+///   规范音节 id 按纠正后拼写取（学习记纠正后的读音），预编辑回显原串（`preedit_path = None`）。
+fn correction_candidates(
+    ws: &Workspace,
+    schema: &Schema,
+    raw: &str,
+    opts: &SessionOptions,
+    user: Option<&UserOverlay>,
+    fuzzy: &FuzzyTable,
+    context: &ExternalContext,
+) -> Vec<ScoredCandidate> {
+    if schema.info.codec != CodecKind::Full
+        || raw.len() < 3
+        || !raw.bytes().all(|b| b.is_ascii_lowercase())
+    {
+        return Vec::new();
+    }
+    let alts = match crate::correction::dedupe_typo(raw) {
+        Some(d) => vec![d],
+        None => crate::correction::typo_alternatives(raw),
+    };
+    if alts.is_empty() {
+        return Vec::new();
+    }
+    let mut sub_opts = *opts;
+    sub_opts.correction = false;
+    let mut best: Option<(i64, String, Vec<ScoredCandidate>)> = None;
+    for alt in alts {
+        let alt_len = alt.len() as u32;
+        let gen = generate(ws, schema, &alt, &sub_opts, user, fuzzy, context);
+        let top = gen
+            .candidates
+            .iter()
+            .filter(|sc| sc.raw_end == alt_len)
+            .map(|sc| sc.cand.score.0)
+            .max();
+        let Some(top) = top else { continue };
+        if top < crate::correction::CORRECTION_MIN_SCORE {
+            continue;
+        }
+        if best.as_ref().map_or(true, |(b, _, _)| top > *b) {
+            best = Some((top, alt, gen.candidates));
+        }
+    }
+    let Some((_, alt, candidates)) = best else {
+        return Vec::new();
+    };
+    let alt_len = alt.len() as u32;
+    let raw_len = raw.len() as u32;
+    let ids = pinyin::codec::segment_for(CodecKind::Full, &alt, 1)
+        .into_iter()
+        .next()
+        .map(|p| p.ids);
+    let mut out = Vec::with_capacity(candidates.len());
+    for mut sc in candidates {
+        if sc.raw_end != alt_len {
+            continue;
+        }
+        sc.cand.span = Span::new(0, raw_len);
+        sc.raw_end = raw_len;
+        if sc.canonical.is_none() {
+            sc.canonical = ids.clone();
+        }
+        out.push(sc);
+    }
+    out
+}
+
+/// 简繁转换（就地改候选文本）：转换前文本记入 `learn_text`（若尚未记录，Emoji 原词优先），
+/// 学习与用户层因此仍记简体原词；`traditional.bin` 未登记时不做任何改动。
+fn apply_traditional(ws: &Workspace, list: &mut [ScoredCandidate]) {
+    let Some(tdata) = ws.traditional_data() else {
+        return;
+    };
+    let mut buf = String::new();
+    for sc in list.iter_mut() {
+        // 自定义短语是用户字面文本，不做简繁转换。
+        if sc.cand.source == CandidateSource::UserPhrase {
+            continue;
+        }
+        buf.clear();
+        if crate::traditional::convert(tdata, &sc.cand.text, &mut buf) {
+            let orig = std::mem::replace(&mut sc.cand.text, buf.clone());
+            if sc.learn_text.is_none() {
+                sc.learn_text = Some(orig);
+            }
+        }
+    }
+}
+
+/// 候选排序（分数降序 → tie-break 全序；同文本保留首次出现）。
+fn sort_candidates(list: &mut [ScoredCandidate]) {
+    list.sort_by(|a, b| {
+        cmp_candidates(&a.cand, &b.cand)
+            .then_with(|| a.raw_end.cmp(&b.raw_end))
+            .then_with(|| a.cand.span.end.cmp(&b.cand.span.end))
+    });
+}
+
+/// 排序后按文本去重：保留排序靠前（分数/序更优）的一条。
+/// 整串规则候选（如英文前缀补全的不同键可产出同一文本）与简繁转换（不同简体词可能
+/// 转换到同一繁体文本）都可能产生重复文本，按 api-v0 §5.5“去重按 text 精确”。
+fn dedup_by_text(list: &mut Vec<ScoredCandidate>) {
+    let mut seen: HashSet<String> = HashSet::with_capacity(list.len());
+    list.retain(|sc| seen.insert(sc.cand.text.clone()));
+}
+
+/// 词条类候选的收尾：Emoji 附加 → 简繁转换 → 排序 → 简繁去重 → 截断到 `MAX_STREAM`。
+/// 正常切分路径与简拼路径共用（两者都是词典/用户类词条候选）。
+fn finalize_word_candidates(
+    ws: &Workspace,
+    opts: &SessionOptions,
+    mut out: Vec<ScoredCandidate>,
+) -> Vec<ScoredCandidate> {
+    // Emoji 选项打开时，对词条类候选做「词 + 空格 + emoji」变换（api-v0 §5.6）。
+    // 学习与用户层仍记原词（`learn_text`），关闭 Emoji 后不会带出表情。
+    if opts.emoji {
+        for sc in out.iter_mut() {
+            if !matches!(
+                sc.cand.source,
+                CandidateSource::Dictionary
+                    | CandidateSource::UserLearned
+                    | CandidateSource::BuiltinPhrase
+            ) {
+                continue;
+            }
+            if let Some(v) = ws.emoji_value(&sc.cand.text) {
+                let text = v.to_string();
+                sc.learn_text = Some(std::mem::replace(&mut sc.cand.text, text));
+            }
+        }
+    }
+    // 简繁转换（api-v0 §7）：在 Emoji 附加之后作用于候选文本（英文/符号/Emoji 等表外字符不变）。
+    if opts.traditional {
+        apply_traditional(ws, &mut out);
+    }
+    sort_candidates(&mut out);
+    if opts.traditional {
+        dedup_by_text(&mut out);
+    }
+    out.truncate(MAX_STREAM);
+    out
+}
+
+/// 自定义短语候选（P2 C13）：`raw` 精确等于短语代码时产出（与拼音切分无关，始终参与）。
+/// - 展示文本为 `phrase_title(body)`（首行、≤24 字符），上屏文本为 `commit_text`（展开后的完整正文）；
+/// - 源 `UserPhrase`、类 `Phrase`；`span = (0, raw.len())`、`raw_end = raw.len()`（整串消耗）；
+/// - 分数 `PHRASE_BASE_SCORE - 同码内序号`（保持表内顺序），高于日期/符号/英文与普通词条、低于置顶；
+/// - 不学习、不写用户层（`Session::select` 对 `UserPhrase` 不产生 `Persist`），不做 Emoji/简繁变换。
+fn phrase_candidates(
+    user: Option<&UserOverlay>,
+    raw: &str,
+    context: &ExternalContext,
+) -> Vec<ScoredCandidate> {
+    let Some(u) = user.filter(|u| !u.is_empty()) else {
+        return Vec::new();
+    };
+    let bodies = u.phrases_for(raw);
+    if bodies.is_empty() {
+        return Vec::new();
+    }
+    let end = raw.len() as u32;
+    let mut seen: HashSet<String> = HashSet::with_capacity(bodies.len());
+    let mut out = Vec::with_capacity(bodies.len());
+    for (idx, body) in bodies.iter().enumerate() {
+        let title = crate::user::phrase_title(body);
+        // 同码多条短语标题可能相同：保留表内靠前的一条。
+        if !seen.insert(title.clone()) {
+            continue;
+        }
+        let commit = crate::user::expand_phrase(body, context.now.as_ref());
+        out.push(ScoredCandidate {
+            cand: Candidate {
+                text: title,
+                comment: None,
+                source: CandidateSource::UserPhrase,
+                kind: CandidateKind::Phrase,
+                span: Span::new(0, end),
+                score: Score(PHRASE_BASE_SCORE - idx as i64),
+            },
+            raw_end: end,
+            canonical: None,
+            learn_text: None,
+            commit_text: Some(commit),
+        });
+    }
+    out
+}
+
+/// 为当前输入生成有序候选流（去重后按 tie-break 全序，截断到 `MAX_STREAM`）。
+pub(crate) fn generate(
+    ws: &Workspace,
+    schema: &Schema,
+    raw: &str,
+    opts: &SessionOptions,
+    user: Option<&UserOverlay>,
+    fuzzy: &FuzzyTable,
+    context: &ExternalContext,
+) -> Generated {
+    if raw.is_empty() {
+        return Generated {
+            candidates: Vec::new(),
+            preedit_path: None,
+        };
+    }
+    // 自定义短语（P2 C13）：代码整串精确命中时产出（置顶词可高于短语，其余候选均低于短语）。
+    let mut phrase_cands = crate::prof::timed(crate::prof::STAGE_TRANSLATE, || {
+        phrase_candidates(user, raw, context)
+    });
+    // 日期/时间触发词（整串匹配）：由注入的时间算出；未注入时间则不产出。
+    let date_cands: Vec<String> = match context.now {
+        Some(now) => crate::date::candidates(raw, &now, context.utc_offset_minutes)
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    // 精确符号码（整串匹配）：`symbols.bin` 未登记或未命中时为空。
+    let sym_cands = crate::prof::timed(crate::prof::STAGE_TRANSLATE, || {
+        symbol_candidates(ws, raw, opts.emoji)
+    });
+    let paths = crate::prof::timed(crate::prof::STAGE_SEGMENT, || {
+        pinyin::codec::segment_for(schema.info.codec, raw, SYLLABLE_PATHS)
+    });
+    // 英文/混输候选（整串精确；前缀补全仅在无拼音切分时启用）。
+    let eng_cands = crate::prof::timed(crate::prof::STAGE_TRANSLATE, || {
+        english_candidates(ws, schema.info.codec.tag(), raw, paths.is_empty())
+    });
+    if paths.is_empty() {
+        // 无拼音切分路径（如全拼下的 `rq`、`ok`、`github`）：日期、精确符号与英文候选可直接成流，预编辑回显原键串。
+        if date_cands.is_empty() && sym_cands.is_empty() && eng_cands.is_empty() {
+            // 简拼（P2 C4）：仅当无拼音切分且日期/符号/英文候选均未命中时启用
+            // （`rq`/`ts`/`ok`/`xguang` 等规则与英文触发词保持原有优先）。
+            if opts.abbrev {
+                let user = user.filter(|u| !u.is_empty());
+                let abbrev = crate::prof::timed(crate::prof::STAGE_TRANSLATE, || {
+                    abbrev_candidates(ws, &schema.lex, raw, user)
+                });
+                if !abbrev.is_empty() {
+                    // 自定义短语精确命中始终并入（分数高于简拼词条，仍由统一排序决出顺序；
+                    // 同文本保留分数更高者，避免短语标题与简拼词条重复展示）。
+                    let combined = merge_scored(abbrev, std::mem::take(&mut phrase_cands));
+                    let candidates = crate::prof::timed(crate::prof::STAGE_SORT, || {
+                        finalize_word_candidates(ws, opts, combined)
+                    });
+                    return Generated {
+                        candidates,
+                        preedit_path: None,
+                    };
+                }
+            }
+            // 纠错（P2 C6）：简拼也未命中的非法拼写兜底纠正手误（仅在 `correction` 开启时）。
+            if opts.correction {
+                let corrected = crate::prof::timed(crate::prof::STAGE_TRANSLATE, || {
+                    correction_candidates(ws, schema, raw, opts, user, fuzzy, context)
+                });
+                if !corrected.is_empty() {
+                    let mut combined = if phrase_cands.is_empty() {
+                        corrected
+                    } else {
+                        merge_scored(phrase_cands, corrected)
+                    };
+                    combined.truncate(MAX_STREAM);
+                    return Generated {
+                        candidates: combined,
+                        preedit_path: None,
+                    };
+                }
+            }
+            return Generated {
+                candidates: phrase_cands,
+                preedit_path: None,
+            };
+        }
+        let mut extra: Vec<ScoredCandidate> =
+            Vec::with_capacity(date_cands.len() + sym_cands.len() + eng_cands.len());
+        for (i, text) in date_cands.iter().enumerate() {
+            extra.push(ScoredCandidate {
+                cand: date_candidate(text, i, raw),
+                raw_end: raw.len() as u32,
+                canonical: None,
+                learn_text: None,
+                commit_text: None,
+            });
+        }
+        for cand in sym_cands {
+            extra.push(ScoredCandidate {
+                cand,
+                raw_end: raw.len() as u32,
+                canonical: None,
+                learn_text: None,
+                commit_text: None,
+            });
+        }
+        for cand in eng_cands {
+            extra.push(ScoredCandidate {
+                cand,
+                raw_end: raw.len() as u32,
+                canonical: None,
+                learn_text: None,
+                commit_text: None,
+            });
+        }
+        // 自定义短语并入（分数 40×SCALE 高于日期/符号/英文，排序后置于最前；
+        // 同文本保留更高分，短语标题不会与日期/英文候选重复展示）。
+        let mut candidates = if phrase_cands.is_empty() {
+            extra
+        } else {
+            merge_scored(phrase_cands, extra)
+        };
+        sort_candidates(&mut candidates);
+        // 英文精确/混输/前缀候选来自不同键与表节，可能产出同一文本；排序后先按文本去重
+        // （保留分数/序更优者），简繁转换后再去重一次。见 api-v0 §5.5。
+        dedup_by_text(&mut candidates);
+        if opts.traditional {
+            apply_traditional(ws, &mut candidates);
+            sort_candidates(&mut candidates);
+            dedup_by_text(&mut candidates);
+        }
+        candidates.truncate(MAX_STREAM);
+        return Generated {
+            candidates,
+            preedit_path: None,
+        };
+    }
+    let preedit_path = paths.first().cloned();
+    // 最小音节数切分决定“合法前缀边界”。
+    let min_syl = paths.iter().map(|p| p.ids.len()).min().unwrap_or(0);
+    let mut aligned: Vec<u32> = Vec::new();
+    for p in &paths {
+        if p.ids.len() == min_syl {
+            for &be in &p.byte_ends {
+                if !aligned.contains(&be) {
+                    aligned.push(be);
+                }
+            }
+        }
+    }
+    let ctx = PathCtx {
+        min_syl,
+        aligned: &aligned,
+    };
+    let user = user.filter(|u| !u.is_empty());
+    let mut map: HashMap<String, ScoredCandidate> = HashMap::with_capacity(256);
+    // P2 C8：多个切分路径可能共享同一首音节（相同的首音节字节边界）；首音节全量单字
+    // 只需由首个路径直接列出一次，其余路径不再重复扫描/写入（逐字选可达性不变）。
+    let mut direct_first_done: HashSet<u32> = HashSet::new();
+    // 束文本字节区在各切分路径间复用（每路径入口清空，容量保留）。
+    let mut beam_arena: Vec<u8> = Vec::with_capacity(1024);
+    // 非首位置跨度的词典边表缓存：不同切分路径常共享同一段音节序列。
+    let mut span_cache: HashMap<SpanKey, CachedEdges> = HashMap::new();
+    crate::prof::timed(crate::prof::STAGE_TRANSLATE, || {
+        for path in &paths {
+            translate_path(
+                schema,
+                raw,
+                path,
+                &ctx,
+                user,
+                fuzzy,
+                &mut map,
+                &mut direct_first_done,
+                &mut beam_arena,
+                &mut span_cache,
+            );
+        }
+        // 日期候选与词典候选叠加（双拼键位下触发词也可能解码成音节，由分数决出前后）。
+        for (i, text) in date_cands.iter().enumerate() {
+            add_candidate(
+                &mut map,
+                date_candidate(text, i, raw),
+                raw.len() as u32,
+                None,
+            );
+        }
+        // 精确符号码候选：作为流内正常项参与排序（分数高于词典词条，不替换词条）。
+        for cand in sym_cands {
+            add_candidate(&mut map, cand, raw.len() as u32, None);
+        }
+        // 英文精确词与混输词：有拼音切分时没有前缀补全；混输基准 0 分、英文精确沉底（中文优先）。
+        for cand in eng_cands {
+            add_candidate(&mut map, cand, raw.len() as u32, None);
+        }
+    });
+    // 自定义短语精确命中（分数 40×SCALE，高于普通词条；若同文本置顶词更优则由置顶词胜出）。
+    for sc in phrase_cands {
+        add_scored(&mut map, sc);
+    }
+    let out: Vec<ScoredCandidate> =
+        crate::prof::timed(crate::prof::STAGE_SORT, || {
+            finalize_word_candidates(ws, opts, drain_scored(map))
+        });
+    Generated {
+        candidates: out,
+        preedit_path,
+    }
+}
+
+fn add_scored(map: &mut HashMap<String, ScoredCandidate>, mut sc: ScoredCandidate) {
+    // 候选表以 `String` 键保存文本、值内 `cand.text` 保持空串（取出时由 `drain_scored`
+    // 回填），插入与去重都不再克隆/复制文本（长输入每步数百候选，省下大量分配）。
+    if let Some(old) = map.get_mut(sc.cand.text.as_str()) {
+        let ord = crate::rank::cmp_candidate_with_text(&sc.cand, &old.cand, sc.cand.text.as_str())
+            .then_with(|| sc.raw_end.cmp(&old.raw_end))
+            .then_with(|| old.cand.span.end.cmp(&sc.cand.span.end));
+        if ord == Ordering::Less {
+            sc.cand.text.clear();
+            *old = sc;
+        }
+    } else {
+        let key = std::mem::take(&mut sc.cand.text);
+        map.insert(key, sc);
+    }
+}
+
+/// 取出候选表并把键上的文本回填到 `cand.text`（配合 `add_scored` 的键存文本约定）。
+fn drain_scored(map: HashMap<String, ScoredCandidate>) -> Vec<ScoredCandidate> {
+    map.into_iter()
+        .map(|(key, mut sc)| {
+            sc.cand.text = key;
+            sc
+        })
+        .collect()
+}
+
+fn add_candidate(
+    map: &mut HashMap<String, ScoredCandidate>,
+    cand: Candidate,
+    raw_end: u32,
+    canonical: Option<Vec<u16>>,
+) {
+    add_scored(
+        map,
+        ScoredCandidate {
+            cand,
+            raw_end,
+            canonical,
+            learn_text: None,
+            commit_text: None,
+        },
+    );
+}
+
+/// 合并两批候选并按文本去重（保留分数/序更优者），返回按 `sort_candidates` 排序的列表。
+/// `b` 为空时原样返回 `a`（不改变无短语时的既有路径顺序与开销）。
+fn merge_scored(
+    mut a: Vec<ScoredCandidate>,
+    b: Vec<ScoredCandidate>,
+) -> Vec<ScoredCandidate> {
+    if b.is_empty() {
+        return a;
+    }
+    let mut map: HashMap<String, ScoredCandidate> = HashMap::with_capacity(a.len() + b.len());
+    for sc in a.drain(..) {
+        add_scored(&mut map, sc);
+    }
+    for sc in b {
+        add_scored(&mut map, sc);
+    }
+    let mut out: Vec<ScoredCandidate> = drain_scored(map);
+    sort_candidates(&mut out);
+    out
+}
+
+/// 束候选：文本不单独分配字符串，而是以 UTF-8 字节切片存放在该切分路径的
+/// 字节区 `arena` 中（`arena[off..off+len]`）。长输入每步原本有数千次
+/// `String` 拼接分配，改为 arena 追加后整步分配次数降一个数量级。
+#[derive(Clone, Copy)]
+struct BeamState {
+    score: i64,
+    off: u32,
+    len: u32,
+    used_user: bool,
+    /// 路径里已经用到的多字词边数量（0 表示纯单字串，仅作兜底整句）。
+    word_edges: u32,
+}
+
+#[inline]
+fn beam_bytes<'a>(arena: &'a [u8], st: &BeamState) -> &'a [u8] {
+    &arena[st.off as usize..(st.off + st.len) as usize]
+}
+
+/// 比较“`arena[poff..poff+plen]` 拼接 `edge`”与 `other` 的字节序（字典序）。
+/// 拆成两段切片比较，交给 `memcmp`（中文长词共享前缀时逐字节循环开销明显）。
+#[inline]
+fn concat_cmp(arena: &[u8], poff: u32, plen: u32, edge: &[u8], other: &[u8]) -> Ordering {
+    let plen = plen as usize;
+    if plen > 0 {
+        let p = &arena[poff as usize..poff as usize + plen];
+        let m = plen.min(other.len());
+        match p[..m].cmp(&other[..m]) {
+            Ordering::Equal => {}
+            ord => return ord,
+        }
+        if plen > other.len() {
+            return Ordering::Greater;
+        }
+    }
+    edge.cmp(&other[plen..])
+}
+
+/// 把 `arena[prefix_off..prefix_off+prefix_len]` + `edge` 作为新束文本插入有序束表
+/// （按 `(score 降序, text 字节序升序)`，同文本去重保留高分/先到者，至多 `BEAM_WIDTH` 条）。
+/// 未被接纳（重复且分数不更高，或满且排在末位之后）时不在 arena 中分配任何字节。
+fn add_beam(
+    list: &mut Vec<BeamState>,
+    arena: &mut Vec<u8>,
+    prefix_off: u32,
+    prefix_len: u32,
+    edge: &str,
+    score: i64,
+    used_user: bool,
+    word_edges: u32,
+) {
+    let edge_b = edge.as_bytes();
+    let new_len = prefix_len as usize + edge_b.len();
+    // 束已满且分数严格低于末位：连字节比较都不必做。若与末位同分仍需按字典序比较。
+    if list.len() >= BEAM_WIDTH && score < list[BEAM_WIDTH - 1].score {
+        return;
+    }
+    let mut dup: Option<usize> = None;
+    for (idx, b) in list.iter().enumerate() {
+        if b.len as usize == new_len {
+            let ob = beam_bytes(arena, b);
+            if concat_cmp(arena, prefix_off, prefix_len, edge_b, ob) == Ordering::Equal {
+                dup = Some(idx);
+                break;
+            }
+        }
+    }
+    if let Some(pos) = dup {
+        if score <= list[pos].score {
+            return;
+        }
+        list.remove(pos);
+    } else if list.len() >= BEAM_WIDTH {
+        let last = &list[BEAM_WIDTH - 1];
+        if score < last.score {
+            return;
+        }
+        if score == last.score {
+            let ob = beam_bytes(arena, last);
+            if concat_cmp(arena, prefix_off, prefix_len, edge_b, ob) != Ordering::Less {
+                return;
+            }
+        }
+    }
+    let mut pos = list.len();
+    while pos > 0 {
+        let prev = &list[pos - 1];
+        let before = prev.score > score || {
+            let pb = beam_bytes(arena, prev);
+            prev.score == score
+                && concat_cmp(arena, prefix_off, prefix_len, edge_b, pb) == Ordering::Greater
+        };
+        if before {
+            break;
+        }
+        pos -= 1;
+    }
+    let start = arena.len();
+    arena.resize(start + new_len, 0);
+    if prefix_len > 0 {
+        arena.copy_within(
+            prefix_off as usize..(prefix_off + prefix_len) as usize,
+            start,
+        );
+    }
+    arena[start + prefix_len as usize..start + new_len].copy_from_slice(edge_b);
+    list.insert(
+        pos,
+        BeamState {
+            score,
+            off: start as u32,
+            len: new_len as u32,
+            used_user,
+            word_edges,
+        },
+    );
+    if list.len() > BEAM_WIDTH {
+        list.pop();
+    }
+}
+
+struct EdgeWord<'a> {
+    /// 词典边借用 `Lex` 里的词文本（不分配）；用户/置顶边为自有字符串。
+    text: Cow<'a, str>,
+    score: i64,
+    used_user: bool,
+    is_single: bool,
+    /// 词典词条 id（跨切分路径缓存边表用）；非词典边为 0。
+    word_id: u32,
+}
+
+/// 跨切分路径缓存的单个跨度的词典边表（仅 `i > 0`、无用户层、未开模糊时启用：
+/// 此时边分只取决于词典命中，与路径其余部分无关；长输入多路径会大量复用相同跨度）。
+#[derive(Clone, Copy)]
+struct CachedEdge {
+    word_id: u32,
+    score: i64,
+    is_single: bool,
+}
+
+impl CachedEdge {
+    const EMPTY: CachedEdge = CachedEdge {
+        word_id: 0,
+        score: 0,
+        is_single: false,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct CachedEdges {
+    items: [CachedEdge; 2],
+    len: u8,
+}
+
+impl CachedEdges {
+    fn empty() -> Self {
+        CachedEdges {
+            items: [CachedEdge::EMPTY; 2],
+            len: 0,
+        }
+    }
+}
+
+/// 跨度的音节序列键（内联定长，避免每个缓存项一次堆分配；跨度不超过 `MAX_WORD_SYLLABLES`）。
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SpanKey {
+    ids: [u16; MAX_WORD_SYLLABLES],
+    len: u8,
+}
+
+impl SpanKey {
+    #[inline]
+    fn new(ids: &[u16]) -> Self {
+        let mut key = [0u16; MAX_WORD_SYLLABLES];
+        key[..ids.len()].copy_from_slice(ids);
+        SpanKey {
+            ids: key,
+            len: ids.len() as u8,
+        }
+    }
+}
+
+/// 计算一个候选的最终排序分并写入候选表。
+///
+/// `path_syl` 是该切分路径的音节总数，`covered` 是该候选覆盖的音节数；
+/// `word_edges` 是组成该候选的路径中多字词边的数量（0 且覆盖 ≥ 2 音节 = 纯单字整句）。
+#[allow(clippy::too_many_arguments)]
+fn emit_candidate(
+    map: &mut HashMap<String, ScoredCandidate>,
+    text: String,
+    single: bool,
+    used_user: bool,
+    base_score: i64,
+    span_end: u32,
+    raw_end: u32,
+    path_syl: usize,
+    covered: usize,
+    word_edges: u32,
+    min_syl: usize,
+    canonical: Option<&[u16]>,
+) {
+    let mut score = base_score;
+    if covered == path_syl {
+        if word_edges == 0 && path_syl >= 2 {
+            score -= PURE_CHAR_SENTENCE_PENALTY;
+        }
+    } else {
+        score -= UNCOVERED_SYLLABLE_PENALTY * (path_syl - covered) as i64;
+    }
+    if min_syl >= 2 && path_syl > min_syl {
+        score -= EXTRA_SYLLABLE_PENALTY * (path_syl - min_syl) as i64;
+    }
+    let kind = if single {
+        CandidateKind::SingleChar
+    } else {
+        CandidateKind::Word
+    };
+    let source = if used_user {
+        CandidateSource::UserLearned
+    } else {
+        CandidateSource::Dictionary
+    };
+    add_candidate(
+        map,
+        Candidate {
+            text,
+            comment: None,
+            source,
+            kind,
+            span: Span::new(0, span_end),
+            score: Score(score),
+        },
+        raw_end,
+        canonical.map(|c| c.to_vec()),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn translate_path<'a>(
+    schema: &'a Schema,
+    raw: &str,
+    path: &pinyin::SyllablePath,
+    ctx: &PathCtx<'_>,
+    user: Option<&UserOverlay>,
+    fuzzy: &FuzzyTable,
+    map: &mut HashMap<String, ScoredCandidate>,
+    direct_first_done: &mut HashSet<u32>,
+    beam_arena: &mut Vec<u8>,
+    span_cache: &mut HashMap<SpanKey, CachedEdges>,
+) {
+    let ids = &path.ids;
+    let k = ids.len();
+    if k == 0 || raw.len() < path.byte_ends[k - 1] as usize {
+        return;
+    }
+    beam_arena.clear();
+    let mut beams: Vec<Vec<BeamState>> = vec![Vec::new(); k + 1];
+    // 每个跨度复用的边缓冲（避免每跨度一次 Vec 分配）。
+    let mut edges_buf: Vec<EdgeWord<'a>> = Vec::with_capacity(8);
+    beams[0].push(BeamState {
+        score: 0,
+        off: 0,
+        len: 0,
+        used_user: false,
+        word_edges: 0,
+    });
+    for i in 0..k {
+        if beams[i].is_empty() {
+            continue;
+        }
+        if i > 0 {
+            // 部分覆盖（前缀）候选：只在最小音节数切分的音节边界上放行
+            let raw_end = path.byte_ends[i - 1];
+            if ctx.aligned.contains(&raw_end) {
+                for b in beams[i].iter().take(PARTIAL_BEAM_EMIT) {
+                    let btxt = std::str::from_utf8(beam_bytes(&beam_arena, b)).unwrap_or("");
+                    // 删除墓碑同样过滤“单字拼接”复现的同文本（如删“你好”后 你+好 不得复活）。
+                    if let Some(u) = user {
+                        if u.is_erased(&ids[..i], btxt) {
+                            continue;
+                        }
+                    }
+                    let single = btxt.chars().count() == 1;
+                    emit_candidate(
+                        map,
+                        btxt.to_string(),
+                        single,
+                        b.used_user,
+                        b.score,
+                        i as u32,
+                        raw_end,
+                        k,
+                        i,
+                        b.word_edges,
+                        ctx.min_syl,
+                        None,
+                    );
+                }
+            }
+        }
+        let states: Vec<BeamState> = std::mem::take(&mut beams[i]);
+        let max_j = (i + MAX_WORD_SYLLABLES).min(k);
+        for j in (i + 1)..=max_j {
+            let span_ids = &ids[i..j];
+            let mut direct_limit = if i == 0 {
+                // P2 C8：单音节整串与多音节首音节（`j == 1`）都列出该音节全部单字
+                //（逐字选生僻字/同音字）；其余前缀只列前 `DIRECT_PREFIX` 条词候选。
+                if k == 1 || j == 1 {
+                    DIRECT_SINGLE_SYLLABLE
+                } else {
+                    DIRECT_PREFIX
+                }
+            } else {
+                0
+            };
+            let raw_end_j = path.byte_ends[j - 1];
+            let is_full = j == k;
+            let aligned_end = ctx.aligned.contains(&raw_end_j);
+            // 多音节输入的首音节单字（`i==0 && j==1 && k>1`）按首音节字节边界去重：
+            // 同一首音节被多个切分路径共享时只由首个路径全量列出，其余路径只留 DP 边。
+            if i == 0 && j == 1 && k > 1 && (is_full || aligned_end) {
+                if !direct_first_done.insert(raw_end_j) {
+                    direct_limit = 0;
+                }
+            }
+            let need_direct = i == 0 && direct_limit > 0 && (is_full || aligned_end);
+            // 需要查看的条目上限：direct 候选数或 DP 边数；词典条目已按分数降序，
+            // 只有开头的前缀候选才多扫。
+            let want = if need_direct {
+                direct_limit.max(2)
+            } else if i == 0 && k == 1 {
+                DIRECT_SINGLE_SYLLABLE
+            } else {
+                2
+            };
+            // 非首位置跨度在无用户层、未开模糊时，词典边表只取决于该跨度的音节序列，
+            // 可跨切分路径复用（省去重复 lookup 与发射）。
+            let cacheable = i > 0 && user.is_none() && !fuzzy.enabled();
+            let mut cached = false;
+            if cacheable {
+                if let Some(ce) = span_cache.get(&SpanKey::new(span_ids)) {
+                    if ce.len == 0 {
+                        continue;
+                    }
+                    edges_buf.clear();
+                    for idx in 0..ce.len as usize {
+                        let c = &ce.items[idx];
+                        edges_buf.push(EdgeWord {
+                            text: Cow::Borrowed(schema.lex.word_text(c.word_id)),
+                            score: c.score,
+                            used_user: false,
+                            is_single: c.is_single,
+                            word_id: c.word_id,
+                        });
+                    }
+                    cached = true;
+                }
+            }
+            let (hits, user_records) = if cached {
+                (Hits::Exact(schema.lex.lookup_exact(&[])), Vec::new())
+            } else {
+                crate::prof::timed(crate::prof::STAGE_LOOKUP, || {
+                if fuzzy.enabled() {
+                    let variants = fuzzy_variants(span_ids, fuzzy);
+                    let hits = Hits::Fuzzy(build_fuzzy_hits(
+                        &schema.lex,
+                        span_ids,
+                        variants.clone(),
+                        want,
+                    ));
+                    let mut user_records: Vec<UserHit> = match user {
+                        Some(u) => u
+                            .lookup(span_ids)
+                            .into_iter()
+                            .map(|rec| UserHit {
+                                rec,
+                                cost: 0,
+                                variant: NO_VARIANT,
+                            })
+                            .collect(),
+                        None => Vec::new(),
+                    };
+                    if let Some(u) = user {
+                        for (vi, v) in variants.iter().enumerate() {
+                            for rec in u.lookup(v) {
+                                if user_records.iter().any(|x| x.rec.text == rec.text) {
+                                    continue;
+                                }
+                                user_records.push(UserHit {
+                                    rec,
+                                    cost: 1,
+                                    variant: vi as u16,
+                                });
+                            }
+                        }
+                        user_records.sort_by(|a, b| {
+                            b.rec
+                                .count
+                                .cmp(&a.rec.count)
+                                .then_with(|| a.rec.text.cmp(&b.rec.text))
+                        });
+                    }
+                    (hits, user_records)
+                } else {
+                    let lookup = schema.lex.lookup_exact(span_ids);
+                    // 用户覆盖层里该码的已学词
+                    let user_records = match user {
+                        Some(u) => u
+                            .lookup(span_ids)
+                            .into_iter()
+                            .map(|rec| UserHit {
+                                rec,
+                                cost: 0,
+                                variant: NO_VARIANT,
+                            })
+                            .collect(),
+                        None => Vec::new(),
+                    };
+                    (Hits::Exact(lookup), user_records)
+                }
+            })
+            };
+            if !cached {
+            // 该码下的置顶词（精确键；模糊变体不参与置顶查找）。
+            let pinned: Vec<String> = match user {
+                Some(u) => u.pins_for(span_ids),
+                None => Vec::new(),
+            };
+            if hits.len() == 0 && user_records.is_empty() && pinned.is_empty() {
+                if cacheable {
+                    span_cache.insert(SpanKey::new(span_ids), CachedEdges::empty());
+                }
+                continue;
+            }
+            let dict_scan = want.min(hits.len());
+            edges_buf.clear();
+            let edges: &mut Vec<EdgeWord<'a>> = &mut edges_buf;
+            crate::prof::timed(crate::prof::STAGE_EMIT, || {
+                let mut direct_emitted = 0usize;
+                for idx in 0..dict_scan {
+                    let Some(hit) = hits.get(idx) else {
+                        break;
+                    };
+                    let word_id = hit.word_id;
+                    let text = schema.lex.word_text(word_id);
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let key_ids: &[u16] = hit.canonical.unwrap_or(span_ids);
+                    if let Some(u) = user {
+                        // 删除墓碑：词典同键同词不再出现（重学或导入 word 清墓碑后恢复）。
+                        if u.is_erased(key_ids, text) {
+                            continue;
+                        }
+                    }
+                    let single = schema.lex.word_is_single(word_id);
+                    let mut score = hit.base as i64;
+                    let mut used_user = false;
+                    if let Some(rec) = user_records.iter().find(|r| r.rec.text == text) {
+                        score += user_bonus(rec.rec.count);
+                        used_user = true;
+                    }
+                    let mut es = edge_score(score as i32, single)
+                        - FUZZY_SYLLABLE_PENALTY * hit.cost as i64;
+                    // 整词精确命中：词典词恰好覆盖整个输入（最小音节数切分）时加成；
+                    // 模糊命中不给“精确”加成。≥4 音节长词用更强加成（压过同音拆词拼接），
+                    // 2–3 音节短词维持基础加成（不扰乱短词/模糊词/页序关系）。
+                    if i == 0 && j == k && k == ctx.min_syl && k >= 2 && !single && hit.cost == 0 {
+                        es += if k >= EXACT_LONG_WORD_MIN_SYLLABLES {
+                            EXACT_LONG_WORD_BONUS
+                        } else {
+                            EXACT_WORD_BONUS
+                        };
+                    }
+                    // 置顶：最高优先级分组（PIN_BOOST 远大于普通词分差，组内仍按原分）。
+                    if let Some(u) = user {
+                        if u.is_pinned(key_ids, text) {
+                            es += PIN_BOOST;
+                        }
+                    }
+                    // 直接作为前缀词候选（从输入开头起算）
+                    if need_direct && direct_emitted < direct_limit {
+                        emit_candidate(
+                            map,
+                            text.to_string(),
+                            single,
+                            used_user,
+                            es,
+                            j as u32,
+                            raw_end_j,
+                            k,
+                            j,
+                            if single { 0 } else { 1 },
+                            ctx.min_syl,
+                            hit.canonical,
+                        );
+                        direct_emitted += 1;
+                    }
+                    // 参与 DP 的边只需要每个码的少量高分条目
+                    if edges.len() < 2 {
+                        edges.push(EdgeWord {
+                            text: Cow::Borrowed(text),
+                            score: es,
+                            used_user,
+                            is_single: single,
+                            word_id,
+                        });
+                    }
+                    if edges.len() >= 2 && (!need_direct || direct_emitted >= direct_limit) {
+                        break;
+                    }
+                }
+                for uh in user_records.iter().take(3) {
+                    let rec = &uh.rec;
+                    let single = rec.text.chars().count() == 1;
+                    let mut es = edge_score(user_base_score(rec.count) as i32, single)
+                        - FUZZY_SYLLABLE_PENALTY * uh.cost as i64;
+                    if let Some(u) = user {
+                        let key_ids = user_canonical(&hits, uh).unwrap_or(span_ids);
+                        if u.is_pinned(key_ids, &rec.text) {
+                            es += PIN_BOOST;
+                        }
+                    }
+                    if i == 0 && direct_emitted < direct_limit.max(2) && (is_full || aligned_end)
+                    {
+                        emit_candidate(
+                            map,
+                            rec.text.clone(),
+                            single,
+                            true,
+                            es,
+                            j as u32,
+                            raw_end_j,
+                            k,
+                            j,
+                            if single { 0 } else { 1 },
+                            ctx.min_syl,
+                            user_canonical(&hits, uh),
+                        );
+                        direct_emitted += 1;
+                    }
+                    edges.push(EdgeWord {
+                        text: Cow::Owned(rec.text.clone()),
+                        score: es,
+                        used_user: true,
+                        is_single: single,
+                        word_id: 0,
+                    });
+                }
+                // 仅存在于置顶表的词（词典未收/已删/未学/超出扫描限额）：作为用户词边补入并带置顶加成；
+                // 若词典或用户记录已产出同词则已在上面加过分，这里跳过。
+                for ptext in &pinned {
+                    if edges.iter().any(|e| e.text.as_ref() == ptext.as_str()) {
+                        continue;
+                    }
+                    let single = ptext.chars().count() == 1;
+                    let es = edge_score(user_base_score(1) as i32, single) + PIN_BOOST;
+                    if i == 0 && direct_emitted < direct_limit.max(2) && (is_full || aligned_end)
+                    {
+                        emit_candidate(
+                            map,
+                            ptext.clone(),
+                            single,
+                            true,
+                            es,
+                            j as u32,
+                            raw_end_j,
+                            k,
+                            j,
+                            if single { 0 } else { 1 },
+                            ctx.min_syl,
+                            None,
+                        );
+                        direct_emitted += 1;
+                    }
+                    edges.push(EdgeWord {
+                        text: Cow::Owned(ptext.clone()),
+                        score: es,
+                        used_user: true,
+                        is_single: single,
+                        word_id: 0,
+                    });
+                }
+            });
+            if edges_buf.is_empty() {
+                if cacheable {
+                    span_cache.insert(SpanKey::new(span_ids), CachedEdges::empty());
+                }
+                continue;
+            }
+            if edges_buf.len() > 1 {
+                edges_buf.sort_by(|a, b| {
+                    b.score
+                        .cmp(&a.score)
+                        .then_with(|| a.text.as_bytes().cmp(b.text.as_bytes()))
+                });
+            }
+            if cacheable {
+                let mut ce = CachedEdges::empty();
+                let n = edges_buf.len().min(2);
+                for idx in 0..n {
+                    let e = &edges_buf[idx];
+                    ce.items[idx] = CachedEdge {
+                        word_id: e.word_id,
+                        score: e.score,
+                        is_single: e.is_single,
+                    };
+                }
+                ce.len = n as u8;
+                span_cache.insert(SpanKey::new(span_ids), ce);
+            }
+            }
+            let dst = &mut beams[j];
+            // 束已满且最优可达分仍低于末位：整组转移不可能进榜，直接跳过。
+            if dst.len() >= BEAM_WIDTH {
+                if let Some(last) = dst.last() {
+                    let best_possible = states[0].score + edges_buf[0].score;
+                    if best_possible < last.score {
+                        continue;
+                    }
+                }
+            }
+            let edge_n = edges_buf.len().min(2);
+            crate::prof::timed(crate::prof::STAGE_BEAM, || {
+                let edge_best = edges_buf[0].score;
+                for st in &states {
+                    // states 按分数降序：最高边都进不了榜，后续更低的 state 直接停止。
+                    if dst.len() >= BEAM_WIDTH {
+                        let last_score = dst[BEAM_WIDTH - 1].score;
+                        if st.score + edge_best < last_score {
+                            break;
+                        }
+                    }
+                    for e in edges_buf.iter().take(edge_n) {
+                        if dst.len() >= BEAM_WIDTH
+                            && st.score + e.score < dst[BEAM_WIDTH - 1].score
+                        {
+                            break;
+                        }
+                        add_beam(
+                            dst,
+                            beam_arena,
+                            st.off,
+                            st.len,
+                            e.text.as_ref(),
+                            st.score + e.score,
+                            st.used_user || e.used_user,
+                            st.word_edges + if e.is_single { 0 } else { 1 },
+                        );
+                    }
+                }
+            });
+        }
+    }
+    // 完整覆盖输入的候选（整词/整句）：DP 结束后列出终点束的前若干条
+    if let Some(last) = beams.get(k) {
+        let raw_end = path.byte_ends[k - 1];
+        for b in last.iter().take(FULL_BEAM_EMIT) {
+            let btxt = std::str::from_utf8(beam_bytes(&beam_arena, b)).unwrap_or("");
+            // 删除墓碑同样过滤“单字拼接”复现的同文本（如删“你好”后 你+好 不得复活）。
+            if let Some(u) = user {
+                if u.is_erased(ids, btxt) {
+                    continue;
+                }
+            }
+            let single = btxt.chars().count() == 1;
+            emit_candidate(
+                map,
+                btxt.to_string(),
+                single,
+                b.used_user,
+                b.score,
+                k as u32,
+                raw_end,
+                k,
+                k,
+                b.word_edges,
+                ctx.min_syl,
+                None,
+            );
+        }
+    }
+}
+
+/// 把输入的某段原始文本按指定音节数取回规范音节 id（学习记录用；不含未提交原文）。
+/// 双拼方案按键位表解码后取规范音节，全拼按 `segment` 切分。
+pub(crate) fn canonical_ids_for(raw: &str, syllables: usize, codec: crate::types::CodecKind) -> Vec<u16> {
+    let paths = pinyin::codec::segment_for(codec, raw, SYLLABLE_PATHS);
+    if let Some(p) = paths.iter().find(|p| p.ids.len() == syllables) {
+        return p.ids.clone();
+    }
+    paths.first().map(|p| p.ids.clone()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aligned_boundaries_use_minimal_segmentation() {
+        // shijie 的最小音节数切分是 shi+jie，边界只有 3 与 6；shi+ji+e 的 5 不是合法前缀落点
+        let paths = pinyin::segment("shijie", SYLLABLE_PATHS);
+        let min_syl = paths.iter().map(|p| p.ids.len()).min().unwrap_or(0);
+        assert_eq!(min_syl, 2);
+        let mut aligned: Vec<u32> = Vec::new();
+        for p in &paths {
+            if p.ids.len() == min_syl {
+                for &be in &p.byte_ends {
+                    if !aligned.contains(&be) {
+                        aligned.push(be);
+                    }
+                }
+            }
+        }
+        assert!(aligned.contains(&3) && aligned.contains(&6));
+        assert!(!aligned.contains(&5));
+    }
+}

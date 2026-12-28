@@ -1,0 +1,16 @@
+# id: c8-084-lvyu
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T lvyu
+P +3
+S 2
+EXPECT_COMMIT 稆
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT yu
+P +14
+S 6
+EXPECT_COMMIT 潏
+ASSERT_EFFECTS commit
+ASSERT_IDLE

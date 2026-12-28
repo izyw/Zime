@@ -1,0 +1,14 @@
+# id: c14-47-page-hot-reset-from-second
+# schema: pinyin.full
+# options: page=3
+# user: clean
+T nihao
+P +1
+ASSERT_PAGE 尼|泥|逆
+ASSERT_SELECTED 0
+OPT page=5
+ASSERT_PAGE 你好|拟好|你|尼|泥
+ASSERT_SELECTED 0
+ASSERT_PREEDIT nihao
+ESC
+ASSERT_IDLE

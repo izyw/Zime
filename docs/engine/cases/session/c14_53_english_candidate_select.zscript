@@ -1,0 +1,11 @@
+# id: c14-53-english-candidate-select
+# schema: pinyin.full
+# options: page=5
+# user: clean
+T women
+ASSERT_PAGE 我们|我|women|握|窝
+S 2
+EXPECT_COMMIT women
+ASSERT_EFFECTS commit
+ASSERT_IDLE
+ASSERT_PAGE -

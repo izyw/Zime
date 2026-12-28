@@ -1,0 +1,12 @@
+# id: c14-36-select-last-page-single-syllable
+# schema: pinyin.full
+# options: page=5
+# user: clean
+T nihao
+P +2
+ASSERT_PAGE 匿|妮|溺|昵|尼好
+S 4
+EXPECT_COMMIT 尼好
+ASSERT_EFFECTS commit+persist
+ASSERT_IDLE
+ASSERT_PAGE -

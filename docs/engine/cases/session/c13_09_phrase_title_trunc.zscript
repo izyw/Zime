@@ -1,0 +1,11 @@
+# id: c13-09-phrase-title-trunc
+# schema: pinyin.full
+# options: page=1
+# user: clean
+PHRASE cd 一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十\n第二行
+T cd
+ASSERT_PAGE 一二三四五六七八九十一二三四五六七八九十一二三四…
+S 0
+EXPECT_COMMIT 一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十\n第二行
+ASSERT_EFFECTS commit
+ASSERT_IDLE

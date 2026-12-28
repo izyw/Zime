@@ -1,0 +1,23 @@
+# id: c14-26-page-size-3-traversal
+# schema: pinyin.full
+# options: page=3
+# user: clean
+T nihao
+ASSERT_PAGE 你好|拟好|你
+P +1
+ASSERT_PAGE 尼|泥|逆
+P +1
+ASSERT_PAGE 拟|腻|倪
+P +1
+ASSERT_PAGE 霓|匿|妮
+P +1
+ASSERT_PAGE 溺|昵|尼好
+P +99
+ASSERT_PAGE 𫐐|𫠜
+P +1
+ASSERT_PAGE 𫐐|𫠜
+P -99
+ASSERT_PAGE 你好|拟好|你
+ASSERT_SELECTED 0
+ESC
+ASSERT_IDLE

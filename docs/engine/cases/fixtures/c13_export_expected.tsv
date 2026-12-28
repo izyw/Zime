@@ -1,0 +1,7 @@
+# Zime 引擎用户层 TSV v1（kind=word 已学词 / pin 置顶 / erase 删除墓碑 / phrase 自定义短语）
+# 列：kind<TAB>text<TAB>code<TAB>count；word/pin/erase 的 code 为空格分隔的规范音节；text 中 \t \n \r \\ 转义
+kind	text	code	count
+word	拟好	ni hao	1
+pin	拟好	ni hao	0
+erase	你好	ni hao	0
+phrase	地址	dz	0

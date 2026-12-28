@@ -1,0 +1,28 @@
+# id: c8-115-kanyanhouhun
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T kanyanhouhun
+P +3
+S 6
+EXPECT_COMMIT 墈
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT yanhouhun
+P +10
+S 0
+EXPECT_COMMIT 罨
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT houhun
+P +2
+S 2
+EXPECT_COMMIT 垕
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT hun
+P +1
+S 5
+EXPECT_COMMIT 碈
+ASSERT_EFFECTS commit
+ASSERT_IDLE

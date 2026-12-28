@@ -1,0 +1,16 @@
+# id: c8-074-bantang
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T bantang
+P +4
+S 0
+EXPECT_COMMIT 靽
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT tang
+P +4
+S 0
+EXPECT_COMMIT 铴
+ASSERT_EFFECTS commit
+ASSERT_IDLE

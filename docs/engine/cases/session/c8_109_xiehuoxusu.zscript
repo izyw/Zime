@@ -1,0 +1,28 @@
+# id: c8-109-xiehuoxusu
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T xiehuoxusu
+P +10
+S 4
+EXPECT_COMMIT 渫
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT huoxusu
+P +5
+S 3
+EXPECT_COMMIT 漷
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT xusu
+P +6
+S 0
+EXPECT_COMMIT 珝
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT su
+P +2
+S 5
+EXPECT_COMMIT 嗉
+ASSERT_EFFECTS commit
+ASSERT_IDLE

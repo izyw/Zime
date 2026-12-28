@@ -1,0 +1,11 @@
+# id: c13-18-clear-erased
+# schema: pinyin.full
+# options: page=7
+# user: clean
+T nihao
+ERASE 0
+ASSERT_PAGE 拟好|你|尼|泥|逆|拟|腻
+CLEAR erased
+ASSERT_PAGE 你好|拟好|你|尼|泥|逆|拟
+ESC
+ASSERT_IDLE

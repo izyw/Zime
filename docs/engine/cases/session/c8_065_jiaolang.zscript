@@ -1,0 +1,16 @@
+# id: c8-065-jiaolang
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T jiaolang
+P +9
+S 2
+EXPECT_COMMIT 皦
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT lang
+P +2
+S 6
+EXPECT_COMMIT 埌
+ASSERT_EFFECTS commit
+ASSERT_IDLE

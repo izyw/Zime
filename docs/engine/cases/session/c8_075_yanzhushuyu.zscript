@@ -1,0 +1,28 @@
+# id: c8-075-yanzhushuyu
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T yanzhushuyu
+P +11
+S 1
+EXPECT_COMMIT 嬿
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT zhushuyu
+P +8
+S 3
+EXPECT_COMMIT 疰
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT shuyu
+P +7
+S 4
+EXPECT_COMMIT 毹
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT yu
+P +11
+S 6
+EXPECT_COMMIT 伛
+ASSERT_EFFECTS commit
+ASSERT_IDLE

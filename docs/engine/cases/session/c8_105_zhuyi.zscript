@@ -1,0 +1,16 @@
+# id: c8-105-zhuyi
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T zhuyi
+P +8
+S 3
+EXPECT_COMMIT 蠋
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT yi
+P +15
+S 1
+EXPECT_COMMIT 浥
+ASSERT_EFFECTS commit
+ASSERT_IDLE

@@ -1,0 +1,40 @@
+# id: c8-059-dunkuikunliandanbin
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T dunkuikunliandanbin
+P +5
+S 0
+EXPECT_COMMIT 楯
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT kuikunliandanbin
+P +5
+S 5
+EXPECT_COMMIT 蝰
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT kunliandanbin
+P +3
+S 4
+EXPECT_COMMIT 悃
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT liandanbin
+P +5
+S 4
+EXPECT_COMMIT 蠊
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT danbin
+P +4
+S 2
+EXPECT_COMMIT 萏
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT bin
+P +2
+S 1
+EXPECT_COMMIT 豳
+ASSERT_EFFECTS commit
+ASSERT_IDLE

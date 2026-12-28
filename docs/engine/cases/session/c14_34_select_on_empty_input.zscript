@@ -1,0 +1,16 @@
+# id: c14-34-select-on-empty-input
+# schema: pinyin.full
+# options: page=3
+# user: clean
+S 0
+ASSERT_IDLE
+ASSERT_EFFECTS none
+S 9
+ASSERT_IDLE
+ASSERT_EFFECTS none
+P +1
+ASSERT_IDLE
+ASSERT_EFFECTS none
+M +1 c
+ASSERT_IDLE
+ASSERT_EFFECTS none

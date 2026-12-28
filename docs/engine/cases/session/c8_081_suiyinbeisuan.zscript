@@ -1,0 +1,34 @@
+# id: c8-081-suiyinbeisuan
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T suiyinbeisu'an
+P +4
+S 2
+EXPECT_COMMIT 璲
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT yinbeisu'an
+P +8
+S 0
+EXPECT_COMMIT 歅
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT beisu'an
+P +5
+S 1
+EXPECT_COMMIT 椑
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT su'an
+P +3
+S 4
+EXPECT_COMMIT 觫
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT 'an
+P +3
+S 2
+EXPECT_COMMIT 揞
+ASSERT_EFFECTS commit
+ASSERT_IDLE

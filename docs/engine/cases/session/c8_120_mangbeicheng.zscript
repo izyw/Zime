@@ -1,0 +1,22 @@
+# id: c8-120-mangbeicheng
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T mangbeicheng
+P +2
+S 2
+EXPECT_COMMIT 硭
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT beicheng
+P +4
+S 0
+EXPECT_COMMIT 鞴
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT cheng
+P +5
+S 0
+EXPECT_COMMIT 珹
+ASSERT_EFFECTS commit
+ASSERT_IDLE

@@ -1,0 +1,22 @@
+# id: c8-113-epichan
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T epichan
+P +5
+S 1
+EXPECT_COMMIT 轭
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT pichan
+P +5
+S 6
+EXPECT_COMMIT 蜱
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT chan
+P +5
+S 4
+EXPECT_COMMIT 辿
+ASSERT_EFFECTS commit
+ASSERT_IDLE

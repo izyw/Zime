@@ -1,0 +1,13 @@
+# id: c14-12-delete-forward-end-noop
+# schema: pinyin.full
+# options: page=3
+# user: clean
+T nihao
+DEL
+ASSERT_PREEDIT nihao
+ASSERT_CURSOR 5
+ASSERT_PAGE 你好|拟好|你
+ASSERT_EFFECTS none
+ESC
+ASSERT_IDLE
+ASSERT_PAGE -

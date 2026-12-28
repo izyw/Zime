@@ -1,0 +1,28 @@
+# id: c8-083-lijuejiaoqi
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T lijuejiaoqi
+P +19
+S 3
+EXPECT_COMMIT 凓
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT juejiaoqi
+P +11
+S 0
+EXPECT_COMMIT 觖
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT jiaoqi
+P +11
+S 6
+EXPECT_COMMIT 恔
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT qi
+P +10
+S 0
+EXPECT_COMMIT 槭
+ASSERT_EFFECTS commit
+ASSERT_IDLE

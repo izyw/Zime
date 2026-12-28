@@ -1,0 +1,21 @@
+# id: s01-partial-commit
+# schema: pinyin.full
+# options: page=3
+# user: clean
+T nihao
+ASSERT_PREEDIT nihao
+ASSERT_COMPOSING
+ASSERT_PAGE 你好|拟好|你
+ASSERT_SELECTED 0
+S 2
+EXPECT_COMMIT 你
+ASSERT_EFFECTS commit+persist
+ASSERT_COMPOSING
+ASSERT_PREEDIT hao
+ASSERT_PAGE 好|号|毫
+ASSERT_SELECTED 0
+ENTER
+EXPECT_COMMIT 好
+ASSERT_EFFECTS commit+persist
+ASSERT_IDLE
+ASSERT_PAGE -

@@ -1,0 +1,22 @@
+# id: c8-040-cangganqi
+# schema: pinyin.full
+# options: page=7;learn=0
+# user: clean
+T cangganqi
+P +1
+S 5
+EXPECT_COMMIT 鸧
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT ganqi
+P +4
+S 2
+EXPECT_COMMIT 虷
+ASSERT_EFFECTS commit
+ASSERT_COMPOSING
+ASSERT_PREEDIT qi
+P +11
+S 5
+EXPECT_COMMIT 碶
+ASSERT_EFFECTS commit
+ASSERT_IDLE
