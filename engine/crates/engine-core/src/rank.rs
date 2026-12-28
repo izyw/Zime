@@ -72,6 +72,24 @@ pub const ENGLISH_EXACT_BASE: i64 = -6 * Score::SCALE;
 /// 英文前缀补全（仅无拼音切分时启用）的基准分，逐条递减 1；低于精确词。
 pub const ENGLISH_PREFIX_BASE: i64 = -10 * Score::SCALE;
 
+/// 不完整拼音前缀（P3 真机修复）：无完整切分、但可解释为「完整音节 + 末尾未完成音节前缀」
+/// 时，所有前缀候选统一下沉 1×SCALE（尾音节尚未输入完整，信息不完整）。使中英混输精确
+/// 命中（0 分，如 `gaibug`→改bug 压过 改不改）与英文精确（−6×SCALE）在仅完整部分命中时
+/// 仍保持既有优先级。
+pub const INCOMPLETE_PREFIX_PENALTY: i64 = 1 * Score::SCALE;
+
+/// 尾串补全键 `S+[c]` 有命中时，完整部分键 `S` 的候选不再额外下沉（0）：
+/// 完整键与补全键只按各自词边分自然排序——常见整词（`shejih`→设计 2.13、`xuexig`→学习 2.13）
+/// 天然高于补全出的弱词（设计后/学习过 0.51），而较弱的完整键（`laoshih`→老师 0.52）与
+/// 等强补全词（老师会 0.51）则完整键凭词条分略胜，`buzhengc`→不正常（0.54）也能压过
+/// `不正`（−0.09）。尾串完全补不出词时才改用 `INCOMPLETE_TAIL_PENALTY_HARD`。
+pub const INCOMPLETE_TAIL_PENALTY: i64 = 0;
+
+/// 尾串补全键 `S+[c]` 全部无命中时（如 `ok`：`o` 可完整切分但 `k*` 补不出任何词），
+/// 完整部分键 `S` 的候选额外下沉 6×SCALE（连同统一 1×SCALE 共 7×SCALE）：
+/// 把 `o` 的单字（哦 −0.91×SCALE 等）压到英文精确 `OK`（−6×SCALE）之下，保持 `ok`→OK。
+pub const INCOMPLETE_TAIL_PENALTY_HARD: i64 = 6 * Score::SCALE;
+
 /// 中英混输词（`cn_en` 表，整串精确匹配）基准分，逐条递减 1。
 /// 取 0：高于低频拼音词与单字（如 `agu` 的“阿古”、`oxing` 的“欧星”），
 /// 低于常见整词（如 `nihao` 的“你好”约 5.2×SCALE）。

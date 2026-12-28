@@ -91,6 +91,41 @@ pub fn in_dict(word: &str) -> bool {
     info_map().contains_key(word)
 }
 
+/// 汉字判定：CJK 统一表意文字所有区块（含扩展 A–I 与兼容表意文字）。
+/// 宿主所有「是不是汉字」的地方统一走这里，避免漏掉基本区以外的生僻字
+/// （8105 字表里有 287 个扩展区字，如 㞎 / 𰻝 / 𤭢 / 𩽾）。
+pub fn is_han_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2EBEF
+            | 0x2EBF0..=0x2EE5F
+            | 0x2F800..=0x2FA1F
+            | 0x30000..=0x323AF
+    )
+}
+
+/// 音节别名归一：输入里的 `lue` / `nue` 视作词库规范拼写 `lve` / `nve`
+/// （与引擎输入别名、rime 的 `derive/^([nl])ve$/$1ue/` 一致）。
+/// 词典读音表按规范拼写建键，查表与读音比较前都要先归一。
+pub fn canonical_syllable(s: &str) -> &str {
+    match s {
+        "lue" => "lve",
+        "nue" => "nve",
+        _ => s,
+    }
+}
+
+/// 整串拼写的音节别名归一：能切成合法音节时逐音节替换，切不动时原样返回。
+pub fn canonical_spelling(s: &str) -> String {
+    match split_syllables(s) {
+        Some(syls) => syls.iter().map(|x| canonical_syllable(x)).collect(),
+        None => s.to_string(),
+    }
+}
+
 /// 按读音（无声调拼音音节）查常用单字：按词典词频降序，最多返回 `limit` 个。
 /// 长句输入时用来给候选栏补充「每个音节对应的常用字」，解决长串拼音里翻不到某个字的问题。
 pub fn syllable_chars(syl: &str, limit: usize) -> Vec<String> {
@@ -98,7 +133,7 @@ pub fn syllable_chars(syl: &str, limit: usize) -> Vec<String> {
         return Vec::new();
     }
     char_index()
-        .get(syl)
+        .get(canonical_syllable(syl))
         .map(|v| v.iter().take(limit).cloned().collect())
         .unwrap_or_default()
 }
@@ -107,7 +142,7 @@ pub fn syllable_chars(syl: &str, limit: usize) -> Vec<String> {
 /// 用于把候选词里出现过的字归到对应音节的补充字表，保证刚在词里看到的字能以单字选到。
 pub fn syllable_has_char(syl: &str, ch: &str) -> bool {
     char_index()
-        .get(syl)
+        .get(canonical_syllable(syl))
         .map(|v| v.iter().any(|c| c == ch))
         .unwrap_or(false)
 }
@@ -126,14 +161,16 @@ fn char_index() -> &'static HashMap<String, Vec<String>> {
         for (w, info) in info_map() {
             let mut cs = w.chars();
             let Some(c) = cs.next() else { continue };
-            if cs.next().is_some() || !('\u{4E00}'..='\u{9FFF}').contains(&c) || info.pinyin.is_empty() {
+            if cs.next().is_some() || !is_han_char(c) || info.pinyin.is_empty() {
                 continue;
             }
             for p in info.pinyin.split(',') {
                 if !is_syllable(p) {
                     continue;
                 }
-                tmp.entry(p.to_string()).or_default().push((info.freq, w.clone()));
+                tmp.entry(canonical_syllable(p).to_string())
+                    .or_default()
+                    .push((info.freq, w.clone()));
             }
         }
         tmp.into_iter()
@@ -162,6 +199,7 @@ pub fn pinyin_matches(word: &str, spelling: &str) -> Option<bool> {
     if want.is_empty() {
         return None;
     }
+    let want = canonical_spelling(&want);
     Some(info.pinyin.split(',').any(|p| p == want))
 }
 
@@ -204,7 +242,7 @@ impl FuzzyFold {
 
     /// 归一单个音节：声母（zh→z、ch→c、sh→s、n→l、f→h）与韵尾（ang→an、eng→en、ing→in）。
     fn fold_syl(&self, syl: &str) -> String {
-        let mut s = syl.to_string();
+        let mut s = canonical_syllable(syl).to_string();
         if self.in_ing && s.ends_with("ing") {
             s.truncate(s.len() - 1);
         } else if self.en_eng && s.ends_with("eng") {
@@ -495,5 +533,31 @@ mod tests {
         assert_eq!(split_syllables("zhuangtai"), Some(vec!["zhuang", "tai"]));
         assert_eq!(split_syllables("baoxiangongsi"), Some(vec!["bao", "xian", "gong", "si"]));
         assert_eq!(split_syllables("zzz"), None);
+    }
+
+    #[test]
+    fn han_char_covers_extensions() {
+        // 基本区与扩展 A/B/G（8105 字表里的生僻字）
+        assert!(is_han_char('中') && is_han_char('㞎') && is_han_char('𤭢') && is_han_char('𰻝'));
+        assert!(is_han_char('𩽾') && is_han_char('䅟') && is_han_char('𬭛'));
+        assert!(!is_han_char('a') && !is_han_char('1') && !is_han_char('，') && !is_han_char('😀'));
+    }
+
+    #[test]
+    fn lue_nue_input_alias() {
+        // lue/nue 是 lve/nve 的输入别名：切分保持 1 音节，读音比较/查表前归一
+        assert_eq!(split_syllables("lue"), Some(vec!["lue"]));
+        assert_eq!(split_syllables("lueguo"), Some(vec!["lue", "guo"]));
+        assert_eq!(split_syllables("nuedai"), Some(vec!["nue", "dai"]));
+        assert_eq!(canonical_syllable("lue"), "lve");
+        assert_eq!(canonical_syllable("nue"), "nve");
+        assert_eq!(canonical_syllable("luo"), "luo");
+        assert_eq!(canonical_spelling("lueguo"), "lveguo");
+        assert_eq!(canonical_spelling("nuedai"), "nvedai");
+        assert_eq!(canonical_spelling("hello"), "hello");
+        // 模糊折叠也归一到同一规范形（lue 与 lve 等价）
+        let ng = FuzzyFold::from_csv("in=ing");
+        assert_eq!(ng.fold_spelling("lue"), "lve");
+        assert_eq!(ng.fold_spelling("lueguo"), "lveguo");
     }
 }

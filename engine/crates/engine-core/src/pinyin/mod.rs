@@ -70,10 +70,29 @@ const SYLLABLE_KEYS: [u32; 414] = [
     888832000, 894435328, 894482432, 894730240, 894894080, 894926848,
 ];
 
-/// 字节串（小写 ASCII，长度 1..=MAX_SYLLABLE_LEN）是否为规范拼音音节。
+/// 输入别名（P3 真机修复）：用户把 `lüe`/`nüe` 常拼作 `lue`/`nue`
+/// （rime 方案亦以 `derive/^([nl])ve$/$1ue/` 兼容这种写法），统一映射到规范音节
+/// `lve`/`nve`。只影响输入侧匹配，规范 id、音节表与词库键保持不变。
+#[inline]
+pub fn canonical_input(s: &str) -> &str {
+    match s {
+        "lue" => "lve",
+        "nue" => "nve",
+        _ => s,
+    }
+}
+
+/// 字节串（小写 ASCII，长度 1..=MAX_SYLLABLE_LEN）是否为规范拼音音节（含输入别名）。
 /// 与 `syllable_id` 等价，但用打包键二分，避免子串 `&str` 构造与字符串比较。
 #[inline]
 pub(crate) fn is_syllable_bytes(b: &[u8]) -> bool {
+    let b: &[u8] = if b == b"lue" {
+        b"lve"
+    } else if b == b"nue" {
+        b"nve"
+    } else {
+        b
+    };
     let len = b.len();
     if len == 0 || len > MAX_SYLLABLE_LEN {
         return false;
@@ -90,7 +109,7 @@ pub(crate) fn is_syllable_bytes(b: &[u8]) -> bool {
 
 #[inline]
 pub fn syllable_id(s: &str) -> Option<u16> {
-    SYLLABLES.binary_search(&s).ok().map(|i| i as u16)
+    SYLLABLES.binary_search(&canonical_input(s)).ok().map(|i| i as u16)
 }
 
 #[inline]
@@ -267,6 +286,87 @@ pub fn segment(raw: &str, max_paths: usize) -> Vec<SyllablePath> {
     out
 }
 
+/// 一条“完整音节序列 + 未完成尾音节前缀”的输入解释（P3 真机修复）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncompleteSplit {
+    /// 完整部分的规范音节切分（该边界下的一条合法路径）。
+    pub path: SyllablePath,
+    /// 末尾未完成字母串可补全成的下一音节 id（按音节表 id 升序，非空）。
+    pub next_ids: Vec<u16>,
+}
+
+/// 返回所有以 `tail` 为**真前缀**的规范音节 id（按音节表 id 升序）。
+/// `tail` 须为非空小写 ASCII 字母；不是任何音节真前缀时返回空。
+pub fn syllables_with_prefix(tail: &[u8]) -> Vec<u16> {
+    let mut out = Vec::new();
+    if tail.is_empty() || tail.len() >= MAX_SYLLABLE_LEN {
+        return out;
+    }
+    if !tail.iter().all(|b| b.is_ascii_lowercase()) {
+        return out;
+    }
+    for (id, s) in SYLLABLES.iter().enumerate() {
+        let sb = s.as_bytes();
+        if sb.len() > tail.len() && &sb[..tail.len()] == tail {
+            out.push(id as u16);
+        }
+    }
+    out
+}
+
+/// 枚举把 `raw` 解释为「至少一个完整音节 + 末尾一个未完成音节前缀」的所有切分
+/// （如 `buz` → 完整 `bu` + 尾串 `z`；`buzhengch` → `bu+zheng` + `ch`）。
+///
+/// - 尾串必须是某个规范音节的**真前缀**（完整音节本身不算未完成，完整切分成功时不需要本函数）；
+/// - 尾串内部不得跨越 `'` 强制分隔（`bu'zh` 合法，`buz'h` 非法）；
+/// - 完整部分按 `segment` 取至多 `max_paths` 条路径（如 `xianz` 同时给出 `xian` 与 `xi+an`）；
+/// - 按完整部分字节长度降序返回（完整部分越长越优先），最多 `max_splits` 条。
+pub fn incomplete_splits(raw: &str, max_paths: usize, max_splits: usize) -> Vec<IncompleteSplit> {
+    let mut out = Vec::new();
+    if max_paths == 0 || max_splits == 0 || raw.is_empty() || !is_valid_input(raw) {
+        return out;
+    }
+    let mut letters: Vec<u8> = Vec::with_capacity(raw.len());
+    let mut byte_pos: Vec<u32> = Vec::with_capacity(raw.len());
+    let mut forced_before: Vec<bool> = Vec::with_capacity(raw.len());
+    let mut pending_break = false;
+    for (i, b) in raw.bytes().enumerate() {
+        if b == b'\'' {
+            pending_break = !letters.is_empty();
+            continue;
+        }
+        letters.push(b.to_ascii_lowercase());
+        byte_pos.push(i as u32);
+        forced_before.push(pending_break);
+        pending_break = false;
+    }
+    let n = letters.len();
+    if n < 2 {
+        return out;
+    }
+    for p in (1..n).rev() {
+        if forced_before[p + 1..].iter().any(|&x| x) {
+            continue;
+        }
+        let next_ids = syllables_with_prefix(&letters[p..]);
+        if next_ids.is_empty() {
+            continue;
+        }
+        let prefix_end = byte_pos[p - 1] + 1;
+        let paths = segment(&raw[..prefix_end as usize], max_paths);
+        for path in paths {
+            if out.len() >= max_splits {
+                return out;
+            }
+            out.push(IncompleteSplit {
+                path,
+                next_ids: next_ids.clone(),
+            });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,6 +399,27 @@ mod tests {
         assert!(!is_syllable_bytes(b"aaaaaaa"));
         assert!(is_syllable_bytes(b"shuang"));
         assert!(!is_syllable_bytes(b"shuangz"));
+    }
+
+    #[test]
+    fn input_alias_lue_nue() {
+        // lue/nue 是 lve/nve 的输入别名：同 id、字节判定为真、切分首条即规范音节
+        assert_eq!(syllable_id("lue"), syllable_id("lve"));
+        assert_eq!(syllable_id("nue"), syllable_id("nve"));
+        assert_eq!(syllable_str(syllable_id("lue").unwrap()), Some("lve"));
+        assert_eq!(syllable_str(syllable_id("nue").unwrap()), Some("nve"));
+        assert!(is_syllable_bytes(b"lue") && is_syllable_bytes(b"nue"));
+        assert!(is_syllable_bytes(b"lve") && is_syllable_bytes(b"nve"));
+        assert_eq!(seq_ids(&segment("lue", 8)[0]), vec!["lve"]);
+        assert_eq!(seq_ids(&segment("nue", 8)[0]), vec!["nve"]);
+        assert_eq!(seq_ids(&segment("lueguo", 8)[0]), vec!["lve", "guo"]);
+        assert_eq!(seq_ids(&segment("nuedai", 8)[0]), vec!["nve", "dai"]);
+        // 原切分仍在（别名不吞掉 lu+e / nu+e）
+        let seqs: Vec<Vec<&str>> = segment("lue", 8).iter().map(seq_ids).collect();
+        assert!(seqs.contains(&vec!["lu", "e"]));
+        // 其它含 ue 的音节不受影响
+        assert_eq!(syllable_str(syllable_id("jue").unwrap()), Some("jue"));
+        assert_eq!(syllable_str(syllable_id("yue").unwrap()), Some("yue"));
     }
 
     #[test]
@@ -433,5 +554,82 @@ mod tests {
                 assert_eq!(got_pairs, expect, "raw={s:?} max_paths={max_paths}");
             }
         }
+    }
+
+    fn seq_ids(p: &SyllablePath) -> Vec<&'static str> {
+        p.ids.iter().map(|&i| syllable_str(i).unwrap()).collect()
+    }
+
+    #[test]
+    fn syllables_with_prefix_basic() {
+        let n = syllables_with_prefix(b"zh");
+        let strs: Vec<&str> = n.iter().map(|&i| syllable_str(i).unwrap()).collect();
+        assert!(strs.contains(&"zha") && strs.contains(&"zheng") && strs.contains(&"zhuo"));
+        assert!(strs.iter().all(|s| s.starts_with("zh") && s.len() > 2));
+        // 完整音节本身须再长于尾串才算“真前缀”：`zhi` 可以补成 `zh...`? 实际无更长音节以 zhi 开头；
+        // `zhe` 可补成 `zhei`/`zhen`/`zheng` 等。
+        assert!(syllables_with_prefix(b"zhi").is_empty());
+        let zhe: Vec<&str> = syllables_with_prefix(b"zhe")
+            .iter()
+            .map(|&i| syllable_str(i).unwrap())
+            .collect();
+        assert!(zhe.contains(&"zhen") && zhe.contains(&"zhei") && zhe.contains(&"zheng"));
+        // 不是任何音节前缀 / 非小写字母
+        assert!(syllables_with_prefix(b"v").is_empty());
+        assert!(syllables_with_prefix(b"zx").is_empty());
+        assert!(syllables_with_prefix(b"Z").is_empty());
+        assert!(syllables_with_prefix(b"").is_empty());
+    }
+
+    #[test]
+    fn incomplete_splits_basic() {
+        // buz：完整部分 bu，尾串 z 匹配 z*/zh*
+        let sp = incomplete_splits("buz", 8, 8);
+        assert_eq!(sp.len(), 1);
+        assert_eq!(seq_ids(&sp[0].path), vec!["bu"]);
+        let next: Vec<&str> = sp[0].next_ids.iter().map(|&i| syllable_str(i).unwrap()).collect();
+        assert!(next.contains(&"zai") && next.contains(&"zhi") && next.contains(&"zheng") && next.contains(&"zuo"));
+
+        // buzh：完整部分 bu，尾串 zh 只匹配 zh*
+        let sp = incomplete_splits("buzh", 8, 8);
+        assert_eq!(sp.len(), 1);
+        assert_eq!(seq_ids(&sp[0].path), vec!["bu"]);
+        let next: Vec<&str> = sp[0].next_ids.iter().map(|&i| syllable_str(i).unwrap()).collect();
+        assert!(next.contains(&"zha") && next.contains(&"zheng"));
+        assert!(next.iter().all(|s| s.starts_with("zh") && s.len() > 2));
+
+        // buzhengc / buzhengch：完整部分 bu+zheng，尾串 c / ch
+        for (raw, must) in [("buzhengc", "chang"), ("buzhengch", "chang"), ("buzhengch", "cheng")] {
+            let sp = incomplete_splits(raw, 8, 8);
+            assert_eq!(sp.len(), 1, "{raw}");
+            assert_eq!(seq_ids(&sp[0].path), vec!["bu", "zheng"], "{raw}");
+            let next: Vec<&str> = sp[0].next_ids.iter().map(|&i| syllable_str(i).unwrap()).collect();
+            assert!(next.contains(&must), "{raw} 应匹配 {must}: {next:?}");
+        }
+
+        // shejih：完整部分 she+ji，尾串 h 匹配 h*
+        let sp = incomplete_splits("shejih", 8, 8);
+        assert!(sp.iter().any(|s| seq_ids(&s.path) == vec!["she", "ji"]
+            && s.next_ids.iter().any(|&i| syllable_str(i) == Some("hao"))));
+
+        // xianz：完整部分有两个合法切分（xian / xi+an）
+        let sp = incomplete_splits("xianz", 8, 8);
+        let seqs: Vec<Vec<&str>> = sp.iter().map(|s| seq_ids(&s.path)).collect();
+        assert!(seqs.contains(&vec!["xian"]) && seqs.contains(&vec!["xi", "an"]));
+
+        // 分隔符：bu'zh 合法；buz'h（尾串跨分隔）不合法
+        let sp = incomplete_splits("bu'zh", 8, 8);
+        assert_eq!(sp.len(), 1);
+        assert_eq!(seq_ids(&sp[0].path), vec!["bu"]);
+        assert!(incomplete_splits("buz'h", 8, 8).is_empty());
+
+        // 无完整音节 / 尾串不是音节前缀 / 单字母：不产生解释
+        for raw in ["z", "zh", "b", "hello", "github", "zzzz", "ni hao", ""] {
+            assert!(incomplete_splits(raw, 8, 8).is_empty(), "{raw} 不应有解释");
+        }
+        // ok：`o` 是完整音节 + 尾串 k
+        let sp = incomplete_splits("ok", 8, 8);
+        assert_eq!(sp.len(), 1);
+        assert_eq!(seq_ids(&sp[0].path), vec!["o"]);
     }
 }

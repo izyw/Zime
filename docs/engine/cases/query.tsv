@@ -716,10 +716,10 @@ q-c6-0056	C6	pinyin.full	default	xguang	X光	top1	中英混输优先
 q-c6-0057	C6	pinyin.full	default	si	④	top1	精确符号码优先
 q-c6-0058	C6	pinyin.full	default	rq	日期	top1	无时间上下文简拼兜底普通词（非纠错）
 q-c6-0059	C6	pinyin.full	correction=0	baiidu	!百度	top1	关闭纠错：去冗不生效（空页）
-q-c6-0060	C6	pinyin.full	correction=0	shejih	!设计	top1	关闭纠错：换位/删字母不生效（空页）
-q-c6-0061	C6	pinyin.full	correction=0	zhuangtail	!状态	top1	关闭纠错：空页
+q-c6-0060	C6	pinyin.full	correction=0	shejih	设计	top1	关闭纠错仍出不完整前缀 she+ji（非纠错）
+q-c6-0061	C6	pinyin.full	correction=0	zhuangtail	状态	top1	关闭纠错仍出不完整前缀 zhuang+tai
 q-c6-0062	C6	pinyin.full	correction=0	beijign	!北京	top1	关闭纠错：空页
-q-c6-0063	C6	pinyin.full	correction=0	kaixinn	!开心	top1	关闭纠错：去冗不生效
+q-c6-0063	C6	pinyin.full	correction=0	kaixinn	开心	top1	关闭纠错仍出不完整前缀 kai+xi+n*
 q-c6-0064	C6	pinyin.full	correction=0	baidu	百度	top1	关闭纠错不影响正常拼写
 q-c6-0065	C6	pinyin.full	correction=0	zhg	这个	top1	关闭纠错不影响简拼
 q-c6-0066	C6	pinyin.double.ziran	default	baiidu	!百度	top1	自然码不纠错

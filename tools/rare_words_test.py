@@ -5,11 +5,14 @@ r"""随机生僻词逐字输入测试（tools/rare_words_test.py）
 做什么
 ------
 1. 制造生僻词：读 `8105.dict.yaml`（《通用规范汉字表》带拼音与字频），按字频从低到高取最冷门的
-   一批字（默认 2000 字），随机组成 2~6 个字的词。长度分布固定：2/3 字为主、4 字为辅、5~6 字少量。
+   一批字（默认 2000 字，含扩展 A/B/… 区块的非基本区汉字，如 㞎 / 𤭢 / 𰻝），随机组成 2~6 个字的词。
+   长度分布固定：2/3 字为主、4 字为辅、5~6 字少量。
    随机组合基本都不在词库里（没有整词候选），正好检验「没有词也能逐字打出来」。
-2. 逐字实测：对每个词的每个字，单独输入它的拼音（单音节）→ CAND → 必要时 FLIP 翻页找该字 →
+2. 别名探针（固定 4 例）：输入 `lue` / `nue` / `lueguo` / `nuedai`（`lüe`/`nüe` 的常见写法）应能
+   打出 略 / 虐 / 略过 / 虐待（P3 真机修复：此前 `lue`/`nue` 打不出字）。
+3. 逐字实测：对每个词的每个字，单独输入它的拼音（单音节）→ CAND → 必要时 FLIP 翻页找该字 →
    COMMIT 上屏，断言引擎返回文本恰好是该字。词里每个字都成功上屏才算这个词通过。
-3. 不弄脏用户数据：单字上屏只会往 `%LOCALAPPDATA%\Zime\userfreq.tsv` 追加单字计数（单字不写
+4. 不弄脏用户数据：单字上屏只会往 `%LOCALAPPDATA%\Zime\userfreq.tsv` 追加单字计数（单字不写
    自造词库、不写引擎用户词库）。脚本开始前把原文件备份到内存和 E 盘备份文件，结束
    （含异常/中断）时原样写回，再重启 zime-server 清掉进程内存里的临时计数。
 
@@ -57,6 +60,19 @@ DEFAULT_MAX_PAGES = 60
 
 # ---------------------------------------------------------------- 词表工具
 
+def is_han(ch):
+    """CJK 统一表意文字全部区块（含扩展 A–I、兼容表意文字；与宿主 correct::is_han_char 一致）。"""
+    o = ord(ch)
+    return (0x3400 <= o <= 0x4DBF or 0x4E00 <= o <= 0x9FFF or 0xF900 <= o <= 0xFAFF
+            or 0x20000 <= o <= 0x2EBEF or 0x2EBF0 <= o <= 0x2EE5F
+            or 0x2F800 <= o <= 0x2FA1F or 0x30000 <= o <= 0x323AF)
+
+
+def is_ext_han(ch):
+    """非基本区（扩展 A/B/…/G）汉字：8105 字表里有 287 个，旧宿主/测试曾把它们过滤掉。"""
+    return is_han(ch) and not ("\u4e00" <= ch <= "\u9fff")
+
+
 def load_dict(path):
     """解析 8105.dict.yaml：字 -> {"freq": 最大字频, "pys": [按字频降序的读音], "primary": 主音}"""
     words = {}
@@ -69,7 +85,7 @@ def load_dict(path):
             if len(parts) < 3:
                 continue
             w, py, wt = parts[0].strip(), parts[1].strip(), parts[2].strip()
-            if len(w) != 1 or not ("\u4e00" <= w <= "\u9fff"):
+            if len(w) != 1 or not is_han(w):
                 continue
             if not py or not all("a" <= c <= "z" for c in py):
                 continue
@@ -323,6 +339,29 @@ def whole_word_on_home(c, word, pys):
     return hit
 
 
+# lue/nue 输入别名固定探针：(输入, 必须出现/首位候选, 是否必须为首页首项或 None=只须在首页)
+ALIAS_PROBES = [
+    ("lue", "略", 0),
+    ("nue", "虐", 0),
+    ("lueguo", "略过", None),
+    ("nuedai", "虐待", 0),
+]
+
+
+def probe_aliases(c):
+    """固定探针：lue/nue 输入别名（lüe/nüe 的常见写法）与 lve/nve 等价。返回失败说明列表。"""
+    bad = []
+    for py, want, idx in ALIAS_PROBES:
+        r = c.rq("CAND %s 300 300 0" % hx(py))
+        toks = parse_list(r)
+        c.rq("HIDE")
+        if toks is None or want not in toks:
+            bad.append("%s 首页没有「%s」（首页: %s）" % (py, want, " ".join(toks or []) or "空"))
+        elif idx is not None and (idx >= len(toks) or toks[idx] != want):
+            bad.append("%s 首项应为「%s」，实际「%s」" % (py, want, toks[0] if toks else ""))
+    return bad
+
+
 def commit_char(c, ch, pys, max_pages):
     """用单字拼音找 ch 并提交上屏。
     依次尝试该字的读音（主音在前）：CAND → 首页起逐页比对 → 找到即 COMMIT 并核对返回文本。
@@ -519,6 +558,12 @@ def main():
     whole_home = 0         # 首页就有整词候选的词数
     chars_ok = 0
     chars_total = 0
+    alias_bad = probe_aliases(c)
+    if alias_bad:
+        for b in alias_bad:
+            print("  [FAIL] 别名探针: %s" % b)
+    else:
+        print("别名探针: lue→略 / nue→虐 / lueguo→略过 / nuedai→虐待 全部通过")
     t0 = time.time()
     rc = 0
     try:
@@ -554,7 +599,7 @@ def main():
                 print("  [FAIL] %s → %s" % (word, " ".join(detail)))
             if args.quiet is False and wi % 20 == 0 and wi < len(words):
                 print("  … 已测 %d/%d 词（%.1fs）" % (wi, len(words), time.time() - t0))
-        rc = 0 if not failures else 1
+        rc = 0 if (not failures and not alias_bad) else 1
     except KeyboardInterrupt:
         print("\n中断：已完成的统计如下，正在恢复用户数据…")
         rc = 1
@@ -601,6 +646,10 @@ def main():
     distinct = {ch for _w, items in words for ch, _i in items}
     pool_note = ("，占生僻字池 %d 字的 %.1f%%" % (pool_n, len(distinct) * 100.0 / pool_n)) if pool_n else ""
     print("  覆盖: %d 个不同单字%s" % (len(distinct), pool_note))
+    ext_distinct = sorted(ch for ch in distinct if is_ext_han(ch))
+    if ext_distinct:
+        print("  扩展区: 其中非基本区单字 %d 个（%s%s）" % (
+            len(ext_distinct), "".join(ext_distinct[:10]), "…" if len(ext_distinct) > 10 else ""))
     if pages:
         avg = sum(p for p, _, _ in pages) * 1.0 / len(pages)
         deep = max(pages, key=lambda x: x[0])
@@ -611,16 +660,20 @@ def main():
         print("  主音未中改其它读音: %d 例" % len(fallback))
         for ch, used, prim, w in fallback[:10]:
             print("    「%s」（词「%s」）: 主音 %s 未找到，用 %s 找到" % (ch, w, prim, used))
-    if failures:
-        print("  失败明细（共 %d 字，最多列 60 条）:" % len(failures))
-        for f in failures[:60]:
-            print("    ✗ 词「%s」第 %d 字「%s」(读音 %s): %s" % (
-                f["word"], f["pos"], f["ch"], f["pys"], f["reason"]))
-        bad_words = sorted({f["word"] for f in failures})
-        print("  失败词（%d 个）: %s" % (len(bad_words), " ".join(bad_words)))
+    if failures or alias_bad:
+        if failures:
+            print("  失败明细（共 %d 字，最多列 60 条）:" % len(failures))
+            for f in failures[:60]:
+                print("    ✗ 词「%s」第 %d 字「%s」(读音 %s): %s" % (
+                    f["word"], f["pos"], f["ch"], f["pys"], f["reason"]))
+            bad_words = sorted({f["word"] for f in failures})
+            print("  失败词（%d 个）: %s" % (len(bad_words), " ".join(bad_words)))
+        if alias_bad:
+            print("  别名探针失败（%d 项）: %s" % (len(alias_bad), "；".join(alias_bad)))
         print("结论:  FAIL —— 有字没能逐字打出，见上")
     else:
-        print("结论:  PASS —— 全部 %d 个词、%d 个字都能逐字打出并正确上屏" % (total_words, chars_total))
+        print("结论:  PASS —— 全部 %d 个词、%d 个字都能逐字打出并正确上屏，别名探针通过" % (
+            total_words, chars_total))
     return rc
 
 

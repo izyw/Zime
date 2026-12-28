@@ -212,7 +212,12 @@ def main():
             texts = rec.get("texts", [])
             cands = rec.get("candidates", [])
             if expect is None:
-                ok = texts == [] and cands == []
+                # 多字符键（如 ab）在内核正常会话里可能命中不完整拼音前缀（啊/阿爸…），
+                # 但 punct() 仍必须返回 null：只要求候选流不含 punct 来源项。
+                if len(expect_key := key) > 1:
+                    ok = all(c.get("source") != "punct" for c in cands)
+                else:
+                    ok = texts == [] and cands == []
                 got = None
             else:
                 c0 = cands[0] if cands else {}

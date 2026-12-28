@@ -392,6 +392,26 @@ pub fn is_emoji_text(s: &str) -> bool;   // 0x1F000..=0x1FAFF、0x2600..=0x27BF�
 - **热路径**（输出与原 C8 引擎逐字节一致，`batch` 865 条 cmp `IDENTICAL`）：束文本 arena（`beam_arena`）、`EdgeWord` 借用词典文本（`Cow`）、`add_beam` 有序插入与低分早期拒绝、束已满按分上界剪枝、候选表键存文本零克隆（`rank::cmp_candidate_with_text`）、非首位置跨度词典边表跨路径缓存（内联 `SpanKey`，仅 `i>0 && user.is_none() && !fuzzy.enabled()`）；纠错侧 `SYLLABLE_KEYS` 打包键二分（`pinyin::is_syllable_bytes`）、`is_valid_pinyin` u128 位图 DP 零分配、`typo_alternatives` 复用缓冲（分配 3127→782/781）。
 - **语料与验证**：`cases/gen/gen_c8_cases.py` → `q-c8-0001..0136`（120 词复现 `rare_words_test.py --seed 500734 --pool 2000 --count 120` 的 378 字 + 16 同音单字，`require=top1`）与 120 条逐字选会话脚本 `c8_001..c8_120`（`learn=0`，翻页 + `S` 逐步选字，`EXPECT_COMMIT`）；契约 `contract.rs::rare_chars_and_homophones_reachable`；应用需暴露的 `SymbolCategory` 等符号 API 不变。对拍：整体 top1 94.14%（814/865）/ top7 100%、C8 136/136（100%）、会话 167/167、commit 415/415。
 
+### 7.7 不完整拼音前缀（P3 真机修复）
+
+- **触发**：仅全拼（`CodecKind::Full`）且 `paths.is_empty()`（原串无法完整切分为合法音节）时启用；双拼三方案不启用（键位非拼音）。`pinyin::incomplete_splits(raw, 2, 8)` 把 `raw` 解释为「至少一个完整音节 S + 末尾一个未完成真前缀尾串」（如 `buz` → `bu`+`z`、`buzhengch` → `bu+zheng`+`ch`；尾串须为某个规范音节的真前缀、不得跨越 `'`；完整部分按 `segment` 取最多 `PREFIX_MAX_PATHS = 2` 条路径，按完整部分长度降序、至多 `PREFIX_MAX_SPLITS = 8` 条解释）。
+- **候选生成**（`pipeline.rs::incomplete_prefix_candidates`）：
+  - 对每条解释的尾串 `tail`，`pinyin::syllables_with_prefix(tail)` 给出所有可补成的规范音节 `c`，以「补全键」`S+[c]` 直查词典，取最多 `PREFIX_NEXT_LIMIT = 6` 条（经用户层：已学加成、置顶 `PIN_BOOST`、墓碑过滤，至多 `PREFIX_USER_LIMIT = 8` 条）；
+  - 对完整部分键 `S` 直查词典，取最多 `PREFIX_COMPLETE_LIMIT = 32` 条；
+  - 两条来源同文本时按文本去重保留分高者；`source ∈ {Dictionary, UserLearned}`、`kind ∈ {Word, SingleChar}`；`span = (0, raw.len())`、`raw_end = raw.len()`。
+- **评分**（`rank.rs`）：补全键候选 `edge_score − INCOMPLETE_PREFIX_PENALTY`（`1×SCALE`）；完整键候选 `edge_score − INCOMPLETE_PREFIX_PENALTY − (补全键候选为空 ? INCOMPLETE_TAIL_PENALTY_HARD(6×SCALE) : INCOMPLETE_TAIL_PENALTY(0))`。即尾串可补全时完整键与补全键只按各自词边分自然排序（常见整词 `shejih`→设计 2.13、`xuexig`→学习 2.13 天然高于补全弱词 设计后/学习过 0.51；`laoshih`→老师 0.52 略胜 老师会 0.51；`buzhengc`→不正常 0.54 压过 不正 −0.09）；尾串完全补不出词时完整键再额外下沉（`ok`→`OK` −6.00 高于 `哦` −7.91）。
+- **输出与优先级**：仍在 `paths.is_empty()` 兜底分支；日期/符号/英文/短语候选照常并入后 `finalize_mixed_candidates`（Emoji 附加 → 简繁 → 排序 → 文本去重 → `MAX_STREAM` 截断），`preedit.raw` 回显原串、`preedit_path = None`；简拼仅在 `SessionOptions.abbrev` 开启且日期/符号/英文候选皆空时并入（保持 `ok`→`OK` 首项，不被简拼码 `o+k` 抢位；`kalaok` 仍只出 `卡拉OK`）；不依赖 `SessionOptions.correction`（关闭纠错后 `shejih`/`zhuangtail`/`kaixinn` 仍出前缀候选，`baiidu`/`beijign` 等非前缀形状的手误输入仍为空页）；`traditional` 在收尾生效（`shejih` → `設計`）。
+- **学习**：选中后记该候选的词典规范音节（补全键含补完音节：`buzhengc` 选 `不正常` 记 `[bu, zheng, chang]`），再次输入时该词以 `UserLearned` 置顶；选单字同样记对应完整读音。
+- **实测**：`buz` → 不再/不知/不足/步骤/不在…；`buzh` → 不知/步骤/部长/布置…；`buzhengc`/`buzhengch` → 不正常（top1）/不争吵/补政策…；`shejih` → 设计/涉及/射击/设计后…；`xuexig` → 学习/学习哥/学习观…；`zhuangtail` → 状态/状态栏…；`kaixinn` → 开心/开心年；`laoshih` → 老师/老师会/老师后…；`ok` → OK/ok/哦/噢…；`gaibug` → 改bug…；`xiebug` → 写bug…。
+- **契约与语料**：`contract.rs::incomplete_pinyin_prefix_rules`；C6 语料 `shejih`/`zhuangtail`/`kaixinn` 行改为关闭纠错仍出前缀，`baiidu`/`beijign` 仍空页；C16 生成器的多字符键判定改为「不得出 punct 项」（`ab` 可出词典前缀候选）；会话脚本 `s03_backspace`（`nih`）、`s04_delete_forward_cursor`（`niho`）、`c14_14_backspace_separator_sequence`（`ni'h`）期望同步为新前缀语义。
+
+### 7.8 输入别名 `lue`/`nue` 与生僻字可达（P3 真机修复）
+
+- **输入别名**：`lüe`/`nüe` 常被拼作 `lue`/`nue`（rime 方案亦以 `derive/^([nl])ve$/$1ue/` 兼容）。`pinyin::canonical_input` 把它们映射到规范音节 `lve`/`nve`，`syllable_id` 与 `is_syllable_bytes`（切分、纠错、简拼、用户层、编译器读音）统一生效；**规范 id、414 音节表、`SYLLABLE_KEYS`、词库键与二进制格式不变**（数据无需重建）。`segment("lue")` 首条为 `[lve]`（单音节），仍保留 `[lu, e]` 作为备选；`'` 强制分隔优先（`lu'e` 仍是 `lu`+`e`，不变成 `lve`）。实测 `lue` → 略/掠/卤鹅…、`nue` → 虐/疟/怒饿…、`lueguo` → 掠过/略过…、`nuedai` → 虐待；双拼解码（`codec.rs`）与 `roundtrip_all_syllables` 不受影响。
+- **宿主侧对齐**：`crates/zime-server/src/correct.rs` 新增 `is_han_char`（CJK 统一表意文字全部区块：`3400–4DBF | 4E00–9FFF | F900–FAFF | 20000–2EE5F | 2F800–2FA1F | 30000–323AF`，覆盖 8105 字表中 287 个扩展 A/B/G 等非基本区字，如 㞎/𤭢/𰻝/𩽾）；`char_index`（按读音查单字表）、`main.rs` 的 `is_word_text`/`is_han_word`/`long_pieces` 归字过滤统一改用该判定（此前只认基本区 `4E00–9FFF`，扩展区字进不了宿主单字表/长句补充字页/词频与自造词校验）。`canonical_syllable`/`canonical_spelling` 把宿主读音匹配、模糊折叠与查表键统一到 `lve`/`nve`（修复输入 `lue` 时 `pinyin_matches` 把 略 判成读音不一致、`syllable_chars("lue")` 查不到字）。
+- **实测**：引擎侧 8105 全部字（含 287 个扩展区字、177 个读音）在对应音节流中 100% 可达、最大流长 143 < 256；宿主 `tools/rare_words_test.py --seed 424242 --count 120` **120/120 词、378/378 字**（含 44 个扩展区单字）+ 4 条别名探针 `lue→略 / nue→虐 / lueguo→略过 / nuedai→虐待` 全过；真实管道探针 `baba` 含 㞎/㞎㞎、`cei` 含 𤭢、`biang` 含 𰻝、`lue`/`nue`/`lueguo`/`nuedai` 全达。
+- **契约**：`contract.rs::lue_nue_input_alias_and_ext_rare_chars`、`pinyin::tests::input_alias_lue_nue`、`correct::tests::{han_char_covers_extensions,lue_nue_input_alias}`。
+
 ## 8. 错误与不变量
 
 ```rust
@@ -405,7 +425,7 @@ pub enum EngineError { CorruptIndex(String), Invariant(String) }
 
 不变量（testkit 必须覆盖）：
 1. `step` 不 panic；任意事件序列后 `raw` 为合法 UTF-8 前缀状态，`cursor ≤ chars(raw)`。
-2. 每页 `page.len() ≤ page_size`；`selected < page.len()`（非空页）；`page` 内 `span.start == 0`，`span.end > 0` 且 ≤ 当前规范音节数。**注（P2）**：整串匹配的规则候选（日期触发词、精确符号码、英文与中英混输词、简拼落表词条、纠错后的整串词条、自定义短语与仅存在于置顶表的置顶词）没有音节切分，其 `span.end == raw.len()`（字节长），不适用「音节数」上界。
+2. 每页 `page.len() ≤ page_size`；`selected < page.len()`（非空页）；`page` 内 `span.start == 0`，`span.end > 0` 且 ≤ 当前规范音节数。**注（P2）**：整串匹配的规则候选（日期触发词、精确符号码、英文与中英混输词、简拼落表词条、纠错后的整串词条、不完整拼音前缀候选（§7.7）、自定义短语与仅存在于置顶表的置顶词）没有音节切分，其 `span.end == raw.len()`（字节长），不适用「音节数」上界。
 3. 同一输入下 `page` 严格按分数不增；同分按 §5 tie-break 唯一排序。
 4. `Select` 产出的 `Commit` 文本拼接上剩余输入，重复选择必最终清空输入，不丢不重。
 5. 引擎内无 IO：`engine-core` 不依赖 `std::fs`/`std::net`/`std::process`/Win32（可在 CI 用依赖/allowlist 检查）。
@@ -496,3 +516,7 @@ engine-bench --data <dir> [--schema …] [--warmup N] --iters N --out <json/md> 
   - 语料：`query.tsv` 1544 条（C1 265 / C2 131 / C3 101 / C4 57 / C5 96 / C6 76 / C7 252 / C8 136 / C9 100 / C10 136 / C11 43 / C12 18 / C15 33 / C16 100）+ 会话脚本 220 条（含 `gen_c1/c2/c3/c7/c14/c15/c16` 等生成器与 `shuangpin_codec.py`），`bench-cases.md` 同步；
   - 门禁口径：`engine-replay` `quality.overall.top1` 仅比较基线覆盖同批用例（门槛 Δ≥0），全量整体仅诊断；`engine-bench` 新增 B3 独立 `Workspace` 场景与 `b3_short_p99_ms`/`b3_long_input_p99_ms` 门禁，`--repeats N` 每轮独立 `Workspace::open` 且第 2 轮起 `EmptyWorkingSet`；
   - 收尾验收：`accept.py --stage p2 --repeats 3` 连续两轮全绿（`accept-20261228-200032`/`accept-20261228-200102`；G1/G2/G3 pass，G4 待用户）：engine 97 测试 + Zime 141、fuzz 10 万步、`require` 违规 0、C1 93.58%、C2 100%、C5 96/96、会话 220/220（`EXPECT_COMMIT` 449/449）、整体同批 94.09%（Δ+1.97pp）/全量诊断 91.85%、bench 12/13 原始预算内（PSS 28.13–28.28 MB 容差内、1 万词 30.68–30.88 MB）。
+- 2026-12-29 P3 真机修复（G4 反馈：不完整拼音前缀无汉字候选、生僻字打不出、单栏首选项对齐复测）：
+  - 不完整拼音前缀（§7.7）：`pinyin::{IncompleteSplit, syllables_with_prefix, incomplete_splits}`；`pipeline.rs::incomplete_prefix_candidates`（`PREFIX_COMPLETE_LIMIT=32/PREFIX_NEXT_LIMIT=6/PREFIX_USER_LIMIT=8/PREFIX_MAX_SPLITS=8/PREFIX_MAX_PATHS=2`、`finalize_mixed_candidates`）；`rank.rs` `INCOMPLETE_PREFIX_PENALTY=1×SCALE`/`INCOMPLETE_TAIL_PENALTY=0`/`INCOMPLETE_TAIL_PENALTY_HARD=6×SCALE`；契约 `incomplete_pinyin_prefix_rules`（共 21 项）；C6/C16 语料与 3 条会话脚本（`s03_backspace`/`s04_delete_forward_cursor`/`c14_14_backspace_separator_sequence`）同步；
+  - 输入别名与生僻字（§7.8）：`pinyin::canonical_input`（`lue→lve`、`nue→nve`），宿主 `correct::{is_han_char, canonical_syllable, canonical_spelling}` 与 `char_index`/`is_word_text`/`is_han_word`/`long_pieces` 扩展区覆盖；`rare_words_test.py` 纳入扩展区字（44 个）与 4 条别名探针；契约 `lue_nue_input_alias_and_ext_rare_chars`（共 22 项）；lib 单测 53；宿主 `zime-server` 单测 90；
+  - 真机复验：`engine-replay` 退出 0（会话 220/220、`EXPECT_COMMIT` 449/449、`require` 违规 0、整体 top1 91.85%、同批 94.09%、C6 97.37%、C16 100%）；`rare_words_test.py` 120/120（含扩展区 44 字 + 别名探针）；`Zime-1.6.7-setup.exe` 重打包并 `/S /UPDATE` 覆盖安装（不升版本号，下一版仍 1.6.8）。

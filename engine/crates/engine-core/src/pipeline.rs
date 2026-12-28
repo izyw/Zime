@@ -26,8 +26,8 @@ use crate::pinyin::fuzzy::FuzzyTable;
 use crate::rank::{
     cmp_candidates, edge_score, ENGLISH_EXACT_BASE, ENGLISH_PREFIX_BASE, EXACT_LONG_WORD_BONUS,
     EXACT_LONG_WORD_MIN_SYLLABLES, EXACT_WORD_BONUS, EXTRA_SYLLABLE_PENALTY, FUZZY_SYLLABLE_PENALTY,
-    MIXED_BASE_SCORE, PHRASE_BASE_SCORE, PIN_BOOST, PURE_CHAR_SENTENCE_PENALTY,
-    UNCOVERED_SYLLABLE_PENALTY,
+    INCOMPLETE_PREFIX_PENALTY, INCOMPLETE_TAIL_PENALTY, INCOMPLETE_TAIL_PENALTY_HARD, MIXED_BASE_SCORE,
+    PHRASE_BASE_SCORE, PIN_BOOST, PURE_CHAR_SENTENCE_PENALTY, UNCOVERED_SYLLABLE_PENALTY,
 };
 use crate::types::{
     Candidate, CandidateKind, CandidateSource, CodecKind, ExternalContext, Score, SessionOptions,
@@ -59,6 +59,16 @@ const PARTIAL_BEAM_EMIT: usize = 2;
 const ENGLISH_PREFIX_LIMIT: usize = 16;
 /// 简拼（P2 C4）每个缩写码最多取出的词条数（按索引内已排好的词典顺序）。
 const ABBREV_PER_KEY: usize = 16;
+/// 不完整拼音前缀（P3 真机修复）：完整部分键 `S` 最多列出的候选数。
+const PREFIX_COMPLETE_LIMIT: usize = 32;
+/// 不完整拼音前缀：尾串补全键 `S+[c]` 每键最多列出的候选数。
+const PREFIX_NEXT_LIMIT: usize = 6;
+/// 不完整拼音前缀：每个键最多补入的用户已学词条数。
+const PREFIX_USER_LIMIT: usize = 8;
+/// 不完整拼音前缀：最多枚举的切分解释数（含歧义路径；控制长输入开销）。
+const PREFIX_MAX_SPLITS: usize = 8;
+/// 不完整拼音前缀：完整部分每条歧义边界取的最多路径数（如 `xianz` → `xian` 与 `xi+an`）。
+const PREFIX_MAX_PATHS: usize = 2;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ScoredCandidate {
@@ -387,6 +397,178 @@ fn abbrev_candidates(
     drain_scored(map)
 }
 
+/// 不完整拼音前缀候选（P3 真机修复）：整串无法完整切分、但可解释为「至少一个完整音节 +
+/// 末尾未完成音节前缀」（如 `buz`、`buzh`、`buzhengc`、`buzhengch`、`shejih`）时启用（仅全拼）：
+/// - 完整部分 `S` 的所有歧义切分与尾串可补全的下一音节集合 `C`（`pinyin::incomplete_splits`）；
+/// - 查询词典键 `S+[c]`（尾串补全成完整音节，如 `buzhengch`→`bu+zheng+chang`→不正常）与键 `S`
+///   （忽略尾串，如 `shejih`→`she+ji`→设计），均按正常词边分；`S` 键候选再按尾串补全键是否
+///   有命中下沉 `INCOMPLETE_TAIL_PENALTY` / `INCOMPLETE_TAIL_PENALTY_HARD`；
+/// - 并入用户层已学词（`user_bonus`）、删除墓碑过滤与置顶（`PIN_BOOST`）；
+/// - 源 `Dictionary`/`UserLearned`、类 `Word`/`SingleChar`，可学习、可 Emoji 附加、可简繁转换；
+/// - `span = (0, raw.len())`、`raw_end = raw.len()`（整串兜底流，选后清空整串输入）、
+///   `canonical = 命中键的规范音节 id`（学习按完整读音记码，如选中不正常记 `bu+zheng+chang`）。
+fn incomplete_prefix_candidates(
+    schema: &Schema,
+    raw: &str,
+    user: Option<&UserOverlay>,
+) -> Vec<ScoredCandidate> {
+    let splits = pinyin::incomplete_splits(raw, PREFIX_MAX_PATHS, PREFIX_MAX_SPLITS);
+    if splits.is_empty() {
+        return Vec::new();
+    }
+    let lex = &schema.lex;
+    let end = raw.len() as u32;
+    let mut seen: HashSet<Vec<u16>> = HashSet::new();
+    // 先产出尾串补全键 S+[c]（正常词边分），据此决定完整部分键 S 的下沉档位。
+    let mut next_cands: Vec<ScoredCandidate> = Vec::new();
+    for sp in &splits {
+        let ids = &sp.path.ids;
+        if ids.is_empty() || ids.len() >= MAX_WORD_SYLLABLES {
+            continue;
+        }
+        for &next in &sp.next_ids {
+            let mut key = Vec::with_capacity(ids.len() + 1);
+            key.extend_from_slice(ids);
+            key.push(next);
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            emit_prefix_key(
+                &mut next_cands,
+                lex,
+                &key,
+                INCOMPLETE_PREFIX_PENALTY,
+                PREFIX_NEXT_LIMIT,
+                end,
+                user,
+            );
+        }
+    }
+    let complete_penalty = INCOMPLETE_PREFIX_PENALTY
+        + if next_cands.is_empty() {
+            INCOMPLETE_TAIL_PENALTY_HARD
+        } else {
+            INCOMPLETE_TAIL_PENALTY
+        };
+    let mut out: Vec<ScoredCandidate> = Vec::with_capacity(next_cands.len() + 64);
+    for sp in &splits {
+        let ids = &sp.path.ids;
+        if ids.is_empty() || ids.len() > MAX_WORD_SYLLABLES {
+            continue;
+        }
+        if !seen.insert(ids.clone()) {
+            continue;
+        }
+        emit_prefix_key(&mut out, lex, ids, complete_penalty, PREFIX_COMPLETE_LIMIT, end, user);
+    }
+    out.extend(next_cands);
+    out
+}
+
+/// 产出一个拼音键 `key_ids` 对应的不完整前缀候选（词典条目 + 用户已学 + 置顶，过滤删除墓碑）。
+#[allow(clippy::too_many_arguments)]
+fn emit_prefix_key(
+    out: &mut Vec<ScoredCandidate>,
+    lex: &Lex,
+    key_ids: &[u16],
+    penalty: i64,
+    limit: usize,
+    raw_end: u32,
+    user: Option<&UserOverlay>,
+) {
+    let user_recs: Vec<UserRecord> = match user {
+        Some(u) => u.lookup(key_ids),
+        None => Vec::new(),
+    };
+    let pins: Vec<String> = match user {
+        Some(u) => u.pins_for(key_ids),
+        None => Vec::new(),
+    };
+    let mut push = |text: &str, single: bool, used_user: bool, score: i64| {
+        out.push(ScoredCandidate {
+            cand: Candidate {
+                text: text.to_string(),
+                comment: None,
+                source: if used_user {
+                    CandidateSource::UserLearned
+                } else {
+                    CandidateSource::Dictionary
+                },
+                kind: if single {
+                    CandidateKind::SingleChar
+                } else {
+                    CandidateKind::Word
+                },
+                span: Span::new(0, raw_end),
+                score: Score(score),
+            },
+            raw_end,
+            canonical: Some(key_ids.to_vec()),
+            learn_text: None,
+            commit_text: None,
+        });
+    };
+    let lookup = lex.lookup_exact(key_ids);
+    let n = (lookup.len() as usize).min(limit);
+    let mut emitted: Vec<String> = Vec::with_capacity(n + PREFIX_USER_LIMIT);
+    for i in 0..n {
+        let Some((word_id, base)) = lookup.get(i as u32) else {
+            continue;
+        };
+        let text = lex.word_text(word_id);
+        if text.is_empty() {
+            continue;
+        }
+        if let Some(u) = user {
+            if u.is_erased(key_ids, text) {
+                continue;
+            }
+        }
+        let single = lex.word_is_single(word_id);
+        let mut score = edge_score(base, single) - penalty;
+        let mut used_user = false;
+        if let Some(rec) = user_recs.iter().find(|r| r.text == text) {
+            score += user_bonus(rec.count);
+            used_user = true;
+        }
+        if let Some(u) = user {
+            if u.is_pinned(key_ids, text) {
+                score += PIN_BOOST;
+            }
+        }
+        emitted.push(text.to_string());
+        push(text, single, used_user, score);
+    }
+    // 用户已学但词典未收（或超出扫描限额）的词条
+    for rec in user_recs.iter().take(PREFIX_USER_LIMIT) {
+        if emitted.iter().any(|t| t.as_str() == rec.text.as_str()) {
+            continue;
+        }
+        if user.map_or(false, |u| u.is_erased(key_ids, &rec.text)) {
+            continue;
+        }
+        let single = rec.text.chars().count() == 1;
+        let mut score = edge_score(user_base_score(rec.count) as i32, single) - penalty;
+        if let Some(u) = user {
+            if u.is_pinned(key_ids, &rec.text) {
+                score += PIN_BOOST;
+            }
+        }
+        emitted.push(rec.text.clone());
+        push(&rec.text, single, true, score);
+    }
+    // 仅存在于置顶表的词（词典未收/已删/超出扫描限额）
+    for ptext in &pins {
+        if emitted.iter().any(|t| t == ptext) {
+            continue;
+        }
+        let single = ptext.chars().count() == 1;
+        let score = edge_score(user_base_score(1) as i32, single) + PIN_BOOST - penalty;
+        emitted.push(ptext.clone());
+        push(ptext, single, true, score);
+    }
+}
+
 /// 纠错候选（P2 C6）：仅全拼方案、原串为全小写字母且不是合法拼音时启用（无切分兜底）。
 /// - 先去冗：`dedupe_typo` 命中（`baiidu` → `baidu`）直接采用该纠正拼写；
 /// - 否则枚举换位/删字母得到的合法拼音（`shejih` → `sheji`），逐个以关闭纠错的选项走同一
@@ -498,6 +680,28 @@ fn dedup_by_text(list: &mut Vec<ScoredCandidate>) {
     list.retain(|sc| seen.insert(sc.cand.text.clone()));
 }
 
+/// Emoji 选项打开时，对词条类候选做「词 + 空格 + emoji」变换（api-v0 §5.6）。
+/// 学习与用户层仍记原词（`learn_text`），关闭 Emoji 后不会带出表情。
+fn attach_emoji(ws: &Workspace, opts: &SessionOptions, out: &mut [ScoredCandidate]) {
+    if !opts.emoji {
+        return;
+    }
+    for sc in out.iter_mut() {
+        if !matches!(
+            sc.cand.source,
+            CandidateSource::Dictionary
+                | CandidateSource::UserLearned
+                | CandidateSource::BuiltinPhrase
+        ) {
+            continue;
+        }
+        if let Some(v) = ws.emoji_value(&sc.cand.text) {
+            let text = v.to_string();
+            sc.learn_text = Some(std::mem::replace(&mut sc.cand.text, text));
+        }
+    }
+}
+
 /// 词条类候选的收尾：Emoji 附加 → 简繁转换 → 排序 → 简繁去重 → 截断到 `MAX_STREAM`。
 /// 正常切分路径与简拼路径共用（两者都是词典/用户类词条候选）。
 fn finalize_word_candidates(
@@ -505,24 +709,7 @@ fn finalize_word_candidates(
     opts: &SessionOptions,
     mut out: Vec<ScoredCandidate>,
 ) -> Vec<ScoredCandidate> {
-    // Emoji 选项打开时，对词条类候选做「词 + 空格 + emoji」变换（api-v0 §5.6）。
-    // 学习与用户层仍记原词（`learn_text`），关闭 Emoji 后不会带出表情。
-    if opts.emoji {
-        for sc in out.iter_mut() {
-            if !matches!(
-                sc.cand.source,
-                CandidateSource::Dictionary
-                    | CandidateSource::UserLearned
-                    | CandidateSource::BuiltinPhrase
-            ) {
-                continue;
-            }
-            if let Some(v) = ws.emoji_value(&sc.cand.text) {
-                let text = v.to_string();
-                sc.learn_text = Some(std::mem::replace(&mut sc.cand.text, text));
-            }
-        }
-    }
+    attach_emoji(ws, opts, &mut out);
     // 简繁转换（api-v0 §7）：在 Emoji 附加之后作用于候选文本（英文/符号/Emoji 等表外字符不变）。
     if opts.traditional {
         apply_traditional(ws, &mut out);
@@ -531,6 +718,23 @@ fn finalize_word_candidates(
     if opts.traditional {
         dedup_by_text(&mut out);
     }
+    out.truncate(MAX_STREAM);
+    out
+}
+
+/// 整串兜底流收尾（无拼音切分的日期/符号/英文/简拼/不完整前缀/短语混合）：
+/// Emoji 附加 → 简繁转换 → 排序 → 按文本去重（恒做：英文多键/多表节可能同文本）→ 截断。
+fn finalize_mixed_candidates(
+    ws: &Workspace,
+    opts: &SessionOptions,
+    mut out: Vec<ScoredCandidate>,
+) -> Vec<ScoredCandidate> {
+    attach_emoji(ws, opts, &mut out);
+    if opts.traditional {
+        apply_traditional(ws, &mut out);
+    }
+    sort_candidates(&mut out);
+    dedup_by_text(&mut out);
     out.truncate(MAX_STREAM);
     out
 }
@@ -623,6 +827,63 @@ pub(crate) fn generate(
         english_candidates(ws, schema.info.codec.tag(), raw, paths.is_empty())
     });
     if paths.is_empty() {
+        // 不完整拼音前缀（P3 真机修复）：整串无法完整切分、但可解释为「完整音节 + 未完成尾音节前缀」
+        //（`buz`/`buzh`/`buzhengc`/`buzhengch`/`shejih` 等）时，词典前缀候选进入整串兜底流，
+        // 与日期/符号/英文/简拼/短语统一归并排序（避免只出英文前缀补全或空页）。
+        let prefix_cands: Vec<ScoredCandidate> = if schema.info.codec == CodecKind::Full {
+            crate::prof::timed(crate::prof::STAGE_TRANSLATE, || {
+                incomplete_prefix_candidates(schema, raw, user.filter(|u| !u.is_empty()))
+            })
+        } else {
+            Vec::new()
+        };
+        if !prefix_cands.is_empty() {
+            let user = user.filter(|u| !u.is_empty());
+            let mut list: Vec<ScoredCandidate> = prefix_cands;
+            // 简拼沿用原优先级：仅当日期/符号/英文候选皆未命中时并入（`ok` 的 `OK` 不被简拼码
+            // `o+k`（偶看/欧卡…）抢走首位；不完整前缀词条本身已是词典候选，无需简拼兜底）。
+            if opts.abbrev && date_cands.is_empty() && sym_cands.is_empty() && eng_cands.is_empty() {
+                let abbrev = crate::prof::timed(crate::prof::STAGE_TRANSLATE, || {
+                    abbrev_candidates(ws, &schema.lex, raw, user)
+                });
+                list.extend(abbrev);
+            }
+            for (i, text) in date_cands.iter().enumerate() {
+                list.push(ScoredCandidate {
+                    cand: date_candidate(text, i, raw),
+                    raw_end: raw.len() as u32,
+                    canonical: None,
+                    learn_text: None,
+                    commit_text: None,
+                });
+            }
+            for cand in sym_cands {
+                list.push(ScoredCandidate {
+                    cand,
+                    raw_end: raw.len() as u32,
+                    canonical: None,
+                    learn_text: None,
+                    commit_text: None,
+                });
+            }
+            for cand in eng_cands {
+                list.push(ScoredCandidate {
+                    cand,
+                    raw_end: raw.len() as u32,
+                    canonical: None,
+                    learn_text: None,
+                    commit_text: None,
+                });
+            }
+            list.extend(phrase_cands);
+            let candidates = crate::prof::timed(crate::prof::STAGE_SORT, || {
+                finalize_mixed_candidates(ws, opts, list)
+            });
+            return Generated {
+                candidates,
+                preedit_path: None,
+            };
+        }
         // 无拼音切分路径（如全拼下的 `rq`、`ok`、`github`）：日期、精确符号与英文候选可直接成流，预编辑回显原键串。
         if date_cands.is_empty() && sym_cands.is_empty() && eng_cands.is_empty() {
             // 简拼（P2 C4）：仅当无拼音切分且日期/符号/英文候选均未命中时启用

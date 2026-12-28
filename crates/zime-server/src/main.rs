@@ -858,13 +858,7 @@ fn symbol_slice(spelling: &str, emoji_on: bool) -> Vec<&'static str> {
 /// 候选是不是「常用汉字/词」：整串都是中日韩统一表意文字才算；
 /// 表情、数字、带圈数字、全角符号、字母串等都归为符号类。
 fn is_word_text(s: &str) -> bool {
-    !s.is_empty()
-        && s.chars().all(|c| {
-            matches!(
-                c as u32,
-                0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FFFF
-            )
-        })
+    !s.is_empty() && s.chars().all(correct::is_han_char)
 }
 
 /// 输入是否纯英文字母拼写（chatgpt / aigc / biden / okr …）。
@@ -1023,7 +1017,7 @@ fn freq_map() -> Arc<HashMap<String, u32>> {
 
 /// 汉字词判定：非空且全部是 CJK 统一表意文字（标点/英文/符号不计入词频）。
 fn is_han_word(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+    !s.is_empty() && s.chars().all(correct::is_han_char)
 }
 
 /// COMMIT 成功后记一次选词频率（只记纯汉字词）；追加写到 userfreq.tsv。
@@ -2795,10 +2789,7 @@ fn long_pieces(
         }
         // 候选词中出现过的字
         for w in words {
-            let chars: Vec<char> = w
-                .chars()
-                .filter(|c| ('\u{4E00}'..='\u{9FFF}').contains(c))
-                .collect();
+            let chars: Vec<char> = w.chars().filter(|&c| correct::is_han_char(c)).collect();
             if chars.len() == syls.len() {
                 // 字数等于音节数的整词：第 k 个字对应第 k 个音节；
                 // 字典可用时再核读音，读音不属于该音节（引擎近音/纠错候选）就不算该音节的字

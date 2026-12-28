@@ -9,7 +9,8 @@
 - 换位/删多余字母：枚举相邻字母对调与（长度 ≥5 时）删一个字母得到的合法拼音，
   探测各自首候选分，取最高且 ≥ 4×SCALE 的一个（shejih → 设计、beijign → 北京）；
 - 原串合法（jiucuo、caijian、badiu、faan 等）一律不改写；
-- 选项 correction=0 关闭纠错（手误输入为空页）；双拼三方案不启用纠错；
+- 选项 correction=0 关闭纠错（非前缀形状手误输入为空页）；不完整拼音前缀（如 shejih→设计）
+  属词典前缀分支，不依赖纠错开关；双拼三方案不启用纠错与不完整前缀；
 - 纠错候选同样可叠加简繁转换，学习按纠正后的规范读音记码。
 
 期望值为按真实数据探查后固定的定值；跑 engine-cli batch 全部通过后才写回 query.tsv
@@ -100,10 +101,10 @@ ROWS = [
     (FULL, "default", "rq", "日期", "top1", "无时间上下文简拼兜底普通词（非纠错）"),
     # ---- E. 开关：correction=0 关闭纠错 ----
     (FULL, "correction=0", "baiidu", "!百度", "top1", "关闭纠错：去冗不生效（空页）"),
-    (FULL, "correction=0", "shejih", "!设计", "top1", "关闭纠错：换位/删字母不生效（空页）"),
-    (FULL, "correction=0", "zhuangtail", "!状态", "top1", "关闭纠错：空页"),
+    (FULL, "correction=0", "shejih", "设计", "top1", "关闭纠错仍出不完整前缀 she+ji（非纠错）"),
+    (FULL, "correction=0", "zhuangtail", "状态", "top1", "关闭纠错仍出不完整前缀 zhuang+tai"),
     (FULL, "correction=0", "beijign", "!北京", "top1", "关闭纠错：空页"),
-    (FULL, "correction=0", "kaixinn", "!开心", "top1", "关闭纠错：去冗不生效"),
+    (FULL, "correction=0", "kaixinn", "开心", "top1", "关闭纠错仍出不完整前缀 kai+xi+n*"),
     (FULL, "correction=0", "baidu", "百度", "top1", "关闭纠错不影响正常拼写"),
     (FULL, "correction=0", "zhg", "这个", "top1", "关闭纠错不影响简拼"),
     # ---- F. 双拼三方案：纠错仅全拼启用，双拼键位下不纠错 ----

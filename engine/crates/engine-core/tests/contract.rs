@@ -359,6 +359,55 @@ fn rare_chars_and_homophones_reachable() {
 }
 
 #[test]
+fn lue_nue_input_alias_and_ext_rare_chars() {
+    let Some(ws) = open_ws() else { return };
+    let all = |ws: &Workspace, raw: &str| -> Vec<String> {
+        let mut s = new_session(ws, 7);
+        let mut cur = feed(&mut s, raw);
+        let mut out = Vec::new();
+        loop {
+            out.extend(texts(&cur).into_iter().map(|t| t.to_string()));
+            if !cur.page_info.has_next {
+                break;
+            }
+            cur = s.step(Event::Page { delta: 1 });
+        }
+        out
+    };
+
+    // lue/nue 是 lve/nve 的输入别名（P3 真机修复：用户打 lue 打不出「略」）：
+    // 规范 id 与词库键不变；`lue` 仍保留 `lu+e` 切分（路饿等）作为备选，但首项是单音节 lve 的最高分字。
+    let lue = all(&ws, "lue");
+    assert_eq!(lue[0], "略", "lue 首项应为 略: {:?}", &lue[..lue.len().min(10)]);
+    assert!(lue.iter().any(|t| t == "掠"), "lue 应出 掠");
+    let lve = all(&ws, "lve");
+    assert!(lve.iter().any(|t| t == "略") && lve.iter().any(|t| t == "掠"));
+    let nue = all(&ws, "nue");
+    assert_eq!(nue[0], "虐", "nue 首项应为 虐: {:?}", &nue[..nue.len().min(10)]);
+    assert!(nue.iter().any(|t| t == "疟"), "nue 应出 疟");
+    let nve = all(&ws, "nve");
+    assert!(nve.iter().any(|t| t == "虐") && nve.iter().any(|t| t == "疟"));
+    // 多音节写法同样生效
+    let lueguo = all(&ws, "lueguo");
+    assert!(lueguo.iter().any(|t| t == "略过"), "lueguo 应出 略过: {:?}", &lueguo[..lueguo.len().min(10)]);
+    let nuedai = all(&ws, "nuedai");
+    assert!(nuedai.iter().any(|t| t == "虐待"), "nuedai 应出 虐待: {:?}", &nuedai[..nuedai.len().min(10)]);
+    // `'` 强制分隔优先：lu'e 仍是 lu+e，不得被别名并成 lve
+    let lue_sep = all(&ws, "lu'e");
+    assert!(lue_sep.iter().any(|t| t == "路"), "lu'e 应仍含 lu 的单字 路: {:?}", &lue_sep[..lue_sep.len().min(10)]);
+    assert!(!lue_sep.iter().any(|t| t == "略" || t == "掠夺"), "lu'e 不应得到 略/掠夺");
+
+    // 非基本区生僻字（扩展 A/B/G）在对应音节流中可达（引擎侧全量覆盖，宿主不再拦截）
+    let cei = all(&ws, "cei");
+    assert!(cei.iter().any(|t| t == "𤭢"), "cei 应出 𤭢: {cei:?}");
+    let baba = all(&ws, "baba");
+    assert!(baba.iter().any(|t| t == "㞎㞎"), "baba 应出 㞎㞎: {:?}", &baba[..baba.len().min(12)]);
+    assert!(baba.iter().any(|t| t == "㞎"), "baba 应出单字 㞎");
+    let biang = all(&ws, "biang");
+    assert!(biang.iter().any(|t| t == "𰻝"), "biang 应出 𰻝: {biang:?}");
+}
+
+#[test]
 fn cancel_and_raw_commit() {
     let Some(ws) = open_ws() else { return };
     let mut s = Session::new(
@@ -848,8 +897,9 @@ fn symbols_and_emoji_rules() {
     assert!(texts(&out).contains(&"引号"), "同码词典词条应保留：{:?}", texts(&out));
     s.reset();
 
-    // 全拼无音节路径的纯表情组：emoji=false 时表情项被过滤，只剩英文表候选（P2 C9）；
-    // emoji=true 时表情项进流（EmojiTable/Emoji）且分数高于英文、排在英文之前。
+    // 全拼无音节路径的纯表情组：emoji=false 时表情项被过滤，英文精确（OK/ok）仍居最前（P2 C9）；
+    // `ok` 同时满足不完整前缀（`o` + 尾串 `k*`），英文精确之后可有词典前缀候选（哦/噢），
+    // 但不得出现表情/符号项（P3 真机修复）。
     let out = feed(&mut s, "ok");
     assert_eq!(
         texts(&out).iter().take(2).copied().collect::<Vec<_>>(),
@@ -858,8 +908,19 @@ fn symbols_and_emoji_rules() {
         texts(&out)
     );
     assert!(
-        out.page.iter().all(|c| c.source == CandidateSource::EnglishLexicon),
+        out.page.iter().all(|c| c.source == CandidateSource::EnglishLexicon
+            || c.source == CandidateSource::Dictionary),
         "emoji=false 不得出现表情/符号项：{:?}",
+        texts(&out)
+    );
+    assert!(
+        out.page.iter().all(|c| c.kind != CandidateKind::Emoji && c.kind != CandidateKind::Symbol),
+        "emoji=false 不得出现表情/符号类候选：{:?}",
+        texts(&out)
+    );
+    assert!(
+        out.page.iter().any(|c| c.text == "哦" && c.source == CandidateSource::Dictionary),
+        "ok 的不完整前缀候选（哦）应保留：{:?}",
         texts(&out)
     );
     s.reset();
@@ -957,17 +1018,27 @@ fn english_and_mixed_input_rules() {
             .collect()
     };
 
-    // ---- 无拼音切分（全拼）：英文精确占首，同 key 多文本按权重降序，前缀补全随后 ----
+    // ---- 无拼音切分（全拼）：英文精确占首，同 key 多文本按权重降序，前缀补全随后；
+    //      `ok` 也满足不完整前缀（`o`+尾串 `k*`），词典前缀候选（哦/噢）排在英文精确之后（P3） ----
     let out = feed(&mut s, "ok");
     assert_eq!(&texts(&out)[..2], &["OK", "ok"], "英文精确：{:?}", texts(&out));
     assert_eq!(out.page[0].source, CandidateSource::EnglishLexicon);
     assert_eq!(out.page[0].kind, CandidateKind::English);
     assert_eq!((out.page[0].span.start, out.page[0].span.end), (0, 2));
     assert!(
-        out.page
-            .iter()
-            .all(|c| c.source == CandidateSource::EnglishLexicon && c.kind == CandidateKind::English),
-        "无切分时整页应为英文候选：{:?}",
+        out.page.iter().all(|c| {
+            let eng = c.source == CandidateSource::EnglishLexicon && c.kind == CandidateKind::English;
+            let prefix = c.source == CandidateSource::Dictionary
+                && c.kind == CandidateKind::SingleChar;
+            eng || prefix
+        }),
+        "无切分时仅英文候选与中文前缀候选（哦/噢/喔…）：{:?}",
+        texts(&out)
+    );
+    assert!(
+        texts(&out).iter().position(|t| *t == "OK")
+            < texts(&out).iter().position(|t| *t == "哦"),
+        "英文精确应排在前缀词典候选之前：{:?}",
         texts(&out)
     );
     assert!(texts(&out).contains(&"okay"), "前缀补全应含 okay：{:?}", texts(&out));
@@ -1633,7 +1704,8 @@ fn correction_rules() {
     assert_eq!(out.page[0].source, CandidateSource::UserLearned);
     s.reset();
 
-    // ---- 开关：correction=false 时手误输入空页；合法输入与简拼不受影响 ----
+    // ---- 开关：correction=false 时纠错不生效，但不完整拼音前缀（P3）仍应给出词典候选；
+    //      非前缀形状的手误（baiidu/beijign）仍为空页 ----
     let mut off = Session::new(
         &ws,
         SchemaId::new("pinyin.full"),
@@ -1645,9 +1717,20 @@ fn correction_rules() {
         None,
     )
     .unwrap();
-    for q in ["baiidu", "shejih", "zhuangtail", "beijign", "kaixinn"] {
+    for q in ["baiidu", "beijign"] {
         let out = feed(&mut off, q);
         assert!(out.page.is_empty(), "correction=false 时 {q} 应为空页：{:?}", texts(&out));
+        off.reset();
+    }
+    for (q, want) in [("shejih", "设计"), ("zhuangtail", "状态"), ("kaixinn", "开心")] {
+        let out = feed(&mut off, q);
+        assert_eq!(
+            texts(&out)[0],
+            want,
+            "correction=false 不影响不完整前缀 {q}：{:?}",
+            texts(&out)
+        );
+        assert_eq!(out.page[0].span, Span::new(0, q.len() as u32), "{q} 前缀 span");
         off.reset();
     }
     let out = feed(&mut off, "baidu");
@@ -1672,7 +1755,12 @@ fn correction_rules() {
     assert_eq!(texts(&out)[0], "设计");
     let raw0 = out.preedit.as_ref().unwrap().raw.clone();
     let out = hot.set_option(OptionChange::Correction(false));
-    assert!(out.page.is_empty(), "关闭纠错后当前手误应为空：{:?}", texts(&out));
+    assert_eq!(
+        texts(&out)[0],
+        "设计",
+        "关闭纠错后不完整前缀候选仍在（P3）：{:?}",
+        texts(&out)
+    );
     assert_eq!(out.preedit.as_ref().unwrap().raw, raw0);
     let out = hot.set_option(OptionChange::Correction(true));
     assert_eq!(texts(&out)[0], "设计", "重新开启纠错后应恢复");
@@ -1728,6 +1816,124 @@ fn correction_rules() {
     let mut zr = Session::new(&ws, SchemaId::new("pinyin.double.ziran"), opts, None).unwrap();
     let out = feed(&mut zr, "vsgo");
     assert_eq!(texts(&out)[0], "中国", "自然码正常输入不受纠错影响：{:?}", texts(&out));
+}
+
+#[test]
+fn incomplete_pinyin_prefix_rules() {
+    let Some(ws) = open_ws() else { return };
+    let opts = SessionOptions {
+        page_size: 10,
+        ..SessionOptions::default()
+    };
+    let user = UserOverlay::new();
+    let mut s = Session::new(
+        &ws,
+        SchemaId::new("pinyin.full"),
+        opts,
+        Some(user.clone()),
+    )
+    .unwrap();
+
+    // ---- 真机缺陷 3 回归：不完整拼音前缀（全拼）必须给出中文词典候选 ----
+    for (q, want_any) in [
+        ("buz", &["不再", "不知", "不足", "步骤"][..]),
+        ("buzh", &["不知", "步骤", "部长", "布置"][..]),
+        ("buzhengc", &["不正常", "不争吵"][..]),
+        ("buzhengch", &["不正常", "不争吵"][..]),
+    ] {
+        let out = feed(&mut s, q);
+        assert!(!out.page.is_empty(), "{q} 不应为空页");
+        let ts = texts(&out);
+        assert!(
+            want_any.iter().any(|w| ts.contains(w)),
+            "{q} 应含中文前缀候选 {want_any:?}：{ts:?}"
+        );
+        assert!(
+            out.page.iter().all(|c| c.source == CandidateSource::Dictionary
+                || c.source == CandidateSource::UserLearned),
+            "{q} 前缀候选来源应为词典/用户已学：{ts:?}"
+        );
+        assert!(
+            out.page.iter().all(|c| (c.kind == CandidateKind::Word
+                || c.kind == CandidateKind::SingleChar)
+                && c.span == Span::new(0, q.len() as u32)),
+            "{q} 前缀候选 span 应覆盖整串：{ts:?}"
+        );
+        assert_eq!(out.preedit.as_ref().unwrap().raw, q, "{q} 预编辑回显原串");
+        s.reset();
+    }
+    // 完整部分 + 尾串补全成词时，补全词居首（buzhengc/buzhengch → 不正常）
+    for q in ["buzhengc", "buzhengch"] {
+        let out = feed(&mut s, q);
+        assert_eq!(texts(&out)[0], "不正常", "{q} 首候选：{:?}", texts(&out));
+        s.reset();
+    }
+
+    // ---- 既有纠错/英文/混输优先级不被破坏 ----
+    for (q, want) in [
+        ("shejih", "设计"),
+        ("xuexig", "学习"),
+        ("zhuangtail", "状态"),
+        ("kaixinn", "开心"),
+        ("laoshih", "老师"),
+        ("ok", "OK"),
+        ("gaibug", "改bug"),
+        ("xiebug", "写bug"),
+        ("kalaok", "卡拉OK"),
+        ("ab", "啊"),
+    ] {
+        let out = feed(&mut s, q);
+        assert_eq!(texts(&out)[0], want, "前缀/优先 {q}：{:?}", texts(&out));
+        assert_eq!(out.page[0].span, Span::new(0, q.len() as u32), "{q} span");
+        s.reset();
+    }
+
+    // ---- 学习：选中补全词按完整读音记码（buzhengc → 不正常 记 bu+zheng+chang），再输入置顶 ----
+    let out = feed(&mut s, "buzhengc");
+    let idx = out
+        .page
+        .iter()
+        .position(|c| c.text == "不正常")
+        .expect("buzhengc 应含不正常");
+    let sel = s.step(Event::Select { index: idx as u16 });
+    assert_eq!(commits(&sel), vec![("不正常", CommitOrigin::Candidate)]);
+    let mut learned_sy: Option<Vec<u16>> = None;
+    for eff in &sel.effects {
+        if let Effect::Persist(b) = eff {
+            learned_sy = b.entries().first().map(|en| en.syllables.clone());
+        }
+    }
+    let want_sy: Vec<u16> = ["bu", "zheng", "chang"]
+        .iter()
+        .map(|x| engine_core::syllable_id(x).unwrap())
+        .collect();
+    assert_eq!(learned_sy.as_deref(), Some(&want_sy[..]), "前缀学习记完整读音");
+    assert_eq!(user.count_of_text("不正常"), 1);
+    let out = feed(&mut s, "buzhengc");
+    assert_eq!(texts(&out)[0], "不正常", "学习后应置顶：{:?}", texts(&out));
+    assert_eq!(out.page[0].source, CandidateSource::UserLearned);
+    s.reset();
+
+    // ---- 简繁：不完整前缀候选同样转换（shejih → 設計）----
+    let mut t = Session::new(
+        &ws,
+        SchemaId::new("pinyin.full"),
+        SessionOptions {
+            page_size: 10,
+            traditional: true,
+            ..SessionOptions::default()
+        },
+        None,
+    )
+    .unwrap();
+    let out = feed(&mut t, "shejih");
+    assert_eq!(texts(&out)[0], "設計", "前缀+简繁：{:?}", texts(&out));
+    t.reset();
+
+    // ---- 双拼不启用（既有契约）：shejih 仍为空页 ----
+    let mut d = Session::new(&ws, SchemaId::new("pinyin.double.ziran"), opts, None).unwrap();
+    let out = feed(&mut d, "shejih");
+    assert!(out.page.is_empty(), "双拼不启用不完整前缀：{:?}", texts(&out));
 }
 
 #[test]
