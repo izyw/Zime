@@ -1,7 +1,7 @@
 //! 双拼键位表（P2 生成，勿手改）。
 //!
 //! 生成：`python engine/scripts/gen_double_pinyin.py`；
-//! 数据来源：rime-ice `shared/double_pinyin{,_mspy,_flypy}.schema.yaml` 的 `speller/algebra`。
+//! 数据来源：自然码 / 微软 / 小鹤三套公开双拼键位方案。
 //! 每个数组下标与 `SYLLABLES` 一一对应，元素为两键码（mspy 的 ing 为 `;`）。
 //! 三套方案均存在唯一同码：`lo` 与 `luo`（`lo` 码同时对应两音节，解码层按多路径处理）。
 

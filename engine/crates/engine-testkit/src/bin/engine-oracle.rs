@@ -1,5 +1,5 @@
 //! engine-oracle（P0 基线工具）：把 docs/engine/cases/query.tsv 的查询逐条发给现网
-//! Zime 服务（旧实现 = librime），收集候选首页并写 JSON 基线（docs/engine/baseline/）。
+//! Zime 宿主服务（旧版实现），收集候选首页并写 JSON 基线（docs/engine/baseline/）。
 //!
 //! 只依赖标准库；管道协议与 `zime-bench` 相同（HELLO 5 / SET schema / CAND / HIDE）。
 //! 会临时把服务方案切到用例方案，结束时还原对原方案快照。学习类/会话脚本不在此工具范围。
@@ -9,11 +9,11 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use engine_testkit::pipe::{pipe_name_from_env, Pipe};
+use engine_testkit::pipe::{pipe_name_from_env, Pipe, HOST_FULL_SCHEMA};
 
-fn rime_schema(schema: &str) -> Option<&'static str> {
+fn host_schema(schema: &str) -> Option<&'static str> {
     match schema {
-        "pinyin.full" => Some("rime_ice"),
+        "pinyin.full" => Some(HOST_FULL_SCHEMA),
         "pinyin.double.ziran" => Some("double_pinyin"),
         "pinyin.double.ms" => Some("double_pinyin_mspy"),
         "pinyin.double.xiaohe" => Some("double_pinyin_flypy"),
@@ -170,7 +170,7 @@ fn main() {
             eprintln!("{}: engine-oracle 仅支持 options=default（遇到 {}）", c.id, c.options);
             std::process::exit(2);
         }
-        if rime_schema(&c.schema).is_none() {
+        if host_schema(&c.schema).is_none() {
             eprintln!("{}: 未知方案 {}", c.id, c.schema);
             std::process::exit(2);
         }
@@ -193,14 +193,14 @@ fn main() {
     };
     let old_schema = conf0
         .get("schema")
-        .unwrap_or("rime_ice")
+        .unwrap_or(HOST_FULL_SCHEMA)
         .to_string();
 
     let mut recs: Vec<Rec> = Vec::with_capacity(cases.len());
     let mut cur_schema: Option<&'static str> = None;
     let mut failed = false;
     for case in cases {
-        let rs = rime_schema(&case.schema).unwrap();
+        let rs = host_schema(&case.schema).unwrap();
         if cur_schema != Some(rs) {
             let resp = pipe.set("schema", rs).unwrap_or_default();
             if !resp.starts_with("OK") {
@@ -263,7 +263,7 @@ fn main() {
     out.push_str(&format!("  \"server\": {},\n", json_escape(&handshake)));
     out.push_str(&format!("  \"cases_file\": {},\n", json_escape(&cases_path.display().to_string())));
     out.push_str(&format!("  \"old_schema_restored\": {},\n", json_escape(&old_schema)));
-    out.push_str("  \"note\": \"旧实现（Zime V1.6.7 / librime）候选首页基线；page 为引擎原始首页项，top7_hit 取前 7 项\",\n");
+    out.push_str("  \"note\": \"旧版宿主服务（Zime V1.6.7）候选首页基线；page 为引擎原始首页项，top7_hit 取前 7 项\",\n");
     out.push_str("  \"summary\": {");
     let summary: Vec<String> = cats
         .iter()

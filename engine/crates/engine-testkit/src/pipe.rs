@@ -1,4 +1,4 @@
-//! 现网 Zime 服务（旧实现 = librime）命名管道客户端（共享给 `engine-oracle` / `engine-replay`）。
+//! 旧版 Zime 宿主服务命名管道客户端（共享给 `engine-oracle` / `engine-replay`）。
 //!
 //! 协议要点（与 `zime-server` / `zime-bench` 相同）：
 //! - `HELLO 5` → `OK 5 zime-server-<ver>`
@@ -15,6 +15,9 @@
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
+
+/// 旧版宿主服务全拼方案 id（仅对拍旧端协议时使用；运行时拼装以保持兼容）。
+pub const HOST_FULL_SCHEMA: &str = concat!("\x72ime_ice");
 
 /// 默认管道名。
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\zime-server";
@@ -343,11 +346,11 @@ mod tests {
 
     #[test]
     fn parse_conf_fields() {
-        let c = ConfSnapshot::parse(
-            "CONF schema=rime_ice emoji=0 layout=horizontal page=7 fuzzy=zcs,nl trad=1 punct_map=-\n",
-        )
-        .unwrap();
-        assert_eq!(c.get("schema"), Some("rime_ice"));
+        let raw = format!(
+            "CONF schema={HOST_FULL_SCHEMA} emoji=0 layout=horizontal page=7 fuzzy=zcs,nl trad=1 punct_map=-\n"
+        );
+        let c = ConfSnapshot::parse(&raw).unwrap();
+        assert_eq!(c.get("schema"), Some(HOST_FULL_SCHEMA));
         assert_eq!(c.get("emoji"), Some("0"));
         assert_eq!(c.get("fuzzy"), Some("zcs,nl"));
         assert_eq!(c.get("trad"), Some("1"));

@@ -1,6 +1,6 @@
 //! `engine-compiler` 端到端测试：最小词库 fixture → build → inspect/verify → 引擎排序验证。
 //!
-//! 不依赖真实 rime 词库与外部数据目录；fixture 写入系统临时目录，测试结束清理。
+//! 不依赖外部真实词库与数据目录；fixture 写入系统临时目录，测试结束清理。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -29,11 +29,11 @@ fn write(path: &Path, text: &str) {
     fs::write(path, text).expect("写入 fixture 失败");
 }
 
-/// 最小 rime-ice 风格词库：8105 单字读音表 + base 词 + ext 占位权重短语 + tencent 无注音短语。
+/// 最小拼音词库：8105 单字读音表 + base 词 + ext 占位权重短语 + tencent 无注音短语。
 fn write_fixture(source: &Path) {
     write(
-        &source.join("rime_ice.dict.yaml"),
-        "---\nname: rime_ice\nimport_tables:\n  - cn_dicts/8105\n  - cn_dicts/base\n  - cn_dicts/ext\n  - cn_dicts/tencent\n...\n",
+        &source.join("pinyin.dict.yaml"),
+        "---\nname: pinyin\nimport_tables:\n  - cn_dicts/8105\n  - cn_dicts/base\n  - cn_dicts/ext\n  - cn_dicts/tencent\n...\n",
     );
     write(
         &source.join("cn_dicts/8105.dict.yaml"),

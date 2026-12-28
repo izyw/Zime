@@ -53,8 +53,8 @@ pub const EXTRA_SYLLABLE_PENALTY: i64 = 3 * Score::SCALE;
 /// （例如 `fuzzy=zh-z` 时 `zongguo` 的“中国”应优先于低频精确词“总过”）。
 pub const FUZZY_SYLLABLE_PENALTY: i64 = 2 * Score::SCALE;
 
-/// 日期/时间触发词的基准分（每条格式递减 1，保持 lua 的产出顺序）。
-/// 取 24×SCALE（高于用户词基础分 20×SCALE 与词典最高分），对应 rime 日期插件的高权重定位。
+/// 日期/时间触发词的基准分（每条格式递减 1，保持输出顺序）。
+/// 取 24×SCALE（高于用户词基础分 20×SCALE 与词典最高分），保证日期候选稳定靠前。
 pub const DATE_BASE_SCORE: i64 = 24 * Score::SCALE;
 
 /// 精确符号码候选的基准分（每条候选递减 1，保持符号表内顺序）。

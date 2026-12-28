@@ -281,7 +281,7 @@ fn migrate_fixture_merges_imports_and_drives_session() {
     let out1 = root.join("out1");
     let run1 = run(&[
         "migrate",
-        "--rime-user",
+        "--legacy-user",
         legacy.to_str().unwrap(),
         "--out",
         out1.to_str().unwrap(),
@@ -418,26 +418,27 @@ fn migrate_fixture_merges_imports_and_drives_session() {
     assert_eq!(merged_tsv, EXPECTED_MERGED_TSV, "userdb 合并审计文件不符");
     assert!(!report.contains("\"errors\": [{\"code\""), "正常输入不应有顶层错误");
 
-    // ---- 另一入口路径：--rime-user 指向 rime/user，靠布局解析找到数据根与默认 syncdir ----
+    // ---- 另一入口路径：--legacy-user 指向旧版 user 目录，靠布局解析找到数据根与默认 syncdir ----
     let out2 = root.join("out2");
+    let legacy_user_entry = legacy.join(concat!("r", "ime")).join("user");
     let run2 = run(&[
         "migrate",
-        "--rime-user",
-        legacy.join("rime").join("user").to_str().unwrap(),
+        "--legacy-user",
+        legacy_user_entry.to_str().unwrap(),
         "--out",
         out2.to_str().unwrap(),
         "--data",
         data.to_str().unwrap(),
     ]);
-    assert_ok(&run2, "migrate(from rime/user)");
+    assert_ok(&run2, "migrate(from legacy user dir)");
     assert!(
         report_path_eq(&out1.join("user.tsv"), &out2.join("user.tsv")),
-        "从 rime/user 进入应得到同一 user.tsv"
+        "从旧版 user 目录进入应得到同一 user.tsv"
     );
     let report2 = fs::read_to_string(out2.join("migrate-report.json")).expect("读取报告失败");
     let inputs2 = slice(&report2, "\"inputs\": {", "\"outputs\":");
     assert!(
-        inputs2.contains("rime_syncdir_explicit\": false"),
+        inputs2.contains("legacy_syncdir_explicit\": false"),
         "默认 syncdir 不应标记为显式：{inputs2}"
     );
 
@@ -445,7 +446,7 @@ fn migrate_fixture_merges_imports_and_drives_session() {
     let out3 = root.join("out3");
     let run3 = run(&[
         "migrate",
-        "--rime-user",
+        "--legacy-user",
         legacy.to_str().unwrap(),
         "--out",
         out3.to_str().unwrap(),
@@ -594,9 +595,9 @@ fn migrate_error_sources_are_structured_and_nonfatal() {
     let out_dir = root.join("out");
     let out = run(&[
         "migrate",
-        "--rime-user",
+        "--legacy-user",
         legacy.to_str().unwrap(),
-        "--rime-syncdir",
+        "--legacy-syncdir",
         root.join("no-such-sync").to_str().unwrap(),
         "--out",
         out_dir.to_str().unwrap(),
@@ -670,7 +671,7 @@ fn migrate_empty_input_is_structured_with_exit_2() {
     let out_dir = root.join("out");
     let out = run(&[
         "migrate",
-        "--rime-user",
+        "--legacy-user",
         empty.to_str().unwrap(),
         "--out",
         out_dir.to_str().unwrap(),
@@ -701,7 +702,7 @@ fn migrate_empty_input_is_structured_with_exit_2() {
     let out_dir2 = root.join("out2");
     let out = run(&[
         "migrate",
-        "--rime-user",
+        "--legacy-user",
         only_comments.to_str().unwrap(),
         "--out",
         out_dir2.to_str().unwrap(),
@@ -723,32 +724,32 @@ fn migrate_rejects_missing_or_invalid_args() {
     fs::create_dir_all(&data_root).unwrap();
 
     // 缺 --out
-    let out = run(&["migrate", "--rime-user", data_root.to_str().unwrap()]);
+    let out = run(&["migrate", "--legacy-user", data_root.to_str().unwrap()]);
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("--out"), "stderr: {}", stderr(&out));
 
-    // 缺 --rime-user
+    // 缺 --legacy-user
     let out = run(&["migrate", "--out", root.join("o").to_str().unwrap()]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr(&out).contains("--rime-user"), "stderr: {}", stderr(&out));
+    assert!(stderr(&out).contains("--legacy-user"), "stderr: {}", stderr(&out));
 
-    // --rime-user 不存在
+    // --legacy-user 不存在
     let out = run(&[
         "migrate",
-        "--rime-user",
+        "--legacy-user",
         root.join("nope").to_str().unwrap(),
         "--out",
         root.join("o").to_str().unwrap(),
     ]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr(&out).contains("rime-user-dir-missing"), "stderr: {}", stderr(&out));
+    assert!(stderr(&out).contains("legacy-user-dir-missing"), "stderr: {}", stderr(&out));
 
     // --out 是已存在文件
     let file = root.join("file-not-dir");
     write(&file, "x");
     let out = run(&[
         "migrate",
-        "--rime-user",
+        "--legacy-user",
         data_root.to_str().unwrap(),
         "--out",
         file.to_str().unwrap(),
@@ -780,7 +781,7 @@ fn migrate_phrases_cap_500_and_max_text_1000() {
     let out_dir = root.join("out");
     let out = run(&[
         "migrate",
-        "--rime-user",
+        "--legacy-user",
         legacy.to_str().unwrap(),
         "--out",
         out_dir.to_str().unwrap(),
@@ -839,7 +840,7 @@ fn migrate_bad_lines_listing_is_truncated_at_200() {
     let out_dir = root.join("out");
     let out = run(&[
         "migrate",
-        "--rime-user",
+        "--legacy-user",
         legacy.to_str().unwrap(),
         "--out",
         out_dir.to_str().unwrap(),

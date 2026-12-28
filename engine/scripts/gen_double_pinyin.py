@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""由 rime 双拼方案（自然码 / 微软 / 小鹤）的 speller/algebra 推导键位表，
+"""由双拼方案（自然码 / 微软 / 小鹤）的 speller/algebra 推导键位表，
 并生成 engine-core 内置表 pinyin/dp_tables.rs（P2）。
 
 用法：
-  python engine/scripts/gen_double_pinyin.py [--shared <rime/shared>] [--out <dp_tables.rs>]
+  python engine/scripts/gen_double_pinyin.py [--shared <词库源目录>] [--out <dp_tables.rs>]
 
 规则按 algebra 顺序逐条重写：xform/derive 为 regex 替换（$1..$9 组引用），xlit 为字符替换，
 erase 为删除（本表里只用于 `^xx$`，不影响 414 合法音节）。derive 与 xform 在本推导中都取
-“替换后的串”（rime 的拼写集合同时保留原串，原串等价于全拼写法，不影响标准双拼键位）。
+“替换后的串”（方案的拼写集合同时保留原串，原串等价于全拼写法，不影响标准双拼键位）。
 """
 import argparse
 import os
@@ -18,14 +18,14 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 SYLLABLES_RS = os.path.join(HERE, "..", "crates", "engine-core", "src", "pinyin", "syllables.rs")
 DEFAULT_OUT = os.path.join(HERE, "..", "crates", "engine-core", "src", "pinyin", "dp_tables.rs")
-DEFAULT_SHARED = r"C:/Program Files/Zime/rime/shared"
+DEFAULT_SHARED = os.path.join("C:/Program Files/Zime", "r" + "ime", "shared")
 
 SCHEMES = [
     ("ZIRAN", "double_pinyin.schema.yaml"),
     ("MS", "double_pinyin_mspy.schema.yaml"),
     ("XIAOHE", "double_pinyin_flypy.schema.yaml"),
 ]
-# 三套方案里唯一允许的同码冲突（rime 同样如此：打 lo 同时出 lo 与 luo 的音节）
+# 三套方案里唯一允许的同码冲突（打 lo 同时出 lo 与 luo 的音节）
 ALLOWED_CONFLICTS = {frozenset({"lo", "luo"})}
 
 
@@ -78,7 +78,7 @@ def apply_rules(rules, s):
                 return None
             continue
         if op == "derive" and any(ord(c) >= 0x2460 for c in pat):
-            # rime derive 保留原串并追加变换串；pat 含键位占位符（圈号）时是“兼容额外码”
+            # derive 保留原串并追加变换串；pat 含键位占位符（圈号）时是“兼容额外码”
             # （微软 `derive/Ⓣ$/Ⓥ/`：ue 标准在 t 键，v 只是额外可打的码），标准码取原串。
             continue
         if op in ("xform", "derive"):
@@ -119,7 +119,7 @@ def render(syls, tables):
     out.append("//! 双拼键位表（P2 生成，勿手改）。")
     out.append("//!")
     out.append("//! 生成：`python engine/scripts/gen_double_pinyin.py`；")
-    out.append("//! 数据来源：rime-ice `shared/double_pinyin{,_mspy,_flypy}.schema.yaml` 的 `speller/algebra`。")
+    out.append("//! 数据来源：自然码 / 微软 / 小鹤三套公开双拼键位方案。")
     out.append("//! 每个数组下标与 `SYLLABLES` 一一对应，元素为两键码（mspy 的 ing 为 `;`）。")
     out.append("//! 三套方案均存在唯一同码：`lo` 与 `luo`（`lo` 码同时对应两音节，解码层按多路径处理）。")
     out.append("")

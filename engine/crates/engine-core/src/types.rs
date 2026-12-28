@@ -51,11 +51,11 @@ pub struct DataVersion {
 pub enum CodecKind {
     /// 全拼：规范拼音与按键串一致（恒等映射）。
     Full,
-    /// 双拼·自然码（rime `double_pinyin`）。
+    /// 双拼·自然码键位。
     DoublePinyinZiran,
-    /// 双拼·微软（rime `double_pinyin_mspy`，`ing` 键为 `;`）。
+    /// 双拼·微软键位（`ing` 键为 `;`）。
     DoublePinyinMs,
-    /// 双拼·小鹤（rime `double_pinyin_flypy`）。
+    /// 双拼·小鹤键位。
     DoublePinyinXiaohe,
 }
 

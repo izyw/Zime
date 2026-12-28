@@ -17,7 +17,9 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use engine_core::Workspace;
-use engine_testkit::pipe::{pipe_name_from_env, ConfSnapshot, Pipe, StatSnapshot};
+use engine_testkit::pipe::{
+    pipe_name_from_env, ConfSnapshot, Pipe, StatSnapshot, HOST_FULL_SCHEMA,
+};
 use engine_testkit::script::run_script_dir;
 use serde_json::{json, Value};
 
@@ -396,9 +398,9 @@ fn read_query_tsv(path: &Path) -> Result<Vec<QueryCase>, String> {
     Ok(cases)
 }
 
-fn rime_schema_of(schema: &str) -> Option<&'static str> {
+fn host_schema_of(schema: &str) -> Option<&'static str> {
     match schema {
-        "pinyin.full" => Some("rime_ice"),
+        "pinyin.full" => Some(HOST_FULL_SCHEMA),
         "pinyin.double.ziran" => Some("double_pinyin"),
         "pinyin.double.ms" => Some("double_pinyin_mspy"),
         "pinyin.double.xiaohe" => Some("double_pinyin_flypy"),
@@ -415,7 +417,7 @@ fn parse_option_bool(v: &str) -> Result<bool, String> {
 }
 
 /// 新引擎 8 组模糊音 → 旧服务 `SET fuzzy` 的细项代码。
-/// 现网 Zime（≥V1.6.7，`rime::fuzzy_derive`）逐项支持这 8 个细项代码，直接透传；
+/// 旧版 Zime 宿主（≥V1.6.7）逐项支持这 8 个细项代码，直接透传；
 /// 未知代码或旧档位代码（`zcs`/`nl`/`fh`/`ng`）不在此列，按跳过处理。
 fn old_fuzzy_csv(spec: &str) -> Result<String, String> {
     let s = spec.trim().to_ascii_lowercase();
@@ -445,7 +447,7 @@ fn old_fuzzy_csv(spec: &str) -> Result<String, String> {
 
 #[derive(Debug, Clone)]
 struct OldPlan {
-    rime_schema: &'static str,
+    host_schema: &'static str,
     emoji: bool,
     traditional: bool,
     fuzzy: String,
@@ -458,7 +460,7 @@ fn old_query_plan(c: &QueryCase) -> Result<OldPlan, String> {
     if c.cat == "C16" {
         return Err("旧端无 punct() 对接".to_string());
     }
-    let Some(rime_schema) = rime_schema_of(&c.schema) else {
+    let Some(host_schema) = host_schema_of(&c.schema) else {
         return Err(format!("未知方案 {}", c.schema));
     };
     let mut emoji = false;
@@ -485,7 +487,7 @@ fn old_query_plan(c: &QueryCase) -> Result<OldPlan, String> {
         }
     }
     Ok(OldPlan {
-        rime_schema,
+        host_schema,
         emoji,
         traditional,
         fuzzy,
@@ -550,7 +552,7 @@ struct RestoreState {
 impl RestoreState {
     fn capture(conf: &ConfSnapshot, stat: &StatSnapshot) -> RestoreState {
         RestoreState {
-            schema: conf.get("schema").unwrap_or("rime_ice").to_string(),
+            schema: conf.get("schema").unwrap_or(HOST_FULL_SCHEMA).to_string(),
             emoji: conf.get("emoji").unwrap_or("0").to_string(),
             trad: stat.get("trad").unwrap_or("0").to_string(),
             fuzzy: conf.get("fuzzy").unwrap_or("").to_string(),
@@ -682,7 +684,7 @@ fn restore_old_conf(
 }
 
 fn same_plan(a: &OldPlan, b: &OldPlan) -> bool {
-    a.rime_schema == b.rime_schema
+    a.host_schema == b.host_schema
         && a.emoji == b.emoji
         && a.traditional == b.traditional
         && a.fuzzy == b.fuzzy
@@ -732,9 +734,9 @@ fn collect_live_old(
     'groups: for (plan, ids) in &groups {
         let apply = (|| -> Result<(), String> {
             let _ = pipe.hide();
-            if cur.schema != plan.rime_schema {
-                pipe.set_checked("schema", plan.rime_schema)?;
-                cur.schema = plan.rime_schema.to_string();
+            if cur.schema != plan.host_schema {
+                pipe.set_checked("schema", plan.host_schema)?;
+                cur.schema = plan.host_schema.to_string();
             }
             let emoji = if plan.emoji { "1" } else { "0" };
             if cur.emoji != emoji {
@@ -1624,7 +1626,7 @@ mod tests {
     #[test]
     fn old_query_plan_supports_subset_and_skips_rest() {
         let p = old_query_plan(&q("pinyin.full", "default")).unwrap();
-        assert_eq!(p.rime_schema, "rime_ice");
+        assert_eq!(p.host_schema, HOST_FULL_SCHEMA);
         assert!(!p.emoji && !p.traditional && p.fuzzy.is_empty());
 
         let p = old_query_plan(&q(
@@ -1632,7 +1634,7 @@ mod tests {
             "emoji=1;traditional=1;learn=0;show_raw=1",
         ))
         .unwrap();
-        assert_eq!(p.rime_schema, "double_pinyin_flypy");
+        assert_eq!(p.host_schema, "double_pinyin_flypy");
         assert!(p.emoji && p.traditional);
 
         let p = old_query_plan(&q("pinyin.full", "fuzzy=zh-z")).unwrap();

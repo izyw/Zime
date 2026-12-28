@@ -1,4 +1,4 @@
-//! 双拼编码层：音节级键位表（由 rime `speller/algebra` 推导，见 `dp_tables.rs`）+ 键串解码。
+//! 双拼编码层：音节级键位表（见 `dp_tables.rs`）+ 键串解码。
 //!
 //! 规范拼音层是唯一事实：`decode` 把双拼键串还原成规范音节序列（两键一音节；一码多音节
 //! 时给出多条路径，如 `lo` 码同时还原 `lo` 与 `luo`），后续流水线与全拼完全一致。
@@ -165,7 +165,7 @@ mod tests {
 
     #[test]
     fn encode_matches_reference() {
-        // 与 rime 方案（自然码/微软/小鹤）公开键位一致
+        // 与自然码/微软/小鹤公开键位一致
         let z = CodecKind::DoublePinyinZiran;
         assert_eq!(encode(z, &ids("shuang")).unwrap(), "ud");
         assert_eq!(encode(z, &ids("zhuang")).unwrap(), "vd");

@@ -1,9 +1,9 @@
-//! 日期/时间触发词（P2，C12）：与 rime `lua/date_translator.lua` 输出口径一致。
+//! 日期/时间触发词（P2，C12）：提供常见日期/时间格式的候选输出。
 //!
 //! 触发词（整串输入完全相等）：`rq` / `sj` / `xq` / `dt` / `ts` / `rqzh` / `rqen`。
 //! 引擎不读时钟：时间由 `ExternalContext.now` 注入；未注入时不产出日期候选。
 //! 时区由 `ExternalContext.utc_offset_minutes` 注入（默认 +08:00），仅影响 `dt` 的后缀与
-//! `ts` 的 Unix 秒换算，其余格式按本地时间直接格式化（与 lua `os.date` 一致）。
+//! `ts` 的 Unix 秒换算，其余格式按本地时间直接格式化。
 
 use crate::types::CivilTime;
 

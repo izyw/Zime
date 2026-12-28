@@ -448,7 +448,7 @@ fn old_pipe_restore_failure_exits_20_and_writes_report() {
     let cases = make_case_dir(&root);
     let out = root.join("out");
     let script = root.join("fake_new.py");
-    // 初始方案 double_pinyin_mspy；用例切到 rime_ice 后，还原 SET schema double_pinyin_mspy 被拒
+    // 初始方案 double_pinyin_mspy；用例切到全拼方案后，还原 SET schema double_pinyin_mspy 被拒
     let fake = spawn_fake_pipe("zime-replay-restore", Some("SET schema double_pinyin_mspy"));
     fake.state
         .lock()

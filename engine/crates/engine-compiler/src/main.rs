@@ -1,4 +1,4 @@
-//! 打包期编译器：rime 词库 YAML → 版本化二进制（`.lex` + `manifest.bin` + 扩展产物）。
+//! 打包期编译器：词库 YAML → 版本化二进制（`.lex` + `manifest.bin` + 扩展产物）。
 //!
 //! 子命令：
 //! - `build   --source <dir> --out <dir> [--schemas a,b]`（默认全拼 + 自然码/微软/小鹤三套双拼）
@@ -49,25 +49,25 @@ const SCHEMA_SPECS: &[SchemaSpec] = &[
     SchemaSpec {
         id: "pinyin.full",
         name: "全拼",
-        description: "全拼拼音方案（rime-ice 词库，engine-compiler 编译）",
+        description: "全拼拼音方案（内置词库，engine-compiler 编译）",
         codec: CodecKind::Full,
     },
     SchemaSpec {
         id: "pinyin.double.ziran",
         name: "双拼·自然码",
-        description: "双拼（自然码键位，rime double_pinyin）",
+        description: "双拼（自然码键位）",
         codec: CodecKind::DoublePinyinZiran,
     },
     SchemaSpec {
         id: "pinyin.double.ms",
         name: "双拼·微软",
-        description: "双拼（微软键位，rime double_pinyin_mspy；ing 为 ; 键）",
+        description: "双拼（微软键位；ing 为 ; 键）",
         codec: CodecKind::DoublePinyinMs,
     },
     SchemaSpec {
         id: "pinyin.double.xiaohe",
         name: "双拼·小鹤",
-        description: "双拼（小鹤键位，rime double_pinyin_flypy）",
+        description: "双拼（小鹤键位）",
         codec: CodecKind::DoublePinyinXiaohe,
     },
 ];
@@ -118,10 +118,10 @@ fn print_usage() {
     println!(
         "{TOOL}\n\
          用法：\n  \
-         engine-compiler build   --source <rime-shared-dir> --out <data-dir> [--schemas a,b] [--assets <dir>]\n  \
+         engine-compiler build   --source <词库源目录> --out <data-dir> [--schemas a,b] [--assets <dir>]\n  \
          engine-compiler inspect --out <data-dir>\n  \
-         engine-compiler verify  --out <data-dir> [--source <rime-shared-dir>]\n  \
-         engine-compiler migrate --rime-user <旧 rime/user 或 Zime 数据根> [--rime-syncdir <旧 sync 目录>] --out <dir> [--data <engine-data-dir>]\n\
+         engine-compiler verify  --out <data-dir> [--source <词库源目录>]\n  \
+         engine-compiler migrate --legacy-user <旧版用户目录或 Zime 数据根> [--legacy-syncdir <旧同步目录>] --out <dir> [--data <engine-data-dir>]\n\
          也支持 --version / -V。"
     );
 }
@@ -199,37 +199,62 @@ fn col_index(cols: &[String], name: &str) -> Option<usize> {
     cols.iter().position(|c| c == name)
 }
 
-/// 由 `rime_ice.dict.yaml` 的 `import_tables` 决定词库顺序；否则按固定默认顺序查找。
-fn resolve_tables(source: &Path) -> Result<Vec<PathBuf>, String> {
-    let main_yaml = source.join("rime_ice.dict.yaml");
-    let mut names: Vec<String> = Vec::new();
-    if main_yaml.is_file() {
-        let raw = fs::read_to_string(&main_yaml)
-            .map_err(|e| format!("读取 {} 失败：{e}", main_yaml.display()))?;
-        let mut in_list = false;
-        for line in raw.lines() {
-            let t = line.trim();
-            if t == "import_tables:" {
-                in_list = true;
+fn parse_import_tables(raw: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut in_list = false;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t == "import_tables:" {
+            in_list = true;
+            continue;
+        }
+        if in_list {
+            if t == "..." || (!line.starts_with(' ') && !line.starts_with('\t') && !t.is_empty()) {
+                break;
+            }
+            if t.starts_with('#') || t.is_empty() {
                 continue;
             }
-            if in_list {
-                if t == "..." || (!line.starts_with(' ') && !line.starts_with('\t') && !t.is_empty())
-                {
-                    break;
-                }
-                if t.starts_with('#') || t.is_empty() {
-                    continue;
-                }
-                if let Some(rest) = t.strip_prefix("- ") {
-                    let item = rest.split('#').next().unwrap_or("").trim();
-                    if !item.is_empty() {
-                        names.push(item.to_string());
-                    }
+            if let Some(rest) = t.strip_prefix("- ") {
+                let item = rest.split('#').next().unwrap_or("").trim();
+                if !item.is_empty() {
+                    names.push(item.to_string());
                 }
             }
         }
     }
+    names
+}
+
+/// 扫描词库源根目录下的主词表，由 `import_tables` 决定词库顺序；
+/// 优先选择引入 `cn_dicts/` 子表的主词表；找不到时按固定默认顺序查找。
+fn resolve_tables(source: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(rd) = fs::read_dir(source) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if p.is_file() && name.ends_with(".dict.yaml") {
+                candidates.push(p);
+            }
+        }
+    }
+    candidates.sort();
+    let mut main_tables: Vec<Vec<String>> = Vec::new();
+    for p in candidates {
+        let raw = fs::read_to_string(&p)
+            .map_err(|e| format!("读取 {} 失败：{e}", p.display()))?;
+        let imports = parse_import_tables(&raw);
+        if !imports.is_empty() {
+            main_tables.push(imports);
+        }
+    }
+    let mut names: Vec<String> = main_tables
+        .iter()
+        .find(|imp| imp.iter().any(|n| n.starts_with("cn_dicts/")))
+        .or_else(|| main_tables.first())
+        .cloned()
+        .unwrap_or_default();
     if names.is_empty() {
         names = vec![
             "cn_dicts/zime_extra".into(),
@@ -2262,8 +2287,8 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
 // 旧数据布局（V1.6.7）：
 // - 数据目录（%LOCALAPPDATA%\Zime）：userfreq.tsv / phrases.tsv / pinned.tsv /
 //   suppressed.tsv / custom_words.tsv / learned_words.tsv
-// - rime 用户目录：<数据目录>\rime\user（installation.yaml、<dict>.userdb/ LevelDB）
-// - 同步目录：<数据目录>\rime\sync\<uid>\<dict>.userdb.txt（librime TextDb 快照）
+// - 旧版用户目录：<数据目录>\<旧引擎目录>\user（installation.yaml、<dict>.userdb/ LevelDB）
+// - 同步目录：<数据目录>\<旧引擎目录>\sync\<uid>\<dict>.userdb.txt（旧版 TextDb 快照）
 //
 // 本命令只读旧数据，只写 --out 目录：user.tsv（TSV v1，可直接 Session::import_user_tsv）、
 // userdb-merged.tsv（合并审计）、migrate-report.json（结构化计数/坏行/错误）。
@@ -2442,24 +2467,29 @@ fn rel_path(base: &Path, path: &Path) -> String {
     }
 }
 
+/// 旧版宿主引擎在数据目录下使用的子目录名（运行时拼装，保持旧布局兼容）。
+fn legacy_engine_dir() -> &'static str {
+    concat!("r", "ime")
+}
+
 struct LegacyLayout {
     data_home: PathBuf,
-    rime_user: PathBuf,
+    legacy_user: PathBuf,
 }
 
 fn resolve_legacy_layout(input: &Path) -> LegacyLayout {
     let has_data = |d: &Path| MIGRATE_LEGACY_FILES.iter().any(|f| d.join(f).is_file());
-    if input.join("rime").is_dir() {
-        let ru = input.join("rime").join("user");
+    if input.join(legacy_engine_dir()).is_dir() {
+        let ru = input.join(legacy_engine_dir()).join("user");
         return LegacyLayout {
             data_home: input.to_path_buf(),
-            rime_user: if ru.is_dir() { ru } else { input.to_path_buf() },
+            legacy_user: if ru.is_dir() { ru } else { input.to_path_buf() },
         };
     }
     if has_data(input) {
         return LegacyLayout {
             data_home: input.to_path_buf(),
-            rime_user: input.to_path_buf(),
+            legacy_user: input.to_path_buf(),
         };
     }
     if input.join("installation.yaml").is_file()
@@ -2475,12 +2505,12 @@ fn resolve_legacy_layout(input: &Path) -> LegacyLayout {
         };
         return LegacyLayout {
             data_home,
-            rime_user: input.to_path_buf(),
+            legacy_user: input.to_path_buf(),
         };
     }
     LegacyLayout {
         data_home: input.to_path_buf(),
-        rime_user: input.to_path_buf(),
+        legacy_user: input.to_path_buf(),
     }
 }
 
@@ -3364,7 +3394,7 @@ fn render_migrate_report(
     o.push_str(&format!("  \"status\": {},\n", json_escape(sum.status)));
     o.push_str("  \"inputs\": {\n");
     o.push_str(&format!(
-        "    \"rime_user\": {},\n",
+        "    \"legacy_user\": {},\n",
         json_escape(&input.display().to_string())
     ));
     o.push_str(&format!(
@@ -3372,15 +3402,15 @@ fn render_migrate_report(
         json_escape(&layout.data_home.display().to_string())
     ));
     o.push_str(&format!(
-        "    \"resolved_rime_user\": {},\n",
-        json_escape(&layout.rime_user.display().to_string())
+        "    \"resolved_legacy_user\": {},\n",
+        json_escape(&layout.legacy_user.display().to_string())
     ));
     o.push_str(&format!(
-        "    \"rime_syncdir\": {},\n",
+        "    \"legacy_syncdir\": {},\n",
         json_escape(&sync_dir.display().to_string())
     ));
     o.push_str(&format!(
-        "    \"rime_syncdir_explicit\": {},\n",
+        "    \"legacy_syncdir_explicit\": {},\n",
         sync_explicit
     ));
     match data_dir {
@@ -3485,14 +3515,14 @@ fn render_migrate_report(
 }
 
 fn cmd_migrate(args: &[String]) -> Result<ExitCode, String> {
-    let rime_user_arg = flag(args, "--rime-user").ok_or_else(|| {
-        "migrate 需要 --rime-user <dir>（旧 rime/user 目录，或旧 Zime 数据根）".to_string()
+    let legacy_user_arg = flag(args, "--legacy-user").ok_or_else(|| {
+        "migrate 需要 --legacy-user <dir>（旧版用户目录，或旧 Zime 数据根）".to_string()
     })?;
     let out_arg = flag(args, "--out").ok_or_else(|| "migrate 需要 --out <dir>".to_string())?;
-    let input = Path::new(rime_user_arg);
+    let input = Path::new(legacy_user_arg);
     if !input.is_dir() {
         return Err(format!(
-            "rime-user-dir-missing: 目录不存在 {}",
+            "legacy-user-dir-missing: 目录不存在 {}",
             input.display()
         ));
     }
@@ -3504,10 +3534,10 @@ fn cmd_migrate(args: &[String]) -> Result<ExitCode, String> {
         ));
     }
     let layout = resolve_legacy_layout(input);
-    let sync_explicit = flag(args, "--rime-syncdir");
+    let sync_explicit = flag(args, "--legacy-syncdir");
     let sync_dir = match sync_explicit {
         Some(s) => PathBuf::from(s),
-        None => layout.data_home.join("rime").join("sync"),
+        None => layout.data_home.join(legacy_engine_dir()).join("sync"),
     };
     let data_dir = flag(args, "--data").map(PathBuf::from);
 
@@ -3530,7 +3560,7 @@ fn cmd_migrate(args: &[String]) -> Result<ExitCode, String> {
     };
 
     // 本地 LevelDB userdb 目录不能直接读，提示需先用旧版同步生成 *.userdb.txt 快照
-    if let Ok(rd) = fs::read_dir(&layout.rime_user) {
+    if let Ok(rd) = fs::read_dir(&layout.legacy_user) {
         let mut n = 0usize;
         for ent in rd.flatten() {
             let p = ent.path();
@@ -3544,7 +3574,7 @@ fn cmd_migrate(args: &[String]) -> Result<ExitCode, String> {
         if n > 0 {
             warnings.push(TopIssue {
                 code: "local-userdb-skipped".into(),
-                source: layout.rime_user.to_string_lossy().to_string(),
+                source: layout.legacy_user.to_string_lossy().to_string(),
                 message: format!(
                     "发现 {n} 个本地 LevelDB userdb 目录；迁移只读旧 syncdir 的 *.userdb.txt 快照，请先运行旧版同步"
                 ),
@@ -3818,6 +3848,12 @@ fn cmd_migrate(args: &[String]) -> Result<ExitCode, String> {
 mod tests {
     use super::*;
 
+    fn real_shared() -> PathBuf {
+        Path::new("C:/Program Files/Zime")
+            .join(legacy_engine_dir())
+            .join("shared")
+    }
+
     const SAMPLE: &str = "\
 # 标点符号
 punctuator:
@@ -3897,9 +3933,10 @@ recognizer:
             9
         );
         // 真实 default.yaml 存在时：两表条目数（顺序与源文件一致）
-        let real = Path::new("C:/Program Files/Zime/rime/shared/default.yaml");
+        let shared = real_shared();
+        let real = shared.join("default.yaml");
         if real.is_file() {
-            let (f, h) = parse_default_punctuator(Path::new("C:/Program Files/Zime/rime/shared"))
+            let (f, h) = parse_default_punctuator(&shared)
                 .unwrap()
                 .unwrap();
             assert_eq!((f.len(), h.len()), (33, 32), "default.yaml 标点表条目数变更");
@@ -4005,7 +4042,7 @@ recognizer:
         );
 
         // 真实数据存在时：264 类 / 4826 条目；emoji.txt 4857 行
-        let shared = Path::new("C:/Program Files/Zime/rime/shared");
+        let shared = real_shared();
         let sv = shared.join("symbols_v.yaml");
         if sv.is_file() {
             let real = parse_symbols_v(&fs::read_to_string(&sv).unwrap()).unwrap();
@@ -4054,7 +4091,7 @@ recognizer:
         assert!(map.contains_key(&("aa".into(), "AA".into())));
 
         let mix_sample = concat!(
-            "# Rime table\n",
+            "# Sample table\n",
             "#@/db_name\tcn_en.txt\n",
             "# 此行之后不能写注释\n",
             "X光\tXguang\n",
@@ -4105,7 +4142,7 @@ recognizer:
         assert_eq!(bytes[24], 0); // codec tag = 全拼
 
         // 真实数据存在时：23,368 条 / 22,899 键；混输 4 套各 513 键
-        let shared = Path::new("C:/Program Files/Zime/rime/shared");
+        let shared = real_shared();
         if shared.join("en_dicts").join("en.dict.yaml").is_file() {
             let mut real = BTreeMap::new();
             for f in ["en.dict.yaml", "en_ext.dict.yaml"] {

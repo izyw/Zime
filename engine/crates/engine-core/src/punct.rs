@@ -3,7 +3,7 @@
 //! 与宿主的分工：宿主可先查自己的 `punct_map`（自定义映射，含 sym_mid 开关）；本函数只处理
 //! 方案标点表与全/半角规则，并按 `PunctOutput.caret` 给出成对符号内光标落点。
 //!
-//! 口径（与 rime `default.yaml` 的 `punctuator:` 两表一致）：
+//! 口径（半角/全角两套标点表）：
 //! - `ascii_punct = true`：原样返回键字符（不查表）；
 //! - `full_shape = true`：查 `full_shape` 表，未命中按全角转换（空格→U+3000，`'!'..='~'` 加 0xFEE0）；
 //! - `full_shape = false`：查 `half_shape` 表，未命中返回 None（宿主退 ASCII 原样）；

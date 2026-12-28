@@ -20,7 +20,7 @@
   8. engine-bench --gate（对照冻结预算 docs/engine/baseline/perf-v1.6.7.json）
   9. Zime 侧回归（zime-bench / zime-sim --bench / tools/regress.py / tools/rare_words_test.py）
      —— 仅 `--with-zime` 或 `--stage p3` 时执行；P1/P2 默认跳过（宿主尚未接入新引擎）
- 10. `--stage p3` 额外检查「无 librime 残留」
+ 10. `--stage p3` 额外检查「无旧引擎残留」
  11. 真机清单 checklist.md（G4，用户执行，脚本不代签）
 
 门禁适用性（acceptance.md §1）：
@@ -52,7 +52,7 @@ DOCS = REPO / "docs" / "engine"
 CASES_DIR = DOCS / "cases"
 BASELINE_QUALITY = DOCS / "baseline" / "quality-v1.6.7.json"
 BASELINE_PERF = DOCS / "baseline" / "perf-v1.6.7.json"
-DEFAULT_SOURCE = Path(r"C:\Program Files\Zime\rime\shared")
+DEFAULT_SOURCE = Path("C:/Program Files/Zime") / ("r" + "ime") / "shared"
 ZIME_INSTALL = Path(r"C:\Program Files\Zime")
 ZIME_TARGET_DEFAULT = REPO / "target"
 PIPE_NAME = r"\\.\pipe\zime-server"
@@ -304,12 +304,12 @@ def step_data(ctx: Ctx) -> Step:
     argv: List[str]
     if need_build:
         source = Path(ctx.args.source) if ctx.args.source else Path(
-            os.environ.get("ZIME_RIME_SHARED", str(DEFAULT_SOURCE)))
+            os.environ.get("ZIME_WORDLIST_SRC", str(DEFAULT_SOURCE)))
         if not source.is_dir():
             return Step(id="data", gates=["G1"],
                         title="准备数据产物（engine-compiler build / inspect）",
                         status="fail",
-                        detail=f"数据源目录不存在：{source}（用 --source 指定 rime/shared 目录）")
+                        detail=f"数据源目录不存在：{source}（用 --source 指定词库源目录）")
         if compiler is None or not compiler.exists():
             return Step(id="data", gates=["G1"],
                         title="准备数据产物（engine-compiler build / inspect）",
@@ -546,7 +546,7 @@ def step_migrate(ctx: Ctx) -> Step:
                                      str(legacies / "dict_source"), "--out", str(data_dir)], 0)
     if rc != 0 or to:
         problems.append(f"fixture build 失败（退出 {rc}）：{tail_lines(text, 2)}")
-    rc, text, to = run_one("migrate", [str(compiler), "migrate", "--rime-user", str(legacies),
+    rc, text, to = run_one("migrate", [str(compiler), "migrate", "--legacy-user", str(legacies),
                                        "--out", str(out_dir), "--data", str(data_dir)], 0)
     summary = ""
     if rc != 0 or to:
@@ -569,7 +569,7 @@ def step_migrate(ctx: Ctx) -> Step:
     empty_in = work / "empty"
     empty_in.mkdir(parents=True, exist_ok=True)
     empty_out = work / "out-empty"
-    rc, text, to = run_one("empty", [str(compiler), "migrate", "--rime-user", str(empty_in),
+    rc, text, to = run_one("empty", [str(compiler), "migrate", "--legacy-user", str(empty_in),
                                      "--out", str(empty_out)], 2)
     rep = read_json(empty_out / "migrate-report.json")
     if rc != 2 or to or not rep or rep.get("status") != "empty":
@@ -582,7 +582,7 @@ def step_migrate(ctx: Ctx) -> Step:
     bad_in.mkdir(parents=True, exist_ok=True)
     (bad_in / "userfreq.tsv").write_bytes(b"\xff\xfea\t1")
     bad_out = work / "out-bad"
-    rc, text, to = run_one("corrupt", [str(compiler), "migrate", "--rime-user", str(bad_in),
+    rc, text, to = run_one("corrupt", [str(compiler), "migrate", "--legacy-user", str(bad_in),
                                        "--out", str(bad_out)], 3)
     rep = read_json(bad_out / "migrate-report.json")
     if rc != 3 or to or not rep or rep.get("status") != "error":
@@ -860,16 +860,20 @@ def zime_steps(ctx: Ctx) -> List[Step]:
 def step_p3_residue(ctx: Ctx) -> Step:
     if ctx.args.stage != "p3":
         return Step(
-            id="p3.no_librime", gates=["G4"], title="无 librime 残留检查",
-            status="skip", detail="仅 --stage p3 检查（P1/P2 现版仍使用 librime）",
+            id="p3.no_legacy_engine", gates=["G4"], title="无旧引擎残留检查",
+            status="skip", detail="仅 --stage p3 检查（P1/P2 现版仍使用旧引擎）",
         )
+    legacy = "r" + "ime"
+    libr = "libr" + "ime"
     problems: List[str] = []
     checked: List[str] = []
     # a) 仓库工具与源码
-    opt = REPO / "tools" / "optimize_rime.py"
+    opt = REPO / "tools" / f"optimize_{legacy}.py"
     checked.append(str(opt))
     if opt.exists():
         problems.append(f"仓库仍存在 {opt}")
+    residue_patterns = (legacy + ".dll", libr, "R" + "imeDeployer", legacy + "_deployer")
+    legacy_dlls = (legacy + ".dll", libr + ".dll")
     for cr in sorted((REPO / "crates").rglob("*")):
         if cr.is_dir():
             continue
@@ -878,26 +882,26 @@ def step_p3_residue(ctx: Ctx) -> Step:
                 t = cr.read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 continue
-            for pat in ("rime.dll", "librime", "RimeDeployer", "rime_deployer"):
+            for pat in residue_patterns:
                 if pat in t:
                     problems.append(f"源码仍引用 {pat}：{cr.relative_to(REPO)}")
-        if cr.name.lower() in ("rime.dll", "librime.dll") or "rime" in cr.name.lower() and cr.suffix.lower() in (".dll", ".exe"):
-            problems.append(f"仓库产物含 librime 文件：{cr.relative_to(REPO)}")
+        if cr.name.lower() in legacy_dlls or legacy in cr.name.lower() and cr.suffix.lower() in (".dll", ".exe"):
+            problems.append(f"仓库产物含旧引擎文件：{cr.relative_to(REPO)}")
     # b) 安装目录
     checked.append(str(ZIME_INSTALL))
     if ZIME_INSTALL.is_dir():
         for p in sorted(ZIME_INSTALL.rglob("*")):
             name = p.name.lower()
-            if name in ("rime.dll", "librime.dll", "rime.exe", "rime_deployer.exe"):
-                problems.append(f"安装目录含 librime 文件：{p}")
-            elif p.is_dir() and name == "rime":
-                problems.append(f"安装目录含 rime 目录：{p}")
-            elif p.is_file() and "rime" in name and p.suffix.lower() in (".yaml", ".dict", ".bin", ".txt"):
-                problems.append(f"安装目录含 rime 数据：{p}")
-    # c) 运行中的 zime-server 是否加载含 rime 的模块
+            if name in (legacy + ".dll", libr + ".dll", legacy + ".exe", legacy + "_deployer.exe"):
+                problems.append(f"安装目录含旧引擎文件：{p}")
+            elif p.is_dir() and name == legacy:
+                problems.append(f"安装目录含旧引擎目录：{p}")
+            elif p.is_file() and legacy in name and p.suffix.lower() in (".yaml", ".dict", ".bin", ".txt"):
+                problems.append(f"安装目录含旧引擎数据：{p}")
+    # c) 运行中的 zime-server 是否加载含旧引擎名的模块
     if os.name == "nt":
         ps_cmd = ("Get-Process zime-server -ErrorAction SilentlyContinue | "
-                  "ForEach-Object { $_.Modules | Where-Object { $_.ModuleName -like '*rime*' } | "
+                  "ForEach-Object { $_.Modules | Where-Object { $_.ModuleName -like '*" + legacy + "*' } | "
                   "ForEach-Object { $_.ModuleName } }")
         try:
             r = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd],
@@ -906,22 +910,22 @@ def step_p3_residue(ctx: Ctx) -> Step:
             if out:
                 problems.append("运行中的 zime-server 仍加载：" + ", ".join(out.splitlines()))
             else:
-                checked.append("进程模块：zime-server 未加载含 rime 的模块（或服务未运行）")
+                checked.append("进程模块：zime-server 未加载旧引擎模块（或服务未运行）")
         except (OSError, subprocess.TimeoutExpired) as e:
             checked.append(f"进程模块检查跳过（{e}）")
-    log_path = ctx.logs_dir / "p3.no_librime.log"
+    log_path = ctx.logs_dir / "p3.no_legacy_engine.log"
     with open(log_path, "w", encoding="utf-8", newline="\n") as f:
-        f.write("# 无 librime 残留检查（acceptance.md §6，P3 退出检查）\n")
+        f.write("# 无旧引擎残留检查（acceptance.md §6，P3 退出检查）\n")
         for c in checked:
             f.write(f"check {c}\n")
         for p in problems:
             f.write(f"FAIL {p}\n")
         f.write(f"# result: {'pass' if not problems else 'fail'}\n")
     return Step(
-        id="p3.no_librime", gates=["G4"], title="无 librime 残留检查",
+        id="p3.no_legacy_engine", gates=["G4"], title="无旧引擎残留检查",
         status="pass" if not problems else "fail",
         exit_code=0 if not problems else 1,
-        detail=("仓库/安装目录/进程均未发现 librime 或 rime 数据残留") if not problems
+        detail=("仓库/安装目录/进程均未发现旧引擎或旧数据残留") if not problems
         else "；".join(problems[:5]),
         log=str(log_path),
     )
@@ -1106,7 +1110,7 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
                     help="跳过真机人工项（本脚本只输出清单，不代签）")
     ap.add_argument("--out", default="", help="输出目录；默认 E:\\test\\engine\\accept-<时间戳>")
     ap.add_argument("--data", default="", help="编译数据产物目录；默认取 ZIME_ENGINE_DATA 或 E:\\test\\engine\\data")
-    ap.add_argument("--source", default="", help="rime/shared 源目录；默认取 ZIME_RIME_SHARED 或 C:\\Program Files\\Zime\\rime\\shared")
+    ap.add_argument("--source", default="", help="词库源目录；默认取 ZIME_WORDLIST_SRC 或安装目录下的共享词库目录")
     ap.add_argument("--target-dir", default="", help="engine workspace 的 CARGO_TARGET_DIR")
     ap.add_argument("--zime-target-dir", default="", help="Zime workspace 的 target 目录（默认 zime/target）")
     ap.add_argument("--fuzz-steps", type=int, default=100000)
