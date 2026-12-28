@@ -88,3 +88,44 @@
 - **本地工作目录**：`C:\Users\lenovo\WorkBuddy\spaces\2026_12_15_09-53-07\zime-engine`（`main` 跟踪 `origin/main`）。
 - **新克隆验证**：从 GitHub 重新克隆到 `E:\test\scratch\zime-engine-clone`，按 `QUICKSTART.md` 离线 `cargo build --release --offline -p engine-compiler`（19.5 s）→ `build --source examples/minidict --out target/minidata`（47 条目 / 44 键 / 1956 B）→ `minimal -- --data target/minidata nihao` 输出 `上屏：你好`、`学习 你好 音节=[221, 119] 累计次数=1`。
 - **同步方式**：文档改动先在宿主仓库 `docs/engine/` 提交，再把变更文件复制到独立仓库 `docs/`（或 `prepare_split.py` 重新生成）；`engine/` 代码继续在宿主 `engine/` 开发，单向同步到独立仓库并提交推送。
+
+## 9. 自测与核查记录（2026-12-29，不升版本号）
+
+> 用户要求「所有可以自己测试和检查的内容自己检查，不请用户手动确认」。以下均为本机实际执行的检查与结果；仅主观体验评价（G4 第 10 项）留给用户。
+
+### 9.1 G4 第 2 项后续：单栏首选项居中复测
+
+- **方法**：新起记事本进程（新映射探针 DLL），输入 `nihao`，用探针日志 + 窗口矩形 + 截图像素测量首选项与拼音串中心线（脚本 `E:/test/scratch/self_center.py`、`measure_center.py`，截图 `self_center.png`）。
+- **探针/服务日志**：`candidates(nihao)= ["你好","拟好","你","尼","泥","逆","拟"] @1104,585 cx=Some(1084)`；`CAND "nihao" src=native+symbols n=7 page=0 last=false first="你好"`。
+- **窗口矩形**：`ZimeCandidateWindow` `(1046,585)-(1416,629)`（宽 370）；白色候选窗区域 x=120..489（截图坐标）。
+- **像素测量**：拼音串字形列 x=139..177（光标列 178），中心 ≈158–158.5；首项朱砂批注线 x=143..172，中心 **157.5**；首项高亮粉底 x=132..180（中心 156）。**首选项与拼音串中心偏差约 1px（≤1px）**，居中正常。
+- **说明**：旧宿主进程（如 12-28 启动的 explorer 等）在重启前仍映射旧 DLL；新进程已生效。G4 第 2 项可判定通过。
+
+### 9.2 参数名修正
+
+- 实跑发现 `engine-compiler migrate` 真实参数为 `--legacy-user` / `--legacy-syncdir`（错误码 `legacy-user-dir-missing`），文档 `api-v0.md §9`、`p2-report.md` 残留的旧名 `--rime-user` / `--rime-syncdir` 已全部改正（宿主与独立仓库同步）。
+
+### 9.3 真实旧数据迁移（隔离验证，不改真实用户层）
+
+- **试跑**：`engine-compiler migrate --legacy-user "C:/Users/lenovo/AppData/Local/Zime" --data "E:/test/engine/data" --out "E:/test/scratch/migrate_real"` → 退出 0：`OK migrate words=1321 pins=2 erases=99 phrases=0 bad_lines=0 skipped=5002 unmapped=8`；报告 `status=ok`、`self_check {roundtrip:true, ok:true, skipped:0}`；来源：`userdb_snapshot ok parsed 1148 imported 1148`、`pinned ok 1/1`、`learned_words ok parsed 60 imported 9 skipped 51`、`userfreq ok parsed 6140 imported 1181 skipped 4951 unmapped 8`；`custom_words missing`、`phrases empty`、`suppressed missing`；warning `local-userdb-skipped`（旧 `rime\user\rime_ice.userdb` LevelDB 不可读，需旧版同步生成快照）。`duplicates=4993`。产物：`user.tsv` 32,994 B、`userdb-merged.tsv` 38,715 B、`migrate-report.json` 4,158 B。
+- **与当前真实用户层合并**：当前 `%LOCALAPPDATA%\Zime\user\user.tsv` 72 词全部已包含在迁移结果中且计数不大于迁移值，无 word/erase 冲突；合并结果与迁移 `user.tsv` 逐字节一致（`merged_user.tsv`）。
+- **隔离服务验证**（`ZIME_DATA_DIR=E:/test/scratch/zime_migrate_iso`，`user/user.tsv=merged_user.tsv`）：`DICTINFO` `user=1321`、`dict=pinyin.full`；`le` → 首项「了」（置顶生效）；`liao` → 首项「了」（置顶生效）；`anshi` → 候选无「按时」（删除墓碑生效，原为词典词）；`nihao` → 「你好」首项、`nishi` → 「你是」首项、`buhao` → 「不好」首项、`zhongguo` → 「中国」首项、`buzhengchang` → 「不正常」首项；前缀 `buz`/`buzh`/`buzhengc`/`buzhengch` 均出汉字候选。
+- **发现（重要）**：旧 `userfreq.tsv` 含 6,140 行历史数据（含 248 条单字计数与若干自动化测试遗留词），整包导入后长句排序被大量单字用户加成干扰：`jintiantianqihenhao` 的「今天天气很好」从当前真实层第 1 位降至第 8 位（第 7 位之后），`womenyiqiqugongyuanwan` 的「我们一起去公园玩」同样被候选拼接词挤出首屏；前 7 位为 `进提按天气很号` 等由「提/按/很/好」单字用户边组成的替代切分串。
+- **处理**：**不覆盖真实用户层**（本机真实 `user.tsv` 保持 72 词不变，用户数据未动）；迁移产物与合并文件保留在 `E:/test/scratch/migrate_real/`（`user.tsv`、`merged_user.tsv`、`migrate-report.json`）可选导入。后续可选改进：旧单字 `userfreq` 记录降权/不迁移（或迁移工具增加 `--min-count-for-single/--drop-single` 选项），以及引擎侧「单字用户记录在整句组合中的加成」评估。
+
+### 9.4 G4 第 9 项：回退自测（旧包可回退且数据不丢）
+
+- **方法**：停当前服务 → 把 `E:/test/backup/zime_install_pre_p3e`（旧引擎版，含 `rime/`）复制到 `E:/test/scratch/rollback_install` 并启动其 `zime-server.exe`（不动 `C:\Program Files\Zime`、不动真实用户数据）→ 管道验证 → 停旧服务 → 重启当前安装服务 → 对比真实数据文件哈希。
+- **旧包结果**：`HELLO 5 → OK 5 zime-server-1.6.7`、`PING → PONG`、`CONF` 正常、`CAND nihao → [你好, 拟好, 你是, 不好, 你还, 👋, 👎]`、`FLIP 1` 正常、`HIDE → OK`（旧引擎可启动、可输入）。
+- **恢复结果**：当前服务 `HELLO/PING/CONF/CAND nihao → [你好, 拟好, 你, 尼, 泥, 逆, 拟]` 正常；`user/user.tsv`、`user/user.log`、`config.ini`、`pinned.tsv`、`userfreq.tsv` 哈希前后完全一致（`data_unchanged=true`，记录 `E:/test/scratch/rollback_test_result.json`）。
+
+### 9.5 测试汇总
+
+| 项 | 结果 |
+|---|---|
+| 宿主 `cargo test --release --workspace` | **209 passed / 0 failed**（engine-core 53+22、zime-server 90、zime-settings 15、zime-voice 20、zime-reg 3、zime-setup 4、zime-bench 2） |
+| 引擎 `cargo test --release --workspace --offline` | **102 passed / 0 failed**（14 套件：lib 53、contract 22、compiler 7+3+6、testkit 5+3+3） |
+| `tools/regress.py --no-ui`（真实服务） | **387 项 PASS / 387，FAIL 0**（含 proto/barhide/set/phrase/cfg/fuzzy/hotkey/check/voice/dict） |
+| 独立仓库新克隆离线验证（§8） | `engine-compiler` + `minimal` 通过（「上屏：你好」） |
+| 迁移工具真实旧数据隔离验证（§9.3） | 通过（置顶/墓碑/词典排序正常）；真实用户层不覆盖 |
+| 回退包验证（§9.4） | 通过（旧包可启动输入、恢复后数据一致） |

@@ -436,7 +436,7 @@ pub enum EngineError { CorruptIndex(String), Invariant(String) }
 
 ```
 engine-compiler build --source <dir> --out <dir> [--schemas …]   # 词库/映射表/方案 → 二进制产物
-engine-compiler migrate --rime-user <dir> [--rime-syncdir <dir>] [--data <dir>] --out <dir>   # 旧数据 → 中间迁移数据
+engine-compiler migrate --legacy-user <dir> [--legacy-syncdir <dir>] [--data <dir>] --out <dir>   # 旧数据 → 中间迁移数据
 engine-compiler inspect --out <dir>                             # 版本、条目数、哈希
 engine-compiler verify  --out <dir>                             # 校验 + 可复现性（两次构建字节一致）
 
@@ -449,14 +449,14 @@ engine-bench --data <dir> [--schema …] [--warmup N] --iters N --out <json/md> 
 
 **`engine-compiler migrate`（P2 迁移工具，只读）**
 
-- 输入：旧 Zime 数据根（`%LOCALAPPDATA%\Zime`，含 `rime/user`、`rime/sync`）或其 `rime/user` 目录——`--rime-user` 两种入口均自动解析布局；`<data_home>` 下读 `userfreq.tsv`/`phrases.tsv`/`pinned.tsv`/`suppressed.tsv`/`custom_words.tsv`/`learned_words.tsv`，`<syncdir>` 下读 `*/*.userdb.txt` 快照（`--rime-syncdir` 缺省 `<data_home>/rime/sync`）。本地 LevelDB `*.userdb` 目录不可直接读，发现时只记 warning `local-userdb-skipped`（请先运行旧版同步生成快照）。`--data <engine-data-dir>` 可选：用 `pinyin.full.lex` 为只有词文本的旧记录建立读音索引（打不开时 warning `data-lex-unavailable`，不致命）。
+- 输入：旧 Zime 数据根（`%LOCALAPPDATA%\Zime`，含旧版 `rime/user`、`rime/sync`）或其 `rime/user` 目录——`--legacy-user` 两种入口均自动解析布局；`<data_home>` 下读 `userfreq.tsv`/`phrases.tsv`/`pinned.tsv`/`suppressed.tsv`/`custom_words.tsv`/`learned_words.tsv`，`<syncdir>` 下读 `*/*.userdb.txt` 快照（`--legacy-syncdir` 缺省 `<data_home>/rime/sync`）。本地 LevelDB `*.userdb` 目录不可直接读，发现时只记 warning `local-userdb-skipped`（请先运行旧版同步生成快照）。`--data <engine-data-dir>` 可选：用 `pinyin.full.lex` 为只有词文本的旧记录建立读音索引（打不开时 warning `data-lex-unavailable`，不致命）。
 - 产物（`--out <dir>`）：
   - `user.tsv`：TSV v1（§7.5，`status=ok` 时写出，可直接 `Session::import_user_tsv` 导入）；
   - `userdb-merged.tsv`：旧 `userdb.txt` 多快照合并审计（`code\tword\tcommits\tdee\ttick`，`commits<0` 为旧版删除墓碑；合并规则同旧版 `UserDbMerger`：同键 `|commits|` 大者胜、`dee`（权重）/`tick`（时钟）取较大、非首个快照中新出现的负频忽略、首个非空快照（本地）负频保留）；
   - `migrate-report.json`：`format=zime-migrate-report-v1`；顶层 `status`（`ok` / `empty` / `error`）、`inputs`、`outputs`、`counts`（`words/pins/erases/phrases/imported/bad_lines/skipped/unmapped/duplicates/words_overridden_by_erase/pins_overridden_by_erase/sources_{total,ok,empty,missing,error}`）、`self_check`（导出 TSV 再经 `UserOverlay::import_tsv` 往返自检：计数相等、`skipped=0`、再导出逐字节一致）、`userdb_merge`（`files/parsed/bad/valid_entries/unique/merged_rows/ignored_new_negative/invalid_code/mapped_words/mapped_erases`）、`sources[]`（每来源 `kind/path/status/parsed/imported/bad/skipped/unmapped/duplicates/errors/bad_lines/bad_lines_truncated` 及 userfreq 专用的 `zero_count/skipped_erased/unique_words/unmapped_samples`、phrases 的 `over_limit`）、`errors[]`、`warnings[]`。坏行明细每来源最多列 200 条并置 `bad_lines_truncated`（`bad` 仍为完整计数）；`parsed = imported + bad`。
 - 语义映射：userdb 正频与 `userfreq` 次数按 `(规范码, 词)` 取较大 → `word`；`pinned.tsv`/`custom_words.tsv` → `pin`；`learned_words.tsv` → `word`（次数 1）；`phrases.tsv` → `phrase`（字面 `\n` 还原换行、`{date}` 等占位符保留、500 条上限丢最旧）；`suppressed.tsv`（`-` 为通配拼写）与 userdb 负 `commits` → `erase` 墓碑。墓碑优先：同 `(码, 词)` 若被删除则移出已学词与置顶（分别计 `words_overridden_by_erase`/`pins_overridden_by_erase`）。整词记录的拼音码来自旧拼写切分（多解时优先与该词已知读音一致者，否则取最小音节数路径）或 `--data` 词典读音；无法映射计 `unmapped`。
 - 结构化错误（不崩溃、不阻塞其他来源）：来源级 `missing` / `empty`（空文件、仅注释、`parsed+bad+skipped+unmapped==0`）/ `corrupt`（`no-valid-entries` 全部坏行、`invalid-utf8`）/ `too_large`（单文件 > 16 MiB，`file-too-large`，不读入）/ `io_error`（`read-failed`），`errors[]` 逐条列 `{code, source, message}`。
-- 退出码：`0` 成功（有可迁移条目，`status=ok`，stdout `OK migrate words=… pins=… erases=… phrases=… bad_lines=… skipped=… unmapped=… out=…`）；`2` 无可迁移条目且无错误（`status=empty`，`empty-input`，不写 `user.tsv`，stdout `EMPTY migrate out=…`）；`3` 有来源错误且无可迁移条目（`status=error`，stdout `ERROR migrate errors=N out=…`）；`1` 参数/路径错误（缺 `--rime-user`/`--out`、输入目录不存在 `rime-user-dir-missing`、输出路径非目录 `out-not-dir`、写文件失败）。
+- 退出码：`0` 成功（有可迁移条目，`status=ok`，stdout `OK migrate words=… pins=… erases=… phrases=… bad_lines=… skipped=… unmapped=… out=…`）；`2` 无可迁移条目且无错误（`status=empty`，`empty-input`，不写 `user.tsv`，stdout `EMPTY migrate out=…`）；`3` 有来源错误且无可迁移条目（`status=error`，stdout `ERROR migrate errors=N out=…`）；`1` 参数/路径错误（缺 `--legacy-user`/`--out`、输入目录不存在 `legacy-user-dir-missing`、输出路径非目录 `out-not-dir`、写文件失败）。
 - 只读与确定性：不修改任何旧数据文件；同输入重复运行产物逐字节一致。
 
 ## 10. 版本与兼容

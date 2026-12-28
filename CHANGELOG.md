@@ -21,6 +21,12 @@ P3 收尾记录：**未升版本号、尚未重新出包/发布**（下一版号
    - **C ABI 再评估**：新增 `docs/engine/c-abi-eval.md`，结合需求侧与成本风险（所有权/生命周期、UTF-8 字符串、panic 边界、`#[non_exhaustive]` 枚举演进、线程模型、构建分发、许可）给出结论 **v1 不提供 C ABI**（维持 P0-D5），附替代路径（Rust API / `engine-cli batch`）与重新立项触发条件及最小 `zime_engine.h` 草案。
    - **验证与报告**：`docs/engine/p4-report.md`；`cargo test --release --workspace` 引擎 14 套件 **102/0**、`py_compile scripts/prepare_split.py scripts/accept.py` 通过（宿主未改，仍 209/0）；不升版本号（下一版仍 `1.6.8`）。
 7. **实际拆仓（2026-12-29，不升版本号）**：独立仓库 `https://github.com/izyw/zime-engine`（公开，`izyw`，MIT OR Apache-2.0）已创建并推送 `main`；保留 `engine/` 历史 5 个提交（`git filter-branch --subdirectory-filter engine`）+ 布局提交 `9458d97`（引入 `docs/`、改写路径、`README.md`/`QUICKSTART.md`/`examples/`/`LICENSE-*`/`NOTICE.md`，共 335 个受控文件）；从 GitHub 新克隆离线按 `QUICKSTART.md` 验证通过（`engine-compiler` 19.5 s、minidict 47 条目/44 键、`minimal` 输出「上屏：你好」）；宿主仓库 `docs/engine/` 为权威主副本、单向同步；宿主提交推送 `origin/main`。详见 `docs/engine/p4-report.md §8`。
+8. **自测与核查（2026-12-29，不升版本号）**：
+   - **#11 单栏首选项居中复测**：新记事本进程截图测量，拼音串字形中心 ≈158–158.5、首项批注线中心 157.5（偏差 ≤1px）；探针 `cx=Some(1084)` 与窗口矩形 `(1046,585)-(1416,629)` 一致。
+   - **文档修正**：`api-v0.md §9`/`p2-report.md` 的 `--rime-user`/`--rime-syncdir` 改为实际参数 `--legacy-user`/`--legacy-syncdir`（错误码 `legacy-user-dir-missing`）。
+   - **真实旧数据迁移隔离验证**：`engine-compiler migrate --legacy-user %LOCALAPPDATA%\Zime --data E:/test/engine/data` → `OK migrate words=1321 pins=2 erases=99 bad_lines=0 skipped=5002 unmapped=8`（`self_check roundtrip=true`；warning `local-userdb-skipped` 旧 LevelDB）；隔离服务验证 `le/liao` 置顶「了」、`anshi` 墓碑移除「按时」、`nihao/nishi/buhao/zhongguo/buzhengchang` 首项正确。发现旧 `userfreq.tsv` 含 248 条单字计数与测试遗留，整包导入会使长句首项偏移（「今天天气很好」第 1→第 8），故**不覆盖真实用户层**（保留 72 词不变），迁移产物留 `E:/test/scratch/migrate_real/` 可选导入。
+   - **G4 第 9 项回退验证**：以 `E:/test/backup/zime_install_pre_p3e` 副本启动旧引擎验证 `HELLO/PING/CONF/CAND/FLIP` 正常（`nihao → 你好,拟好,你是,不好,你还…`），恢复当前服务后 `nihao → 你好,拟好,你,尼,泥,逆,拟`；真实用户数据/配置哈希前后一致。
+   - **测试**：宿主 `cargo test --release --workspace` **209/0**；引擎 **102/0**（14 套件）；`tools/regress.py --no-ui` **387/387 PASS**。详见 `docs/engine/p4-report.md §9`。
 
 ## [V1.6.7] — 2026-12-28
 

@@ -115,7 +115,7 @@ engine/ 不依赖 Win32、不依赖 zime 其它 crate、不读宿主配置。
 - 代码边界：`engine/` 只依赖自身与通用开源 crate，不含 Zime 概念；Zime 通过 `engine-core` 公开 API 接入。
 - 许可：引擎代码 MIT OR Apache-2.0（**P4 已落地** `engine/LICENSE-MIT`、`engine/LICENSE-APACHE`、`engine/NOTICE.md`）；数据随上游许可（rime-ice 为 GPL-3.0）独立分发，编译产物 `*.lex`/`*.bin` 为派生数据不随仓分发；Zime 应用保持 GPL-3.0（P0-D1）。
 - v1 开放承诺：源码可读、Rust API 可用、示例（CLI + 最小嵌入示例 `crates/engine-core/examples/minimal.rs` + `examples/minidict`）可跑；**C ABI 再评估完成（`c-abi-eval.md`）：v1 不提供**，维持 P0-D5；daemon、文档站与社区治理留待后续。
-- 仓库时机：P0–P2 在 `zime/engine/` 独立 workspace；P3 切换完成后决定拆仓（P0-D4）。**P4 已完成拆仓准备**：`engine/scripts/prepare_split.py` 生成独立仓库树（含 `LICENSE-*`/`NOTICE.md`/`README.md`/`QUICKSTART.md`/`examples/`/`docs/`），并用 `--verify` 在离线条件下自包含验证通过（完整数据与 minidict 两种场景）；实际拆仓执行待确认远端仓库。
+- 仓库时机：P0–P2 在 `zime/engine/` 独立 workspace；P3 切换完成后决定拆仓（P0-D4）。**P4 已完成拆仓准备并实际拆仓**：`engine/scripts/prepare_split.py` 生成独立仓库树（含 `LICENSE-*`/`NOTICE.md`/`README.md`/`QUICKSTART.md`/`examples/`/`docs/`），并用 `--verify` 在离线条件下自包含验证通过（完整数据与 minidict 两种场景）；独立仓库已于 2026-12-29 创建为 `https://github.com/izyw/zime-engine`（公开，保留 `engine/` 历史 5 个提交 + 布局提交），宿主 `docs/engine/` 为权威主副本、单向同步（详见 `p4-report.md §8`）。
 
 ## 11. 风险与对策
 
