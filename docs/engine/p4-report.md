@@ -77,6 +77,14 @@
 
 ## 7. 遗留与下一步
 
-- **实际拆仓执行**：运行 `prepare_split.py` 生成独立仓库 → 新建远端仓库并 `git init/add/commit/push`（需用户确认仓库名与归属/可见性）；如需保留历史可用 `git subtree split --prefix=engine` 另行合并。
-- 宿主仓库 `docs/engine/` 仍是开发期主副本；拆仓后若在独立仓库继续演进，需要决定是否反向同步到 Zime 仓库（或把宿主改为 git 依赖/子模块）。
+- **实际拆仓执行**：已执行，见 §8。
+- **同步策略（用户确认）**：宿主仓库 `docs/engine/` 为开发期权威主副本，`prepare_split.py` 单向同步到独立仓库。
 - 可选后续：`engine-cli batch` 支持 JSONL 输入与 `.zscript` 播放模式；C1 17 条 miss 调优；`zime-bench` 压力循环基准脚本缺陷；旧用户数据 `%LOCALAPPDATA%\Zime\rime\user` 迁移/清理决策。
+
+## 8. 实际拆仓执行（2026-12-29）
+
+- **远端**：`https://github.com/izyw/zime-engine`（`izyw` 账号、公开、MIT OR Apache-2.0 声明随 `LICENSE-*`/`NOTICE.md`），默认分支 `main`，描述与 topics（`input-method`、`pinyin`、`ime`、`rust`、`chinese`）已设置。
+- **历史保留**：用 `git filter-branch --subdirectory-filter engine` 从宿主仓库提取 `engine/` 历史（5 个提交：`d6d7389` P2 → `1265f06` 旧引擎名称清理 → `7199f66` P3-A/B/C/D → `434445c` P3 真机修复 → `95fcf20` P4），路径重写为独立仓库根；其上追加布局提交 `9458d97`（引入 `docs/`、改写路径、`README.md`/`QUICKSTART.md`/`examples/`/`LICENSE-*`/`NOTICE.md`，288 文件变更），仓库共 335 个受控文件，无 `target`/数据产物入库。
+- **本地工作目录**：`C:\Users\lenovo\WorkBuddy\spaces\2026_12_15_09-53-07\zime-engine`（`main` 跟踪 `origin/main`）。
+- **新克隆验证**：从 GitHub 重新克隆到 `E:\test\scratch\zime-engine-clone`，按 `QUICKSTART.md` 离线 `cargo build --release --offline -p engine-compiler`（19.5 s）→ `build --source examples/minidict --out target/minidata`（47 条目 / 44 键 / 1956 B）→ `minimal -- --data target/minidata nihao` 输出 `上屏：你好`、`学习 你好 音节=[221, 119] 累计次数=1`。
+- **同步方式**：文档改动先在宿主仓库 `docs/engine/` 提交，再把变更文件复制到独立仓库 `docs/`（或 `prepare_split.py` 重新生成）；`engine/` 代码继续在宿主 `engine/` 开发，单向同步到独立仓库并提交推送。
