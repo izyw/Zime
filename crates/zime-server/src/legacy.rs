@@ -120,17 +120,8 @@ struct Fns {
     join_maintenance: FnJoinMaintenance,
 }
 
-/// 一次查询的结果（候选 + 页码 + 预编辑文本）。
-#[derive(Clone, Debug, Default)]
-pub struct Candidates {
-    pub items: Vec<String>,
-    pub page_no: i32,
-    pub is_last_page: bool,
-    pub highlighted: i32,
-    pub preedit: String,
-    /// 引擎当前生效的每页候选数（menu.page_size）
-    pub page_size: i32,
-}
+/// 一次查询的结果（候选 + 页码 + 预编辑文本）；与新引擎适配层共用同一结构。
+pub use crate::native::Candidates;
 
 fn cstr(p: *const c_char) -> String {
     if p.is_null() {

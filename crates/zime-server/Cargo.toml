@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+engine-core = { path = "../../engine/crates/engine-core" }
 zime-reg = { path = "../zime-reg" }
 zime-voice = { path = "../zime-voice" }
 windows = { workspace = true }

@@ -105,6 +105,8 @@ pub struct SessionOptions {
     pub correction: bool,             // 纠错，默认 true
     pub traditional: bool,            // 默认 false
     pub emoji: bool,                  // 默认 false
+    pub symbols: bool,                // 精确符号码候选并入流，默认 true；宿主自带符号注入时设 false
+    pub show_raw: bool,               // 预编辑显示原始键串（false 时双拼显示规范拼音），默认 false
     // 宿主开关（ascii_mode / full_shape / ascii_punct）不进引擎；标点只把上下文传给 punct()
 }
 impl Default for SessionOptions { .. }
@@ -273,7 +275,7 @@ pub fn is_emoji_text(s: &str) -> bool;   // 0x1F000..=0x1FAFF、0x2600..=0x27BF�
 数据与口径（P2 定稿）：
 
 - 产物：`symbols.bin`（扩展 tag=2，magic `ZSYM` v1）含精确符号码表（49 组，表内顺序即候选顺序）与 v 面板分类表（264 类 / 4826 条目；`title` 取自 `symbols_v.yaml` 的 `vhelp` 索引，无索引的分类 `title == key`）；`emoji.bin`（tag=3，`ZEMJ` v1）含 `opencc/emoji.txt` 的 4857 条「词 → 词 + 空格 + emoji」映射。`symbol_categories()` 首次调用时从 `symbols.bin` 懒解析并缓存（不登记则为空切片）；`emoji` 选项关闭时不构建 Emoji 映射。
-- 候选流：精确符号码与 `raw` **整串匹配**时进入候选流（`CandidateSource::SymbolTable` / `CandidateKind::Symbol`；表情类文本为 `EmojiTable` / `Emoji`），基准分 `18×SCALE` 按表内过滤后顺序递减 1，作为流内正常项参与排序（不替换词典词条，词条顺延）。`SessionOptions.emoji` 默认 `false`：过滤表情类符号项（`is_emoji_text`），且不做词条 Emoji 附加；`emoji=true` 时保留表情项并加入它们，且对词条类候选（词典/学习/用户/内置短语）做「词 + 空格 + emoji」附加变换（`kind` 仍为原词条类别）。附加变换不改变学习语义：学习与用户层记原词（`Effect::Persist` 的 `text` 为原词），关闭 Emoji 后不再带出表情。符号/Emoji 规则源选择不产生 `Effect::Persist`。选项热更新即时作用于当前组字。
+- 候选流：精确符号码与 `raw` **整串匹配**时进入候选流（`CandidateSource::SymbolTable` / `CandidateKind::Symbol`；表情类文本为 `EmojiTable` / `Emoji`），基准分 `18×SCALE` 按表内过滤后顺序递减 1，作为流内正常项参与排序（不替换词典词条，词条顺延）。`SessionOptions.symbols`（默认 `true`）为 `false` 时跳过这一步：不产出任何精确符号码候选（宿主已自带符号注入时用，避免符号占满分页名额；切换/恢复选项后重新生成当前候选）。`SessionOptions.emoji` 默认 `false`：过滤表情类符号项（`is_emoji_text`），且不做词条 Emoji 附加；`emoji=true` 时保留表情项并加入它们，且对词条类候选（词典/学习/用户/内置短语）做「词 + 空格 + emoji」附加变换（`kind` 仍为原词条类别）。附加变换不改变学习语义：学习与用户层记原词（`Effect::Persist` 的 `text` 为原词），关闭 Emoji 后不再带出表情。符号/Emoji 规则源选择不产生 `Effect::Persist`。选项热更新即时作用于当前组字。
 - v 面板不进组字状态机：宿主负责 `v` 按键模态与网格导航；引擎只是数据提供方（`symbol_categories()` / `symbol_category()` / `symbol_page()`）。无拼音切分路径时（如全拼 `ok`），精确符号码（或日期触发词）可直接成流、预编辑回显原键串；若过滤后无候选则为空页。
 
 ### 7.1 英文与中英混输（P2 C9）

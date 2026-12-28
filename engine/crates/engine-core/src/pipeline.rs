@@ -606,10 +606,15 @@ pub(crate) fn generate(
             .unwrap_or_default(),
         None => Vec::new(),
     };
-    // 精确符号码（整串匹配）：`symbols.bin` 未登记或未命中时为空。
-    let sym_cands = crate::prof::timed(crate::prof::STAGE_TRANSLATE, || {
-        symbol_candidates(ws, raw, opts.emoji)
-    });
+    // 精确符号码（整串匹配）：`symbols.bin` 未登记或未命中时为空；
+    // `opts.symbols=false` 时完全跳过（宿主自行注入符号，分页名额留给词典等候选）。
+    let sym_cands = if opts.symbols {
+        crate::prof::timed(crate::prof::STAGE_TRANSLATE, || {
+            symbol_candidates(ws, raw, opts.emoji)
+        })
+    } else {
+        Vec::new()
+    };
     let paths = crate::prof::timed(crate::prof::STAGE_SEGMENT, || {
         pinyin::codec::segment_for(schema.info.codec, raw, SYLLABLE_PATHS)
     });

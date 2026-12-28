@@ -109,6 +109,10 @@ pub struct SessionOptions {
     pub correction: bool,
     pub traditional: bool,
     pub emoji: bool,
+    /// 是否把精确符号码候选（`symbols.bin`）并入候选流。
+    /// 默认 `true`（独立使用引擎时符号随流排序）；宿主已自带符号注入时设 `false`，
+    /// 让分页只由词典/用户/日期等候选占满，再由宿主按自身界面规则追加符号。
+    pub symbols: bool,
     /// 预编辑是否显示原始键串（false 时双拼显示规范拼音；不影响键串与候选）。
     pub show_raw: bool,
 }
@@ -123,6 +127,7 @@ impl Default for SessionOptions {
             correction: true,
             traditional: false,
             emoji: false,
+            symbols: true,
             show_raw: false,
         }
     }

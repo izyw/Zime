@@ -30,7 +30,8 @@ mod emojitext;
 mod gfx;
 mod hotkey;
 mod im;
-mod rime;
+mod legacy;
+mod native;
 mod shapes;
 mod shot;
 mod theme;
@@ -598,9 +599,24 @@ fn default_rime_user() -> std::path::PathBuf {
     data_home().join("rime").join("user")
 }
 
-/// 默认同步目录：`%LOCALAPPDATA%\Zime\rime\sync`（`syncdir` 配置非空时用配置值）。
+/// 新引擎用户数据目录：`%LOCALAPPDATA%\Zime\user`（隐藏环境变量 `ZIME_USER_DIR` 可覆盖，供测试隔离）。
+fn native_user_dir() -> std::path::PathBuf {
+    if let Some(d) = std::env::var_os("ZIME_USER_DIR") {
+        if !d.is_empty() {
+            return std::path::PathBuf::from(d);
+        }
+    }
+    data_home().join("user")
+}
+
+/// 默认同步目录：新引擎为 `%LOCALAPPDATA%\Zime\sync`，旧后端为 `%LOCALAPPDATA%\Zime\rime\sync`
+/// （`syncdir` 配置非空时用配置值）。
 fn default_sync_dir() -> std::path::PathBuf {
-    data_home().join("rime").join("sync")
+    if native_backend_enabled() {
+        data_home().join("sync")
+    } else {
+        data_home().join("rime").join("sync")
+    }
 }
 
 fn effective_sync_dir(cfg: &Config) -> std::path::PathBuf {
@@ -722,27 +738,244 @@ fn rime_paths(cfg: &Config) -> RimePaths {
     RimePaths { shared, user, dll: exe.join("rime.dll") }
 }
 
-/// 引擎全局：librime 非线程安全，服务主循环（单线程）串行访问。
-struct Eng(Option<rime::Rime>);
+/// 引擎后端：旧宿主适配层与新引擎适配层二选一（环境变量 `ZIME_ENGINE_BACKEND=legacy` 可回退）。
+enum Backend {
+    Legacy(legacy::Rime),
+    Native(native::Native),
+}
+
+impl Backend {
+    fn current_schema(&mut self) -> String {
+        match self {
+            Backend::Legacy(r) => r.current_schema(),
+            Backend::Native(r) => r.current_schema(),
+        }
+    }
+    fn set_option(&mut self, name: &str, on: bool) {
+        match self {
+            Backend::Legacy(r) => r.set_option(name, on),
+            Backend::Native(r) => r.set_option(name, on),
+        }
+    }
+    fn get_option(&mut self, name: &str) -> bool {
+        match self {
+            Backend::Legacy(r) => r.get_option(name),
+            Backend::Native(r) => r.get_option(name),
+        }
+    }
+    fn select_schema(&mut self, id: &str) -> bool {
+        match self {
+            Backend::Legacy(r) => r.select_schema(id),
+            Backend::Native(r) => r.select_schema(id),
+        }
+    }
+    fn candidates(&mut self, spelling: &str) -> native::Candidates {
+        match self {
+            Backend::Legacy(r) => r.candidates(spelling),
+            Backend::Native(r) => r.candidates(spelling),
+        }
+    }
+    fn flip(&mut self, forward: bool) -> native::Candidates {
+        match self {
+            Backend::Legacy(r) => r.flip(forward),
+            Backend::Native(r) => r.flip(forward),
+        }
+    }
+    fn commit_ex(&mut self, spelling: &str, index: usize) -> (Option<String>, Option<String>) {
+        match self {
+            Backend::Legacy(r) => r.commit_ex(spelling, index),
+            Backend::Native(r) => r.commit_ex(spelling, index),
+        }
+    }
+    fn commit_quiet(&mut self, spelling: &str, index: usize) -> (Option<String>, Option<String>) {
+        match self {
+            Backend::Legacy(r) => r.commit_quiet(spelling, index),
+            Backend::Native(r) => r.commit_quiet(spelling, index),
+        }
+    }
+    fn punct(&mut self, keysym: i32) -> Option<String> {
+        match self {
+            Backend::Legacy(r) => r.punct(keysym),
+            Backend::Native(r) => r.punct(keysym),
+        }
+    }
+    fn clear(&mut self) {
+        match self {
+            Backend::Legacy(r) => r.clear(),
+            Backend::Native(r) => r.clear(),
+        }
+    }
+    fn page_size(&mut self) -> i32 {
+        match self {
+            Backend::Legacy(r) => r.page_size(),
+            Backend::Native(r) => r.page_size(),
+        }
+    }
+    fn effective_page_size(&self, schema: &str) -> Option<i32> {
+        match self {
+            Backend::Legacy(r) => r.effective_page_size(schema),
+            Backend::Native(r) => r.effective_page_size(schema),
+        }
+    }
+    fn set_page_size(&mut self, n: i32, fuzzy: &[String]) -> Result<(), String> {
+        match self {
+            Backend::Legacy(r) => r.set_page_size(n, fuzzy),
+            Backend::Native(r) => r.set_page_size(n, fuzzy),
+        }
+    }
+    fn set_fuzzy(&mut self, codes: &[String], page: i32) -> Result<(), String> {
+        match self {
+            Backend::Legacy(r) => r.set_fuzzy(codes, page),
+            Backend::Native(r) => r.set_fuzzy(codes, page),
+        }
+    }
+    fn set_learn(&mut self, learn: bool, page: i32) -> Result<(), String> {
+        match self {
+            Backend::Legacy(r) => r.set_learn(learn, page),
+            Backend::Native(r) => r.set_learn(learn, page),
+        }
+    }
+    fn with_suspended<T>(
+        &mut self,
+        f: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        match self {
+            Backend::Legacy(r) => r.with_suspended(f),
+            Backend::Native(r) => r.with_suspended(f),
+        }
+    }
+}
+
+/// 引擎全局：后端非线程安全，服务主循环（单线程）串行访问。
+struct Eng(Option<Backend>);
 unsafe impl Send for Eng {}
 static ENGINE: Mutex<Eng> = Mutex::new(Eng(None));
 
-fn with_engine<R>(f: impl FnOnce(&mut rime::Rime) -> R) -> Option<R> {
+fn with_engine<R>(f: impl FnOnce(&mut Backend) -> R) -> Option<R> {
     let mut g = ENGINE.lock().ok()?;
     g.0.as_mut().map(f)
 }
 
-/// 启动时尝试加载 exe 同目录的 rime.dll 与 rime\shared、rime\user 数据目录。
+/// 当前生效的后端是否为新引擎（引擎尚未加载时按环境变量默认值判断）。
+fn backend_is_native() -> bool {
+    match ENGINE.lock() {
+        Ok(g) => match g.0.as_ref() {
+            Some(b) => matches!(b, Backend::Native(_)),
+            None => native_backend_enabled(),
+        },
+        Err(_) => native_backend_enabled(),
+    }
+}
+
+/// 仅在当前后端为新引擎时访问其适配层；否则返回 None。
+fn with_native<R>(f: impl FnOnce(&mut native::Native) -> R) -> Option<R> {
+    let mut g = ENGINE.lock().ok()?;
+    match g.0.as_mut() {
+        Some(Backend::Native(n)) => Some(f(n)),
+        _ => None,
+    }
+}
+
+/// 后端运行模式（`ZIME_ENGINE_BACKEND`）：
+/// - `native`（默认）：新引擎直接出候选/上屏；
+/// - `legacy` / `old` / `0`：回退旧宿主适配层（需要 librime）；
+/// - `shadow`：影子运行——旧宿主照常出候选并上屏，新引擎在旁路对同一拼写独立求候选，
+///   只做统计与差异日志，不影响用户可见结果，供切换前核对一致性。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BackendMode {
+    Native,
+    Legacy,
+    Shadow,
+}
+
+fn engine_backend_mode() -> BackendMode {
+    match std::env::var("ZIME_ENGINE_BACKEND") {
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "legacy" | "old" | "0" => BackendMode::Legacy,
+            "shadow" => BackendMode::Shadow,
+            _ => BackendMode::Native,
+        },
+        Err(_) => BackendMode::Native,
+    }
+}
+
+fn native_backend_enabled() -> bool {
+    engine_backend_mode() == BackendMode::Native
+}
+
+fn native_data_dir() -> std::path::PathBuf {
+    if let Some(d) = std::env::var_os("ZIME_ENGINE_DATA") {
+        if !d.is_empty() {
+            return std::path::PathBuf::from(d);
+        }
+    }
+    exe_dir().join("engine").join("data")
+}
+
+fn init_native_engine(cfg: &Config) {
+    let data_dir = native_data_dir();
+    let user = native_user_dir();
+    let fuzzy = fuzzy_list(&cfg.fuzzy);
+    let t0 = std::time::Instant::now();
+    match native::Native::load(
+        &data_dir,
+        &user,
+        &cfg.schema,
+        cfg.page.clamp(1, 10) as i32,
+        &fuzzy,
+        cfg.emoji,
+        cfg.learn,
+        cfg.trad,
+    ) {
+        Ok(mut n) => {
+            let load_ms = t0.elapsed().as_millis();
+            let entries = n.user_count();
+            let cur = n.current_schema();
+            if let Ok(mut g) = ENGINE.lock() {
+                g.0 = Some(Backend::Native(n));
+            }
+            // 引擎内置纠错已在会话选项里开启，宿主侧不再做二次纠错/依赖旧词频表
+            CORRECTION_ON.store(false, Ordering::SeqCst);
+            log(&format!(
+                "native: engine ready schema={} user_entries={} data={} ms={}",
+                cur,
+                entries,
+                data_dir.display(),
+                load_ms
+            ));
+            apply_status(bar::Status {
+                ascii: false,
+                full: cfg.full,
+                punct: cfg.punct,
+                trad: cfg.trad,
+            });
+            bar_set(status_now());
+        }
+        Err(e) => log(&format!("native: 加载失败: {}", e)),
+    }
+}
+
+/// 启动时按后端选择加载引擎：默认新引擎（`ZIME_ENGINE_DATA` 或 exe\engine\data）；
+/// `ZIME_ENGINE_BACKEND=legacy` 回退旧宿主适配层（exe\rime.dll + rime\shared）；
+/// `ZIME_ENGINE_BACKEND=shadow` 影子运行：旧宿主出结果，新引擎旁路对比统计。
 fn init_engine() {
     let cfg = load_config();
+    let mode = engine_backend_mode();
+    if mode == BackendMode::Native {
+        init_native_engine(&cfg);
+        return;
+    }
+    if mode == BackendMode::Shadow {
+        init_shadow_engine(&cfg);
+    }
     let paths = rime_paths(&cfg);
     let shared = paths.shared;
     let user = paths.user;
     let dll = paths.dll;
     // 自动纠错依赖词频表（base.dict.yaml + 8105.dict.yaml），后台预热不阻塞引擎加载
     correct::init(&shared.join("cn_dicts"));
-    // 确保 rime_ice 补丁里启用了 librime 内置纠错（邻键容错），老用户升级后自动补齐并部署
-    rime::ensure_correction(&user, &cfg.schema);
+    // 确保 rime_ice 补丁里启用了旧引擎内置纠错（邻键容错），老用户升级后自动补齐并部署
+    legacy::ensure_correction(&user, &cfg.schema);
     let have_dll = dll.is_file();
     let have_build = shared.join("build").is_dir();
     if !have_dll || !have_build {
@@ -754,12 +987,12 @@ fn init_engine() {
     }
     let rime_log = rime_log_dir();
     let t0 = std::time::Instant::now();
-    match rime::Rime::load(&shared, &user, &rime_log, &dll, &cfg.schema, cfg.emoji, cfg.learn) {
+    match legacy::Rime::load(&shared, &user, &rime_log, &dll, &cfg.schema, cfg.emoji, cfg.learn) {
         Ok(r) => {
             let load_ms = t0.elapsed().as_millis();
             let probe = r;
             if let Ok(mut g) = ENGINE.lock() {
-                g.0 = Some(probe);
+                g.0 = Some(Backend::Legacy(probe));
             }
             let cur = with_engine(|r| r.current_schema()).unwrap_or_default();
             CORRECTION_ON.store(cur == "rime_ice", Ordering::SeqCst);
@@ -815,6 +1048,165 @@ fn init_engine() {
         }
         Err(e) => log(&format!("rime: 加载失败: {}", e)),
     }
+}
+
+/// 影子运行累计指标（`SHADOWSTAT` 可查询；进程生命周期内累计）。
+#[derive(Clone, Copy, Default)]
+struct ShadowStats {
+    /// 参与对比的查询数（空拼写不计）
+    total: u64,
+    /// 新旧首页第一项相同
+    top1_same: u64,
+    /// 新引擎首页第一项出现在旧引擎首页前 9 项内
+    native_top1_in_active: u64,
+    /// 旧引擎首页第一项出现在新引擎首页前 9 项内
+    active_top1_in_native: u64,
+    /// 旧引擎无候选
+    active_empty: u64,
+    /// 新引擎无候选
+    native_empty: u64,
+}
+
+struct ShadowState {
+    native: native::Native,
+    stats: ShadowStats,
+    logged_diffs: u32,
+    logged_total_diff: u64,
+}
+
+unsafe impl Send for ShadowState {}
+
+/// 影子运行开关：非 shadow 模式为 false 时 `shadow_compare` 直接返回（常规输入零额外开销）。
+static SHADOW_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SHADOW: Mutex<Option<ShadowState>> = Mutex::new(None);
+/// 影子运行逐条差异日志上限（超过后只计数与输出汇总，避免刷爆 server.log）。
+const SHADOW_DIFF_LOG_MAX: u32 = 300;
+/// 影子运行每隔多少条查询在日志里输出一次汇总。
+const SHADOW_SUMMARY_EVERY: u64 = 100;
+
+/// 影子运行初始化：加载新引擎旁路会话（用户层只读；学习/上屏仍走旧宿主）。
+fn init_shadow_engine(cfg: &Config) {
+    let data_dir = native_data_dir();
+    let user = native_user_dir();
+    let fuzzy = fuzzy_list(&cfg.fuzzy);
+    match native::Native::load(
+        &data_dir,
+        &user,
+        &cfg.schema,
+        cfg.page.clamp(1, 10) as i32,
+        &fuzzy,
+        cfg.emoji,
+        cfg.learn,
+        cfg.trad,
+    ) {
+        Ok(mut n) => {
+            log(&format!(
+                "shadow: 影子会话就绪 schema={} data={}（上屏仍由旧宿主决定）",
+                n.current_schema(),
+                data_dir.display()
+            ));
+            if let Ok(mut g) = SHADOW.lock() {
+                *g = Some(ShadowState {
+                    native: n,
+                    stats: ShadowStats::default(),
+                    logged_diffs: 0,
+                    logged_total_diff: 0,
+                });
+            }
+            SHADOW_ON.store(true, Ordering::SeqCst);
+        }
+        Err(e) => log(&format!("shadow: 新引擎影子会话加载失败，对比停用: {}", e)),
+    }
+}
+
+fn shadow_summary_line(s: &ShadowStats) -> String {
+    let pct = |a: u64, b: u64| if b == 0 { 0.0 } else { a as f64 * 100.0 / b as f64 };
+    format!(
+        "shadow: summary total={} top1_same={} ({:.1}%) native_top1_in_active={} ({:.1}%) active_top1_in_native={} ({:.1}%) active_empty={} native_empty={}",
+        s.total,
+        s.top1_same,
+        pct(s.top1_same, s.total),
+        s.native_top1_in_active,
+        pct(s.native_top1_in_active, s.total),
+        s.active_top1_in_native,
+        pct(s.active_top1_in_native, s.total),
+        s.active_empty,
+        s.native_empty
+    )
+}
+
+/// 对同一拼写比较当前活动后端（旧宿主）与新引擎的首页候选；只统计与记日志，不改变任何输出。
+fn shadow_compare(spelling: &str, active: Option<&native::Candidates>) {
+    if spelling.is_empty() || !SHADOW_ON.load(Ordering::SeqCst) {
+        return;
+    }
+    let Ok(mut g) = SHADOW.lock() else { return };
+    let Some(sh) = g.as_mut() else { return };
+    let act_items: Vec<String> = active.map(|c| c.items.clone()).unwrap_or_default();
+    let nat = sh.native.candidates(spelling);
+    let nat_items = nat.items;
+    sh.stats.total += 1;
+    if act_items.is_empty() {
+        sh.stats.active_empty += 1;
+    }
+    if nat_items.is_empty() {
+        sh.stats.native_empty += 1;
+    }
+    let same = !act_items.is_empty()
+        && !nat_items.is_empty()
+        && act_items.first() == nat_items.first();
+    if same {
+        sh.stats.top1_same += 1;
+    }
+    if let Some(nt) = nat_items.first() {
+        if act_items.iter().take(9).any(|x| x == nt) {
+            sh.stats.native_top1_in_active += 1;
+        }
+    }
+    if let Some(at) = act_items.first() {
+        if nat_items.iter().take(9).any(|x| x == at) {
+            sh.stats.active_top1_in_native += 1;
+        }
+    }
+    if !same {
+        sh.logged_total_diff += 1;
+        if sh.logged_diffs < SHADOW_DIFF_LOG_MAX {
+            sh.logged_diffs += 1;
+            let a_top = act_items.first().map(|s| s.as_str()).unwrap_or("-");
+            let n_top = nat_items.first().map(|s| s.as_str()).unwrap_or("-");
+            log(&format!(
+                "shadow: diff sp={} active_top1={} native_top1={}",
+                spelling, a_top, n_top
+            ));
+        }
+    }
+    if sh.stats.total % SHADOW_SUMMARY_EVERY == 0 {
+        let line = shadow_summary_line(&sh.stats);
+        log(&line);
+    }
+}
+
+/// `SHADOWSTAT` 协议响应：`OK shadow <total> <top1_same> <native_top1_in_active> <active_top1_in_native> <active_empty> <native_empty> <diff_total>`。
+/// 未启用影子运行时 `total` 等全为 0（`enabled=0`）。
+fn shadow_stat_line() -> String {
+    let (enabled, s, diffs) = match SHADOW.lock() {
+        Ok(g) => match g.as_ref() {
+            Some(sh) => (1u8, sh.stats, sh.logged_total_diff),
+            None => (0u8, ShadowStats::default(), 0),
+        },
+        Err(_) => (0u8, ShadowStats::default(), 0),
+    };
+    format!(
+        "OK shadow enabled={} total={} top1_same={} native_in_active={} active_in_native={} active_empty={} native_empty={} diffs={}\n",
+        enabled,
+        s.total,
+        s.top1_same,
+        s.native_top1_in_active,
+        s.active_top1_in_native,
+        s.active_empty,
+        s.native_empty,
+        diffs
+    )
 }
 
 /// 取候选：优先 librime；不可用或无候选时回退演示词表。
@@ -1062,7 +1454,7 @@ fn bump_freq(word: &str) {
 // 组合句）都会立刻写进用户词库，久而久之错词越积越多、还会反过来顶到候选前面。
 // 这里在提交路径上加一道门槛：
 //   - 只考虑「完整上屏的纯汉字多字词」（2~8 字）；单字、英文/符号、表情与部分提交前缀
-//     （rest 非空）不学，走 `rime::commit_quiet`。
+//     （rest 非空）不学，走 `legacy::commit_quiet`。
 //   - 首次上屏即放行（旧版要同一个词上屏满 2 次才放行，自造词几乎永远学不进去），
 //     让 librime 真正收录；同时把「词典里没有的自造词」记进 Zime 自己的自造词库
 //     `learned_words.tsv`，下次同一拼写直接注入首页靠前位置（不依赖 librime 认不认识它）。
@@ -2908,7 +3300,7 @@ fn long_flip(spelling: &str, forward: bool) -> Option<(Vec<String>, Vec<PSlot>, 
         Some(long_extra_page(st, page))
     };
     // 把一次 librime 翻页结果整理成对外返回：走 page_items（非首页原样透传＋汉字分区）并取回槽位。
-    let engine_page = |c: &rime::Candidates, page_no: usize, tail: bool| -> Option<(Vec<String>, Vec<PSlot>, usize, bool)> {
+    let engine_page = |c: &legacy::Candidates, page_no: usize, tail: bool| -> Option<(Vec<String>, Vec<PSlot>, usize, bool)> {
         let (items, _) = page_items(spelling, c);
         let slots = LAST_PAGE
             .lock()
@@ -3031,7 +3423,7 @@ fn long_flip(spelling: &str, forward: bool) -> Option<(Vec<String>, Vec<PSlot>, 
 }
 
 /// 把一页引擎候选按首页规则排列，同时给出每个显示位置对应的引擎原始下标/符号下标。
-fn arrange_slots(spelling: &str, c: &rime::Candidates) -> (Vec<String>, Vec<PSlot>, bool) {
+fn arrange_slots(spelling: &str, c: &legacy::Candidates) -> (Vec<String>, Vec<PSlot>, bool) {
     let n = c.items.len();
     if c.page_no.max(0) != 0 {
         // 非首页：剔除首页已注入过的符号项（它们已经在首页出现过），其余候选按「汉字词在前、
@@ -3137,7 +3529,7 @@ fn arrange_slots(spelling: &str, c: &rime::Candidates) -> (Vec<String>, Vec<PSlo
 /// 注入词插在已有置顶词之后（保持「置顶 > 自定义 > 词频 > 原顺序」），其余插在页首之前的第一非置顶位置。
 /// 同时记下每个位置的真实来源（LAST_PAGE）供 COMMIT 精确取词。
 /// 返回（最终显示候选, 首页是否含注入的符号类候选）。
-fn page_items(spelling: &str, c: &rime::Candidates) -> (Vec<String>, bool) {
+fn page_items(spelling: &str, c: &legacy::Candidates) -> (Vec<String>, bool) {
     let (mut items, mut slots, mut has_sym) = arrange_slots(spelling, c);
     if c.page_no.max(0) == 0 {
         let inj = inject_words(spelling, &items);
@@ -3185,10 +3577,12 @@ fn page_items(spelling: &str, c: &rime::Candidates) -> (Vec<String>, bool) {
                 .and_then(|g| if g.0 == spelling { Some(g.1.clone()) } else { None })
                 .unwrap_or_default();
             let cap = c.page_size.max(1) as usize + EXTRA_SYM_ON_HOME;
-            // 页面补位阶段可能已放入一两个符号，合计不超过 EXTRA_SYM_ON_HOME 个
+            // 页面补位阶段可能已放入一两个符号，合计不超过 EXTRA_SYM_ON_HOME 个。
+            // 只统计非汉字符号（符号表里也含「肆/亖」这类同时是词典词的项，
+            // 它们若已作为字词出现，不应占用符号补位名额）。
             let mut added = extra
                 .iter()
-                .filter(|w| items.iter().any(|x| x.as_str() == **w))
+                .filter(|w| !is_word_text(w) && items.iter().any(|x| x.as_str() == **w))
                 .count();
             for (si, w) in extra.iter().enumerate() {
                 if added >= EXTRA_SYM_ON_HOME || items.len() >= cap {
@@ -3303,6 +3697,10 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
     if let Ok(mut g) = LAST_EFF.lock() {
         *g = (spelling.to_string(), eff.clone());
     }
+    // 影子运行：旧宿主结果照常往下走，新引擎在旁路对最终拼写求候选并累计一致性指标
+    if SHADOW_ON.load(Ordering::SeqCst) {
+        shadow_compare(&eff, queried.as_ref());
+    }
     if let Some(c) = queried {
         if !c.items.is_empty() {
             let page_no = c.page_no.max(0) as usize;
@@ -3339,7 +3737,25 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
     if let Ok(mut g) = LAST_INJECTED.lock() {
         *g = (String::new(), Vec::new());
     }
-    (candidates(&eff), "demo", 0, true)
+    // 引擎没有候选（如含数字的自定义短语代码）：仍按首页规则注入置顶/自定义/短语，
+    // 其余位置用演示词表兜底；对应槽位记为 Inj（提交时直接上屏该项文本）。
+    let demo = candidates(&eff);
+    let mut items = demo.clone();
+    let mut slots: Vec<PSlot> = demo.iter().map(|w| PSlot::Inj(w.clone())).collect();
+    let inj = inject_words(&eff, &items);
+    if !inj.is_empty() {
+        for (k, slot) in inj.into_iter().enumerate() {
+            items.insert(k, slot.inj_text().to_string());
+            slots.insert(k, slot);
+        }
+    }
+    if let Ok(mut g) = LAST_PAGE.lock() {
+        *g = (eff.clone(), slots);
+    }
+    if let Ok(mut g) = LAST_ITEMS.lock() {
+        *g = (eff.clone(), items.clone());
+    }
+    (items, "demo", 0, true)
 }
 
 /// 候选窗里点了「‹ ›」：服务自己翻页并刷新窗口。返回是否翻页成功。
@@ -3796,7 +4212,7 @@ fn fuzzy_list(csv: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for part in csv.split(',') {
         let p = part.trim();
-        if rime::fuzzy_code_known(p) && !out.iter().any(|x| x == p) {
+        if native::fuzzy_code_known(p) && !out.iter().any(|x| x == p) {
             out.push(p.to_string());
         }
     }
@@ -3885,8 +4301,8 @@ fn dict_ctx() -> DictCtx {
 fn run_sync() -> Result<(), String> {
     let mut g = ENGINE.lock().map_err(|_| "引擎锁不可用".to_string())?;
     match g.0.as_mut() {
-        Some(r) => r.with_suspended(rime::sync_in_child),
-        None => rime::sync_in_child(),
+        Some(r) => r.with_suspended(legacy::sync_in_child),
+        None => legacy::sync_in_child(),
     }
 }
 
@@ -3906,7 +4322,239 @@ fn default_snapshot_head(dict_name: &str, user_id: &str) -> Vec<String> {
         .collect()
 }
 
+// ---------------------------------------------------------------- 新引擎词库/同步
+
+/// 新引擎词库上下文：用户层 `%LOCALAPPDATA%\Zime\user`（`user.tsv` 快照 + `user.log` 学习日志），
+/// 同步快照 `<sync>/<installation_id>/<engine-schema>.user.tsv`。
+struct NativeDictCtx {
+    cfg: Config,
+    user_dir: std::path::PathBuf,
+    sync_dir: std::path::PathBuf,
+    dict_name: String,
+    installation_id: String,
+    snap_path: std::path::PathBuf,
+}
+
+fn native_dict_ctx() -> NativeDictCtx {
+    let cfg = load_config();
+    let sync_dir = effective_sync_dir(&cfg);
+    let user_dir = native_user_dir();
+    let _ = std::fs::create_dir_all(&user_dir);
+    ensure_installation_yaml(&user_dir, &sync_dir);
+    let dict_name = with_engine(|b| match b {
+        Backend::Native(n) => n.dict_name(),
+        Backend::Legacy(_) => String::new(),
+    })
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| {
+        native::host_to_engine_schema(&cfg.schema)
+            .unwrap_or("pinyin.full")
+            .to_string()
+    });
+    let installation_id = dict::installation_id(&user_dir).unwrap_or_else(|| "unknown".to_string());
+    let snap_path = sync_dir
+        .join(&installation_id)
+        .join(format!("{}.user.tsv", dict_name));
+    NativeDictCtx {
+        cfg,
+        user_dir,
+        sync_dir,
+        dict_name,
+        installation_id,
+        snap_path,
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn native_dict_info_line() -> String {
+    let c = native_dict_ctx();
+    let user_n = with_native(|n| n.user_count()).unwrap_or(0);
+    let main_n = with_native(|n| n.main_dict_count()).unwrap_or(0);
+    let lastlearn = dict::mtime_secs(&c.user_dir);
+    let lastsync = dict::mtime_secs(&c.snap_path);
+    format!(
+        "OK dictinfo main={} user={} learn={} lastlearn={} lastsync={} has_snap={} path={} sync={} snap={} dict={}\n",
+        main_n,
+        user_n,
+        c.cfg.learn as u8,
+        lastlearn,
+        lastsync,
+        c.snap_path.is_file() as u8,
+        hex_or_dash(&c.user_dir.display().to_string()),
+        hex_or_dash(&c.sync_dir.display().to_string()),
+        hex_or_dash(&c.snap_path.display().to_string()),
+        c.dict_name
+    )
+}
+
+fn native_dict_words_line(limit: usize) -> String {
+    let c = native_dict_ctx();
+    let rows = with_native(|n| n.learned_words()).unwrap_or_default();
+    let total = rows.len();
+    let cap = limit.clamp(1, 1000);
+    let show = total.min(cap);
+    let tick = dict::mtime_secs(&c.user_dir.join("user.tsv"));
+    let mut out = format!("OK dictwords {} {}", total, show);
+    for (word, code, count) in rows.iter().take(show) {
+        out.push_str(&format!(
+            " {}:{}:{}:{}",
+            hex_encode(word),
+            hex_encode(code),
+            count,
+            tick
+        ));
+    }
+    out.push('\n');
+    out
+}
+
+fn native_sync() -> Result<(), String> {
+    let c = native_dict_ctx();
+    let _ = std::fs::create_dir_all(&c.sync_dir);
+    match with_native(|n| n.sync_to(&c.sync_dir, &c.installation_id, &c.dict_name)) {
+        Some(r) => r,
+        None => Err("引擎未加载".to_string()),
+    }
+}
+
+fn native_dict_del(word: &str, code: &str) -> String {
+    if !with_native(|n| n.erase_user_word(word, code)).unwrap_or(false) {
+        return "ERR dictdel notfound\n".to_string();
+    }
+    if let Err(e) = native_sync() {
+        log(&format!("DICTDEL sync failed: {}", e));
+        return format!(
+            "ERR dictdel {}\n",
+            hex_or_dash(&format!("已标记删除但同步失败：{}", e))
+        );
+    }
+    let left = with_native(|n| n.user_count()).unwrap_or(0);
+    learn_gate_invalidate();
+    if let Ok(mut g) = USER_FREQ.lock() {
+        *g = None;
+    }
+    bump_rank_gen();
+    log(&format!("DICTDEL word={:?} left={}", word, left));
+    format!("OK dictdel {}\n", left)
+}
+
+fn native_dict_export(path: &str) -> String {
+    let c = native_dict_ctx();
+    let rows = with_native(|n| n.learned_words()).unwrap_or_default();
+    let tick = now_unix_secs() as i64;
+    let entries: Vec<dict::Entry> = rows
+        .iter()
+        .map(|(word, code, count)| dict::Entry {
+            code: code.clone(),
+            word: word.clone(),
+            commits: *count as i64,
+            dee: *count as f64,
+            tick,
+        })
+        .collect();
+    let tsv = dict::to_tsv(&c.dict_name, &entries);
+    let p = std::path::Path::new(path);
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    match std::fs::write(p, tsv.as_bytes()) {
+        Ok(()) => {
+            log(&format!(
+                "DICTEXPORT n={} bytes={} path={:?}",
+                entries.len(),
+                tsv.len(),
+                path
+            ));
+            format!("OK dictexport {} {}\n", entries.len(), tsv.len())
+        }
+        Err(e) => format!("ERR dictexport {}\n", hex_or_dash(&format!("写文件失败：{}", e))),
+    }
+}
+
+fn native_dict_import(path: &str) -> String {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => return format!("ERR dictimport {}\n", hex_or_dash(&format!("读不到导入文件：{}", e))),
+    };
+    let incoming = match dict::from_tsv(&text) {
+        Ok(v) => v,
+        Err(e) => return format!("ERR dictimport {}\n", hex_or_dash(&e)),
+    };
+    let items: Vec<(String, String, i64)> = incoming
+        .iter()
+        .map(|e| (e.word.clone(), e.code.clone(), e.commits))
+        .collect();
+    let (added, updated) = with_native(|n| n.import_words(&items)).unwrap_or((0, 0));
+    if let Err(e) = native_sync() {
+        log(&format!("DICTIMPORT sync failed: {}", e));
+        return format!(
+            "ERR dictimport {}\n",
+            hex_or_dash(&format!("写入了 {} 条但同步失败：{}", added + updated, e))
+        );
+    }
+    if let Ok(mut g) = LEARN_GATE.lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = USER_FREQ.lock() {
+        *g = None;
+    }
+    bump_rank_gen();
+    let total = with_native(|n| n.user_count()).unwrap_or(0);
+    log(&format!(
+        "DICTIMPORT in={} added={} updated={} total={}",
+        incoming.len(),
+        added,
+        updated,
+        total
+    ));
+    format!("OK dictimport {} {} {}\n", added, updated, total)
+}
+
+fn native_dict_clear() -> String {
+    let c = native_dict_ctx();
+    let mut removed = 0usize;
+    if let Ok(rd) = std::fs::read_dir(&c.sync_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let f = p.join(format!("{}.user.tsv", c.dict_name));
+            if f.is_file() && std::fs::remove_file(&f).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    let _ = with_native(|n| {
+        let out = n.clear_user(engine_core::UserClear::Learned);
+        let _ = out;
+    });
+    if let Err(e) = native_sync() {
+        return format!(
+            "ERR dictclear {}\n",
+            hex_or_dash(&format!("已清空但同步失败：{}", e))
+        );
+    }
+    let left = with_native(|n| n.user_count()).unwrap_or(0);
+    learn_gate_invalidate();
+    if let Ok(mut g) = USER_FREQ.lock() {
+        *g = None;
+    }
+    bump_rank_gen();
+    log(&format!("DICTCLEAR files={} left={}", removed, left));
+    format!("OK dictclear {} {}\n", removed, left)
+}
+
 fn dict_info_line() -> String {
+    if backend_is_native() {
+        return native_dict_info_line();
+    }
     let c = dict_ctx();
     let user_n = dict::user_entry_count(&c.snap_path);
     let main_n = main_dict_count_cached(&c.paths.shared, &c.cfg.schema);
@@ -3928,6 +4576,9 @@ fn dict_info_line() -> String {
 }
 
 fn dict_words_line(limit: usize) -> String {
+    if backend_is_native() {
+        return native_dict_words_line(limit);
+    }
     let c = dict_ctx();
     let act = dict::read_snapshot(&c.snap_path)
         .map(|s| dict::active_entries(&s))
@@ -3950,6 +4601,9 @@ fn dict_words_line(limit: usize) -> String {
 }
 
 fn dict_del(word: &str, code: &str) -> String {
+    if backend_is_native() {
+        return native_dict_del(word, code);
+    }
     let c = dict_ctx();
     let Some(mut snap) = dict::read_snapshot(&c.snap_path) else {
         return "ERR dictdel notfound\n".to_string();
@@ -3971,6 +4625,9 @@ fn dict_del(word: &str, code: &str) -> String {
 }
 
 fn dict_export(path: &str) -> String {
+    if backend_is_native() {
+        return native_dict_export(path);
+    }
     let c = dict_ctx();
     // 先把 userdb 里最新学的词刷进快照，导出的才是全量
     if let Err(e) = run_sync() {
@@ -3994,6 +4651,9 @@ fn dict_export(path: &str) -> String {
 }
 
 fn dict_import(path: &str) -> String {
+    if backend_is_native() {
+        return native_dict_import(path);
+    }
     let c = dict_ctx();
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
@@ -4072,6 +4732,9 @@ fn clear_userdb_files(c: &DictCtx) -> Result<usize, String> {
 }
 
 fn dict_clear() -> String {
+    if backend_is_native() {
+        return native_dict_clear();
+    }
     let c = dict_ctx();
     let mut g = match ENGINE.lock() {
         Ok(g) => g,
@@ -4137,7 +4800,7 @@ fn set_syncdir(dir: &str) -> String {
     c.syncdir = d.clone();
     let _ = save_config(&c);
     let eff = effective_sync_dir(&c);
-    let user = default_rime_user();
+    let user = if backend_is_native() { native_user_dir() } else { default_rime_user() };
     let _ = std::fs::create_dir_all(&user);
     let _ = std::fs::create_dir_all(&eff);
     ensure_installation_yaml(&user, &eff);
@@ -5982,6 +6645,8 @@ fn handle_line(line: &str) -> (String, bool) {
             _ => (format!("ERR version expect {}\n", PROTO_VERSION), false),
         },
         "PING" => ("PONG\n".to_string(), false),
+        // SHADOWSTAT：影子运行一致性统计（未启用影子模式时各项为 0）
+        "SHADOWSTAT" => (shadow_stat_line(), false),
         // HOTCHECK <hex|->：只读探测组合键占用情况（0 空闲 / 1 外部占用 / 2 本服务占用 / 3 非法）
         "HOTCHECK" => match dash_or_hex(it.next().unwrap_or("")) {
             Some(spec) => (format!("OK hotcheck {}\n", hotkey::probe(&spec)), false),
@@ -6674,23 +7339,31 @@ fn handle_line(line: &str) -> (String, bool) {
         // DICTCLEAR：清空用户词库（删 userdb 与同步快照后重建空库）→ OK dictclear <删除文件数> <剩余条数>
         "DICTCLEAR" => (dict_clear(), false),
         // DICTSYNC：立即同步（备份配置 + 合并/备份用户词库快照）→ OK dictsync <用户词条数>
-        "DICTSYNC" => match run_sync() {
-            Ok(()) => {
-                let c = dict_ctx();
-                let n = dict::user_entry_count(&c.snap_path);
-                learn_gate_invalidate();
-                if let Ok(mut g) = USER_FREQ.lock() {
-                    *g = None;
+        "DICTSYNC" => {
+            let res = if backend_is_native() {
+                native_sync().map(|_| with_native(|n| n.user_count()).unwrap_or(0))
+            } else {
+                run_sync().map(|_| {
+                    let c = dict_ctx();
+                    dict::user_entry_count(&c.snap_path)
+                })
+            };
+            match res {
+                Ok(n) => {
+                    learn_gate_invalidate();
+                    if let Ok(mut g) = USER_FREQ.lock() {
+                        *g = None;
+                    }
+                    bump_rank_gen();
+                    log(&format!("DICTSYNC ok user={}", n));
+                    (format!("OK dictsync {}\n", n), false)
                 }
-                bump_rank_gen();
-                log(&format!("DICTSYNC ok user={}", n));
-                (format!("OK dictsync {}\n", n), false)
+                Err(e) => {
+                    log(&format!("DICTSYNC failed: {}", e));
+                    (format!("ERR dictsync {}\n", hex_or_dash(&e)), false)
+                }
             }
-            Err(e) => {
-                log(&format!("DICTSYNC failed: {}", e));
-                (format!("ERR dictsync {}\n", hex_or_dash(&e)), false)
-            }
-        },
+        }
         // CONF：读当前配置（设置界面启动时取一次）→ CONF schema=<id> emoji=<0|1>
         "CONF" => {
             let c = load_config();
@@ -7772,7 +8445,7 @@ fn worker(name: Arc<Vec<u16>>) {
 fn deploy_only(schema: &str) -> i32 {
     let cfg = load_config();
     let p = rime_paths(&cfg);
-    let r = rime::deploy_offline(&p.shared, &p.user, &rime_log_dir(), &p.dll, schema);
+    let r = legacy::deploy_offline(&p.shared, &p.user, &rime_log_dir(), &p.dll, schema);
     match r {
         Ok(()) => 0,
         Err(e) => {
@@ -7788,7 +8461,7 @@ fn deploy_only(schema: &str) -> i32 {
 fn sync_only() -> i32 {
     let cfg = load_config();
     let p = rime_paths(&cfg);
-    let r = rime::sync_offline(&p.shared, &p.user, &rime_log_dir(), &p.dll);
+    let r = legacy::sync_offline(&p.shared, &p.user, &rime_log_dir(), &p.dll);
     match r {
         Ok(()) => 0,
         Err(e) => {
@@ -8294,7 +8967,7 @@ mod tests {
     fn arrange_slots_keeps_symbols_after_words_on_later_pages() {
         // 非首页：表情/英文不占汉字位置、也不丢失——汉字词保持原顺序在前，非汉字按原顺序在后，
         // 槽位仍指向引擎原始下标（COMMIT 取词不错位）
-        let c = rime::Candidates {
+        let c = legacy::Candidates {
             items: vec!["😄".into(), "中国".into(), "https".into(), "你好".into(), "🇨🇳".into()],
             page_no: 1,
             is_last_page: true,
@@ -8314,7 +8987,7 @@ mod tests {
     fn exact_symbol_codes_append_without_replacing_words() {
         // 精确符号码（si→④、yinhao→“”）追加在首页末尾，不替换任何字词候选
         let words: Vec<String> = ["四", "死", "似", "寺", "伺", "饲", "肆"].iter().map(|s| s.to_string()).collect();
-        let c = rime::Candidates {
+        let c = legacy::Candidates {
             items: words.clone(),
             page_no: 0,
             is_last_page: true,
@@ -8331,7 +9004,7 @@ mod tests {
 
         let words2: Vec<String> = ["引号", "一号", "一号店", "音频", "银号", "引好", "音号"]
             .iter().map(|s| s.to_string()).collect();
-        let c2 = rime::Candidates {
+        let c2 = legacy::Candidates {
             items: words2.clone(),
             page_no: 0,
             is_last_page: true,

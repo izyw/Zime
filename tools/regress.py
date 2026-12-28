@@ -1186,13 +1186,13 @@ def sec_dict(r, srv):
         r.check("DICTINFO.learn ∈ {0,1}", d.get("learn") in ("0", "1"), d.get("learn"))
         r.eq("DICTINFO.learn 与 CONF.learn 一致", d.get("learn"), kv0.get("learn"))
         idd = d.get("dict", "")
-        r.eq("词典库名 rime_ice（全拼）", idd, "rime_ice")
+        r.eq("词典库名 pinyin.full（全拼）", idd, "pinyin.full")
         user_dir = unhx(d.get("path", "-"))
         sync_dir = unhx(d.get("sync", "-"))
         snap = unhx(d.get("snap", "-"))
-        r.check("用户目录位于 LOCALAPPDATA\\Zime\\rime\\user", user_dir.lower().endswith("\\zime\\rime\\user"), user_dir)
+        r.check("用户目录位于 LOCALAPPDATA\\Zime\\user", user_dir.lower().endswith("\\zime\\user"), user_dir)
         r.check("同步目录为绝对路径", len(sync_dir) > 3 and sync_dir[1:3] == ":\\", sync_dir)
-        r.check("快照路径以 <dict>.userdb.txt 结尾", snap.lower().endswith("\\rime_ice.userdb.txt"), snap)
+        r.check("快照路径以 <dict>.user.tsv 结尾", snap.lower().endswith("\\" + idd.lower() + ".user.tsv"), snap)
 
         # 用户词条列表
         wl = srv.rq("DICTWORDS 50")
@@ -1268,13 +1268,13 @@ def sec_dict(r, srv):
         r.check("DICTEXPORT 目标为目录 → ERR dictexport",
                 srv.rq("DICTEXPORT " + hx(tmp)).startswith("ERR dictexport "), "")
 
-        # 学习开关：关 → build 方案 translator 段 enable_user_dict: false + 上屏不学新词 → 开回
+        # 学习开关：关 → 上屏不学新词、用户快照不变 → 开回
         if kv0.get("learn") == "1":
-            build_yaml = os.path.join(user_dir, "build", idd + ".schema.yaml")
+            snap_file = os.path.join(user_dir, "user.tsv")
 
-            def build_txt():
+            def snap_txt():
                 try:
-                    with open(build_yaml, encoding="utf-8", errors="replace") as f:
+                    with open(snap_file, encoding="utf-8", errors="replace") as f:
                         return f.read()
                 except OSError:
                     return ""
@@ -1283,21 +1283,18 @@ def sec_dict(r, srv):
                 r.eq("SET learn 0", srv.rq("SET learn 0"), "OK learn 0")
                 r.eq("CONF learn=0", conf(srv).get("learn"), "0")
                 r.eq("DICTINFO learn=0", dict_info(srv).get("learn"), "0")
-                b0 = translator_section(build_txt())
-                r.check("关闭后 build 方案 translator 段 enable_user_dict: false",
-                        "enable_user_dict: false" in b0, build_yaml)
+                s0 = snap_txt()
                 before = int(dict_info(srv).get("user", "0"))
                 srv.rq("SET page 9")
                 cands(srv, "nihao")
                 srv.rq("COMMIT %s 2" % hx("nihao"))
                 srv.rq("HIDE")
                 r.eq("关闭学习后 COMMIT 不新增用户词", srv.rq("DICTSYNC").split()[-1], str(before))
+                r.eq("关闭学习后用户快照不变", snap_txt(), s0)
             finally:
                 r.eq("SET learn 1", srv.rq("SET learn 1"), "OK learn 1")
                 r.eq("CONF learn=1", conf(srv).get("learn"), "1")
-                b1 = translator_section(build_txt())
-                r.check("恢复学习后 build 方案 translator 段无 enable_user_dict: false",
-                        "enable_user_dict: false" not in b1, "")
+                r.eq("DICTINFO learn=1", dict_info(srv).get("learn"), "1")
 
         # 同步目录：相对路径拒绝；指到临时目录（写 installation.yaml）再恢复默认
         orig_sync = kv0.get("syncdir", "-")
@@ -1321,7 +1318,7 @@ def sec_dict(r, srv):
             r.check("新同步目录已建好", os.path.isdir(cust), cust)
             r.check("SET syncdir - 恢复默认", srv.rq("SET syncdir -").startswith("OK syncdir "), "")
             r.eq("恢复后 CONF syncdir=-", conf(srv).get("syncdir"), "-")
-            dflt = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Zime", "rime", "sync")
+            dflt = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Zime", "sync")
             r.eq("DICTINFO.sync 回到默认目录", unhx(dict_info(srv).get("sync", "-")).lower(), dflt.lower())
         finally:
             if orig_sync and orig_sync != "-":

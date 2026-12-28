@@ -178,7 +178,7 @@ pub fn pinyin_matches(word: &str, spelling: &str) -> Option<bool> {
 
 /// 模糊音折叠器：把词典读音与输入拼写按当前模糊规则归一到同一「规范形」再比较，
 /// 使模糊音开启时各变体（如 mingming / minmin）互相视为精确匹配，排序不再被精确匹配差异打散。
-/// 规则必须与 `rime::fuzzy_derive` 的代码一一对应（`zh=z`/`zcs`/`nl`/`fh`/`ng` 等）。
+/// 规则必须与旧宿主适配层的模糊代码一一对应（`zh=z`/`zcs`/`nl`/`fh`/`ng` 等）。
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct FuzzyFold {
     zh_z: bool,
