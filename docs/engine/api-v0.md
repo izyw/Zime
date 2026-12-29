@@ -289,9 +289,12 @@ pub fn is_emoji_text(s: &str) -> bool;   // 0x1F000..=0x1FAFF、0x2600..=0x27BF�
 - 候选流（`CandidateSource::EnglishLexicon`、`CandidateKind::English`、`span=(0, raw.len())` 字节、`raw_end=raw.len()`）：
   - 混输：按当前方案 `CodecKind::tag()` 选节，`raw` 整串精确匹配，基准 `MIXED_BASE_SCORE = 0`，同码多文本按存储顺序（文本字节序）逐条递减 1；
   - 英文精确：`raw`（已小写）整串等于 `key`，同 key 多文本按权重降序（再文本字节序），基准 `ENGLISH_EXACT_BASE = -6×SCALE`，逐条递减 1；
-  - 前缀补全：仅在无拼音切分路径（`paths.is_empty()`）时启用，取 `key` 以 `raw` 开头且更长者，按 `(key 长度升序, 权重降序, key 字节序, text 字节序)` 最多 16 条，基准 `ENGLISH_PREFIX_BASE = -10×SCALE`，逐条递减 1；
+  - 前缀补全：取 `key` 以 `raw` 开头且更长者，按 `(key 长度升序, 权重降序, key 字节序, text 字节序)` 取前 N 条，基准 `base`，逐条递减 1；按输入形状分三种口径：
+    - 无拼音切分路径（`paths.is_empty()`）：N = `ENGLISH_PREFIX_LIMIT = 16`，`base = ENGLISH_PREFIX_BASE = -10×SCALE`；
+    - 全拼单音节完整输入（`codec == Full` 且存在单音节路径，如 `a`/`de`/`ni`/`e`/`o`/`ai`）：N = `PINYIN_ENGLISH_PREFIX_LIMIT = 320`，`base = SHORT_ENGLISH_PREFIX_BASE = -20×SCALE`（−81920，低于单字兜底边最低分 `-16×SCALE`）——全部中文候选（含生僻字）排在英文前缀之前、首屏不变；
+    - 其余（有拼音切分的多音节输入；双拼三方案 `CodecKind::DoublePinyin* != Full` 一律不附带前缀补全）：不启用；
   - 不学习：`EnglishLexicon` 不在可学习源内；选择英文/混输候选不产生 `Effect::Persist`、不写用户层。
-- 排序先验：有拼音切分时中文常见整词（C1 top1 约 1.6–6.4×SCALE）居前（`women→我们`、`he→和`、`beijing→北京`、`ai→爱`）；英文精确 −6×SCALE 随后，高于冷僻单字与低频拼音词（`women` 第 3、`beijing`/`shanghai` 第 9、`he` 第 13）；低频拼音词低于 −6×SCALE 时英文居首（如 `safari`）；混输 0 分高于低频拼音词与单字、低于常见整词（微软 `okma` 第 2、`qqhk`/`qqhc`→`QQ号` 第 3）。无拼音切分时（`ok`/`github`/`hello`/`xguang` 等）英文精确或混输可成流首位，其后接前缀补全（`ok` 共 7 条：`OK, ok, OKX, okay, okey, okra, Oklahoma`）。
+- 排序先验：有拼音切分时中文常见整词（C1 top1 约 1.6–6.4×SCALE）居前（`women→我们`、`he→和`、`beijing→北京`、`ai→爱`）；英文精确 −6×SCALE 随后，高于冷僻单字与低频拼音词（`women` 第 3、`beijing`/`shanghai` 第 9、`he` 第 13）；低频拼音词低于 −6×SCALE 时英文居首（如 `safari`）；混输 0 分高于低频拼音词与单字、低于常见整词（微软 `okma` 第 2、`qqhk`/`qqhc`→`QQ号` 第 3）。无拼音切分时（`ok`/`github`/`hello`/`xguang` 等）英文精确或混输可成流首位，其后接前缀补全（`ok` 共 7 条：`OK, ok, OKX, okay, okey, okra, Oklahoma`）；全拼单音节完整输入（`a`/`e`/`o`/`ai` 等）在全部中文候选之后附带 ≤320 条英文前缀补全（`SHORT_ENGLISH_PREFIX_BASE`），精确英文词仍在首屏（`run` → `润, run, 闰, runc, rune, runs, runes…`）。
 - 与符号/Emoji 的次序：`emoji=true` 时 `ok` 的表情组 `👌 🆗 ✅`（18×SCALE）排在英文 `OK` 之前；`emoji=false` 时过滤表情组，`ok` 仅剩英文候选（不再为空页）。
 
 ### 7.2 简繁转换（P2 C11）
@@ -385,9 +388,9 @@ pub fn is_emoji_text(s: &str) -> bool;   // 0x1F000..=0x1FAFF、0x2600..=0x27BF�
 
 - **能力口径**：单字全量可达——单音节整串（如 `yi`，141 字）与多音节输入的首音节（`i==0 && j==1`）直接列出该音节**全部**词典单字（上限 `DIRECT_SINGLE_SYLLABLE = 160`，覆盖 `yi` 141 字并留余量）；逐字选时首音节之后每个音节仍是正常词典查询（码下命中按分数序全量可翻页），多字词候选与单字并存、由分数决出顺序。
 - **直出与去重**（`pipeline.rs::translate_path`）：
-  - `i == 0` 时直出上限 `direct_limit = if k == 1 || j == 1 { DIRECT_SINGLE_SYLLABLE } else { DIRECT_PREFIX }`（`DIRECT_PREFIX = 8`，多字词前缀/整词直出；否则 0）；仅当整串覆盖（`is_full`）或落在最小音节数切分的合法边界（`aligned_end`）时直出（`need_direct`）；
+  - `i == 0` 时直出上限 `direct_limit = if k == 1 || j == 1 { DIRECT_SINGLE_SYLLABLE } else if j == k { DIRECT_FULL_WORD } else { DIRECT_PREFIX }`（`DIRECT_SINGLE_SYLLABLE = 160`、`DIRECT_FULL_WORD = 64` 多音节完整覆盖输入的整词直出、`DIRECT_PREFIX = 8` 多字词前缀直出；`i > 0` 为 0）；仅当整串覆盖（`is_full`）或落在最小音节数切分的合法边界（`aligned_end`）时直出（`need_direct`）；
   - `i == 0 && j == 1 && k > 1 && (is_full || aligned_end)` 用 `direct_first_done` 按**首音节字节边界**去重：多个切分路径共享同一首音节时只由首个路径全量列出，其余路径只留 DP 边（逐字选可达性不变，避免重复发射）；
-  - 多字词前缀/整词直出不可削减：整词直出使模糊命中的候选带出词典侧规范读音（`zongguo` + `zh-z` 选“中国”学习码 `zhong+guo`），前缀直出保证首段多字词候选进入流（`tianqi` 的 `堤岸`、`hejiezuchan` 的 `何解/何洁`）。
+  - 多字词前缀/整词直出不可削减：多音节完整覆盖输入整词直出上限 `DIRECT_FULL_WORD = 64`（`shijie` 的「石碣/十戒/十诫…」、`zhongguo` 的「种过/中过/中果…」等同音整词进入流），整词直出使模糊命中的候选带出词典侧规范读音（`zongguo` + `zh-z` 选“中国”学习码 `zhong+guo`），前缀直出保证首段多字词候选进入流（`tianqi` 的 `堤岸`、`hejiezuchan` 的 `何解/何洁`）。
 - **音节分隔 `'`**：拼接生僻词拼音若产生合法合并音节（如 `lv`+`e` → `lve`、`su`+`an` → `suan`），最小音节切分不产生该边界；输入侧用 `'` 显式分隔消歧（如 `danlv'exieyihuan`、`suiyinbeisu'an`），剩余预编辑按真实 raw 回显。
 - **热路径**（输出与原 C8 引擎逐字节一致，`batch` 865 条 cmp `IDENTICAL`）：束文本 arena（`beam_arena`）、`EdgeWord` 借用词典文本（`Cow`）、`add_beam` 有序插入与低分早期拒绝、束已满按分上界剪枝、候选表键存文本零克隆（`rank::cmp_candidate_with_text`）、非首位置跨度词典边表跨路径缓存（内联 `SpanKey`，仅 `i>0 && user.is_none() && !fuzzy.enabled()`）；纠错侧 `SYLLABLE_KEYS` 打包键二分（`pinyin::is_syllable_bytes`）、`is_valid_pinyin` u128 位图 DP 零分配、`typo_alternatives` 复用缓冲（分配 3127→782/781）。**会话级复用**：`pipeline::Scratch`（候选表键存文本、`beam_arena`、`span_cache` 上限 2048 项、`beams`、`direct_first_done`、`aligned`）挂于 `Session`，跨刷新复用容量；`generate` 输出复用 `Session.candidates` 缓冲；`emit`/去重/排序/收尾原地改写，非简繁路径用 `sort_unstable_by`，`dedup_by_text` 借用 `&str` 不克隆文本；`english::Layout` 不再分配 `sections`，Emoji 附加零堆、符号分类仅在 v 面板首次访问时解析。
 - **语料与验证**：`cases/gen/gen_c8_cases.py` → `q-c8-0001..0136`（120 词复现 `rare_words_test.py --seed 500734 --pool 2000 --count 120` 的 378 字 + 16 同音单字，`require=top1`）与 120 条逐字选会话脚本 `c8_001..c8_120`（`learn=0`，翻页 + `S` 逐步选字，`EXPECT_COMMIT`）；契约 `contract.rs::rare_chars_and_homophones_reachable`；应用需暴露的 `SymbolCategory` 等符号 API 不变。对拍：整体 top1 94.14%（814/865）/ top7 100%、C8 136/136（100%）、会话 167/167、commit 415/415。
@@ -409,13 +412,22 @@ pub fn is_emoji_text(s: &str) -> bool;   // 0x1F000..=0x1FAFF、0x2600..=0x27BF�
 
 - **输入别名**：`lüe`/`nüe` 常被拼作 `lue`/`nue`（rime 方案亦以 `derive/^([nl])ve$/$1ue/` 兼容）。`pinyin::canonical_input` 把它们映射到规范音节 `lve`/`nve`，`syllable_id` 与 `is_syllable_bytes`（切分、纠错、简拼、用户层、编译器读音）统一生效；**规范 id、414 音节表、`SYLLABLE_KEYS`、词库键与二进制格式不变**（数据无需重建）。`segment("lue")` 首条为 `[lve]`（单音节），仍保留 `[lu, e]` 作为备选；`'` 强制分隔优先（`lu'e` 仍是 `lu`+`e`，不变成 `lve`）。实测 `lue` → 略/掠/卤鹅…、`nue` → 虐/疟/怒饿…、`lueguo` → 掠过/略过…、`nuedai` → 虐待；双拼解码（`codec.rs`）与 `roundtrip_all_syllables` 不受影响。
 - **宿主侧对齐**：`crates/zime-server/src/correct.rs` 新增 `is_han_char`（CJK 统一表意文字全部区块：`3400–4DBF | 4E00–9FFF | F900–FAFF | 20000–2EE5F | 2F800–2FA1F | 30000–323AF`，覆盖 8105 字表中 287 个扩展 A/B/G 等非基本区字，如 㞎/𤭢/𰻝/𩽾）；`char_index`（按读音查单字表）、`main.rs` 的 `is_word_text`/`is_han_word`/`long_pieces` 归字过滤统一改用该判定（此前只认基本区 `4E00–9FFF`，扩展区字进不了宿主单字表/长句补充字页/词频与自造词校验）。`canonical_syllable`/`canonical_spelling` 把宿主读音匹配、模糊折叠与查表键统一到 `lve`/`nve`（修复输入 `lue` 时 `pinyin_matches` 把 略 判成读音不一致、`syllable_chars("lue")` 查不到字）。
-- **实测**：引擎侧 8105 全部字（含 287 个扩展区字、177 个读音）在对应音节流中 100% 可达、最大流长 143 < 256；宿主 `tools/rare_words_test.py --seed 424242 --count 120` **120/120 词、378/378 字**（含 44 个扩展区单字）+ 4 条别名探针 `lue→略 / nue→虐 / lueguo→略过 / nuedai→虐待` 全过；真实管道探针 `baba` 含 㞎/㞎㞎、`cei` 含 𤭢、`biang` 含 𰻝、`lue`/`nue`/`lueguo`/`nuedai` 全达。
+- **实测**：引擎侧 8105 全部字（含 287 个扩展区字、177 个读音）在对应音节流中 100% 可达、单字流最大 143 项 < `MAX_STREAM = 384`；宿主 `tools/rare_words_test.py --seed 424242 --count 120` **120/120 词、378/378 字**（含 44 个扩展区单字）+ 4 条别名探针 `lue→略 / nue→虐 / lueguo→略过 / nuedai→虐待` 全过；真实管道探针 `baba` 含 㞎/㞎㞎、`cei` 含 𤭢、`biang` 含 𰻝、`lue`/`nue`/`lueguo`/`nuedai` 全达。
 - **契约**：`contract.rs::lue_nue_input_alias_and_ext_rare_chars`、`pinyin::tests::input_alias_lue_nue`、`correct::tests::{han_char_covers_extensions,lue_nue_input_alias}`。
 
 ### 7.9 双拼 `j/q/x/y + u → ü` 键回退与宿主 Emoji 附加拆分（P4 质量兼容）
 
 - **双拼回退**：`ü` 在双拼中占独立键位（自然码 / 小鹤 `v`，微软 `y`）；用户按全拼习惯在 `j/q/x/y` 后敲 `u`（即 `ju/qu/xu/yu`）时，`codec.rs::decode` 键码（`first<<8|second`）查表未命中且 `first ∈ {j,q,x,y}`、`second == b'u'` 时，按方案改用对应 `ü` 键（`CodecKind::DoublePinyinMs` → `y`，其余 → `v`）再查一次；原码已在解码表内时保持原义优先（`lu`/`lv` 等有独立键位，不参与替换），替换后仍无匹配才返回空。纯查询端改动，**编码表、规范音节、词库键与数据格式不变**。实测自然码 `igxu` → 首候选「程序」，三方案 `uijm` → `[shi jian]` 首候选「时间」；测试 `pinyin::codec::tests::decode_accepts_full_pinyin_u_for_umlaut_after_j_q_x_y`。
 - **宿主 Emoji 附加拆分口径**（适配层 `native.rs::render_page`，非引擎 API）：引擎 `emoji=1` 的词条候选形如「词 + 空格 + 表情/符号」，宿主拆分为「词候选 + 独立符号项」时，尾部判定用 `is_emoji_attachment_tail`（非空、不含空白与汉字、至少含一个非 ASCII 字母数字字符），覆盖 `⌚ ® © ¥ ™ ◼ ⏰ ฿ € $ HK$ MOP$` 及多 token 表情等文本默认表情/货币符号；纯英文字母数字（`York`、`OK`）不算，避免误拆 `New York`、`卡拉 OK` 等带空格词。拆分后词条回到汉字词权重参与宿主排序，符号项与词条分别上屏（选符号不学习）；单测 `emoji_attachment_tails_cover_text_symbols_but_not_english_words`。
+
+### 7.10 候选池宽度与双拼排序（P4 第二轮 #24）
+
+- **候选池宽度（引擎）**：
+  - `MAX_STREAM = 384`（原 256）：候选流上限；收尾截断仍以 `MAX_STREAM` 为界。
+  - 全拼单音节完整输入（`CodecKind::Full` 且存在单音节路径）英文前缀补全最多 `PINYIN_ENGLISH_PREFIX_LIMIT = 320` 条，基准 `SHORT_ENGLISH_PREFIX_BASE = -20×SCALE`（低于单字兜底边最低分，全部中文在前、首屏不变）；无切分仍 `ENGLISH_PREFIX_LIMIT = 16` / `ENGLISH_PREFIX_BASE = -10×SCALE`；有切分的多音节输入与双拼三方案不附带。
+  - 多音节完整覆盖输入（`j == k`）整词直出 `DIRECT_FULL_WORD = 64`（原走 `DIRECT_PREFIX = 8`）；单音节 `DIRECT_SINGLE_SYLLABLE = 160` 与部分前缀 `DIRECT_PREFIX = 8` 不变。
+  - 实测（隔离服务协议全池，页大小 7）：新端 a 327 / de 326 / e 360 / o 322 / ai 60（旧端 322/322/322/322）、ni 85 / wo 121 / yi 148 / shi 115 / hao 28，各拼写跨页无重复；`query.tsv` 1544 例对比仅 126 行变化（首候选 0 变化，首 7 仅 `run` 两条为单音节英文前缀追加）。契约 `contract.rs::short_input_pool_width_rules`。
+- **双拼排序（宿主适配层，非引擎 API）**：`crates/zime-server/src/correct.rs` 新增 `double_pinyin_kind`、`dp_syllable_paths`（用 `pinyin::codec::decode` 解最多 8 条音节路径，仅接受字母 / `'` / `;`）与纯函数 `pinyin_matches_spellings` / `pinyin_matches_any`；`main.rs::rank_items` 对双拼按解码路径判 `word_tier`、`exact_check` 与模糊折叠多路径匹配；`long_pieces_for` / `long_syllables` 使长句补充字页按双拼解码音节归字（自然码/微软 `nihk`、小鹤 `nihc` → `ni + hao`）。单测 `correct::tests::{double_pinyin_decode_paths, double_pinyin_pinyin_match_variants}`、`main::tests::long_pieces_double_pinyin_decodes_keycodes`。
 
 ## 8. 错误与不变量
 
@@ -536,3 +548,8 @@ engine-bench --data <dir> [--schema …] [--warmup N] --iters N --out <json/md> 
   - 词典 v2 微调（`design.md §6`）：桶槽 21+11 位（`key_idx+1` 低 21 位、`h>>21` 高 11 位，上限 `LEX_MAX_KEYS_PER_SLOT=(1<<21)-1`）+ 桶数 `max(8,(keys×4+2)/3)`；键布隆过滤器 1 MiB、`k=3`（≥4 bit/键）；`abbrev.bin` `ZABV` v2 尾附键布隆过滤器（offset 28 为 `filter_off`，2 的幂且 ≥4 bit/键，满库 256 KiB，`k=4`，二分前先过滤）；`emoji.bin` `ZEMJ` v2 偏移表零堆二分（删除 `emoji_map` 懒加载 `HashMap`）。文件：`pinyin.full.lex` 82,002,235 B、`abbrev.bin` 35,207,290 B、`emoji.bin` 162,062 B；基准 PSS 22.15 MB、1 万用户词 24.80 MB。
   - 双拼兼容（§7.9）：`codec.rs::decode` 对 `j/q/x/y + u` 键码未命中时按方案改查 `ü` 键（自然码/小鹤 `v`、微软 `y`；原码在表内优先）；新增 `decode_accepts_full_pinyin_u_for_umlaut_after_j_q_x_y`。
   - 宿主侧（`zime-server`，不在本 API）：`native.rs::render_page` 用 `is_emoji_attachment_tail` 拆分「词 + 空格 + 符号」附加候选（`⌚ ® © ¥ ™ ◼ ⏰ ฿ € $ HK$ MOP$` 等），修复 `shijian`/`zhuce`/`renminbi` 排序；`render_page` 等改为 `native.rs` 内新增单测。
+- 2026-12-29 P4 第三轮质量兼容 #24 第二轮（候选池宽度与双拼排序，不升版本号，详见 `p4-report.md §14.3、§14.5、§14.6`）：
+  - 引擎候选池：`MAX_STREAM` 256→384；`english_candidates` 增可选 `prefix: Option<(usize, i64)>`，全拼单音节完整输入（`codec == Full` 且存在单音节路径）附带 `PINYIN_ENGLISH_PREFIX_LIMIT=320` 条英文前缀补全、基准 `SHORT_ENGLISH_PREFIX_BASE=-20×SCALE`（低于单字兜底最低分，全部中文在前、首屏不变；无切分仍 16 条 / `ENGLISH_PREFIX_BASE=-10×SCALE`；有切分多音节与双拼不启用）；多音节完整覆盖输入整词直出 `DIRECT_FULL_WORD=64`（`direct_limit`：`k==1||j==1 → 160`、`j==k → 64`、其余 `DIRECT_PREFIX=8`）；§7.1 / §7.6 / §7.10；
+  - 宿主双拼排序：`correct.rs` 新增 `double_pinyin_kind`、`dp_syllable_paths`、`pinyin_matches_spellings`、`pinyin_matches_any`，`main.rs::rank_items` 按解码音节路径判 `word_tier` / `exact_check` / 模糊折叠，`long_pieces_for` / `long_syllables` 对双拼键码解码归字（`nihk` → `ni+hao`）；新增单测 3 个（`double_pinyin_decode_paths`、`double_pinyin_pinyin_match_variants`、`long_pieces_double_pinyin_decodes_keycodes`）；宿主 `zime-server` 95/0；
+  - 契约与语料：`contract.rs::short_input_pool_width_rules` 新增、`english_and_mixed_input_rules` 的 `ai` 断言更新（`AI` 首位、含 `aid`、前缀补全在全部中文后）；`gen_c8_cases.py`（`--max-page 60`、`FALLBACK_DICT` 指向 `engine\host\8105.dict.yaml`，重写 9 条 C8 脚本）与 `gen_c14_scripts.py` / 4 条 C14 分页脚本（`c14_27/28/29/33`）按新流同步；`query.tsv` 内容未改（C8 块顺序还原）；
+  - 验证：候选流 1544 例 126 行变化（首候选 0 变化，首 7 仅 `run` 2 条）；`engine-replay` 退出码 0（会话 220/220、`EXPECT_COMMIT` 449/449、`require` 违规 0、整体 top1 91.85%（1397/1521）、同批 94.09%）；`engine-bench --gate --repeats 3` 退出码 0（13 项预算内，PSS 22.7334 MB、1 万词 25.2501 MB、B1 P50/P99 0.0205/0.2648 ms、B2 Text/退格 P99 0.3560/0.4033 ms、B3 短/长 P99 0.1276/0.1012）；宿主基准四方案各 29/29、203 例首候选 191/203（94.1%）、前 9 203/203（100%）；候选池探针 a 327 / de 326 / e 360 / o 322 / ai 60（旧端 322/322/322/322）跨页 dup=0；双拼探针三方案 21 词首页全对。

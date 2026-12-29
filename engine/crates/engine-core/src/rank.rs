@@ -69,8 +69,13 @@ pub const SYMBOL_BASE_SCORE: i64 = 18 * Score::SCALE;
 /// 英文候选是唯一来源，自然成流首位。
 pub const ENGLISH_EXACT_BASE: i64 = -6 * Score::SCALE;
 
-/// 英文前缀补全（仅无拼音切分时启用）的基准分，逐条递减 1；低于精确词。
+/// 英文前缀补全（无拼音切分路径时启用）的基准分，逐条递减 1；低于精确词。
 pub const ENGLISH_PREFIX_BASE: i64 = -10 * Score::SCALE;
+
+/// 全拼单音节完整输入附带英文前缀补全的基准分，逐条递减 1。
+/// 取 −20×SCALE：低于单字兜底边最低分（ln(1)−16×SCALE = −16×SCALE），
+/// 保证中文候选与全部生僻字都排在英文前缀补全之前，不改变首屏与中文覆盖。
+pub const SHORT_ENGLISH_PREFIX_BASE: i64 = -20 * Score::SCALE;
 
 /// 不完整拼音前缀（P3 真机修复）：无完整切分、但可解释为「完整音节 + 末尾未完成音节前缀」
 /// 时，所有前缀候选统一下沉 1×SCALE（尾音节尚未输入完整，信息不完整）。使中英混输精确

@@ -287,7 +287,7 @@
 
 ## 14. 质量兼容（2026-12-29，不升版本号）
 
-本轮性能优化（§13）全程以“候选流逐字节一致 / 质量零回退”约束，对拍中新旧宿主对比发现的三类质量差异逐项归因并修复（宿主 emoji 附加候选排序、双拼 `u` 键回退、短输入候选池宽度评估）。
+本轮性能优化（§13）全程以“候选流逐字节一致 / 质量零回退”约束，对拍中新旧宿主对比发现的质量差异逐项归因并修复：第一轮（§14.1–§14.2、§14.4）修复宿主 emoji 附加候选排序、双拼 `u` 键回退；第二轮（#24，§14.3、§14.5、§14.6）在质量兼容基础上补齐**双拼排序**与**候选池宽度**——引擎侧扩充短输入候选池（`MAX_STREAM=384`、全拼单音节英文前缀补全 ≤320、多音节完整输入整词直出 `DIRECT_FULL_WORD=64`），宿主侧修复双拼排序（`rank_items` 按解码音节路径判档/匹配/模糊折叠、长句补充字页 `long_pieces_for` 双拼解码），全套验证零回退通过。
 
 ### 14.1 宿主 emoji 附加候选的尾项拆分（`shijian` / `zhuce` / `renminbi` 排序修复）
 
@@ -303,14 +303,61 @@
 - **修复**：`engine/crates/engine-core/src/pinyin/codec.rs::decode` 键码查表未命中时，若 `first ∈ {j,q,x,y}` 且 `second == b'u'`，按方案改用对应 `ü` 键（`CodecKind::DoublePinyinMs` → `y`，其余 → `v`）再查一次；原码已在表内时保持原义优先（`lu`/`lv` 等有独立键位，不参与替换）。新增测试 `decode_accepts_full_pinyin_u_for_umlaut_after_j_q_x_y`（三方案 `ju/qu/xu/yu` 各解为自身音节；自然码 `igxu` → `["cheng","xu"]`；`lu`/`lv` 不变；`bb` 仍为空）。
 - **实测**：`engine-cli --schema pinyin.double.ziran` 输入 `igxu` 首候选「程序」（2 称许…）；三方案 `uijm` 均 `segments=[shi jian]`，序号 0 时间、1 事件、2 实践。
 
-### 14.3 短输入候选池宽度评估（不改）
+### 14.3 短输入候选池宽度扩充（第二轮 #24，已实施）
 
-与旧 rime 版 `warm_rime_bench.md §3` 对比，新引擎协议级候选总数偏小：`a` 10 vs 217、`de` 8 vs 217、`ni` 27 vs 94、`hao` 31 vs 39、`yi` 145 vs 157、`nihao` 61 vs 59、`shijie` 158 vs 193、`zhongguo` 53 vs 55、`jintian` 131 vs 77、`tianqi` 130 vs 160、`xuexiao` 94 vs 120、`jisuanji` 152 vs 143、`shurufa` 93 vs 93。差异来自引擎有意设计：`DIRECT_SINGLE_SYLLABLE=160`（单音节直出上限）、`MAX_STREAM=256`（候选流 stdout 上限）、单页 7/9 项由宿主补充字页与后续页接住；宿主 203 例质量前 9 命中由 202/203 升到 203/203、首候选 191/203（94.1%）追平旧 rime，跨页扫描无重复无空页（§5）。**结论：不为“看起来更长”而放宽单音节直出/流上限**（会推高 P99 与内存且不改善常用候选），记为设计取舍。
+第一轮曾以“有意设计、不放宽”把短输入候选池偏小记为取舍（引擎级 `a` 10 vs 旧 217、`de` 8 vs 217 等）。第二轮推翻该结论：在保持中文排序与首屏不变的前提下，从三处把候选池补齐到与旧端相当甚至更宽：
 
-### 14.4 验证结果
+- **`MAX_STREAM` 256 → 384**（`pipeline.rs`）：候选流上限放宽，为英文前缀补全与多音节整词直出留出空间；单页仍 7/9 项由分页承接。
+- **全拼单音节完整输入附带英文前缀补全（≤320 条）**：`english_candidates` 增加可选参数 `prefix: Option<(usize, i64)>`；`generate()` 判定 `pinyin_short = !paths.is_empty() && schema.info.codec == CodecKind::Full && paths.iter().any(|p| p.ids.len() == 1)`——全拼单音节完整输入（如 `a`/`de`/`ni`/`e`/`o`/`ai`）在英文精确/混输之外追加 `PINYIN_ENGLISH_PREFIX_LIMIT = 320` 条前缀补全，基准分 `SHORT_ENGLISH_PREFIX_BASE = -20×SCALE`（−81920，低于单字兜底边最低分 −16×SCALE），逐条递减 1 ⇒ **全部中文候选（含生僻字）排在英文前缀之前、首屏不变**；无切分仍为 16 条 / `ENGLISH_PREFIX_BASE = -10×SCALE`；有拼音切分的多音节输入不启用；双拼三方案不启用（`CodecKind::DoublePinyin*` 不满足 `Full`）。
+- **多音节完整输入整词直出 `DIRECT_FULL_WORD = 64`**（`translate_path`）：`direct_limit` 由“`k==1 || j==1 → DIRECT_SINGLE_SYLLABLE(160)`、其余 `DIRECT_PREFIX(8)`”改为 `j == k → DIRECT_FULL_WORD(64)`；完整覆盖输入的多音节整词（同音词）直出上限由 8 提到 64，`shijie` 第 8 位起由「是饥饿」等切分噪声替换为「石碣/十戒/十诫…」等真实同音整词。
+
+**实测（隔离服务逐页抓取全池，页大小 7；旧端 = 最后一版旧引擎宿主 `old_pool.json`，含其宿主补充字页；新端 = 当前自研引擎 + 宿主 `new_pool.json`）**：
+
+| 拼写 | 旧端全池（汉/ASCII/其他） | 新端全池（汉/ASCII/其他） | 新端首候选 |
+|---|---:|---:|---|
+| a | 322（7/301/14） | **327**（7/320/0） | 啊 |
+| de | 322（11/306/5） | **326**（7/318/1） | 的 |
+| e | 322（40/273/9） | **360**（40/320/0） | 饿 |
+| o | 322（4/311/7） | **322**（4/318/0） | 哦 |
+| ni | 94（31/58/5） | 85（27/58/0） | 你 |
+| wo | 130（24/104/2） | 121（20/101/0） | 我 |
+| yi | 157（145/7/5） | 148（141/5/2） | 一 |
+| shi | 127（87/30/10） | 115（83/30/2） | 是 |
+| hao | 39（32/0/7） | 28（28/0/0） | 好 |
+| ai | —（旧端无此项探针） | 60（24/36/0） | 爱 |
+| nihao | 59（57/0/2） | 59（59/0/0） | 你好 |
+| shijie | 193（189/0/4） | 165（165/0/0） | 世界 |
+| tianqi | 160（158/0/2） | 129（129/0/0） | 天气 |
+| xuexiao | 120（116/0/4） | 91（91/0/1） | 学校 |
+
+- 短输入键（`a`/`de`/`e`/`o`/`ai`）总数达到或超过旧端；`ni`/`wo`/`yi`/`shi`/`hao` 总数略降是因为旧端混入的 emoji/符号附加项（“其他”类 5–10 条）被自然收敛，引擎词典单字覆盖不变（`ni` 27 字、`wo` 20 字、`yi` 141 字、`shi` 83 字、`hao` 28 字），各拼写跨页去重无重复（`dup=0`）；**全部拼写中文在前、英文前缀补全只在中文之后**；首候选零变化，首屏仅 `run` 在尾部新增英文前缀（`[润, run, 闰, runc, rune, runs, runes]`，见 §14.6 候选流对比）。
+- 多音节 `shijie` 165（旧 193）、`tianqi` 129（旧 160）、`xuexiao` 91（旧 120）仍小于旧端：差在旧端注入的 emoji/符号与整词直出构成（源词典同音整词数 19/5/3），并非截断；`nihao` 59 持平。**取舍**：不扩 emoji 注入、不放宽束宽/模糊匹配来凑数量，只补齐中文覆盖与单音节英文前缀；多音节完整输入同音整词直出上限 64 已让第 8 位起为真实整词。
+
+### 14.4 验证结果（第一轮）
 
 - **测试**：宿主 `cargo test --release --offline --workspace` **213/0**（含新增 emoji 尾项单测）；引擎（`ZIME_PYTHON=python`）`cargo test --release --offline --workspace` 全部套件 0 失败（含 `pinyin::codec` 新增测试；修正 `engine-compiler` 自身一处测试断言：emoji 记录首字段按 `push_str16` 语义应为 UTF-8 字节长 6 而非字符数 3）。
 - **零回归**：`engine-cli batch` 1544 例与改动前 `b5_query_p4c.jsonl` 逐字节一致（`cmp` → `QUERY_IDENTICAL`）；`engine-replay --cases docs/engine/cases --old snapshot docs/engine/baseline/quality-v1.6.7.json --modes query,session` 退出码 0，`require` 违规 0，整体 top1 **91.85%（1397/1521）**、top7 100%、同批 203 例 **94.09%（191/203，基线 92.12%，Δ+1.97pp）**、会话 220/220、`EXPECT_COMMIT` 449/449；分类 C1 93.58% / C2 100% / C3 36.63% / C4 85.96% / C5 96/96 / C6 97.37% / C7 98.81% / C8 100% / C9 82% / C10 97.79% / C11 93.02% / C12 72.22% / C15 95.65% / C16 100%。
 - **引擎门禁**（高性能电源，`engine-bench --gate --repeats 3`）：退出码 0，13 项可评预算全部 `within_budget`；PSS **22.1486 MB**、1 万用户词 **24.8015 MB**（较 a7 22.6202 / 24.9182 略优，属噪声范围）；B1 P50/P99 0.0179/0.2654 ms、B2 Text P99 0.3518、退格 P99 0.3897、B3 短/长 P99 0.1353/0.1026、B4 0.0238、B5 0.1035、B6 `Session::new` P99 0.0223、首步 P99 0.2706、open→首候选 P99 0.6045 ms。
 - **宿主基准**（隔离服务，`warm_native_only.py --warm 10 --trials 100`，高性能电源）：§5 四方案各 **29/29** 首候选与前 9 命中（修复 `uijm`）；§6 203 例首候选 **191/203（94.1%）**、前 9 **203/203（100%）**（旧 rime 为 191/203、202/203）、平均每页 7.0；`CAND` 延迟 P50/P99（ms）：`ni` 0.028/0.073、`nih` 0.062/0.426、`nihao` 0.071/0.275、`shijie` 0.084/0.264、`zhongguo` 0.080/0.251、长串 `jintiantianqihenhao` 0.122/0.327，`nihao` 新建连接 0.218/0.477，均优于旧 rime 基线（`ni` 0.062/0.191、`nihao` 0.113/0.301、`shijie` 0.145/0.377、`zhongguo` 0.165/0.523、长串 0.233/0.486）。
 - **文档同步**：`api-v0.md §7.9`（双拼 `u → ü` 回退、宿主 emoji 附加拆分口径）与 §12 变更记录；`design.md §5`（双拼回退一句）；`CHANGELOG.md [未发布]` 第 13 条；本报告 §14。数据格式未变（codec 与宿主为查询端改动，`E:/test/engine/data` 无需重建，sha256 `0663f4e4…26e0`）。
+
+### 14.5 双拼排序修复与长句补充字页解码（第二轮 #24，宿主侧）
+
+- **问题**：双拼下宿主 `rank_items` 仍按全拼切分/拼写匹配判档，导致词/字层级与精确匹配失真：自然码/微软 `nihk`（「你好」）被全拼切成 3 音节误算、`word_tier` 与 `exact_check` 偏差；`uijm` 等多路径音节无法逐路径做模糊折叠匹配；长句补充字页 `long_pieces` 对双拼键码（`nihk`）按全拼 DP 切分误归字。
+- **修复（`crates/zime-server/src/correct.rs`、`main.rs`，仅宿主适配层，引擎 API 不变）**：
+  - `double_pinyin_kind(schema)`（`double_pinyin → 自然码`、`double_pinyin_mspy → 微软`、`double_pinyin_flypy → 小鹤`）；`dp_syllable_paths(schema, spelling)` 用 `engine_core::pinyin::codec::decode(spelling, kind, 8)` 解出最多 8 条音节路径（仅接受字母 / `'` / `;`，经 `syllable_str` 规范化，去重）；
+  - 纯函数 `pinyin_matches_spellings(pinyin, spellings)` 与 `pinyin_matches_any(word, spellings)`：任一读音与任一路径一致即命中；`rank_items` 中双拼走 `dp_paths` / `dp_want`（各路径拼接）/ `syllables`（首路径音节数）/ `dp_folded`（模糊折叠后逐路径 `matches_folded`），`exact_check = cfg.schema == "rime_ice" || is_dp`；
+  - `long_syllables(schema, spelling)` 与 `long_pieces_for(schema, …)` 按方案取音节（双拼用 `dp_syllable_paths` 首路径，全拼用 `split_syllables`），`engine_candidates` 调用改为当前配置方案；`long_pieces` 保留为全拼兼容入口（仅单测用）。
+- **新增单测**：`correct::tests::{double_pinyin_decode_paths, double_pinyin_pinyin_match_variants}`、`main::tests::long_pieces_double_pinyin_decodes_keycodes`（自然码/微软 `nihk`、小鹤 `nihc` → `["ni", "hao"]`，你归 syl0 / 好归 syl1；`rime_ice` 下 `nihk` 为 `None`；奇数键 `nih`/全拼 `nihk` 返回空路径）。
+- **实测**：`probe_dp.py` 三套双拼 × 21 词首页全部正确（你好 / 世界 / 中国 / 测试 / 输入法 / 今天 / 明天 / 时间 / 工作 / 朋友 / 学校 / 电脑 / 程序 / 北京 / 深圳 / 健康 / 幸福 / 人民 / 中文 / 输入 / 拼音），首候选与全拼一致；长词如 `jintian` 双拼首页为 `今天 进 今 金 紧 近 尽`（全拼含 `进提案 / 今提案` 等组合短语）——首候选与词/字层级正确，差异属双拼键码切分路径不同，记为已知口径。
+
+### 14.6 验证结果（第二轮 #24）
+
+- **测试**：宿主 `cargo test --release --offline --workspace` 全过，`-p zime-server` **95/0**（含新增 3 个双拼排序单测；`long_pieces` 加 `#[cfg(test)]` 后重建无警告）；引擎（`ZIME_PYTHON=python`）`cargo test --release --offline --workspace` 全部套件 0 失败（带 `ZIME_ENGINE_DATA=E:/test/engine/data`：`engine-core` lib **55**、`contract` **23/23**、`engine-compiler` 7+3+6、`engine-testkit` 5、`engine-replay` 3、`engine-cli` 4、`pipe_replay` 3 等，独立仓同套件同结果）。契约更新 `english_and_mixed_input_rules` 的 `ai` 断言（按跨页全流判断：`AI` 为英文首位、含 `aid`、前缀补全在全部词典候选之后）、新增 `short_input_pool_width_rules`；`rare_chars_and_homophones_reachable` 的末个词典单字选取改为跨页定位（新流末尾为英文前缀/符号，末页未必是单字页）；`short_input_pool_width_rules` 23 项中 1 项新增，全套 23/23 通过。
+- **候选流对比**：`engine-cli batch`（`query.tsv` 1544 例，全量流含后续页）`b5_query_pool.jsonl` 对改前 `b5_query_p4c.jsonl`：**126 行变化**（`pinyin.full` 105、双拼三方案各 7），长度增大 72、相同 54、缩短 0；**首候选 0 变化**；首 7 变化仅 2 条——`q-c9-0041`、`q-c9-0042` 的 `run` 由 `[润, run, 闰]` 变为 `[润, run, 闰, runc, rune, runs, runes]`（单音节英文前缀追加），其余变化为首屏之后多音节整词直出（如 `shijie` 第 8 位由「是饥饿」变为「石碣」）与英文前缀补全流尾，全部符合预期。
+- **engine-replay**：`--cases docs/engine/cases --old snapshot … --new engine-cli … --modes query,session --out …/replay_pool --baseline …/quality-v1.6.7.json` **退出码 0**：会话 **220/220**、`EXPECT_COMMIT` **449/449**、`require` 违规 **0**；整体 top1 **91.85%（1397/1521）**、top7 100%（1521/1521）、同批 203 例 **94.09%（191/203）** vs 基线 92.12%（Δ+1.97pp）、C1 93.58% / C2 100% 与改前一致。为适配新流同步更新：`gen_c8_cases.py`（`--max-page 60`、`FALLBACK_DICT` 指向 `engine\host\8105.dict.yaml`，`--rewrite` 重写 120 条 C8 脚本中 9 条；`query.tsv` 生成器重排已还原，C8 行内容逐字节不变）、`gen_c14_scripts.py` 与 4 条 C14 分页脚本（`c14_27/28/29/33`：`shi` / `a` 尾部新增英文前缀页、索引偏移与分页期望）。
+- **引擎门禁**（高性能电源，`engine-bench --gate docs/engine/baseline/perf-v1.6.7.json --repeats 3`）：**退出码 0**，13 项可评预算全部 `within_budget`；PSS **22.7334 MB**、1 万用户词 **25.2501 MB**；B1 P50/P99 **0.0205/0.2648 ms**、B2 Text P99 **0.3560**、退格 P99 **0.4033**、B3 短/长 P99 **0.1276/0.1012**、B4 翻页 P99 0.0009 / 选中 P99 0.0263、B5 选项 P99 0.0886、B6 `Session::new` P99 **0.0166**、冷会话首步 P99 **0.2341**、open→首候选 P99 **0.5679 ms**。
+- **宿主基准**（隔离服务，`warm_native_only.py --warm 10 --trials 100`，高性能电源）：§5 四方案各 **29/29** 首候选与前 9（双拼排序修复后）；§6 203 例首候选 **191/203（94.1%）**、前 9 **203/203（100%）**、平均每页 7.0；`CAND` 延迟 P50/P99（ms）：`a` 0.071/0.503、`ni` 0.061/0.184、`nih` 0.091/0.517、`nihao` 0.181/0.410、`shijie` 0.117/0.257、`zhongguo` 0.102/0.296、长串 `jintiantianqihenhao` 0.181/0.420；分页扫描无重复、无空页、单页 ≤9；压力循环 1500 轮 / 6000 请求 0 失败、句柄 +2 / GDI +0；收尾配置与常驻安装版服务恢复。
+- **候选池探针**（`probe_new_pool.py`，见 §14.3 表）：新端 a 327（47 页）、de 326（47）、e 360（52）、o 322（46）、ni 85（13）、wo 121（18）、yi 148（21）、shi 115（17）、hao 28（4）、ai 60（9），各拼写跨页 `dup=0`；多音节 nihao 59、shijie 165、tianqi 129、xuexiao 91；恢复常驻服务正常。
+- **双拼探针**（`probe_dp.py`，`dp_new.out`）：自然码 / 微软 / 小鹤 21 词首页全对，`RESTORE normal alive: True`。
+- **文档同步**：`api-v0.md §7.1`（前缀补全三口径与 `SHORT_ENGLISH_PREFIX_BASE`）、`§7.6`（`DIRECT_FULL_WORD=64`）、`§7.10`（候选池宽度与双拼排序口径）、§12 变更记录追加；`engine/README.md` 性能摘要；`CHANGELOG.md [未发布]` 第 13 条（#24 第二轮）；本报告 §14。数据格式未变（改动全在查询端与宿主，`E:/test/engine/data` sha256 `0663f4e4…26e0` 无需重建）。

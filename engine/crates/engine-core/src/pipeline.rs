@@ -36,7 +36,9 @@ use crate::types::{
 use crate::user::{user_base_score, user_bonus, UserOverlay, UserRecord};
 
 /// 候选流上限（超过后流截断，分页自然表现为 has_next=false）。
-pub const MAX_STREAM: usize = 256;
+/// 384 = 单音节中文词典（最多 141）+ 短输入英文前缀补全 320 + 符号/其他余量，
+/// 保证短输入候选池宽于旧引擎基线（旧版 30 页扫描 217、完整扫描 322）且中文完整在前。
+pub const MAX_STREAM: usize = 384;
 /// 单条词边允许的最大音节数（长词覆盖足够；避免长输入下 O(k*L) 查询太宽）。
 pub const MAX_WORD_SYLLABLES: usize = 12;
 /// 每个前缀保留的整句候选束宽。
@@ -51,12 +53,18 @@ const SYLLABLE_PATHS: usize = 8;
 /// 整词直出可带出模糊命中的词典侧规范读音，前缀直出保证首段多字词候选进入流）。
 const DIRECT_PREFIX: usize = 8;
 const DIRECT_SINGLE_SYLLABLE: usize = 160;
+/// 完整覆盖输入（`j == k`）的多音节整词直出上限：把该读音下的词典整词全部列出
+/// （源词典同音整词通常 ≤ 20 条），不再只取前 8 条；部分前缀仍用 `DIRECT_PREFIX`。
+const DIRECT_FULL_WORD: usize = 64;
 /// 完整覆盖输入时，每个切分路径额外列出的整句候选束数量。
 const FULL_BEAM_EMIT: usize = 4;
 /// 部分覆盖（前缀）时，每个切分路径列出的候选束数量。
 const PARTIAL_BEAM_EMIT: usize = 2;
-/// 英文前缀补全（仅无拼音切分时启用）最多列出的条数。
+/// 英文前缀补全（无拼音切分路径时启用）最多列出的条数。
 const ENGLISH_PREFIX_LIMIT: usize = 16;
+/// 全拼单音节完整输入（同时可能是英文词前缀，如 a/de/ni/wo/e/o/yi/shi）附带英文前缀补全的上限：
+/// 320 与 384 流上限配合，使短输入总候选数（中文 + 英文前缀）超过旧引擎的 322。
+const PINYIN_ENGLISH_PREFIX_LIMIT: usize = 320;
 /// 简拼（P2 C4）每个缩写码最多取出的词条数（按索引内已排好的词典顺序）。
 const ABBREV_PER_KEY: usize = 16;
 /// 不完整拼音前缀（P3 真机修复）：完整部分键 `S` 最多列出的候选数。
@@ -299,14 +307,17 @@ fn symbol_candidates(ws: &Workspace, raw: &str, emoji: bool) -> Vec<Candidate> {
 
 /// 英文词与中英混输候选（api-v0 §7，P2 C9）：
 /// - 混输表（按方案编码层分节）与英文主表都只做 `raw` 整串精确匹配（raw 已小写）；
-/// - 英文前缀补全仅在无拼音切分路径时启用（`prefix_allowed`，最多 `ENGLISH_PREFIX_LIMIT` 条）；
-/// - 混输基准 `MIXED_BASE_SCORE`、英文精确 `ENGLISH_EXACT_BASE`、前缀 `ENGLISH_PREFIX_BASE`，
-///   各自按枚举序号递减 1；源 `EnglishLexicon`、类 `English`，选择不学习、不写用户层。
+/// - 英文前缀补全由 `prefix: Option<(上限, 基准分)>` 启用：无拼音切分路径时最多
+///   `ENGLISH_PREFIX_LIMIT` 条（基准 `ENGLISH_PREFIX_BASE`）；全拼单音节完整输入时最多
+///   `PINYIN_ENGLISH_PREFIX_LIMIT` 条（基准 `SHORT_ENGLISH_PREFIX_BASE`，低于单字最低分，
+///   中文候选与生僻字全部排在英文补全之前）；
+/// - 混输基准 `MIXED_BASE_SCORE`、英文精确 `ENGLISH_EXACT_BASE`、前缀基准各自按枚举序号递减 1；
+///   源 `EnglishLexicon`、类 `English`，选择不学习、不写用户层。
 fn english_candidates(
     ws: &Workspace,
     codec_tag: u8,
     raw: &str,
-    prefix_allowed: bool,
+    prefix: Option<(usize, i64)>,
 ) -> Vec<Candidate> {
     let Some(data) = ws.english_data() else {
         return Vec::new();
@@ -329,11 +340,11 @@ fn english_candidates(
     for (i, text) in crate::english::lookup_exact(data, raw).into_iter().enumerate() {
         push(&mut out, text, ENGLISH_EXACT_BASE - i as i64);
     }
-    if prefix_allowed {
+    if let Some((limit, base)) = prefix {
         for (i, (_key, text, _w)) in
-            crate::english::lookup_prefix(data, raw, ENGLISH_PREFIX_LIMIT).into_iter().enumerate()
+            crate::english::lookup_prefix(data, raw, limit).into_iter().enumerate()
         {
-            push(&mut out, text, ENGLISH_PREFIX_BASE - i as i64);
+            push(&mut out, text, base - i as i64);
         }
     }
     out
@@ -882,9 +893,21 @@ pub(crate) fn generate(
     let paths = crate::prof::timed(crate::prof::STAGE_SEGMENT, || {
         pinyin::codec::segment_for(schema.info.codec, raw, SYLLABLE_PATHS)
     });
-    // 英文/混输候选（整串精确；前缀补全仅在无拼音切分时启用）。
+    // 英文/混输候选（整串精确；前缀补全在无拼音切分或全拼单音节完整输入时启用）。
+    // 全拼单音节（a/de/e/o/ni/wo/yi/shi/ma/he/ai …）既是中文单字读音，也常是英文词前缀：
+    // 中文候选与生僻字在前，英文前缀补全排在后面填充候选池；双拼键位码不启用（非拼音前缀）。
+    let pinyin_short = !paths.is_empty()
+        && schema.info.codec == CodecKind::Full
+        && paths.iter().any(|p| p.ids.len() == 1);
+    let prefix = if paths.is_empty() {
+        Some((ENGLISH_PREFIX_LIMIT, ENGLISH_PREFIX_BASE))
+    } else if pinyin_short {
+        Some((PINYIN_ENGLISH_PREFIX_LIMIT, crate::rank::SHORT_ENGLISH_PREFIX_BASE))
+    } else {
+        None
+    };
     let eng_cands = crate::prof::timed(crate::prof::STAGE_TRANSLATE, || {
-        english_candidates(ws, schema.info.codec.tag(), raw, paths.is_empty())
+        english_candidates(ws, schema.info.codec.tag(), raw, prefix)
     });
     if paths.is_empty() {
         // 不完整拼音前缀（P3 真机修复）：整串无法完整切分、但可解释为「完整音节 + 未完成尾音节前缀」
@@ -1510,6 +1533,8 @@ fn translate_path<'a>(
                 //（逐字选生僻字/同音字）；其余前缀只列前 `DIRECT_PREFIX` 条词候选。
                 if k == 1 || j == 1 {
                     DIRECT_SINGLE_SYLLABLE
+                } else if j == k {
+                    DIRECT_FULL_WORD
                 } else {
                     DIRECT_PREFIX
                 }

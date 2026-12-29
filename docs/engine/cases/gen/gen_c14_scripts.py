@@ -533,9 +533,9 @@ ASSERT_PAGE ⑩|㊉|拾|是|时
 P +1
 ASSERT_PAGE 事|实|十|师|使
 P +99
-ASSERT_PAGE 殖|浉|襫|辻|𬤊
+ASSERT_PAGE shipping|shithead|shitwork|Shinedown|shipments
 P +1
-ASSERT_PAGE 殖|浉|襫|辻|𬤊
+ASSERT_PAGE shipping|shithead|shitwork|Shinedown|shipments
 P -99
 ASSERT_PAGE ⑩|㊉|拾|是|时
 S 3
@@ -551,12 +551,12 @@ ASSERT_PAGE -
         """T shi
 ASSERT_PAGE ⑩|㊉|拾|是|时|事|实
 P +99
-ASSERT_PAGE 𬤊
+ASSERT_PAGE shitwork|Shinedown|shipments
 P -1
-ASSERT_PAGE 䏡|嘘|峙|殖|浉|襫|辻
+ASSERT_PAGE shipped|Shirley|shifting|shilling|shipment|shipping|shithead
 S 6
-EXPECT_COMMIT 辻
-ASSERT_EFFECTS commit+persist
+EXPECT_COMMIT shithead
+ASSERT_EFFECTS commit
 ASSERT_IDLE
 ASSERT_PAGE -
 """,
@@ -569,7 +569,9 @@ ASSERT_PAGE ⑩|㊉|拾|是|时|事|实|十|师
 P +1
 ASSERT_PAGE 使|屎|世|始|失|士|湿|石|识
 P +99
-ASSERT_PAGE 浉|襫|辻|𬤊
+ASSERT_PAGE shilling|shipment|shipping|shithead|shitwork|Shinedown|shipments
+P -3
+ASSERT_PAGE 浉|襫|辻|𬤊|shin|ship|shit|shift|shine
 S 3
 EXPECT_COMMIT 𬤊
 ASSERT_EFFECTS commit+persist
@@ -643,9 +645,9 @@ ASSERT_PAGE 啊|阿|吖
 P +1
 ASSERT_PAGE 锕|呵|嗄
 P +1
-ASSERT_PAGE 腌
+ASSERT_PAGE 腌|AA|AI
 P +1
-ASSERT_PAGE 腌
+ASSERT_PAGE AK|am|as
 P -99
 ASSERT_PAGE 啊|阿|吖
 S 2

@@ -7,7 +7,9 @@ ASSERT_PAGE ⑩|㊉|拾|是|时|事|实|十|师
 P +1
 ASSERT_PAGE 使|屎|世|始|失|士|湿|石|识
 P +99
-ASSERT_PAGE 浉|襫|辻|𬤊
+ASSERT_PAGE shilling|shipment|shipping|shithead|shitwork|Shinedown|shipments
+P -3
+ASSERT_PAGE 浉|襫|辻|𬤊|shin|ship|shit|shift|shine
 S 3
 EXPECT_COMMIT 𬤊
 ASSERT_EFFECTS commit+persist

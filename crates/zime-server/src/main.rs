@@ -2471,26 +2471,58 @@ fn rank_items(spelling: &str, items: &[String], orig: &[usize]) -> (Vec<String>,
     let learned = learned_list();
     let suppressed = suppressed_list();
     prof_add(39, t);
-    let syllables = correct::syllable_count(spelling);
-    let multi_syllable = syllables >= 2;
-    let ascii_input = ascii_word_input(spelling);
-    let ascii_key = spelling.to_ascii_lowercase();
-    // 只读一次配置：全拼方案启用拼音匹配校验（双拼的拼写是键位码，不参与校验）；
-    // 模糊开启时把词典读音与拼写都按当前规则折叠后再比，
-    // 否则 mingming / minmin 这类变体会被「精确匹配位」区别对待，候选顺序完全不同。
+    // 只读一次配置：双拼的拼写是键位码，先解码成规范音节再参与音节计数与拼音匹配
+    // （未解码会按全拼切分键串，音节数失真，词/字层级错位）；全拼/模糊口径不变。
     let t = std::time::Instant::now();
     let cfg = load_config();
-    let exact_check = cfg.schema == "rime_ice";
+    let dp_paths = correct::dp_syllable_paths(&cfg.schema, spelling);
+    let is_dp = !dp_paths.is_empty();
+    let dp_want: Vec<String> = dp_paths.iter().map(|p| p.concat()).collect();
+    let syllables = dp_paths
+        .first()
+        .map(|p| p.len())
+        .unwrap_or_else(|| correct::syllable_count(spelling));
     let fuzzy = correct::FuzzyFold::from_csv(&cfg.fuzzy);
     let folded_want = fuzzy.fold_spelling(spelling);
+    let dp_folded: Vec<String> = if is_dp && !fuzzy.is_inert() {
+        dp_want.iter().map(|s| fuzzy.fold_spelling(s)).collect()
+    } else {
+        Vec::new()
+    };
     prof_add(40, t);
+    let dp_match = |w: &str| -> Option<bool> {
+        if fuzzy.is_inert() {
+            correct::pinyin_matches_any(w, &dp_want)
+        } else {
+            let mut unknown = true;
+            for fw in &dp_folded {
+                match fuzzy.matches_folded(w, fw) {
+                    Some(true) => return Some(true),
+                    Some(false) => unknown = false,
+                    None => {}
+                }
+            }
+            if unknown {
+                None
+            } else {
+                Some(false)
+            }
+        }
+    };
     let pinyin_match = |w: &str| -> Option<bool> {
+        if is_dp {
+            return dp_match(w);
+        }
         if fuzzy.is_inert() {
             correct::pinyin_matches(w, spelling)
         } else {
             fuzzy.matches_folded(w, &folded_want)
         }
     };
+    let multi_syllable = syllables >= 2;
+    let ascii_input = ascii_word_input(spelling);
+    let ascii_key = spelling.to_ascii_lowercase();
+    let exact_check = cfg.schema == "rime_ice" || is_dp;
     // 引擎原始首位（ordered_engine 之前的第 0 项）：orig 里值为 0 的那个位置。
     let raw_first = orig
         .iter()
@@ -2538,7 +2570,8 @@ fn rank_items(spelling: &str, items: &[String], orig: &[usize]) -> (Vec<String>,
     // 不主动压后）；0 = 引擎模糊/邻键纠错候选（拼音与拼写明确不一致）。
     // 选词次数只给「拼音匹配拼写」或「词典查不到读音（自造词/用户词）」的词加权；
     // 拼音明确不一致（邻键纠错带进来的词）不给加权，避免在别处被选过很多次后靠次数顶到精确词前面。
-    // 非全拼方案（双拼等）保持原行为。每个候选只查一次读音。
+    // 双拼键串解码出的规范拼音与全拼同口径参与匹配（多路径 lo/luo 任一命中即算精确）；
+    // 解码失败（未完成输入等）退回不校验。每个候选只查一次读音。
     let mut order: Vec<usize> = (0..items.len()).collect();
     let t = std::time::Instant::now();
     let scores: Vec<(u8, u8, u8, u8, u8, u8, u32)> = (0..items.len())
@@ -2867,7 +2900,31 @@ type FastHashSet<T> =
 /// 3) 第二个音节起再补该音节全部字表（引擎 后续单字页只列第一个音节的单字，
 ///    后续音节的生僻字若不补全就永远选不到）。
 /// `exclude` 为首页与溢出页已经展示过的候选文本：补充字页不再重复这些项。
+/// 全拼/兼容默认入口（单测用）；生产按当前方案调 `long_pieces_for`。
+#[cfg(test)]
 fn long_pieces(
+    spelling: &str,
+    words: &[String],
+    exclude: &[String],
+) -> Option<(Vec<String>, Vec<LongPiece>)> {
+    long_pieces_for("rime_ice", spelling, words, exclude)
+}
+
+/// 按输入方案取音节序列：双拼键串先解码为规范音节（多路径取首条），全拼走 DP 切分。
+fn long_syllables(schema: &str, spelling: &str) -> Option<Vec<String>> {
+    if correct::double_pinyin_kind(schema).is_some() {
+        return correct::dp_syllable_paths(schema, spelling)
+            .into_iter()
+            .next();
+    }
+    correct::split_syllables(spelling)
+        .map(|syls| syls.into_iter().map(str::to_string).collect())
+}
+
+/// 长句补充候选生成（按哪个方案解释 `spelling` 由 `schema` 决定）：
+/// 双拼下不再把键位码当全拼 DP 切分（`nihk` 之类会切不动或切错），而是用解码出的规范音节。
+fn long_pieces_for(
+    schema: &str,
     spelling: &str,
     words: &[String],
     exclude: &[String],
@@ -2876,7 +2933,7 @@ fn long_pieces(
         return None;
     }
     let t_split = std::time::Instant::now();
-    let syls = correct::split_syllables(spelling)?;
+    let syls = long_syllables(schema, spelling)?;
     prof_add(24, t_split);
     if syls.len() < LONG_MIN_SYLLABLES {
         return None;
@@ -2957,7 +3014,7 @@ fn long_pieces(
     if pieces.is_empty() {
         return None;
     }
-    let out = Some((syls.iter().map(|s| s.to_string()).collect(), pieces));
+    let out = Some((syls, pieces));
     prof_add(29, t_tail);
     out
 }
@@ -3574,7 +3631,8 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
                     }
                 }
                 let t_lp = std::time::Instant::now();
-                let st = long_pieces(&eff, &c.items, &shown_now).map(|(syls, pieces)| {
+                let schema_now = load_config().schema.clone();
+                let st = long_pieces_for(&schema_now, &eff, &c.items, &shown_now).map(|(syls, pieces)| {
                     // pieces 已按 exclude（即 shown_now）过滤且内部去重，直接追加；
                     // 原来逐项线性 contains 在长输入（上千补充字）下是 O(n²)。
                     shown_now.reserve(pieces.len());
@@ -8596,6 +8654,33 @@ mod tests {
         assert!(long_pieces("hu xiao", &[], &[]).is_none());
         assert!(long_pieces("hu2", &[], &[]).is_none());
         assert!(long_pieces("胡小伟", &[], &[]).is_none());
+    }
+
+    #[test]
+    fn long_pieces_double_pinyin_decodes_keycodes() {
+        let words = vec!["你好".to_string()];
+        // 同一键串在三套双拼下都解为 ni / hao，不再按全拼 DP 误切。
+        for (schema, code) in [
+            ("double_pinyin", "nihk"),
+            ("double_pinyin_mspy", "nihk"),
+            ("double_pinyin_flypy", "nihc"),
+        ] {
+            let (syls, pieces) = long_pieces_for(schema, code, &words, &[])
+                .unwrap_or_else(|| panic!("{schema} {code} 应可解为双音节"));
+            assert_eq!(syls, vec!["ni".to_string(), "hao".to_string()], "{schema}");
+            assert!(
+                pieces.iter().any(|p| p.word == "你" && p.syl == 0),
+                "{schema} 你应归首音节"
+            );
+            assert!(
+                pieces.iter().any(|p| p.word == "好" && p.syl == 1),
+                "{schema} 好应归次音节"
+            );
+        }
+        // 同一键串当成全拼无法切分（不产生错误的补充字页）。
+        assert!(long_pieces_for("rime_ice", "nihk", &words, &[]).is_none());
+        // 双拼未完成奇数键同样拒绝。
+        assert!(long_pieces_for("double_pinyin", "nih", &words, &[]).is_none());
     }
 
     #[test]

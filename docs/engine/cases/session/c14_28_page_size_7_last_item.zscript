@@ -5,11 +5,11 @@
 T shi
 ASSERT_PAGE ⑩|㊉|拾|是|时|事|实
 P +99
-ASSERT_PAGE 𬤊
+ASSERT_PAGE shitwork|Shinedown|shipments
 P -1
-ASSERT_PAGE 䏡|嘘|峙|殖|浉|襫|辻
+ASSERT_PAGE shipped|Shirley|shifting|shilling|shipment|shipping|shithead
 S 6
-EXPECT_COMMIT 辻
-ASSERT_EFFECTS commit+persist
+EXPECT_COMMIT shithead
+ASSERT_EFFECTS commit
 ASSERT_IDLE
 ASSERT_PAGE -

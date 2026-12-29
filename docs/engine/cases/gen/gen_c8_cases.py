@@ -31,7 +31,7 @@
   python docs/engine/cases/gen/gen_c8_cases.py --rewrite     # 重写 C8 块与 C8 脚本
 
 依赖的 engine-cli 参数：batch --data <dir> --cases <tsv> --out <jsonl> --max-page 40
-（page=7 时 40 页=280 项 ≥ MAX_STREAM 256，可取到完整候选流）。
+（page=7 时 60 页=420 项 ≥ MAX_STREAM 384，可取到完整候选流）。
 """
 import argparse
 import json
@@ -50,7 +50,7 @@ SESSION = CASES / "session"
 DEFAULT_CLI = pathlib.Path("E:/test/cargo-target/engine/release/engine-cli.exe")
 DEFAULT_DATA = pathlib.Path("E:/test/engine/data")
 DEFAULT_DICT = ROOT / "dist" / "stage" / "rime" / "shared" / "cn_dicts" / "8105.dict.yaml"
-FALLBACK_DICT = pathlib.Path(r"C:\Program Files\Zime\rime\shared\cn_dicts\8105.dict.yaml")
+FALLBACK_DICT = pathlib.Path(r"C:\Program Files\Zime\engine\host\8105.dict.yaml")
 
 SEED = 500734
 POOL = 2000
@@ -206,7 +206,7 @@ def run_batch(cli, data, entries):
         cases_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         r = subprocess.run(
             [str(cli), "batch", "--data", str(data), "--cases", str(cases_path),
-             "--out", str(out_path), "--max-page", "40"],
+             "--out", str(out_path), "--max-page", "60"],
             capture_output=True, text=True, encoding="utf-8",
         )
         print(r.stdout.strip())

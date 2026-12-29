@@ -265,27 +265,41 @@ fn rare_chars_and_homophones_reachable() {
             "yi 流应含扩展区生僻字 {rare}"
         );
     }
-    // 末页最后一项词典单字可选中：提交正确、产生学习，且组字结束
+    // 流内最后一个词典单字可选中（英文前缀补全等排在中文之后，末页未必是单字页）：
+    // 提交正确、产生学习，且组字结束
     let mut s_end = new_session(&ws, 7);
     let mut out = feed(&mut s_end, "yi");
+    let mut last_dict: Option<(u32, String)> = None;
     loop {
         if let Some(i) = out
             .page
             .iter()
             .rposition(|c| c.kind == CandidateKind::SingleChar && c.source == CandidateSource::Dictionary)
         {
-            if !out.page_info.has_next {
-                let expected = out.page[i].text.clone();
-                let sel = s_end.step(Event::Select { index: i as u16 });
-                assert_eq!(commits(&sel), vec![(expected.as_str(), CommitOrigin::Candidate)]);
-                assert_eq!(persist_count(&sel), 1);
-                assert!(sel.preedit.is_none());
-                break;
-            }
+            last_dict = Some((out.page_info.index, out.page[i].text.clone()));
         }
-        assert!(out.page_info.has_next);
+        if !out.page_info.has_next {
+            break;
+        }
         out = s_end.step(Event::Page { delta: 1 });
     }
+    let (last_page, expected) = last_dict.expect("yi 流应含词典单字");
+    while out.page_info.index > last_page {
+        out = s_end.step(Event::Page { delta: -1 });
+    }
+    let i = out
+        .page
+        .iter()
+        .rposition(|c| {
+            c.text == expected
+                && c.kind == CandidateKind::SingleChar
+                && c.source == CandidateSource::Dictionary
+        })
+        .expect("应回到末个词典单字所在页");
+    let sel = s_end.step(Event::Select { index: i as u16 });
+    assert_eq!(commits(&sel), vec![(expected.as_str(), CommitOrigin::Candidate)]);
+    assert_eq!(persist_count(&sel), 1);
+    assert!(sel.preedit.is_none());
 
     // 多音节 `yuhan`：首音节 yu 的全部 117 个单字以 span 0..1 进流（与整词 御寒 同列），
     // 选中首音节单字「遇」后消耗首音节，剩余 raw=han 递归成下一音节流。
@@ -1090,7 +1104,9 @@ fn english_and_mixed_input_rules() {
     let out = feed(&mut no_ab, "zzzz");
     assert!(out.page.is_empty(), "关闭简拼后 zzzz 应无候选：{:?}", texts(&out));
 
-    // ---- 有拼音切分：中文优先，英文精确沉底但仍在流内；不启用前缀补全 ----
+    // ---- 有拼音切分（多音节）：中文优先，英文精确沉底但仍在流内；不启用前缀补全 ----
+    //      全拼单音节完整输入例外：既是一个中文单字读音，也常是英文词前缀，附带英文前缀补全，
+    //      但前缀补全排在全部中文候选（含生僻字）之后；双拼不启用（见下）。 ----
     let out = feed(&mut s, "women");
     assert_eq!(texts(&out)[0], "我们");
     let iw = out
@@ -1103,10 +1119,47 @@ fn english_and_mixed_input_rules() {
     assert_eq!(eng_src(&out), vec!["women"], "有切分时不做前缀补全");
     s.reset();
 
-    let out = feed(&mut s, "ai");
-    assert_eq!(texts(&out)[0], "爱");
-    assert!(texts(&out).contains(&"AI"), "英文精确 AI 应在流内：{:?}", texts(&out));
-    assert_eq!(eng_src(&out), vec!["AI"], "有切分时不做前缀补全");
+    let first = feed(&mut s, "ai");
+    assert_eq!(texts(&first)[0], "爱");
+    let mut eng: Vec<String> = Vec::new();
+    let mut first_pref: Option<usize> = None;
+    let mut last_cn: Option<usize> = None;
+    let mut idx = 0usize;
+    let mut cur = first;
+    loop {
+        for c in &cur.page {
+            if c.source == CandidateSource::EnglishLexicon {
+                eng.push(c.text.clone());
+                if c.text != "AI" && first_pref.is_none() {
+                    first_pref = Some(idx);
+                }
+            }
+            if c.source == CandidateSource::Dictionary {
+                last_cn = Some(idx);
+            }
+            idx += 1;
+        }
+        if !cur.page_info.has_next {
+            break;
+        }
+        cur = s.step(Event::Page { delta: 1 });
+    }
+    assert_eq!(
+        eng[0], "AI",
+        "英文精确应排在前缀补全之前：{:?}",
+        &eng[..eng.len().min(8)]
+    );
+    assert!(
+        eng.iter().any(|t| t == "aid"),
+        "全拼单音节完整输入应附带英文前缀补全：{:?}",
+        &eng[..eng.len().min(8)]
+    );
+    let fp = first_pref.expect("应含英文前缀补全候选");
+    let lc = last_cn.expect("应含中文候选");
+    assert!(
+        lc < fp,
+        "英文前缀补全必须排在全部中文候选（含生僻字）之后：last_cn={lc} first_pref={fp}"
+    );
     s.reset();
 
     let out = feed(&mut s, "beijing");
@@ -1181,6 +1234,131 @@ fn english_and_mixed_input_rules() {
     .unwrap();
     let out = feed(&mut z, "dacall");
     assert_eq!(texts(&out)[0], "打call");
+}
+
+#[test]
+fn short_input_pool_width_rules() {
+    let Some(ws) = open_ws() else { return };
+    let collect = |schema: &str, input: &str| -> Vec<engine_core::types::Candidate> {
+        let mut opts = SessionOptions::default();
+        opts.page_size = 10;
+        let mut s = Session::new(&ws, SchemaId::new(schema), opts, None).unwrap();
+        let mut cur = feed(&mut s, input);
+        let mut all = Vec::new();
+        loop {
+            all.extend(cur.page.iter().cloned());
+            if !cur.page_info.has_next {
+                break;
+            }
+            let next = s.step(Event::Page { delta: 1 });
+            assert_eq!(next.page_info.index, cur.page_info.index + 1);
+            cur = next;
+        }
+        all
+    };
+
+    // 全拼单音节完整输入：中文单字全部排在英文前缀补全之前；英文前缀补全把候选池填宽。
+    let cases: [(&str, &str, usize, usize); 9] = [
+        ("a", "啊", 7, 300),
+        ("de", "的", 7, 300),
+        ("ni", "你", 27, 50),
+        ("wo", "我", 20, 90),
+        ("e", "饿", 40, 300),
+        ("o", "哦", 4, 300),
+        ("yi", "一", 140, 4),
+        ("shi", "是", 82, 20),
+        ("ai", "爱", 24, 30),
+    ];
+    for (input, first_cn, cn_expect, eng_min) in cases {
+        let all = collect("pinyin.full", input);
+        assert!(
+            all.len() <= engine_core::pipeline::MAX_STREAM,
+            "{input} 流长 {} 超过 MAX_STREAM {}",
+            all.len(),
+            engine_core::pipeline::MAX_STREAM
+        );
+        let singles: Vec<&str> = all
+            .iter()
+            .filter(|c| {
+                c.source == CandidateSource::Dictionary
+                    && c.kind == CandidateKind::SingleChar
+                    && (c.span.start, c.span.end) == (0, 1)
+            })
+            .map(|c| c.text.as_str())
+            .collect();
+        assert_eq!(singles.len(), cn_expect, "{input} 词典单字数");
+        assert_eq!(singles[0], first_cn, "{input} 首个词典单字");
+        let eng: Vec<&engine_core::types::Candidate> = all
+            .iter()
+            .filter(|c| c.source == CandidateSource::EnglishLexicon)
+            .collect();
+        assert!(
+            eng.len() >= eng_min,
+            "{input} 英文前缀补全应至少 {eng_min} 条（实际 {}）",
+            eng.len()
+        );
+        // 前缀补全（基准分附近）必须排在全部词典候选之后；英文精确词（更高基准分）可浮在单字之间。
+        let last_dict = all
+            .iter()
+            .rposition(|c| c.source == CandidateSource::Dictionary)
+            .unwrap();
+        let first_prefix = eng
+            .iter()
+            .position(|c| c.score.value() <= engine_core::rank::SHORT_ENGLISH_PREFIX_BASE);
+        if let Some(i) = first_prefix {
+            let idx = all
+                .iter()
+                .position(|c| std::ptr::eq(c, eng[i]))
+                .unwrap();
+            assert!(
+                idx > last_dict,
+                "{input} 英文前缀补全应排在全部中文候选之后（前缀在 {idx}，中文末位 {last_dict}）"
+            );
+        }
+    }
+
+    // 全拼多音节：完整覆盖输入的词典同音整词全部直出（DIRECT_FULL_WORD=64，而非旧前 8 条）。
+    let all = collect("pinyin.full", "shijie");
+    let words: Vec<&str> = all
+        .iter()
+        .filter(|c| c.kind == CandidateKind::Word && (c.span.start, c.span.end) == (0, 2))
+        .map(|c| c.text.as_str())
+        .collect();
+    for w in [
+        "世界", "十杰", "石碣", "十戒", "十诫", "失节", "尸解", "诗节", "拾芥", "市界", "石街",
+    ] {
+        assert!(words.contains(&w), "shijie 直出整词应含 {w}：{:?}", words);
+    }
+    assert!(
+        all.len() >= 100,
+        "shijie 候选流应扩展（实际 {}）",
+        all.len()
+    );
+    assert!(
+        all.iter()
+            .all(|c| c.source != CandidateSource::EnglishLexicon),
+        "多音节完整输入不应附带英文前缀补全"
+    );
+
+    // 双拼不附带英文前缀补全（单音节键位码不是英文前缀）。
+    for (schema, input, first_cn) in [
+        ("pinyin.double.ziran", "ni", "你"),
+        ("pinyin.double.ziran", "de", "的"),
+        ("pinyin.double.xiaohe", "ni", "你"),
+        ("pinyin.double.ms", "de", "的"),
+    ] {
+        let all = collect(schema, input);
+        assert_eq!(all[0].text, first_cn, "{schema} {input}");
+        assert!(
+            all.iter()
+                .all(|c| c.source != CandidateSource::EnglishLexicon),
+            "{schema} {input} 不应附带英文前缀补全：{:?}",
+            all.iter()
+                .filter(|c| c.source == CandidateSource::EnglishLexicon)
+                .map(|c| c.text.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
 }
 
 #[test]

@@ -687,6 +687,71 @@ pub fn pinyin_matches(word: &str, spelling: &str) -> Option<bool> {
     Some(pinyin.split(',').any(|p| p == want))
 }
 
+/// 宿主方案 id 对应的双拼编码类型（全拼 / 未知返回 None）。
+pub fn double_pinyin_kind(schema: &str) -> Option<engine_core::CodecKind> {
+    use engine_core::CodecKind;
+    match schema {
+        "double_pinyin" => Some(CodecKind::DoublePinyinZiran),
+        "double_pinyin_mspy" => Some(CodecKind::DoublePinyinMs),
+        "double_pinyin_flypy" => Some(CodecKind::DoublePinyinXiaohe),
+        _ => None,
+    }
+}
+
+/// 双拼键串解码为规范音节路径（每键两字符一音节；`lo` 一码多音节时给出多条路径）。
+/// 非双拼方案、未完成键串（奇数键）或键位表不存在的码返回空。
+pub fn dp_syllable_paths(schema: &str, spelling: &str) -> Vec<Vec<String>> {
+    let Some(kind) = double_pinyin_kind(schema) else {
+        return Vec::new();
+    };
+    if spelling.is_empty()
+        || !spelling
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic() || b == b'\'' || b == b';')
+    {
+        return Vec::new();
+    }
+    let mut out: Vec<Vec<String>> = Vec::new();
+    for p in engine_core::pinyin::codec::decode(spelling, kind, 8) {
+        let mut syls = Vec::with_capacity(p.ids.len());
+        let mut ok = true;
+        for id in p.ids {
+            match engine_core::syllable_str(id) {
+                Some(s) => syls.push(s.to_string()),
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && !syls.is_empty() && !out.contains(&syls) {
+            out.push(syls);
+            if out.len() >= 8 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// 纯判定：候选词读音串（逗号分隔多读音）是否与任一规范拼音串一致。
+/// `lue/nue` 别名按规范音节归一后再比；不依赖词典，便于单测。
+pub fn pinyin_matches_spellings(pinyin: &str, spellings: &[String]) -> bool {
+    pinyin.split(',').any(|p| {
+        spellings.iter().any(|s| p == s)
+            || {
+                let c = canonical_spelling(p);
+                spellings.iter().any(|s| s == c.as_str())
+            }
+    })
+}
+
+/// 候选词读音是否与任一规范拼音串一致（双拼键串解码后的精确匹配用）。
+pub fn pinyin_matches_any(word: &str, spellings: &[String]) -> Option<bool> {
+    let pinyin = dict().pinyin(word)?;
+    Some(pinyin_matches_spellings(pinyin, spellings))
+}
+
 /// 模糊音折叠器：把词典读音与输入拼写按当前模糊规则归一到同一「规范形」再比较，
 /// 使模糊音开启时各变体（如 mingming / minmin）互相视为精确匹配，排序不再被精确匹配差异打散。
 /// 规则必须与旧宿主适配层的模糊代码一一对应（`zh=z`/`zcs`/`nl`/`fh`/`ng` 等）。
@@ -1032,6 +1097,81 @@ mod tests {
         assert!(is_han_char('中') && is_han_char('㞎') && is_han_char('𤭢') && is_han_char('𰻝'));
         assert!(is_han_char('𩽾') && is_han_char('䅟') && is_han_char('𬭛'));
         assert!(!is_han_char('a') && !is_han_char('1') && !is_han_char('，') && !is_han_char('😀'));
+    }
+
+    #[test]
+    fn double_pinyin_decode_paths() {
+        // 自然码：nihk -> ni hao；uijm -> shi jian；uijx -> shi jie；vsgo -> zhong guo
+        assert_eq!(
+            dp_syllable_paths("double_pinyin", "nihk"),
+            vec![vec!["ni".to_string(), "hao".to_string()]]
+        );
+        assert_eq!(
+            dp_syllable_paths("double_pinyin", "uijm"),
+            vec![vec!["shi".to_string(), "jian".to_string()]]
+        );
+        assert_eq!(
+            dp_syllable_paths("double_pinyin", "uijx"),
+            vec![vec!["shi".to_string(), "jie".to_string()]]
+        );
+        assert_eq!(
+            dp_syllable_paths("double_pinyin", "vsgo"),
+            vec![vec!["zhong".to_string(), "guo".to_string()]]
+        );
+        // 小鹤：nihc -> ni hao；uijp -> shi jie
+        assert_eq!(
+            dp_syllable_paths("double_pinyin_flypy", "nihc"),
+            vec![vec!["ni".to_string(), "hao".to_string()]]
+        );
+        assert_eq!(
+            dp_syllable_paths("double_pinyin_flypy", "uijp"),
+            vec![vec!["shi".to_string(), "jie".to_string()]]
+        );
+        // 微软：uijx -> shi jie；nihk -> ni hao
+        assert_eq!(
+            dp_syllable_paths("double_pinyin_mspy", "uijx"),
+            vec![vec!["shi".to_string(), "jie".to_string()]]
+        );
+        assert_eq!(
+            dp_syllable_paths("double_pinyin_mspy", "nihk"),
+            vec![vec!["ni".to_string(), "hao".to_string()]]
+        );
+        // 单音节码
+        assert_eq!(
+            dp_syllable_paths("double_pinyin", "ni"),
+            vec![vec!["ni".to_string()]]
+        );
+        // 多路径：lo 解码出的每条路径都是单音节，供匹配时任一命中
+        let lo = dp_syllable_paths("double_pinyin", "lo");
+        assert!(!lo.is_empty());
+        assert!(lo.iter().all(|p| p.len() == 1));
+        // 未完成奇数键 / 非法字符 / 全拼方案 / 空串 -> 空
+        assert!(dp_syllable_paths("double_pinyin", "nih").is_empty());
+        assert!(dp_syllable_paths("double_pinyin", "ni1").is_empty());
+        assert!(dp_syllable_paths("rime_ice", "nihk").is_empty());
+        assert!(dp_syllable_paths("double_pinyin", "").is_empty());
+        // 全拼 DP 对双拼键串会误切（旧实现把 nihk 当 3 音节导致 word_tier 错位）；
+        // 双拼排序改用上面的解码路径，不再依赖 syllable_count。
+        assert_ne!(syllable_count("nihk"), 2);
+    }
+
+    #[test]
+    fn double_pinyin_pinyin_match_variants() {
+        let s = |xs: &[&str]| -> Vec<String> { xs.iter().map(|x| x.to_string()).collect() };
+        assert!(pinyin_matches_spellings("nihao", &s(&["nihao"])));
+        // 真实多读音用逗号分隔：任一条一致即命中
+        assert!(pinyin_matches_spellings("ge,ge", &s(&["ge"])));
+        assert!(!pinyin_matches_spellings("ni,hao", &s(&["nihao"])));
+        // lue/nue 归一：词典读音与规范音节路径互认
+        assert!(pinyin_matches_spellings("lue", &s(&["lve"])));
+        assert!(pinyin_matches_spellings("nuedai", &s(&["nvedai"])));
+        assert!(pinyin_matches_spellings("nvedai", &s(&["nvedai"])));
+        // 多路径任一命中（lo 可解 luo / lo）
+        let lo: Vec<String> = dp_syllable_paths("double_pinyin", "lo")
+            .into_iter()
+            .map(|p| p.concat())
+            .collect();
+        assert!(pinyin_matches_spellings("luo", &lo));
     }
 
     #[test]
