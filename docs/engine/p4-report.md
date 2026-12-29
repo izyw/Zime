@@ -541,3 +541,150 @@
 - 探针只读分支（`typora_test.py`，Typora 空文档只读上下文）：`OnKeyDown vk=0x41 want=true` 后立即 `RequestEditSession readonly 0x80040209 (文档不可写，放弃)`（旧版会空等 800ms 再失败）。
 - 新探针需重启宿主进程才生效（WorkBuddy 当时 pid 27032 仍加载旧 DLL）；主故障已由数据对齐修复，不依赖新探针。
 - 不升版本号（宿主 `1.6.7` / 下一版 `1.6.8`，引擎 `0.1.0`）。
+## 22. 与最后一版旧 rime 引擎全面对比（2026-12-29，只测不改代码、不升版本号）
+
+按要求给「当前自研引擎 vs 最后一版旧 rime 引擎（librime 1.6.7 构建 + rime-ice 数据）」的完整对比，覆盖性能、质量、数据、功能、工程五块。本轮**不改代码、不升版本号**；数字全部出自 2026-12-29 23:47–23:48 重跑（高性能电源、16 逻辑核）：
+
+- 探针：`E:/test/scratch/probe_rime_vs_native.py` → `E:/test/scratch/cmp_probe_result.json`
+- 协议级 bench：`E:/test/scratch/cmp_rime_vs_native.py` → `E:/test/scratch/cmp_rime_bench.md`（旧）、`E:/test/scratch/cmp_native_bench.md`（新）
+- 旧参照目录：`E:/test/scratch/rollback_install`（`zime-server.exe` + `rime.dll` + `rime/shared` 124 MB / 241 文件）
+- 新方：安装版 `zime-server.exe`（与 `E:/test/cargo-target/zime/release/zime-server.exe` 同 sha256 `a48bf385796f5eb5962a2894178be55ff8f4e65644f7fae729b1dd822b17c199`，3,062,272 B，22:56 构建）+ `E:/test/engine/data` v2 8 文件
+- 两边握手均 `OK 5 zime-server-1.6.7`、同配置、隔离数据目录分别起停；宿主界面（候选窗三形态、状态栏、Shift 切英、语音、截图、设置页）共用同一 Zime 1.6.7 宿主，因此下文对比聚焦**引擎侧**。
+- 口径提醒：§15 是第三轮实测，本轮重跑存在会话波动（如 HELLO 156.3→227.0 ms）；方向与倍数一致，本节只引本轮数据。
+
+### 22.1 性能（探针口径：冷启动 / 首查询 / 内存 / 延迟分位 / 批量）
+
+| 指标 | 旧 rime（librime 1.6.7） | 新引擎（Rust + v2 数据） | 对比 |
+|---|---:|---:|---|
+| HELLO（隔离启动→握手） | 227.0 ms | 98.3 ms | 快 2.3× |
+| 首个 CAND 就绪 | 89.201 ms | 0.670 ms | 快约 133× |
+| 稳态内存 PSS / 工作集 / 私有 / 共享 / 提交（MB） | 426.9 / 444.2 / 401.8 / 42.4 / 763.4 | 48.9 / 61.7 / 37.8 / 23.9 / 523.2 | PSS −88.5%、私有 −90.6%、提交 −31.5% |
+| 查询后内存 PSS（MB） | 493.5 | 74.5 | −84.9% |
+| CAND `ni` P50/P99（ms） | 0.162/0.647 | 0.049/0.124 | 3.3× / 5.2× |
+| CAND `nihao` P50/P99 | 0.206/0.549 | 0.068/0.136 | 3.1× / 4.0× |
+| CAND `shijie` P50/P99 | 0.225/0.571 | 0.087/0.278 | 2.6× / 2.1× |
+| CAND `zhongguo` P50/P99 | 0.233/0.544 | 0.119/0.162 | 2.0× / 3.4× |
+| CAND 长串 `jintiantianqihenhao` P50/P99 | 0.361/0.775 | 0.232/0.519 | 1.6× / 1.5× |
+| FLIP 翻页 P50/P99 | 0.130/0.560 | 0.052/0.176 | 2.5× / 3.2× |
+| PING P50/P99 | 0.015/0.025 | 0.015/0.036 | 持平 |
+| batch 188 条均值 | 4.569 ms/req（858.99 ms） | 2.612 ms/req（491.04 ms） | 1.75× |
+
+### 22.2 性能（协议级 bench 口径：`zime-bench --restart --trials 100`）
+
+冷启动与常驻内存：
+
+| 项目 | 旧 rime | 新引擎 |
+|---|---:|---:|
+| 冷启动到 HELLO | 92.2 ms | 36.5 ms |
+| 握手后进程 工作集/私有/句柄/GDI | 86.9 MB / 73.6 MB / 331 / 11 | 50.5 MB / 37.1 MB / 266 / 9 |
+
+> 口径说明：bench 头部进程内存是握手后瞬时值（旧 rime 此时词典驻留未完成）；22.1 的稳态 PSS 是「HELLO+首个 CAND」之后的值，故旧 rime 两口径差大（86.9 → 426.9 MB），新引擎两口径一致（50.5 → 48.9 MB）。旧 rime 在压测中一路涨到 481–542 MB，与探针 493.5 MB 吻合。
+
+延迟（P50/P99，ms）：
+
+| 请求 | 旧 rime | 新引擎 | 对比 |
+|---|---:|---:|---:|
+| PING（持久连接） | 0.008/0.019 | 0.008/0.026 | 持平（新 P99 高 0.007） |
+| 新建连接 HELLO+PING+关闭 | 0.033/0.109 | 0.035/0.098 | 大致持平 |
+| CAND `a` | 0.089/0.469 | 0.019/0.179 | 4.7× / 2.6× |
+| CAND `ni` | 0.069/0.391 | 0.019/0.076 | 3.6× / 5.1× |
+| CAND `nih` | 0.070/0.236 | 0.028/0.106 | 2.5× / 2.2× |
+| CAND `nihao` | 0.150/0.475 | 0.029/0.121 | 5.2× / 3.9× |
+| CAND `shijie` | 0.154/0.524 | 0.030/0.073 | 5.1× / 7.2× |
+| CAND `zhongguo` | 0.152/0.669 | 0.026/0.093 | 5.8× / 7.2× |
+| CAND 长串 `jintiantianqihenhao` | 0.314/0.705 | 0.066/0.244 | 4.8× / 2.9× |
+| CAND `nihao`（每次新建连接） | 0.333/1.341 | 0.080/0.233 | 4.2× / 5.8× |
+| FLIP 翻页 | 0.179/1.156 | 0.018/0.128 | 9.9× / 9.0× |
+| COMMIT `nihao` #0 | 0.694/1.224 | 0.205/0.519 | 3.4× / 2.4× |
+| CAND+COMMIT 两次往返（新探针） | 1.945/3.664 | 0.290/0.680 | 6.7× / 5.4× |
+
+四方案切换后首次 CAND：旧 23.6 / 40.3 / 36.9 / 38.5 ms（全拼/自然码/微软/小鹤），新 1.5 / 1.6 / 1.3 / 1.8 ms，**快 16–28×**；两边各 29 例首候选与前 9 全中（29/29）。
+
+压力循环（1500 轮 × 每轮 HIDE+CAND+FLIP+COMMIT = 6000 请求）：
+
+- 新引擎：0.48 s、**0 失败**；工作集 +0.3 MB、私有 **+0.0 MB**、句柄 +0、GDI −1；服务 CPU 用户 +484 ms / 内核 +281 ms。
+- 旧 rime：2.30 s、**750 次请求失败**（观测值，未进一步定因）；工作集 +56.5 MB、私有 **+55.0 MB**、句柄 −3、GDI +0；服务 CPU 用户 +4922 ms / 内核 +2078 ms。
+- 多客户端并发（两连接各持长连接）两边 PASS。
+
+候选完整性（首页候选/总页数/去重后总数）：`a` 7/31/213（旧 7/31/217）、`ni` 85（旧 94）、`nihao` 61（旧 59）、`shijie` 169（旧 193）、`zhongguo` 53（旧 55）、`jisuanji` 152（旧 143）、`shurufa` 93（旧 93）；边界项（大写、混写、`zzzzzz`、64 字母、空拼写 `ERR badarg`、40 次翻页停末页、分页扫描无重复无空页且单页 ≤9）两边全 PASS。
+
+Emoji 候选形态：旧版会把 emoji 混进首页候选槽（`a` 首页第 5 项 `😲`、`hao` 第 5 项 `👌`）；新引擎把 emoji 作词尾附项不占首页槽位（`emoji=1` 三样例候选 emoji 字符数 2 vs 旧 7，`weixiao` 前 5 旧含「切削」新不含）。
+
+### 22.3 质量（同批 203 例 + 四方案 + 全量语料）
+
+| 指标 | 旧 rime | 新引擎 |
+|---|---:|---:|
+| 同批 203 例首候选命中 | 191/203（94.1%） | 191/203（94.1%） |
+| 同批 203 例前 9 命中 | 202/203（99.5%） | **203/203（100%）** |
+| 前 9 未命中 | `tashiwodepengyou` 期望「他是我的朋友」得「她是我的朋友」 | 无 |
+| 四方案 29 例（首候选/前 9） | 29/29 × 4 | 29/29 × 4 |
+| 引擎 replay 口径（1544 查询 / 220 会话） | — | top1 91.85%（1397/1521）、同批 94.09%（191/203）、会话 220/220、EXPECT_COMMIT 449/449、稀有字 120/120 |
+
+首候选打平（94.1%），前 9 新引擎多 1 例；新引擎排序为 ln 权重先验 + 用户 count，无语言模型（见 22.7 差距）。
+
+### 22.4 数据与体积
+
+- 旧：`rime/shared` **124 MB / 241 文件**（`rime_ice.dict.yaml`、7 个双拼 schema、`melt_eng`、`lua/` 22 个脚本、`opencc/` 29 个 `*.ocd2`、`radical_pinyin`、`t9`、`symbols_v.yaml`、`squirrel.yaml`/`weasel.yaml` 等），运行期读 YAML/Lua/ocd2 并带 build 缓存。
+- 新：**8 个二进制文件 120,269,242 B（120.27 MB）**——`pinyin.full.lex` 82,002,235 / `abbrev.bin` 35,207,290 / `traditional.bin` 2,087,652 / `english.bin` 778,089 / `emoji.bin` 162,062 / `symbols.bin` 30,156 / `punct.bin` 839 / `manifest.bin` 919。
+- `engine-compiler inspect --out E:/test/engine/data`（v2，`sha256 0663f4e4…`）：格式版本 2、生成工具 `engine-compiler 0.0.1`、4 方案、6 个扩展产物（punct/symbols/emoji/english/traditional/abbrev）、v 面板 264 类 / 4826 条、简繁 4013 字 / 49313 短语 / 32932 桶、简拼 567,254 键 / 1,886,090 条目；每方案 1,886,090 条目 / 1,749,469 键 / 1,870,619 词文本（4 方案共用一份 lex）。
+- 数据同源（rime-ice 词库 + opencc 简繁 + symbols_v + emoji）：旧 241 文件运行期全量解析 vs 新 8 文件 mmap、零解析、无部署子进程。
+
+### 22.5 功能对照（引擎层）
+
+| 能力 | 新引擎（Rust 0.1.0） | 旧 rime（librime + rime-ice） |
+|---|---|---|
+| 全拼 | 有（`pinyin.full`） | 有（`rime_ice`） |
+| 双拼 | 有 3 套：自然码 / 微软 / 小鹤 | 有 7 套：自然码 / 微软 / 小鹤 / 智能 ABC / 拼音加加 / 搜狗 / 紫光 |
+| 模糊音 | 有 8 组（zh-z / ch-c / sh-s / n-l / f-h / an-ang / en-eng / in-ing） | 有（配置级） |
+| 简拼 | 有（56.7 万键索引，兜底通道） | 有（schema 级） |
+| 纠错 | 有（C6 76 条语料） | 有（corrector.lua 等） |
+| 简繁转换 | 有（4013 字 / 49313 短语，单表） | 有（OpenCC ocd2，含更多地区/异体变体） |
+| Emoji | 有（开关热切、附词尾） | 有（opencc emoji / lua v_filter） |
+| 英文与中英混输/前缀补全 | 有（主表 23,368 条 / 22,899 键、四方案各 513 混输键） | 有（`melt_eng`） |
+| 符号 / v 面板 | 有（49 组符号；v 面板 264 类 / 4826 条） | 有（`symbols_v.yaml` / `symbols_caps_v.yaml`） |
+| 日期 / 时间 / 星期 / 时间戳 | 有（7 个触发词，含 utc 偏移） | 有（`date_translator.lua` 等） |
+| 农历 / 计算器 / 大写金额 / UUID 等 lua 小工具 | **无** | 有（`lunar.lua`、`calc_translator.lua`、`number_translator.lua`、`uuid.lua`、`unicode.lua` 等 22 个脚本） |
+| 标点 | 有（33 对 + 19 对补全） | 有 |
+| 自定义短语 | 有（用户文件，PHRASE_MAX=500） | 有（`custom_phrase.txt`） |
+| 用户层学习 / 置顶 / 删除 | 有（`user.tsv` + `user.log`，现行载入 158/142 条） | 有（userdb + 用户词典） |
+| 旧用户数据迁移 | 有（`engine-compiler migrate`，迁 6 类旧文件） | 不适用（即旧数据本身） |
+| 九宫格 T9 | **无**（不做） | 有（`t9.schema.yaml`） |
+| 形码 / 笔画 radical | **无**（仅预留接口，P0-D5 不做） | 有（`radical_pinyin.schema.yaml`） |
+| 任意 YAML 方案 / Lua 扩展 / 插件 | **无**（二进制内置能力，P0-D5 不做） | 有（整套 schema / lua 插件生态） |
+| 跨平台 | 引擎纯 Rust；宿主仅 Windows TSF，**其他系统未实测** | 数据内含 squirrel / weasel 等多前端配置 |
+| 宿主界面（候选窗三形态、状态栏、Shift 切英、语音、截图、设置页） | Zime 1.6.7 宿主提供 | 同一宿主提供 |
+
+### 22.6 工程 / 代码 / 许可 / 生态
+
+| 维度 | 新引擎 | 旧 rime（librime + rime-ice） |
+|---|---|---|
+| 语言与形态 | Rust 独立 workspace 4 crate（core/compiler/cli/testkit），独立仓 `izyw/zime-engine` 公开 | C++ librime + leveldb + Lua 运行时 + YAML/OpenCC 解析 |
+| 依赖 | engine-core 仅 `memmap2`；engine-compiler 仅 engine-core；engine-cli/testkit 另加 `serde_json` | librime 侧依赖 leveldb、yaml-cpp、lua、opencc 等 |
+| 代码量 | `engine/` 20,523 行；宿主 `zime-server`+`zime-tsf-probe` 30,444 行 | 未统计（C++） |
+| 许可 | 引擎代码 MIT OR Apache-2.0；数据随上游 rime-ice（GPL-3.0）独立分发、派生二进制不随仓；宿主 Zime 保持 GPL-3.0 | 本地安装包 `LICENSE` 与 `rime/shared/LICENSE` 均 GPL-3.0（宿主与 rime-ice 数据）；librime 本体许可未在本地核对 |
+| 测试 | 宿主 219/0、引擎 109/0、对拍 1544 查询 + 220 会话、fuzz 10 万步、契约测试、稀有字 120/120、bench gate 13 项 | 本地参照物仅安装目录 + 数据，无引擎级测试可跑 |
+| 发布物 | 开源独立仓公开，**无 tag / Release / CI**；数据需 `engine-compiler` 生成（不随仓） | 安装包内 librime 构建 + 124 MB rime 数据 + 部署缓存 |
+| 治理 | C ABI v1 不提供（已评估，`c-abi-eval.md`） | 上游多前端、多语言绑定生态 |
+
+### 22.7 结论：领先项与差距清单
+
+领先（同机本轮实测）：
+
+1. 首候选就绪快约 133×（89.2 → 0.670 ms）；HELLO 快 2.3×（227 → 98.3 ms）；四方案切换后首次 CAND 快 16–28×。
+2. 内存：稳态 PSS 48.9 vs 426.9 MB（−88.5%）；查询后 74.5 vs 493.5 MB；压测私有增长 +0.0 vs +55.0 MB。
+3. 请求延迟：CAND P50 快 2.0–5.8×、P99 快 1.5–7.2×（协议级 2.2–9.9×）；FLIP 9.9×/9.0×；COMMIT 3.4×/2.4×；batch 1.75×。
+4. 稳定性：压力 6000 请求 0 失败 vs 750 失败；句柄/GDI 零增长。
+5. 质量：同批 203 例首候选打平 94.1%，前 9 100% vs 99.5%。
+6. 形态：8 文件 120 MB 二进制 mmap vs 241 文件 124 MB 运行期解析；无部署缓存/子进程；多宿主长连接并发。
+
+差距（新引擎还没有 / 不做，按优先级）：
+
+1. 排序无统计语言模型（ln 权重先验 + 用户 count）；1544 口径 top1 91.85%，是主要质量瓶颈。
+2. 无时间衰减 / 负反馈；旧 `userfreq.tsv` 单字降权未做（整包导入会带偏长句首项，迁移时已确认跳过）。
+3. 双拼 3 套 vs rime-ice 7 套（缺智能 ABC / 拼音加加 / 搜狗 / 紫光）。
+4. 明确不做（P0-D5）：T9、形码/笔画 radical、任意 YAML/Lua 扩展、C ABI。
+5. 无农历 / 计算器 / 大写金额 / UUID 等 lua 即取即用小工具（日期/时间/星期/时间戳已有）。
+6. 无 tag / Release / CI；引擎跨平台未实测（宿主 TSF 限 Windows）。
+7. 历史残留：旧 `%LOCALAPPDATA%\Zime\rime` 74 MB 目录仍在（未清，待定）。
+
+本轮未改任何代码/数据/版本；常驻服务已恢复（`HELLO OK 5 zime-server-1.6.7`、`CAND nihao` 正常），电源保持高性能。
