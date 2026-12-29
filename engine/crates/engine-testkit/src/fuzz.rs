@@ -209,6 +209,7 @@ fn check_invariants(
                 CandidateSource::UserPhrase
                     | CandidateSource::EnglishLexicon
                     | CandidateSource::DateRule
+                    | CandidateSource::ToolRule
                     | CandidateSource::SymbolTable
                     | CandidateSource::EmojiTable
             );

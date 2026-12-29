@@ -11,7 +11,7 @@
 | Quickstart | `engine/QUICKSTART.md` | 5 分钟跑通：minidict 编译数据 → 最小嵌入示例 → 交互 CLI → 真实词库源约定 → 嵌入片段 → 测试/验收 → FAQ |
 | 最小嵌入示例 | `engine/crates/engine-core/examples/minimal.rs` | `Workspace::open` → `Session::new` → `step(Event::Text)` → 展示预编辑/候选 → `set_option` → `Select`/`Commit` → 处理 `Effect::Commit`/`Persist`/`Beep`；支持 `--data/--schema/--page/--traditional/--emoji/--fuzzy` |
 | 最小示例词库 | `engine/examples/minidict/`（3 文件） | 44 键 / 47 条目（`mini.dict.yaml` + `cn_dicts/8105.dict.yaml` + `cn_dicts/base.dict.yaml`），仅供 Quickstart 演示，无需外部词典即可编译运行 |
-| 许可文件 | `engine/LICENSE-MIT`、`engine/LICENSE-APACHE`、`engine/NOTICE.md` | 代码 MIT OR Apache-2.0；资产与派生数据许可、依赖声明（详见 §4） |
+| 许可文件 | `engine/LICENSE`、`engine/NOTICE.md` | 代码 GPL-3.0-only（2026-12-30 由 MIT OR Apache-2.0 改，撤 `LICENSE-MIT`/`LICENSE-APACHE`）；资产与派生数据许可、依赖声明（详见 §4） |
 | 拆仓准备脚本 | `engine/scripts/prepare_split.py` | 组装独立仓库树（`engine/` + `docs/engine/` → `docs/` + 路径改写 + `.gitignore`），`--verify` 做自包含离线构建/测试/示例验证（详见 §2） |
 | 独立仓库布局兼容 | `engine/scripts/accept.py`、`engine/crates/engine-compiler/tests/migrate.rs` | `accept.py` 自动识别 `engine/docs/acceptance.md`（独立仓库 `docs/`）与宿主仓库 `docs/engine/`；`migrate.rs::fixtures_dir()` 自动探测宿主与独立仓库的 fixture 路径 |
 | 引擎纪律修正 | `engine/crates/engine-core/src/pinyin/mod.rs` | 清除引擎源码注释中残留的旧引擎名称字样（硬约束：引擎代码与文件名不得含该字样）；全文检索 `engine/` 代码/配置/文档已无残留 |
@@ -30,7 +30,7 @@
   4. 写 `.gitignore`（`/target`、`**/__pycache__/`、`*.pyc`、`/.accept/`）；
   5. 打印后续步骤：`cd <out> && git init && git add -A && git commit -m "initial import"`。
 - 防误删：输出目录若是源码目录、源码祖先/内部或过浅路径直接拒绝；已存在且非空需 `--force`。
-- 独立仓库布局：根下有 `Cargo.toml`、`README.md`、`QUICKSTART.md`、`LICENSE-MIT`、`LICENSE-APACHE`、`NOTICE.md`、`crates/`、`assets/`、`examples/`、`scripts/`、`docs/`。
+- 独立仓库布局：根下有 `Cargo.toml`、`README.md`、`QUICKSTART.md`、`LICENSE`、`NOTICE.md`、`crates/`、`assets/`、`examples/`、`scripts/`、`docs/`。
 
 ### 2.2 自包含验证（2026-12-29，`E:\test\engine-split-v5/v6`）
 
@@ -52,10 +52,10 @@
 
 ## 4. 许可
 
-- **代码**：`engine/crates/*` 与 `engine/scripts/*` 为 **MIT OR Apache-2.0**（`Cargo.toml` workspace `license = "MIT OR Apache-2.0"` 既有；新增 `engine/LICENSE-MIT`、`engine/LICENSE-APACHE`（Apache-2.0 官方全文 11,358 B））。
-- **随仓资产**：`engine/assets/opencc/{STCharacters,STPhrases}.txt` 为 OpenCC 简繁词表（Apache-2.0，文件头保留原始声明）；`engine/assets/symbols/symbols.tsv` 为项目自有（MIT OR Apache-2.0）。
+- **代码**：`engine/crates/*` 与 `engine/scripts/*` 为 **GPL-3.0-only**（2026-12-30 由 MIT OR Apache-2.0 改：`Cargo.toml` workspace `license = "GPL-3.0-only"`，`engine/LICENSE` 为 GPL-3.0 官方全文 35,149 B，撤 `LICENSE-MIT`/`LICENSE-APACHE`）。
+- **随仓资产**：`engine/assets/opencc/{STCharacters,STPhrases}.txt` 为 OpenCC 简繁词表（Apache-2.0，文件头保留原始声明）；`engine/assets/symbols/symbols.tsv` 为项目自有（随本仓库以 GPL-3.0-only 授权）；`engine/assets/lm/zh_wordfreq.tsv` 派生自 jieba `dict.txt`（MIT，`Copyright (c) 2013 Sun Junyi`，上游许可全文见 `engine/assets/lm/LICENSE-jieba.txt`），用于 `engine-compiler build` 对 `ext`/`tencent` 占位权重词条的同码词频校准。
 - **派生数据**：`engine-compiler build` 产物（`manifest.bin`、`pinyin.full.lex`、`abbrev.bin`、`emoji.bin`、`english.bin`、`symbols.bin`、`punct.bin`、`traditional.bin`）不随仓库分发，由使用者用自备词库源编译；其许可随上游词库（如 GPL-3.0 词库要求署名与源码提供），`traditional.bin` 派生自 OpenCC（Apache-2.0）。详见 `engine/NOTICE.md`。
-- **宿主应用**：Zime 输入法整体仍为 GPL-3.0（根 `LICENSE`），与引擎代码双许可相互独立。
+- **宿主应用**：Zime 输入法整体同样为 GPL-3.0（根 `LICENSE`），引擎与宿主许可一致。
 - `engine/README.md`、`engine/NOTICE.md` 与 `engine/QUICKSTART.md` 均已声明上述边界；拆仓后原样生效。
 
 ## 5. C ABI 再评估结论（详见 `c-abi-eval.md`）
@@ -85,7 +85,7 @@
 
 ## 8. 实际拆仓执行（2026-12-29）
 
-- **远端**：`https://github.com/izyw/zime-engine`（`izyw` 账号、公开、MIT OR Apache-2.0 声明随 `LICENSE-*`/`NOTICE.md`），默认分支 `main`，描述与 topics（`input-method`、`pinyin`、`ime`、`rust`、`chinese`）已设置。
+- **远端**：`https://github.com/izyw/zime-engine`（`izyw` 账号、公开、GPL-3.0-only 声明随 `LICENSE`/`NOTICE.md`；2026-12-30 前为 MIT OR Apache-2.0），默认分支 `main`，描述与 topics（`input-method`、`pinyin`、`ime`、`rust`、`chinese`）已设置。
 - **历史保留**：用 `git filter-branch --subdirectory-filter engine` 从宿主仓库提取 `engine/` 历史（5 个提交：`d6d7389` P2 → `1265f06` 旧引擎名称清理 → `7199f66` P3-A/B/C/D → `434445c` P3 真机修复 → `95fcf20` P4），路径重写为独立仓库根；其上追加布局提交 `9458d97`（引入 `docs/`、改写路径、`README.md`/`QUICKSTART.md`/`examples/`/`LICENSE-*`/`NOTICE.md`，288 文件变更），仓库共 335 个受控文件，无 `target`/数据产物入库。
 - **本地工作目录**：`C:\Users\lenovo\WorkBuddy\spaces\2026_12_15_09-53-07\zime-engine`（`main` 跟踪 `origin/main`）。
 - **新克隆验证**：从 GitHub 重新克隆到 `E:\test\scratch\zime-engine-clone`，按 `QUICKSTART.md` 离线 `cargo build --release --offline -p engine-compiler`（19.5 s）→ `build --source examples/minidict --out target/minidata`（47 条目 / 44 键 / 1956 B）→ `minimal -- --data target/minidata nihao` 输出 `上屏：你好`、`学习 你好 音节=[221, 119] 累计次数=1`。
@@ -661,7 +661,7 @@ Emoji 候选形态：旧版会把 emoji 混进首页候选槽（`a` 首页第 5 
 | 语言与形态 | Rust 独立 workspace 4 crate（core/compiler/cli/testkit），独立仓 `izyw/zime-engine` 公开 | C++ librime + leveldb + Lua 运行时 + YAML/OpenCC 解析 |
 | 依赖 | engine-core 仅 `memmap2`；engine-compiler 仅 engine-core；engine-cli/testkit 另加 `serde_json` | librime 侧依赖 leveldb、yaml-cpp、lua、opencc 等 |
 | 代码量 | `engine/` 20,523 行；宿主 `zime-server`+`zime-tsf-probe` 30,444 行 | 未统计（C++） |
-| 许可 | 引擎代码 MIT OR Apache-2.0；数据随上游 rime-ice（GPL-3.0）独立分发、派生二进制不随仓；宿主 Zime 保持 GPL-3.0 | 本地安装包 `LICENSE` 与 `rime/shared/LICENSE` 均 GPL-3.0（宿主与 rime-ice 数据）；librime 本体许可未在本地核对 |
+| 许可 | 引擎代码 GPL-3.0-only（2026-12-30 起）；数据随上游 rime-ice（GPL-3.0）独立分发、派生二进制不随仓；宿主 Zime 同为 GPL-3.0 | 本地安装包 `LICENSE` 与 `rime/shared/LICENSE` 均 GPL-3.0（宿主与 rime-ice 数据）；librime 本体许可未在本地核对 |
 | 测试 | 宿主 219/0、引擎 109/0、对拍 1544 查询 + 220 会话、fuzz 10 万步、契约测试、稀有字 120/120、bench gate 13 项 | 本地参照物仅安装目录 + 数据，无引擎级测试可跑 |
 | 发布物 | 开源独立仓公开，**无 tag / Release / CI**；数据需 `engine-compiler` 生成（不随仓） | 安装包内 librime 构建 + 124 MB rime 数据 + 部署缓存 |
 | 治理 | C ABI v1 不提供（已评估，`c-abi-eval.md`） | 上游多前端、多语言绑定生态 |
@@ -688,3 +688,52 @@ Emoji 候选形态：旧版会把 emoji 混进首页候选槽（`a` 首页第 5 
 7. 历史残留：旧 `%LOCALAPPDATA%\Zime\rime` 74 MB 目录仍在（未清，待定）。
 
 本轮未改任何代码/数据/版本；常驻服务已恢复（`HELLO OK 5 zime-server-1.6.7`、`CAND nihao` 正常），电源保持高性能。
+
+## 23. 引擎增强五项、许可 GPL-3.0、Linux 评估与版本规则（2026-12-30，引擎 0.1.2 / 宿主 1.6.8，未出包）
+
+对应 §22.7 差距清单 1、2、5、6 项，以及用户要求的许可与版本规则调整。
+
+### 23.1 单字母常用汉字（#30）
+
+- 现象与根因：单字母输入（如 `a`/`s`/`d`）此前只出英文前缀，没有该字母下的常用汉字——词典单字分低于英文前缀基准且直取路径按多音节整词设计。
+- 实现：`pipeline.rs` 新增单字母候选路径（`SINGLE_LETTER_LIMIT=40`、`SINGLE_LETTER_SCAN=80`），按 `edge_score(词典分, 单字) + SINGLE_LETTER_BOOST` 取前 40 个单字，排在英文前缀之前，保持词典词频次序；契约 `single_letter_cjk_rules`。
+
+### 23.2 内置小工具（#31，不引入 Lua）
+
+- 纯 Rust 原生规则：`engine_core::tools`（路由与门控）、`lunar`（农历日期/干支/节气）、`calc`（四则运算/百分数）、`rmb`（人民币大写金额）；UUID 由工具路由生成并在 `Session` 内缓存（同一键串重复键入不跳变），Unicode 码位 `u`/`U`+十六进制直接解析（如 `U4f60` → 你）。
+- 触发：`nl` 前缀（农历）、`rmb` 前缀（大写金额）、`uuid`（UUID）、算术表达式（计算器）、`u`/`U`+hex（码位）。
+- 排序与门控：`rank.rs` `TOOL_BASE_SCORE=26×SCALE`，候选源 `CandidateSource::ToolRule`，类别 `CandidateKind::Other`；整串为触发词/触发格式才进入工具路径（门控防止干扰普通拼音/英文）；工具候选不学习、不简繁、不写用户层。
+- 契约 `tool_rules_route_and_input_gating`。
+
+### 23.3 用户层时间衰减、负反馈、弱记录、旧 `userfreq.tsv` 单字降权（#32）
+
+- `user.rs` 记录扩展 `last_used`/`neg`/`weak`；`DECAY_GRACE_DAYS=14`，之后每 30 天 −50‰，下限 300‰（`decay_permille(last_used_days, now_days)`）；
+- 负反馈 `neg` 封顶 4，每次 `-2×SCALE`；`weak=true` 记录 `score_bonus`/`score_base` 恒 0，仅用于 `record_at`/已存在选中升级的占位记录；
+- `export_tsv`/`import_tsv` 写入 6/7 列扩展字段，向后兼容 4 列旧 TSV；
+- 旧 `userfreq.tsv` 单字计数降权：`demote_legacy_single_count(count) = 1 + (count-1)/16`，`weak_words` 集合承载；
+- 契约 `user_time_decay_and_negative_feedback`。
+
+### 23.4 编译期占位权重词条同码词频校准（#33，统计语言模型）
+
+- 现状与量化：1544 查询 top1 91.85%（1397/1521），C1 失手 17 条，根因三类：① `zime_extra.dict.yaml` 把「蔚来」预置为 550000；② `ext`/`tencent` 短语库占位权重 `PHRASE_PRIOR_WEIGHT=100_000` 让「顺气自然」「出力气」「你好嘛」等压过 `base` 真实权重词（顺其自然 25600、处理器 100 并列、你好吗 24275）；③ `base` 内部权重与常用度差异（如 只是/知识、使用/实用）。
+- 模拟结论：全局按词频加分、同码同字数中心化、只降不升等 4 套朴素方案都在 1509 例上净亏（worse 远多于 better，典型回归 `zg→这个` 被中国抢走、`guoqing→国庆`、传统字、C8 生僻字），因此只校准「占位权重」词条，不触碰 `base` 真实权重词条。
+- 实现：资产 `engine/assets/lm/zh_wordfreq.tsv`（136,547 条，来源 jieba `dict.txt`，MIT，`assets/lm/LICENSE-jieba.txt`、`NOTICE.md`、`README.md` 署名）；`engine-compiler` 读表，对同键组内 `phrase_lib` 词条校准：组内有真实词且真实词词频>0 时，占位词降到真实最高分之下并按词频排序（不降「你好嘛」组，因真实词「你好吗」词频为 0）；纯占位组按词频（未知记 0）重排；档差 `PHRASE_LM_TIER_STEP=1`（此前 64 会导致低分真实词条被减成负数，已改）；`BuildReport` 统计 `keys_calibrated`/`demoted`/`reordered`。
+- 运行期零改动、零额外内存（纯编译期）；数据重建到 `E:/test/engine/data`（源 `E:/test/backup/zime_install_pre_p3e/rime/shared`，`engine-compiler verify` 逐字节通过）。
+- 效果：相对上一轮，`shunqiziran→顺其自然`、`chuliqi→处理器` 2 条变好、0 条变差；1544 整体 top1 91.85% → **91.98%（1399/1521）**，C1 94.34%（250/265，基线 92.15%），top7 100%，会话 220/220，`EXPECT_COMMIT` 449/449，`require` 违规 0。
+
+### 23.5 许可 GPL-3.0-only（#34）
+
+- `engine/LICENSE` 换为 GNU GPL v3 官方全文（与宿主 `zime/LICENSE` 同 md5），删除 `LICENSE-MIT`/`LICENSE-APACHE`；各 `Cargo.toml` `license = "GPL-3.0-only"`。
+- `NOTICE.md` 重写：引擎代码 GPL-3.0-only；`assets/opencc` Apache-2.0；`assets/lm/zh_wordfreq.tsv` 派生自 jieba（MIT）；`assets/symbols` 项目自有；编译产物为派生数据不随仓；依赖 `memmap2`、`serde_json`。
+- `README.md`/`QUICKSTART.md`/`docs/engine/{README,acceptance,design,api-v0,p4-report}.md` 许可表述同步更新；独立仓同步。
+
+### 23.6 Linux 跨平台评估（#35）
+
+- 引擎核心零平台专属代码（`engine-core` 依赖仅 `memmap2`）；`engine-bench` 的 PSS 采样与 `pipe_replay` 的管道测试有 `cfg(windows)` 门控，不影响非 Windows 构建；`cargo check --workspace --release --target x86_64-unknown-linux-gnu` 全工作区通过。
+- WSL Ubuntu-24.04 可用但工具链下载受限，本轮未在真实 Linux 跑测试；宿主输入法前端（`crates/zime-server` Win32 TSF/窗口、`zime-settings`）纯 Windows 实现。
+- 结论：引擎已可 Linux 交叉编译，后续如需完整 Linux 输入法（IBus/Fcitx 前端）另立需求，本轮不做。
+
+### 23.7 版本递增与规则（#36）
+
+- 引擎各 crate `0.1.0 → 0.1.2`（`engine/Cargo.toml [workspace.package] version`），宿主 `Cargo.toml` `1.6.7 → 1.6.8`（`tools/regress.py` 默认期望同步）；`api-v0.md §10` 版本沿革与递增规则更新为「末位 +1、逢九进一」。
+- 全量验证：引擎 workspace 测试全过、宿主 workspace 测试全过、`engine-replay` 退出 0、`engine-bench --gate --repeats 3` 退出 0、`engine-compiler verify` 通过；常驻服务保持运行；电源维持高性能。未出包。

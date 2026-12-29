@@ -1,6 +1,18 @@
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.6.7`，每段 1~9，默认末段 +1、逢 9 进位：1.6.6 → 1.6.7，1.4.9 → 1.5.1），对外显示为 `V1.6.7`。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `1.6.8`，每段 1~9，默认末段 +1、逢 9 进位：1.6.7 → 1.6.8，1.6.9 → 1.7.1），对外显示为 `V1.6.8`（1.6.7 为已发布版本，1.6.8 为代码版本、未出包）。
+
+## [未发布] — 引擎增强五项、GPL-3.0 与版本规则（2026-12-30，宿主代码版本 1.6.8 / 引擎 0.1.2，未出包）
+
+16. **引擎增强五项（#31–#33，不改变宿主协议）**：
+   - **单字母常用汉字**：单字母输入不再只出英文，`SINGLE_LETTER_BOOST` 抬升该字母下的常用汉字、`SINGLE_LETTER_LIMIT=40` 截断，常用汉字排在英文前缀之前；契约 `single_letter_cjk_rules`。
+   - **内置小工具**（`engine-core::tools`/`lunar`/`calc`/`rmb`，纯 Rust 原生规则，不引入 Lua）：农历（`nl` 前缀）、计算器（四则/百分数）、人民币大写金额（`rmb` 前缀）、UUID（`uuid`，会话内缓存防抖）、Unicode 码位（`u`/`U`+十六进制，如 `U4f60` → 你）；统一分数 `TOOL_BASE_SCORE=26×SCALE`、候选源 `CandidateSource::ToolRule`，带输入门控（整串为触发词/格式才进入），工具候选不学习、不简繁；契约 `tool_rules_route_and_input_gating`。
+   - **用户层时间衰减、负反馈、弱记录与 TSV 扩展**（`engine-core::user`）：记录新增 `last_used`/`neg`/`weak`；`decay_permille`（`DECAY_GRACE_DAYS=14` 天宽限后每 30 天 −50‰、下限 300‰）、负反馈 `neg` 封顶 4（`-2×SCALE`）、`weak` 记录不加分（仅置顶/去重提示）；`export_tsv`/`import_tsv` 6/7 列扩展兼容旧 TSV v1（4 列仍可读）；旧 `userfreq.tsv` 单字计数按 `demote_legacy_single_count = 1+(count-1)/16` 降权；契约 `user_time_decay_and_negative_feedback`。
+   - **编译期占位权重词条同码词频校准**：新增资产 `engine/assets/lm/zh_wordfreq.tsv`（136,547 条，jieba `dict.txt` 派生，MIT，`assets/lm/LICENSE-jieba.txt` + `NOTICE.md` 署名）；`engine-compiler` 仅对 `ext`/`tencent` 占位权重（`PHRASE_PRIOR_WEIGHT`）词条做同键组内校准：占位词压过真实词且真实词有词频记录时整体降到真实最高分之下并按词频排序，纯占位组按词频重排，档差 `PHRASE_LM_TIER_STEP=1` 定点单位不改跨键量级；运行期零改动、零额外内存。修复 `shunqiziran→顺其自然`、`chuliqi→处理器`；`BuildReport` 增校准统计；数据重建到 `E:/test/engine/data`（源 `E:/test/backup/zime_install_pre_p3e/rime/shared`，`engine-compiler verify` 通过）。**部署前须同步用新编译器重建 `engine/data`**。
+   - **验证**：`engine-replay` 退出码 0（会话 220/220、`EXPECT_COMMIT` 449/449、`require` 违规 0、整体 top1 **91.98%（1399/1521）**、top7 100%、C1 **94.34%（250/265）**、C2 100%）；`engine-bench --gate --repeats 3` 退出码 0（13 项可评预算全过：PSS 25.61 MB 在 1.2× 容差内、1 万词 28.47 MB、B1 P50/P99 0.0230/0.2827 ms、B2 Text/退格 P99 0.4038/0.4646 ms、B3 0.1406/0.1145 ms）；引擎 `cargo test --workspace --release` 全过（契约 26 项，新增 3 项）；2 条新增 miss 改善 + 0 回归。
+17. **许可换 GPL-3.0-only（#34）**：`engine/LICENSE` 为 GNU GPL v3 官方全文（替换原 `LICENSE-MIT`/`LICENSE-APACHE`），`Cargo.toml` `license = "GPL-3.0-only"`，`NOTICE.md`/`README.md`/`QUICKSTART.md`/docs 许可表述同步；保留 OpenCC（Apache-2.0）与 jieba（MIT）署名。
+18. **版本号与规则（#36）**：引擎 `0.1.0 → 0.1.2`、宿主 `1.6.7 → 1.6.8`（`tools/regress.py` 默认期望同步）；版本递增规则改为「每次升级末位 +1、逢九进一」（`api-v0.md §10`）。
+19. **Linux 跨平台评估（#35）**：`cargo check --workspace --release --target x86_64-unknown-linux-gnu` 通过（引擎核心仅依赖 `memmap2`；`engine-bench` PSS 与 `pipe_replay` 两处 `cfg(windows)` 仅影响测试工具）；宿主输入法前端（Win32 TSF/窗口、`native.rs`）仍仅 Windows，完整 Linux 输入法暂不做。
 
 ## [未发布] — 自研拼音引擎（P3 完成，2026-12-28）
 

@@ -24,13 +24,14 @@ use crate::rank::{
     cmp_candidates, edge_score, ENGLISH_EXACT_BASE, ENGLISH_PREFIX_BASE, EXACT_LONG_WORD_BONUS,
     EXACT_LONG_WORD_MIN_SYLLABLES, EXACT_WORD_BONUS, EXTRA_SYLLABLE_PENALTY, FUZZY_SYLLABLE_PENALTY,
     INCOMPLETE_PREFIX_PENALTY, INCOMPLETE_TAIL_PENALTY, INCOMPLETE_TAIL_PENALTY_HARD, MIXED_BASE_SCORE,
-    PHRASE_BASE_SCORE, PIN_BOOST, PURE_CHAR_SENTENCE_PENALTY, UNCOVERED_SYLLABLE_PENALTY,
+    PHRASE_BASE_SCORE, PIN_BOOST, PURE_CHAR_SENTENCE_PENALTY, SINGLE_LETTER_BOOST,
+    UNCOVERED_SYLLABLE_PENALTY,
 };
 use crate::types::{
     Candidate, CandidateKind, CandidateSource, CodecKind, ExternalContext, Score, SessionOptions,
     Span,
 };
-use crate::user::{user_base_score, user_bonus, UserOverlay, UserRecord};
+use crate::user::{user_base_score, UserOverlay, UserRecord};
 
 /// 候选流上限（超过后流截断，分页自然表现为 has_next=false）。
 /// 384 = 单音节中文词典（最多 141）+ 短输入英文前缀补全 320 + 符号/其他余量，
@@ -64,6 +65,10 @@ const ENGLISH_PREFIX_LIMIT: usize = 16;
 const PINYIN_ENGLISH_PREFIX_LIMIT: usize = 320;
 /// 简拼（P2 C4）每个缩写码最多取出的词条数（按索引内已排好的词典顺序）。
 const ABBREV_PER_KEY: usize = 16;
+/// 单字母输入最多列出的常用汉字数（按词典权重降序）。
+const SINGLE_LETTER_LIMIT: usize = 40;
+/// 单字母键扫描上限（正常情况下单字母键下全部是单字，留余量防混入非单字词）。
+const SINGLE_LETTER_SCAN: usize = SINGLE_LETTER_LIMIT * 2;
 /// 不完整拼音前缀（P3 真机修复）：完整部分键 `S` 最多列出的候选数。
 const PREFIX_COMPLETE_LIMIT: usize = 32;
 /// 不完整拼音前缀：尾串补全键 `S+[c]` 每键最多列出的候选数。
@@ -257,6 +262,33 @@ pub(crate) struct Scratch {
     edges_buf: Vec<EdgeWord>,
     /// 非词典边的自有文本池：`EdgeWord.own_idx` 指向这里（避免把词文本的借用塞进 `Scratch`）。
     edge_texts: Vec<String>,
+    /// `uuid` 工具候选的会话级缓存（`(raw, uuid)`）：同一输入停留期间保证 UUID 稳定。
+    uuid_cache: Option<(String, String)>,
+}
+
+/// 内置小工具候选（`CandidateSource::ToolRule`）：同一输入下按产出顺序递减 1 分。
+fn tool_candidate(t: crate::tools::ToolCandidate, index: usize, raw: &str) -> Candidate {
+    Candidate {
+        text: t.text,
+        comment: t.comment,
+        source: CandidateSource::ToolRule,
+        kind: t.kind,
+        span: Span::new(0, raw.len() as u32),
+        score: Score(crate::rank::TOOL_BASE_SCORE - index as i64),
+    }
+}
+
+/// 整串工具候选：受 `raw` 与会话级 `uuid_cache` 驱动，不依赖词典数据。
+fn tool_candidates(
+    raw: &str,
+    context: &ExternalContext,
+    uuid_cache: &mut Option<(String, String)>,
+) -> Vec<Candidate> {
+    crate::tools::candidates(raw, context.now.as_ref(), uuid_cache)
+        .into_iter()
+        .enumerate()
+        .map(|(i, t)| tool_candidate(t, i, raw))
+        .collect()
 }
 
 /// 日期/时间候选：同一触发词下按产出顺序递减 1 分（保持 lua 格式顺序）。
@@ -390,7 +422,7 @@ fn abbrev_candidates(
                     continue;
                 }
                 if let Some(rec) = u.lookup(ids_slice).into_iter().find(|r| r.text == text) {
-                    score += user_bonus(rec.count);
+                    score += rec.score_bonus();
                     used_user = true;
                 }
                 // 置顶：最高优先级分组（组内仍按原分）。
@@ -422,6 +454,73 @@ fn abbrev_candidates(
         }
     }
     drain_scored(map)
+}
+
+/// 单字母输入（无完整音节切分，如 `b`/`z`/`v`）的常用汉字候选：
+/// 每个字母（`a`–`z` 中能构成音节首字母者）都在 `abbrev.bin` 有单字母键；
+/// 该键下全是单音节词（键长 = 音节数 = 1），按词典权重降序，直接取前
+/// `SINGLE_LETTER_LIMIT` 个单字即为「该字母下的常用汉字」。
+/// - 分数：`edge_score(词典分, 单字) + SINGLE_LETTER_BOOST`，保持词典词频次序，
+///   并稳定高于英文前缀补全（−10×SCALE）、不压过精确符号/日期/短语/置顶；
+/// - 用户层：已学加成、删除墓碑过滤、置顶同 `emit_prefix_key` 口径；
+/// - `canonical = 词典键规范音节 id 序列`（如选「吧」记 `ba`），`span = (0, raw.len())`。
+fn single_letter_candidates(
+    ws: &Workspace,
+    lex: &Lex,
+    raw: &str,
+    user: Option<&UserOverlay>,
+) -> Vec<ScoredCandidate> {
+    let Some(data) = ws.abbrev_data() else {
+        return Vec::new();
+    };
+    let end = raw.len() as u32;
+    let mut out: Vec<ScoredCandidate> = Vec::with_capacity(SINGLE_LETTER_LIMIT);
+    for hit in crate::abbrev::lookup(data, raw, SINGLE_LETTER_SCAN) {
+        if out.len() >= SINGLE_LETTER_LIMIT {
+            break;
+        }
+        if !lex.word_is_single(hit.word_id) {
+            continue;
+        }
+        let text = lex.word_text(hit.word_id);
+        if text.is_empty() {
+            continue;
+        }
+        let ids = lex.key_ids(hit.lex_key_idx as usize);
+        let mut score = edge_score(hit.score, true) + SINGLE_LETTER_BOOST;
+        let mut used_user = false;
+        if let (Some(u), Some(ids_slice)) = (user, ids.as_deref()) {
+            if u.is_erased(ids_slice, text) {
+                continue;
+            }
+            if let Some(rec) = u.lookup(ids_slice).into_iter().find(|r| r.text == text) {
+                score += rec.score_bonus();
+                used_user = true;
+            }
+            if u.is_pinned(ids_slice, text) {
+                score += PIN_BOOST;
+            }
+        }
+        out.push(ScoredCandidate {
+            cand: Candidate {
+                text: text.to_string(),
+                comment: None,
+                source: if used_user {
+                    CandidateSource::UserLearned
+                } else {
+                    CandidateSource::Dictionary
+                },
+                kind: CandidateKind::SingleChar,
+                span: Span::new(0, end),
+                score: Score(score),
+            },
+            raw_end: end,
+            canonical: ids,
+            learn_text: None,
+            commit_text: None,
+        });
+    }
+    out
 }
 
 /// 不完整拼音前缀候选（P3 真机修复）：整串无法完整切分、但可解释为「至少一个完整音节 +
@@ -555,7 +654,7 @@ fn emit_prefix_key(
         let mut score = edge_score(base, single) - penalty;
         let mut used_user = false;
         if let Some(rec) = user_recs.iter().find(|r| r.text == text) {
-            score += user_bonus(rec.count);
+            score += rec.score_bonus();
             used_user = true;
         }
         if let Some(u) = user {
@@ -575,7 +674,7 @@ fn emit_prefix_key(
             continue;
         }
         let single = crate::rank::is_one_char(&rec.text);
-        let mut score = edge_score(user_base_score(rec.count) as i32, single) - penalty;
+        let mut score = edge_score(rec.score_base() as i32, single) - penalty;
         if let Some(u) = user {
             if u.is_pinned(key_ids, &rec.text) {
                 score += PIN_BOOST;
@@ -885,6 +984,24 @@ pub(crate) fn generate(
             .unwrap_or_default(),
         None => Vec::new(),
     };
+    // 内置小工具（整串触发）：数字金额大写 / 计算器 / UUID / Unicode / 农历。
+    // `uuid` 离开输入串即清缓存，保证重新输入得到新的随机 UUID、停留期间保持稳定。
+    let tool_cands: Vec<Candidate> = crate::prof::timed(crate::prof::STAGE_TRANSLATE, || {
+        if raw != "uuid" {
+            scratch.uuid_cache = None;
+        }
+        tool_candidates(raw, context, &mut scratch.uuid_cache)
+    });
+    // 含工具字符（数字/表达式符号）的键串只由工具规则解释：工具未命中（如未完成表达式、
+    // 越界日期）时直接空流，不当作拼音或英文输入；普通纯字母键串不受此影响。
+    let has_tool_byte = raw.bytes().any(|b| {
+        !b.is_ascii_alphabetic()
+            && b != b'\''
+            && !(schema.info.codec == CodecKind::DoublePinyinMs && b == b';')
+    });
+    if has_tool_byte && tool_cands.is_empty() {
+        return None;
+    }
     // 精确符号码（整串匹配）：`symbols.bin` 未登记或未命中时为空；
     // `opts.symbols=false` 时完全跳过（宿主自行注入符号，分页名额留给词典等候选）。
     let sym_cands = if opts.symbols {
@@ -924,17 +1041,20 @@ pub(crate) fn generate(
         } else {
             Vec::new()
         };
-        if !prefix_cands.is_empty() {
-            let user = user.filter(|u| !u.is_empty());
-            let mut list: Vec<ScoredCandidate> = prefix_cands;
-            // 简拼沿用原优先级：仅当日期/符号/英文候选皆未命中时并入（`ok` 的 `OK` 不被简拼码
-            // `o+k`（偶看/欧卡…）抢走首位；不完整前缀词条本身已是词典候选，无需简拼兜底）。
-            if opts.abbrev && date_cands.is_empty() && sym_cands.is_empty() && eng_cands.is_empty() {
-                let abbrev = crate::prof::timed(crate::prof::STAGE_TRANSLATE, || {
-                    abbrev_candidates(ws, &schema.lex, raw, user)
-                });
-                list.extend(abbrev);
-            }
+        // 单字母输入（无完整音节切分，如 `b`/`z`/`v`）：给出该字母下的常用汉字，
+        // 排在英文前缀补全之前、精确符号/日期/短语之后（与其余整串候选统一排序）。
+        let letter_cands: Vec<ScoredCandidate> = if schema.info.codec == CodecKind::Full
+            && raw.len() == 1
+            && raw.as_bytes()[0].is_ascii_lowercase()
+        {
+            crate::prof::timed(crate::prof::STAGE_TRANSLATE, || {
+                single_letter_candidates(ws, &schema.lex, raw, user.filter(|u| !u.is_empty()))
+            })
+        } else {
+            Vec::new()
+        };
+        if !letter_cands.is_empty() {
+            let mut list: Vec<ScoredCandidate> = letter_cands;
             for (i, text) in date_cands.iter().enumerate() {
                 list.push(ScoredCandidate {
                     cand: date_candidate(text, i, raw),
@@ -969,8 +1089,71 @@ pub(crate) fn generate(
             *out = list;
             return None;
         }
-        // 无拼音切分路径（如全拼下的 `rq`、`ok`、`github`）：日期、精确符号与英文候选可直接成流，预编辑回显原键串。
-        if date_cands.is_empty() && sym_cands.is_empty() && eng_cands.is_empty() {
+        if !prefix_cands.is_empty() {
+            let user = user.filter(|u| !u.is_empty());
+            let mut list: Vec<ScoredCandidate> = prefix_cands;
+            // 简拼沿用原优先级：仅当日期/符号/英文/工具候选皆未命中时并入（`ok` 的 `OK` 不被简拼码
+            // `o+k`（偶看/欧卡…）抢走首位；不完整前缀词条本身已是词典候选，无需简拼兜底）。
+            if opts.abbrev
+                && date_cands.is_empty()
+                && sym_cands.is_empty()
+                && eng_cands.is_empty()
+                && tool_cands.is_empty()
+            {
+                let abbrev = crate::prof::timed(crate::prof::STAGE_TRANSLATE, || {
+                    abbrev_candidates(ws, &schema.lex, raw, user)
+                });
+                list.extend(abbrev);
+            }
+            for (i, text) in date_cands.iter().enumerate() {
+                list.push(ScoredCandidate {
+                    cand: date_candidate(text, i, raw),
+                    raw_end: raw.len() as u32,
+                    canonical: None,
+                    learn_text: None,
+                    commit_text: None,
+                });
+            }
+            for cand in sym_cands {
+                list.push(ScoredCandidate {
+                    cand,
+                    raw_end: raw.len() as u32,
+                    canonical: None,
+                    learn_text: None,
+                    commit_text: None,
+                });
+            }
+            for cand in eng_cands {
+                list.push(ScoredCandidate {
+                    cand,
+                    raw_end: raw.len() as u32,
+                    canonical: None,
+                    learn_text: None,
+                    commit_text: None,
+                });
+            }
+            for cand in &tool_cands {
+                list.push(ScoredCandidate {
+                    cand: cand.clone(),
+                    raw_end: raw.len() as u32,
+                    canonical: None,
+                    learn_text: None,
+                    commit_text: None,
+                });
+            }
+            list.extend(phrase_cands);
+            crate::prof::timed(crate::prof::STAGE_SORT, || {
+                finalize_mixed_candidates(ws, opts, &mut list, &mut scratch.dups);
+            });
+            *out = list;
+            return None;
+        }
+        // 无拼音切分路径（如全拼下的 `rq`、`ok`、`github`）：日期、精确符号、英文与工具候选可直接成流，预编辑回显原键串。
+        if date_cands.is_empty()
+            && sym_cands.is_empty()
+            && eng_cands.is_empty()
+            && tool_cands.is_empty()
+        {
             // 简拼（P2 C4）：仅当无拼音切分且日期/符号/英文候选均未命中时启用
             // （`rq`/`ts`/`ok`/`xguang` 等规则与英文触发词保持原有优先）。
             if opts.abbrev {
@@ -1008,8 +1191,9 @@ pub(crate) fn generate(
             *out = phrase_cands;
             return None;
         }
-        let mut extra: Vec<ScoredCandidate> =
-            Vec::with_capacity(date_cands.len() + sym_cands.len() + eng_cands.len());
+        let mut extra: Vec<ScoredCandidate> = Vec::with_capacity(
+            date_cands.len() + sym_cands.len() + eng_cands.len() + tool_cands.len(),
+        );
         for (i, text) in date_cands.iter().enumerate() {
             extra.push(ScoredCandidate {
                 cand: date_candidate(text, i, raw),
@@ -1029,6 +1213,15 @@ pub(crate) fn generate(
             });
         }
         for cand in eng_cands {
+            extra.push(ScoredCandidate {
+                cand,
+                raw_end: raw.len() as u32,
+                canonical: None,
+                learn_text: None,
+                commit_text: None,
+            });
+        }
+        for cand in tool_cands {
             extra.push(ScoredCandidate {
                 cand,
                 raw_end: raw.len() as u32,
@@ -1115,6 +1308,10 @@ pub(crate) fn generate(
         }
         // 英文精确词与混输词：有拼音切分时没有前缀补全；混输基准 0 分、英文精确沉底（中文优先）。
         for cand in eng_cands {
+            add_candidate(&mut scratch.map, cand, raw.len() as u32, None);
+        }
+        // 内置小工具候选（整串触发：金额大写/计算器/UUID/Unicode/农历）。
+        for cand in tool_cands {
             add_candidate(&mut scratch.map, cand, raw.len() as u32, None);
         }
     });
@@ -1643,8 +1840,8 @@ fn translate_path<'a>(
                         }
                         user_records.sort_by(|a, b| {
                             b.rec
-                                .count
-                                .cmp(&a.rec.count)
+                                .score_base()
+                                .cmp(&a.rec.score_base())
                                 .then_with(|| a.rec.text.cmp(&b.rec.text))
                         });
                     }
@@ -1706,7 +1903,7 @@ fn translate_path<'a>(
                     let mut score = hit.base as i64;
                     let mut used_user = false;
                     if let Some(rec) = user_records.iter().find(|r| r.rec.text == text) {
-                        score += user_bonus(rec.rec.count);
+                        score += rec.rec.score_bonus();
                         used_user = true;
                     }
                     let mut es = edge_score(score as i32, single)
@@ -1762,7 +1959,7 @@ fn translate_path<'a>(
                 for uh in user_records.iter().take(3) {
                     let rec = &uh.rec;
                     let single = crate::rank::is_one_char(&rec.text);
-                    let mut es = edge_score(user_base_score(rec.count) as i32, single)
+                    let mut es = edge_score(rec.score_base() as i32, single)
                         - FUZZY_SYLLABLE_PENALTY * uh.cost as i64;
                     if let Some(u) = user {
                         let key_ids = user_canonical(&hits, uh).unwrap_or(span_ids);

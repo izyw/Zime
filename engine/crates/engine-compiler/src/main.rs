@@ -29,8 +29,8 @@ use engine_core::pinyin::{segment, syllable_count, syllable_id, syllable_str};
 use engine_core::rank::score_from_weight;
 use engine_core::types::{CodecKind, SchemaId, WorkspaceOptions};
 use engine_core::user::{
-    normalize_phrase_code, normalize_phrase_text, parse_code_syllables, tsv_escape, UserOverlay,
-    PHRASE_MAX,
+    demote_legacy_single_count, normalize_phrase_code, normalize_phrase_text,
+    parse_code_syllables, tsv_escape, UserOverlay, PHRASE_MAX,
 };
 
 const TOOL: &str = concat!("engine-compiler ", env!("CARGO_PKG_VERSION"));
@@ -432,11 +432,18 @@ fn auto_pinyin(table: &CharTable, text: &str) -> Option<Vec<Vec<String>>> {
     Some(out)
 }
 
+/// 词典条目：分数 + 是否来自占位权重短语库（`ext` / `tencent`）。
+#[derive(Clone, Copy)]
+struct DictEntry {
+    score: i32,
+    phrase_lib: bool,
+}
+
 /// 去重后的词条：ids → 文本 → 分数（先出现的权重生效，按 import 顺序）。
 #[derive(Default)]
 struct Collected {
     /// 键按 id 序列字典序排序（BTreeMap 的键是 Vec<u16>）。
-    by_key: BTreeMap<Vec<u16>, BTreeMap<String, i32>>,
+    by_key: BTreeMap<Vec<u16>, BTreeMap<String, DictEntry>>,
     skipped_bad_syllable: u64,
     skipped_auto_missing: u64,
     skipped_empty: u64,
@@ -454,8 +461,13 @@ const MAX_TEXT_BYTES: usize = u16::MAX as usize;
 const PHRASE_PRIOR_WEIGHT: u32 = 100_000;
 const PHRASE_LIBS: &[&str] = &["ext", "tencent"];
 
+/// 词频校准的档差（定点分 1.0 = 4096）。同键组内按词频排出的名次每落后一名扣一档；
+/// 档差 1 个定点单位（1/4096 分），只决定同键候选的先后，不改变词条在跨键路径上的量级，
+/// 也保证同键上百个同音词时分数不会下溢。
+const PHRASE_LM_TIER_STEP: i32 = 1;
+
 impl Collected {
-    fn insert(&mut self, ids: Vec<u16>, text: &str, score: i32) {
+    fn insert(&mut self, ids: Vec<u16>, text: &str, score: i32, phrase_lib: bool) {
         if text.is_empty() {
             self.skipped_empty += 1;
             return;
@@ -465,7 +477,9 @@ impl Collected {
             return;
         }
         let key_entry = self.by_key.entry(ids).or_default();
-        key_entry.entry(text.to_string()).or_insert(score);
+        key_entry
+            .entry(text.to_string())
+            .or_insert(DictEntry { score, phrase_lib });
     }
 }
 
@@ -523,7 +537,7 @@ fn collect_dicts(dicts: Vec<(RawDict, String)>) -> Result<Collected, String> {
                     out.skipped_bad_syllable += 1;
                     continue;
                 }
-                out.insert(ids, text, score);
+                out.insert(ids, text, score, phrase_lib);
             } else {
                 // 无注音：按字表自动注音
                 match auto_pinyin(&table, text) {
@@ -541,7 +555,7 @@ fn collect_dicts(dicts: Vec<(RawDict, String)>) -> Result<Collected, String> {
                                 }
                             }
                             if !bad && !ids.is_empty() {
-                                out.insert(ids, text, score);
+                                out.insert(ids, text, score, phrase_lib);
                             }
                         }
                     }
@@ -551,6 +565,135 @@ fn collect_dicts(dicts: Vec<(RawDict, String)>) -> Result<Collected, String> {
         }
     }
     Ok(out)
+}
+
+/// 词频资产（`assets/lm/zh_wordfreq.tsv`，jieba dict.txt 派生的中文 unigram 词频）解析：
+/// 每行 `词<TAB>词频`，`#` 开头与空行跳过；格式错误直接报错（不静默丢数据）。
+fn parse_wordfreq(text: &str) -> Result<HashMap<String, u32>, String> {
+    let mut out: HashMap<String, u32> = HashMap::new();
+    for (idx, raw) in text.lines().enumerate() {
+        let line = raw.trim_end_matches('\r');
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split('\t');
+        let word = parts.next().unwrap_or("").trim();
+        let Some(freq_raw) = parts.next() else {
+            return Err(format!("词频资产第 {} 行缺列（应为 词<TAB>词频）", idx + 1));
+        };
+        let freq: u32 = freq_raw
+            .trim()
+            .parse()
+            .map_err(|_| format!("词频资产第 {} 行词频不是非负整数：{freq_raw}", idx + 1))?;
+        if !word.is_empty() && freq > 0 {
+            out.entry(word.to_string()).or_insert(freq);
+        }
+    }
+    Ok(out)
+}
+
+/// 词频校准统计（构建报告用）。
+#[derive(Default)]
+struct LmStats {
+    /// 加载的词频条目数（0 = 未找到词频资产，未做校准）。
+    terms: u64,
+    /// 发生改动的同键组数。
+    keys_calibrated: u64,
+    /// 因压过真实权重词条而被降权的占位词条数。
+    demoted: u64,
+    /// 全占位组内按词频重排的占位词条数。
+    reordered: u64,
+}
+
+/// 占位权重词条的同码词频校准（编译期一次性，运行期零开销、零额外内存）。
+///
+/// 背景：`ext` / `tencent` 两库的权重是“存在性”占位值（统一 `PHRASE_PRIOR_WEIGHT`），
+/// 同码竞争时只能按文本字节序，会出现“生僻/笔误占位短语压过真实高频词”：
+/// `chuliqi` 出力气 > 处理器（两者皆占位，同分比字节序）、
+/// `shunqiziran` 顺气自然 > 顺其自然（占位 100_000 压过 base 25600）。
+/// 校准只作用于 `phrase_lib` 词条，不触碰 `base` / `zime_extra` 等真实权重词条：
+/// 1) 同键组里占位词条压过真实词条（占位分 > 真实最高分）且该组真实词在词频表里
+///    有记录（f>0）时，占位词条整体降到真实最高分之下并按词频排序；
+///    真实词无词频记录时整组不动（保留口语长尾的占位短语先手）；
+/// 2) 同键组里全是占位词条时，按词频（未知记 0）排序，未知/低频排后；
+/// 3) 词频只在同键组内决定先后（档差 1 个定点单位 = 1/4096 分），不改跨键量级。
+fn calibrate_phrase_lm(collected: &mut Collected, freq: &HashMap<String, u32>) -> LmStats {
+    let mut stats = LmStats {
+        terms: freq.len() as u64,
+        ..Default::default()
+    };
+    let prior_score = score_from_weight(PHRASE_PRIOR_WEIGHT);
+    for map in collected.by_key.values_mut() {
+        if !map.values().any(|e| e.phrase_lib) {
+            continue;
+        }
+        let has_real = map.values().any(|e| !e.phrase_lib);
+        let mut placeholders: Vec<(String, u32)> = map
+            .iter()
+            .filter(|(_, e)| e.phrase_lib)
+            .map(|(text, _)| (text.clone(), freq.get(text).copied().unwrap_or(0)))
+            .collect();
+        placeholders.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.0.as_bytes().cmp(b.0.as_bytes()))
+        });
+        let mut demoted = false;
+        let mut reordered = false;
+        if has_real {
+            let max_real = map
+                .values()
+                .filter(|e| !e.phrase_lib)
+                .map(|e| e.score)
+                .max()
+                .unwrap_or(prior_score);
+            // 只有同键真实词本身在词频表里有记录（f>0）时，才认定占位词是“压错”并降权。
+            // 像「你好吗」这类 base 长尾口语（词频表未收录，f=0）保留占位短语（tencent 的
+            // 「你好嘛」）先手，符合会话脚本 `nihaoma → 你好嘛|你好吗|你好马` 的既有行为。
+            let real_has_freq = map
+                .iter()
+                .any(|(t, e)| !e.phrase_lib && freq.get(t).copied().unwrap_or(0) > 0);
+            if prior_score > max_real && real_has_freq {
+                demoted = true;
+            } else {
+                // 有真实词竞争但不满足降权条件：整组保持原样（不动占位词，也不重排）。
+                continue;
+            }
+        } else {
+            // 纯占位组：>=2 个占位词且词频不全相同才按词频重排。
+            if placeholders.len() < 2 {
+                continue;
+            }
+            let top_freq = placeholders[0].1;
+            if placeholders.iter().all(|p| p.1 == top_freq) {
+                continue;
+            }
+            reordered = true;
+        }
+        let max_real = map
+            .values()
+            .filter(|e| !e.phrase_lib)
+            .map(|e| e.score)
+            .max();
+        for (rank, (text, _)) in placeholders.iter().enumerate() {
+            let tier = rank as i32 * PHRASE_LM_TIER_STEP;
+            let new_score = if demoted {
+                max_real.unwrap_or(prior_score) - PHRASE_LM_TIER_STEP - tier
+            } else {
+                prior_score - tier
+            }
+            .max(0);
+            if let Some(e) = map.get_mut(text) {
+                e.score = new_score;
+            }
+        }
+        stats.keys_calibrated += 1;
+        if demoted {
+            stats.demoted += placeholders.len() as u64;
+        } else if reordered {
+            stats.reordered += placeholders.len() as u64;
+        }
+    }
+    stats
 }
 
 fn put_u16(b: &mut [u8], off: usize, v: u16) {
@@ -709,7 +852,7 @@ fn encode_lex(collected: &Collected) -> Result<(Vec<u8>, Vec<u8>), String> {
     let mut total_entries: usize = 0;
     for (ids, words_map) in &collected.by_key {
         // 同键内：分数降序 → 文本字节序升序（确定性）
-        let mut list: Vec<(&String, i32)> = words_map.iter().map(|(t, s)| (t, *s)).collect();
+        let mut list: Vec<(&String, i32)> = words_map.iter().map(|(t, e)| (t, e.score)).collect();
         list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.as_bytes().cmp(b.0.as_bytes())));
         if list.len() > u16::MAX as usize {
             return Err(format!("同一个键下词条过多（{}）", list.len()));
@@ -1946,6 +2089,7 @@ struct BuildReport {
     skipped_auto_missing: u64,
     skipped_empty: u64,
     skipped_long_text: u64,
+    lm: LmStats,
     schema_hash: [u8; 32],
     content_hash: [u8; 32],
     elapsed_ms: u128,
@@ -1979,7 +2123,24 @@ fn build_into(
             .to_string();
         dicts.push((d, stem));
     }
-    let collected = collect_dicts(dicts)?;
+    let mut collected = collect_dicts(dicts)?;
+    // 占位权重词条（ext / tencent）的同码词频校准：读取引擎资产 `lm/zh_wordfreq.tsv`；
+    // 资产缺失时跳过（保持旧行为），不报错；正常仓库与 --assets 均可解析到。
+    let lm_stats = if let Some(dir) = resolve_assets(assets) {
+        let p = dir.join("lm").join("zh_wordfreq.tsv");
+        if p.is_file() {
+            let text = fs::read_to_string(&p)
+                .map_err(|e| format!("读取 {} 失败：{e}", p.display()))?;
+            let freq = parse_wordfreq(&text)?;
+            calibrate_phrase_lm(&mut collected, &freq)
+        } else {
+            eprintln!("提示：未找到 {}，跳过占位词条词频校准", p.display());
+            LmStats::default()
+        }
+    } else {
+        eprintln!("提示：未找到引擎资产目录，跳过占位词条词频校准");
+        LmStats::default()
+    };
     let total_entries: u64 = collected.by_key.values().map(|m| m.len() as u64).sum();
     let key_count = collected.by_key.len() as u64;
     let (lex_bytes, abbrev_bytes) = encode_lex(&collected)?;
@@ -2176,6 +2337,7 @@ fn build_into(
         skipped_auto_missing: collected.skipped_auto_missing,
         skipped_empty: collected.skipped_empty,
         skipped_long_text: collected.skipped_long_text,
+        lm: lm_stats,
         schema_hash: lex_hash,
         content_hash,
         elapsed_ms: t0.elapsed().as_millis(),
@@ -2211,6 +2373,10 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     println!(
         "跳过：无效/空音节 {}，自动注音缺字 {}，空文本 {}，超长 {}",
         rep.skipped_bad_syllable, rep.skipped_auto_missing, rep.skipped_empty, rep.skipped_long_text
+    );
+    println!(
+        "词频校准：词频条目 {}，改分同键组 {}（降占位 {} 条，重排 {} 条）",
+        rep.lm.terms, rep.lm.keys_calibrated, rep.lm.demoted, rep.lm.reordered
     );
     println!("词典 sha256：{}", hex(&rep.schema_hash));
     println!("内容 sha256：{}", hex(&rep.content_hash));
@@ -2621,6 +2787,9 @@ fn code_of(ids: &[u16]) -> String {
 #[derive(Default)]
 struct MigrateData {
     words: BTreeMap<(String, String), u32>,
+    /// 旧 `userfreq.tsv` 来源的单字已学词（code, word）：导入引擎时按弱记录降权，
+    /// 不提供用户基线；若同一 (code, word) 已有正常来源则不标弱。
+    weak_words: BTreeSet<(String, String)>,
     pins: BTreeSet<(String, String)>,
     erases: BTreeSet<(String, String)>,
     phrases: Vec<(String, String)>,
@@ -3254,6 +3423,8 @@ fn process_userfreq(
     }
     let mut unmapped_samples: Vec<(String, u32)> = Vec::new();
     let mut erased_skips = 0usize;
+    let mut single_words = 0usize;
+    let mut single_demoted = 0usize;
     for (word, count) in &freq {
         let codes = resolve_word_codes(word, lex, &data.word_codes);
         if codes.is_empty() {
@@ -3263,6 +3434,15 @@ fn process_userfreq(
             }
             continue;
         }
+        // 旧 userfreq 单字降权：整包频次不能以正常学习权重压过词典单字排序。
+        // 计数压缩 16 倍，并记入 weak_words → 导入引擎为弱记录（无用户基线、加分 1/8）。
+        let single = word.chars().count() == 1;
+        let eff_count = if single {
+            single_words += 1;
+            demote_legacy_single_count(*count)
+        } else {
+            *count
+        };
         let mut any_written = false;
         let mut any_erased = false;
         for ids in &codes {
@@ -3272,9 +3452,14 @@ fn process_userfreq(
                 any_erased = true;
                 continue;
             }
-            let slot = data.words.entry(key).or_insert(0);
-            if *count > *slot {
-                *slot = *count;
+            let was_present = data.words.contains_key(&key);
+            let slot = data.words.entry(key.clone()).or_insert(0);
+            if eff_count > *slot {
+                *slot = eff_count;
+            }
+            if single && !was_present {
+                data.weak_words.insert((key.0, key.1));
+                single_demoted += 1;
             }
             any_written = true;
         }
@@ -3288,6 +3473,8 @@ fn process_userfreq(
     rep.extra.push(("zero_count", zero_skips.to_string()));
     rep.extra.push(("skipped_erased", erased_skips.to_string()));
     rep.extra.push(("unique_words", freq.len().to_string()));
+    rep.extra.push(("single_char_words", single_words.to_string()));
+    rep.extra.push(("single_char_demoted", single_demoted.to_string()));
     {
         let mut arr = String::from("[");
         for (i, (w, c)) in unmapped_samples.iter().enumerate() {
@@ -3766,7 +3953,11 @@ fn cmd_migrate(args: &[String]) -> Result<ExitCode, String> {
     for ((code, word), count) in &data.words {
         let ids = parse_code_syllables(code)
             .ok_or_else(|| format!("内部错误：规范码无法解析 {code:?}"))?;
-        overlay.merge_record(&ids, word, (*count).max(1));
+        if data.weak_words.contains(&(code.clone(), word.clone())) {
+            overlay.merge_record_weak(&ids, word, (*count).max(1));
+        } else {
+            overlay.merge_record(&ids, word, (*count).max(1));
+        }
     }
     for (code, word) in &data.pins {
         let ids = parse_code_syllables(code)

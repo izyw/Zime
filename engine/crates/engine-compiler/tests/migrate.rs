@@ -872,3 +872,85 @@ fn migrate_bad_lines_listing_is_truncated_at_200() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn migrate_userfreq_single_char_is_demoted_weak() {
+    let root = test_root("freq-single");
+    let legacy = root.join("legacy");
+    copy_dir(&fixtures_dir(), &legacy);
+    let data_src = legacy.join("dict_source");
+    let data = root.join("data");
+    let build = run(&[
+        "build",
+        "--source",
+        data_src.to_str().unwrap(),
+        "--out",
+        data.to_str().unwrap(),
+    ]);
+    assert_ok(&build, "build(dict_source)");
+    let ws = Workspace::open(&data).expect("打开编译产物失败");
+
+    // 默认（无用户层）输入 xin 的词典首位与一个非首位单字候选。
+    let base_first;
+    let second;
+    {
+        let mut s0 = new_session(&ws, None);
+        let out = feed(&mut s0, "xin");
+        base_first = out.page[0].text.clone();
+        second = out
+            .page
+            .iter()
+            .find(|c| c.text.chars().count() == 1 && c.text != base_first)
+            .map(|c| c.text.clone())
+            .expect("xin 候选里应有非首位的单字");
+    }
+    // 旧 userfreq.tsv：单字给 800 次（降权后 1 + (800-1)/16 = 50），另加一个多字词保持正常导入。
+    write(
+        &legacy.join("userfreq.tsv"),
+        &format!("{second}\t800\n上海\t12\n"),
+    );
+
+    let out1 = root.join("out1");
+    let r1 = run(&[
+        "migrate",
+        "--legacy-user",
+        legacy.to_str().unwrap(),
+        "--out",
+        out1.to_str().unwrap(),
+        "--data",
+        data.to_str().unwrap(),
+    ]);
+    assert_ok(&r1, "migrate(single)");
+    let report = fs::read_to_string(out1.join("migrate-report.json")).unwrap();
+    let freq = &source_slices(&report, "userfreq")[0];
+    assert_eq!(field_int(freq, "single_char_words"), 1, "{freq}");
+    assert_eq!(field_int(freq, "single_char_demoted"), 1, "{freq}");
+    let ts = fs::read_to_string(out1.join("user.tsv")).unwrap();
+    let weak_line = ts
+        .lines()
+        .find(|l| l.starts_with(&format!("word\t{second}\t")))
+        .unwrap_or_else(|| panic!("user.tsv 缺少弱单字行：{ts}"));
+    let cols: Vec<&str> = weak_line.split('\t').collect();
+    assert_eq!(cols.len(), 7, "弱记录应带 7 列（含 weak 标记）：{weak_line}");
+    assert_eq!(cols[3], "50", "单字计数降权 16 倍：{weak_line}");
+    assert_eq!(cols[6], "1", "第 7 列 weak=1：{weak_line}");
+    // 非单字行保持 4 列普通 word 行
+    assert!(
+        ts.lines().any(|l| l == "word\t上海\tshang hai\t12"),
+        "多字词应正常导入：{ts}"
+    );
+
+    // 导入引擎后：弱单字不压过词典默认首位。
+    let user = UserOverlay::new();
+    let rep = user.import_tsv(&ts).expect("导入 user.tsv 失败");
+    assert!(rep.words >= 2, "至少导入单字+多字两行：{rep:?}");
+    let mut sw = new_session(&ws, Some(user));
+    let out = feed(&mut sw, "xin");
+    assert_eq!(
+        out.page[0].text,
+        base_first,
+        "弱单字不应压过词典默认首位（second={second}）：{:?}",
+        texts(&out)
+    );
+    let _ = fs::remove_dir_all(&root);
+}

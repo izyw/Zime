@@ -185,6 +185,7 @@ fn source_str(s: CandidateSource) -> &'static str {
         CandidateSource::BuiltinPhrase => "phrase",
         CandidateSource::EnglishLexicon => "english",
         CandidateSource::DateRule => "date",
+        CandidateSource::ToolRule => "tool",
         CandidateSource::SymbolTable => "symbol",
         CandidateSource::EmojiTable => "emoji",
         _ => "other",

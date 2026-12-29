@@ -77,6 +77,13 @@ pub const ENGLISH_PREFIX_BASE: i64 = -10 * Score::SCALE;
 /// 保证中文候选与全部生僻字都排在英文前缀补全之前，不改变首屏与中文覆盖。
 pub const SHORT_ENGLISH_PREFIX_BASE: i64 = -20 * Score::SCALE;
 
+/// 单字母输入（无完整音节切分，如 `b`/`z`/`v`）的常用汉字加成。
+/// 单字母原本只能取到英文前缀补全（基准 −10×SCALE）；从此键下的单字词条按词典权重
+/// 加 `SINGLE_LETTER_BOOST`，最低档 `ln(1)−16×SCALE+10×SCALE = −6×SCALE`，
+/// 与英文精确词（−6×SCALE）同分时词典来源先验在前，整体稳定高于英文前缀补全；
+/// 最高档约 7.8×SCALE，仍低于精确符号 18×SCALE、日期 24×SCALE 与短语 40×SCALE。
+pub const SINGLE_LETTER_BOOST: i64 = 10 * Score::SCALE;
+
 /// 不完整拼音前缀（P3 真机修复）：无完整切分、但可解释为「完整音节 + 末尾未完成音节前缀」
 /// 时，所有前缀候选统一下沉 1×SCALE（尾音节尚未输入完整，信息不完整）。使中英混输精确
 /// 命中（0 分，如 `gaibug`→改bug 压过 改不改）与英文精确（−6×SCALE）在仅完整部分命中时
@@ -110,6 +117,11 @@ pub const PIN_BOOST: i64 = 56 * Score::SCALE;
 /// 低于置顶分组（≥60×SCALE）——对应“置顶 > 自定义短语精确命中 > 其他”。
 pub const PHRASE_BASE_SCORE: i64 = 40 * Score::SCALE;
 
+/// 内置小工具（农历/数字金额大写/计算器/UUID/Unicode）触发候选基准分，逐条递减 1。
+/// 取 26×SCALE：高于日期 24×SCALE、符号 18×SCALE 与英文精确 −6×SCALE，
+/// 低于自定义短语 40×SCALE 与置顶；触发词均不与合法拼音切分冲突（整串命中即唯一来源）。
+pub const TOOL_BASE_SCORE: i64 = 26 * Score::SCALE;
+
 #[inline]
 pub fn edge_score(entry_score: i32, single_char: bool) -> i64 {
     entry_score as i64
@@ -129,8 +141,9 @@ pub fn source_rank(src: CandidateSource) -> u8 {
         CandidateSource::Dictionary => 3,
         CandidateSource::EnglishLexicon => 4,
         CandidateSource::DateRule => 5,
-        CandidateSource::SymbolTable => 6,
-        CandidateSource::EmojiTable => 7,
+        CandidateSource::ToolRule => 6,
+        CandidateSource::SymbolTable => 7,
+        CandidateSource::EmojiTable => 8,
     }
 }
 
@@ -143,8 +156,9 @@ fn source_id(src: CandidateSource) -> u8 {
         CandidateSource::BuiltinPhrase => 3,
         CandidateSource::EnglishLexicon => 4,
         CandidateSource::DateRule => 5,
-        CandidateSource::SymbolTable => 6,
-        CandidateSource::EmojiTable => 7,
+        CandidateSource::ToolRule => 6,
+        CandidateSource::SymbolTable => 7,
+        CandidateSource::EmojiTable => 8,
     }
 }
 

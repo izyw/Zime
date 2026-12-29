@@ -2602,14 +2602,369 @@ fn candidate_span_invariants_match_source_semantics() {
                 }
             }
             if codec == CodecKind::Full && (raw == "h" || raw == "j") {
+                // 单字母先给常用汉字（single_letter_candidates），英文前缀补全顺延到后续页：
+                // 逐页收集整条流，断言有常用汉字、有英文前缀候选（span 整串），且汉字在前。
+                let mut stream = out.page.clone();
+                let mut cur = out.clone();
+                while cur.page_info.has_next {
+                    cur = s.step(Event::Page { delta: 1 });
+                    stream.extend(cur.page.iter().cloned());
+                }
+                let first_cjk = stream.iter().position(|c| {
+                    c.source == CandidateSource::Dictionary
+                        && c.kind == CandidateKind::SingleChar
+                        && c.span == Span::new(0, raw_bytes)
+                });
+                let eng_idx = stream.iter().position(|c| {
+                    c.source == CandidateSource::EnglishLexicon
+                        && c.span == Span::new(0, raw_bytes)
+                });
                 assert!(
-                    out.page
-                        .iter()
-                        .any(|c| c.source == CandidateSource::EnglishLexicon
-                            && c.span == Span::new(0, raw_bytes)),
-                    "全拼单字母 {raw} 应有英文前缀候选且 span=(0, {raw_bytes})"
+                    first_cjk.is_some(),
+                    "全拼单字母 {raw} 应有常用汉字候选"
+                );
+                let eng_idx = eng_idx.unwrap_or_else(|| {
+                    panic!("全拼单字母 {raw} 应有英文前缀候选且 span=(0, {raw_bytes})")
+                });
+                assert!(
+                    first_cjk.unwrap() < eng_idx,
+                    "全拼单字母 {raw} 常用汉字应排在英文前缀候选之前"
                 );
             }
         }
     }
+}
+
+#[test]
+fn single_letter_cjk_rules() {
+    let Some(ws) = open_ws() else { return };
+    // 全拼单字母：除 i/u/v（拼音没有这些音节首字母）外，23 个字母都应给出常用汉字，
+    // 且汉字在前、英文前缀补全在后（single_letter_candidates / SINGLE_LETTER_BOOST）。
+    for b in b'a'..=b'z' {
+        let raw = (b as char).to_string();
+        let mut s = new_session(&ws, 10);
+        let out = feed(&mut s, &raw);
+        let expect_cjk = !matches!(raw.as_str(), "i" | "u" | "v");
+        let has_cjk = out.page.iter().any(|c| {
+            c.source == CandidateSource::Dictionary
+                && c.kind == CandidateKind::SingleChar
+                && c.span == Span::new(0, 1)
+        });
+        assert_eq!(has_cjk, expect_cjk, "单字母 {raw} 首页汉字候选");
+        if !expect_cjk {
+            continue;
+        }
+        assert!(
+            out.page[0].kind == CandidateKind::SingleChar
+                && out.page[0].source == CandidateSource::Dictionary,
+            "单字母 {raw} 首项应为常用汉字：{:?}",
+            texts(&out)
+        );
+        // 首页汉字条数与词典单字数量一致（a/e/o 等单音节字母单字较少，不强求 ≥5）；
+        // 至少字典本身能给出的汉字都应排在英文前缀之前。
+        assert!(
+            out.page
+                .iter()
+                .all(|c| c.kind == CandidateKind::SingleChar
+                    || c.source != CandidateSource::Dictionary),
+            "单字母 {raw} 不应混入非单字词典词：{:?}",
+            texts(&out)
+        );
+        // 整条流：所有汉字单字排在英文前缀之前，英文前缀 span 仍为整串
+        let mut stream = out.page.clone();
+        let mut cur = out.clone();
+        while cur.page_info.has_next {
+            cur = s.step(Event::Page { delta: 1 });
+            stream.extend(cur.page.iter().cloned());
+        }
+        let first_eng = stream
+            .iter()
+            .position(|c| c.source == CandidateSource::EnglishLexicon);
+        let last_cjk = stream.iter().rposition(|c| {
+            c.source == CandidateSource::Dictionary && c.kind == CandidateKind::SingleChar
+        });
+        if let (Some(e), Some(c)) = (first_eng, last_cjk) {
+            assert!(c < e, "单字母 {raw} 常用汉字应排在英文前缀之前");
+            assert_eq!(stream[e].span, Span::new(0, 1));
+        }
+        assert!(out.page.iter().all(|c| c.span == Span::new(0, 1)));
+    }
+    // 学习口径：单字母选汉字按该字完整音节记码（b 首选「把」→ ba），不按字母 b 记码。
+    let user = UserOverlay::new();
+    let mut opts = SessionOptions::default();
+    opts.page_size = 10;
+    let mut s = Session::new(&ws, SchemaId::new("pinyin.full"), opts, Some(user.clone())).unwrap();
+    let out = feed(&mut s, "b");
+    assert_eq!(out.page[0].text, "把");
+    let sel = s.step(Event::Select { index: 0 });
+    let mut recorded: Option<Vec<u16>> = None;
+    for e in &sel.effects {
+        if let Effect::Persist(batch) = e {
+            assert_eq!(batch.entries().len(), 1);
+            assert_eq!(batch.entries()[0].text, "把");
+            recorded = Some(batch.entries()[0].syllables.clone());
+        }
+    }
+    assert_eq!(recorded, Some(vec![syllable_id("ba").unwrap()]));
+}
+
+#[test]
+fn tool_rules_route_and_input_gating() {
+    let Some(ws) = open_ws() else { return };
+    let opts10 = || {
+        let mut o = SessionOptions::default();
+        o.page_size = 10;
+        o
+    };
+    let now = ExternalContext {
+        now: Some(CivilTime {
+            year: 2026,
+            month: 12,
+            day: 30,
+            hour: 9,
+            minute: 0,
+            second: 0,
+            weekday: 3,
+        }),
+        utc_offset_minutes: 480,
+    };
+
+    // 金额大写：`rmb` + 数字 → 4 条（数字小写/大写、金额小写/大写），tool/number、整串 span。
+    let mut s = Session::new(&ws, SchemaId::new("pinyin.full"), opts10(), None).unwrap();
+    let out = feed(&mut s, "rmb1234");
+    assert_eq!(
+        &texts(&out)[..4],
+        &[
+            "一千二百三十四",
+            "壹仟贰佰叁拾肆",
+            "一千二百三十四元整",
+            "壹仟贰佰叁拾肆元整"
+        ]
+    );
+    for c in &out.page[..4] {
+        assert_eq!(c.source, CandidateSource::ToolRule);
+        assert_eq!(c.kind, CandidateKind::Number);
+        assert_eq!(c.span, Span::new(0, 7));
+    }
+    assert_eq!(out.page[0].comment.as_deref(), Some("〔数字小写〕"));
+    let sel = s.step(Event::Select { index: 0 });
+    assert_eq!(
+        commits(&sel),
+        vec![("一千二百三十四", CommitOrigin::Candidate)]
+    );
+    assert_eq!(persist_count(&sel), 0, "工具候选不写入用户层");
+
+    // 旧式 R/r + 数字（大写经小写化）：R123.45 小数金额四类齐全。
+    let mut s = Session::new(&ws, SchemaId::new("pinyin.full"), opts10(), None).unwrap();
+    let out = feed(&mut s, "R123.45");
+    assert_eq!(out.page[0].text, "一百二十三点四五");
+    assert_eq!(out.page[1].text, "壹佰贰拾叁点肆伍");
+    assert_eq!(out.page[2].text, "一百二十三元四角五分");
+    assert_eq!(out.page[3].text, "壹佰贰拾叁元肆角伍分");
+
+    // 计算器：cc + 表达式 → 结果 / 原式=结果；无数字函数表达式也可求值。
+    let mut s = Session::new(&ws, SchemaId::new("pinyin.full"), opts10(), None).unwrap();
+    let out = feed(&mut s, "cc1+2*3");
+    assert_eq!(&texts(&out)[..2], &["7", "1+2*3=7"]);
+    assert_eq!(out.page[0].source, CandidateSource::ToolRule);
+    s.reset();
+    let out = feed(&mut s, "ccln(e)");
+    assert_eq!(&texts(&out)[..2], &["1", "ln(e)=1"]);
+    // 未完成表达式：含工具字符且未命中 → 空流（不回落拼音/英文）。
+    s.reset();
+    let out = feed(&mut s, "cc1+");
+    assert!(texts(&out).is_empty(), "未完成表达式应空流：{:?}", texts(&out));
+
+    // Unicode：u/U + 十六进制（≥2 位）。
+    let mut s = Session::new(&ws, SchemaId::new("pinyin.full"), opts10(), None).unwrap();
+    let out = feed(&mut s, "u4f60");
+    assert_eq!(texts(&out), vec!["你"]);
+    assert_eq!(out.page[0].comment.as_deref(), Some("U+4F60"));
+    assert_eq!(out.page[0].kind, CandidateKind::Symbol);
+    let mut s = Session::new(&ws, SchemaId::new("pinyin.full"), opts10(), None).unwrap();
+    assert_eq!(texts(&feed(&mut s, "U4F60")), vec!["你"]);
+    let mut s = Session::new(&ws, SchemaId::new("pinyin.full"), opts10(), None).unwrap();
+    assert!(texts(&feed(&mut s, "u0001")).is_empty(), "控制字符不产出");
+
+    // 农历：nl 今日（需注入时间）、nl+YYYYMMDD 指定日、N+YYYYMMDD 旧式兼容。
+    let mut s = Session::new(&ws, SchemaId::new("pinyin.full"), opts10(), None).unwrap();
+    s.set_context(now);
+    let out = feed(&mut s, "nl");
+    assert_eq!(out.page[0].text, "丙午马年十一月廿二");
+    assert_eq!(out.page[0].comment.as_deref(), Some("星期三"));
+    assert_eq!(out.page[0].kind, CandidateKind::Date);
+    s.reset();
+    let out = feed(&mut s, "nl20261230");
+    assert_eq!(out.page[0].text, "丙午马年十一月廿二");
+    let mut s = Session::new(&ws, SchemaId::new("pinyin.full"), opts10(), None).unwrap();
+    s.set_context(now);
+    assert_eq!(texts(&feed(&mut s, "N20261230"))[0], "丙午马年十一月廿二");
+    // 未注入时间：nl 不产出农历（回落普通英文/拼音路径，不空流）。
+    let mut s = Session::new(&ws, SchemaId::new("pinyin.full"), opts10(), None).unwrap();
+    let out = feed(&mut s, "nl");
+    assert!(out.page.iter().all(|c| c.source != CandidateSource::ToolRule));
+
+    // UUID：uuid 首项为工具 UUID v4（36 位小写 8-4-4-4-12），tool/other。
+    let mut s = Session::new(&ws, SchemaId::new("pinyin.full"), opts10(), None).unwrap();
+    let out = feed(&mut s, "uuid");
+    let u = out.page[0].text.as_str();
+    assert_eq!(u.len(), 36);
+    assert_eq!(out.page[0].source, CandidateSource::ToolRule);
+    assert_eq!(out.page[0].kind, CandidateKind::Other);
+    let parts: Vec<&str> = u.split('-').collect();
+    assert_eq!(
+        parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+        vec![8, 4, 4, 4, 12]
+    );
+    assert!(u.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'));
+    assert!(u.bytes().all(|b| !b.is_ascii_uppercase()));
+    assert_eq!(u.as_bytes()[14], b'4');
+    assert!(matches!(u.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
+    // 同一输入停留期间 UUID 稳定：改每页条数触发重算，首项不变。
+    let before = out.page[0].text.clone();
+    let out = s.set_option(OptionChange::PageSize(9));
+    assert_eq!(out.page[0].text, before);
+    // 新会话重新进入 uuid → 生成新值。
+    let mut s2 = Session::new(&ws, SchemaId::new("pinyin.full"), opts10(), None).unwrap();
+    let out2 = feed(&mut s2, "uuid");
+    assert_ne!(out2.page[0].text, before, "新会话应重新生成 UUID");
+
+    // 输入门控：非工具态下数字/符号仍 Beep（ni!、nihao1 等既有行为不变）。
+    let mut s = Session::new(&ws, SchemaId::new("pinyin.full"), opts10(), None).unwrap();
+    let out = s.step(Event::Text(Arc::from("1")));
+    assert!(out.effects.iter().any(|e| matches!(e, Effect::Beep)));
+    assert!(out.preedit.is_none());
+    let _ = feed(&mut s, "ni");
+    for ch in ["!", "1", "/", "^", "(", ")", "."] {
+        let out = s.step(Event::Text(Arc::from(ch)));
+        assert!(
+            out.effects.iter().any(|e| matches!(e, Effect::Beep)),
+            "非工具态 {ch:?} 应 Beep"
+        );
+        assert_eq!(out.preedit.as_ref().unwrap().raw, "ni");
+    }
+    // 工具态放行：rmb 后可键入数字，组串逐字推进到 rmb1。
+    let mut s = Session::new(&ws, SchemaId::new("pinyin.full"), opts10(), None).unwrap();
+    let _ = feed(&mut s, "rmb");
+    let out = s.step(Event::Text(Arc::from("1")));
+    assert!(out.effects.iter().all(|e| !matches!(e, Effect::Beep)));
+    assert_eq!(out.preedit.as_ref().unwrap().raw, "rmb1");
+    // 工具态表达式可含运算符。
+    let mut s = Session::new(&ws, SchemaId::new("pinyin.full"), opts10(), None).unwrap();
+    let _ = feed(&mut s, "cc");
+    for ch in ["1", "+", "2", "*", "(", "3", ")"] {
+        let out = s.step(Event::Text(Arc::from(ch)));
+        assert!(
+            out.effects.iter().all(|e| !matches!(e, Effect::Beep)),
+            "工具态 {ch:?} 不应 Beep"
+        );
+    }
+    assert_eq!(
+        s.step(Event::Text(Arc::from("1"))).preedit.as_ref().unwrap().raw,
+        "cc1+2*(3)1"
+    );
+}
+
+#[test]
+fn user_time_decay_and_negative_feedback() {
+    let Some(ws) = open_ws() else { return };
+    let now = CivilTime {
+        year: 2026,
+        month: 12,
+        day: 30,
+        hour: 9,
+        minute: 0,
+        second: 0,
+        weekday: 3,
+    };
+    let now2 = CivilTime {
+        year: 2028,
+        month: 12,
+        day: 30,
+        ..now
+    };
+    let day = engine_core::user::civil_day(&now);
+    let ni = syllable_id("ni").unwrap();
+    let hao = syllable_id("hao").unwrap();
+    let ni_hao = vec![ni, hao];
+    let mut opts = SessionOptions::default();
+    opts.page_size = 10;
+
+    // 负反馈：用户层高频「拟好」压过词典「你好」；选「你好」后「拟好」被记一次跳过。
+    let user = UserOverlay::new();
+    user.record_at(&ni_hao, "拟好", 2, day);
+    let mut s = Session::new(&ws, SchemaId::new("pinyin.full"), opts, Some(user.clone())).unwrap();
+    s.set_context(ExternalContext {
+        now: Some(now),
+        utc_offset_minutes: 480,
+    });
+    let out = feed(&mut s, "nihao");
+    assert_eq!(out.page[0].text, "拟好", "已学词应排在词典前：{:?}", texts(&out));
+    let pos = out
+        .page
+        .iter()
+        .position(|c| c.text == "你好")
+        .expect("候选里应有「你好」");
+    assert!(pos > 0, "「你好」应排在「拟好」之后");
+    let sel = s.step(Event::Select { index: pos as u16 });
+    assert_eq!(
+        commits(&sel),
+        vec![("你好", CommitOrigin::Candidate)],
+        "应提交所选「你好」"
+    );
+    let recs = user.lookup(&ni_hao);
+    let ni_hao_rec = recs.iter().find(|r| r.text == "拟好").unwrap();
+    assert_eq!(ni_hao_rec.neg, 1, "被跳过的已学词应记一次负反馈");
+    let hello = recs.iter().find(|r| r.text == "你好").unwrap();
+    assert_eq!(hello.count, 1, "所选词应学习一次");
+    assert_eq!(hello.last_used_days, day, "选词应写入最后使用日");
+    // 再输入同码：所选「你好」升到首位（被跳过的「拟好」分数下降）。
+    let out = feed(&mut s, "nihao");
+    assert_eq!(
+        out.page[0].text,
+        "你好",
+        "选中并负反馈后「你好」应升首位：{:?}",
+        texts(&out)
+    );
+
+    // 时间衰减：换到两年后，旧学词的有效基线分应下降（此时会话按新 now 刷新）。
+    let before = user
+        .lookup(&ni_hao)
+        .iter()
+        .find(|r| r.text == "你好")
+        .unwrap()
+        .score_base();
+    s.set_context(ExternalContext {
+        now: Some(now2),
+        utc_offset_minutes: 480,
+    });
+    let _ = s.user_changed();
+    let after_recs = user.lookup(&ni_hao);
+    let after = after_recs
+        .iter()
+        .find(|r| r.text == "你好")
+        .unwrap()
+        .score_base();
+    assert!(
+        after < before,
+        "时间衰减后用户词基线分应下降：before={before} after={after}"
+    );
+    assert_eq!(
+        after_recs[0].decay_permille,
+        engine_core::user::decay_permille(day, engine_core::user::civil_day(&now2)),
+        "衰减系数应与当前时间同步"
+    );
+
+    // 弱记录（旧 userfreq 单字降权）不改变词典单字默认首位。
+    let mut s0 = Session::new(&ws, SchemaId::new("pinyin.full"), opts, None).unwrap();
+    let base_first = feed(&mut s0, "ni").page[0].text.clone();
+    let weak_user = UserOverlay::new();
+    weak_user.merge_record_weak(&[ni], "妮", 5000);
+    let mut sw = Session::new(&ws, SchemaId::new("pinyin.full"), opts, Some(weak_user)).unwrap();
+    let out = feed(&mut sw, "ni");
+    assert_eq!(
+        out.page[0].text, base_first,
+        "弱单字记录不应压过词典单字默认排序：{:?}",
+        texts(&out)
+    );
 }

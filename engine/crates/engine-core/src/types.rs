@@ -250,6 +250,7 @@ pub enum CandidateSource {
     BuiltinPhrase,
     EnglishLexicon,
     DateRule,
+    ToolRule,
     SymbolTable,
     EmojiTable,
 }

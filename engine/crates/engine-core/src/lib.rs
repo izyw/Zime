@@ -35,6 +35,18 @@ pub mod punct;
 /// 日期/时间触发词规则（P2，C12）：只依赖注入的 `CivilTime`，不读时钟。
 pub mod date;
 
+/// 内置小工具路由（农历 / 数字金额大写 / 计算器 / UUID / Unicode）。
+pub mod tools;
+
+/// 公历转农历（1901–2100 内置数据表）。
+pub mod lunar;
+
+/// 数字与金额大写（`R`/`r` + 数字）。
+pub mod rmb;
+
+/// 计算器（`cC`/`cc` + 表达式，纯 Rust 求值）。
+pub mod calc;
+
 /// 符号 / Emoji / v 面板数据（P2，C10）：`symbols.bin`、`emoji.bin` 解析与查询。
 pub mod symbols;
 

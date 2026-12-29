@@ -336,6 +336,14 @@ impl Session {
         if !self.dirty {
             return;
         }
+        // 把注入的当前时间同步给用户层（时间衰减）：无 now 时为 0（不衰减）。
+        let now_days = self
+            .context
+            .now
+            .as_ref()
+            .map(crate::user::civil_day)
+            .unwrap_or(0);
+        self.user.set_now_days(now_days);
         // 候选流写回原 `self.candidates` 缓冲（先移出避免与其它字段借用冲突），复用其容量。
         let mut out = std::mem::take(&mut self.candidates);
         let preedit_path = pipeline::generate(
@@ -487,19 +495,27 @@ impl Session {
         }
         // `;` 只属于微软双拼（ing 键）
         let allow_semi = self.codec() == CodecKind::DoublePinyinMs;
-        if !text
-            .bytes()
-            .all(|b| b.is_ascii_alphabetic() || b == b'\'' || (allow_semi && b == b';'))
-        {
-            return self.output(vec![Effect::Beep]);
-        }
-        let lower = text.to_ascii_lowercase();
-        if self.raw.len() + lower.len() > MAX_RAW_CHARS {
-            return self.output(vec![Effect::Beep]);
-        }
+        // 工具触发输入态（`rmb1234` / `cc1+2` / `u4f60` / `nl20261230` 等）下，
+        // 数字与表达式符号可进入组串；其它情况下仍只收字母与分隔符，其余 Beep（契约不变）。
         let pos = (self.cursor as usize).min(self.raw.len());
-        self.raw.insert_str(pos, &lower);
-        self.cursor = (pos + lower.len()) as u16;
+        let mut buf = String::with_capacity(self.raw.len() + text.len());
+        buf.push_str(&self.raw[..pos]);
+        for b in text.bytes() {
+            let low = b.to_ascii_lowercase();
+            if low.is_ascii_alphabetic() || low == b'\'' || (allow_semi && low == b';') {
+                buf.push(low as char);
+            } else if crate::tools::is_tool_input_byte(low) && crate::tools::tool_input_active(&buf) {
+                buf.push(low as char);
+            } else {
+                return self.output(vec![Effect::Beep]);
+            }
+        }
+        buf.push_str(&self.raw[pos..]);
+        if buf.len() > MAX_RAW_CHARS {
+            return self.output(vec![Effect::Beep]);
+        }
+        self.raw = buf;
+        self.cursor = (pos + text.len()) as u16;
         self.page_index = 0;
         self.selected = 0;
         self.dirty = true;
@@ -621,6 +637,44 @@ impl Session {
             text: commit_text,
             origin: CommitOrigin::Candidate,
         }];
+        let day = self
+            .context
+            .now
+            .as_ref()
+            .map(crate::user::civil_day)
+            .unwrap_or(0);
+        // 负反馈：选非首位时，对页内排在前面且可学习的候选各记一次“跳过”
+        // （仅对用户层已有记录的词生效；所选词本次正常学习，重新选中即清零其负反馈）。
+        if self.opts.learn && index > 0 {
+            for i in 0..index as usize {
+                let prev = self.candidates[begin + i].clone();
+                if !matches!(
+                    prev.cand.source,
+                    CandidateSource::Dictionary
+                        | CandidateSource::UserLearned
+                        | CandidateSource::BuiltinPhrase
+                ) {
+                    continue;
+                }
+                let mut prev_end = (prev.raw_end as usize).min(self.raw.len());
+                if self.raw[prev_end..].bytes().all(|b| b == b'\'') {
+                    prev_end = self.raw.len();
+                }
+                let prev_ids = match &prev.canonical {
+                    Some(c) => c.clone(),
+                    None => pipeline::canonical_ids_for(
+                        &self.raw[..prev_end],
+                        prev.cand.span.end as usize,
+                        self.codec(),
+                    ),
+                };
+                if prev_ids.is_empty() {
+                    continue;
+                }
+                let prev_text = prev.learn_text.unwrap_or_else(|| prev.cand.text.clone());
+                self.user.demote(&prev_ids, &prev_text);
+            }
+        }
         // 只有词典/用户类来源参与学习；日期、符号、Emoji、英文等规则/词表候选不写入用户词。
         // 自定义短语（UserPhrase）是显式管理的固定条目，选择时不学习、不产生 Persist。
         let learnable = matches!(
@@ -642,7 +696,7 @@ impl Session {
             if !ids.is_empty() {
                 // Emoji 附加上屏的候选仍按原词学习（避免关闭 Emoji 后用户层里带出表情文本）。
                 let learn_text = item.learn_text.unwrap_or_else(|| text.clone());
-                let count = self.user.record(&ids, &learn_text, 1);
+                let count = self.user.record_at(&ids, &learn_text, 1, day);
                 effects.push(Effect::Persist(LearnBatch::new(vec![LearnEntry {
                     text: learn_text,
                     syllables: ids,

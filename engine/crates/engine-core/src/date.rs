@@ -187,7 +187,7 @@ pub fn chinese_number(n: u32) -> String {
 }
 
 /// 公历日期 → 1970-01-01 起的天数（Howard Hinnant 算法；支持任意年份）。
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y - era * 400; // [0, 399]

@@ -1,13 +1,11 @@
 # 许可与第三方声明（NOTICE）
 
-本仓库是 Zime 拼音引擎的源码仓库。代码双许可（MIT OR Apache-2.0），随仓库分发的数据资产与**不随仓库分发**的编译产物分别说明如下。
+本仓库是 Zime 拼音引擎的源码仓库。代码以 **GPL-3.0**（SPDX：`GPL-3.0-only`）发布，随仓库分发的数据资产与**不随仓库分发**的编译产物分别说明如下。
 
 ## 1. 代码
 
 - 范围：`crates/`（`engine-core` / `engine-compiler` / `engine-cli` / `engine-testkit`）与 `scripts/`。
-- 许可：**MIT OR Apache-2.0**，使用者可任选其一，全文见同目录：
-  - [`LICENSE-MIT`](LICENSE-MIT)
-  - [`LICENSE-APACHE`](LICENSE-APACHE)
+- 许可：**GNU General Public License v3.0（仅第 3 版，SPDX：`GPL-3.0-only`）**，全文见同目录 [`LICENSE`](LICENSE)。
 - 版权：`Copyright (c) 2026 izyw`
 
 ## 2. 随仓库分发的数据资产（`assets/`）
@@ -15,7 +13,8 @@
 | 路径 | 来源 | 许可 | 说明 |
 |---|---|---|---|
 | `assets/opencc/STCharacters.txt`、`assets/opencc/STPhrases.txt` | Open Chinese Convert (OpenCC) 简繁转换词表 | Apache-2.0 | 文件头保留 OpenCC 原始声明；`engine-compiler build` 用其生成 `traditional.bin` |
-| `assets/symbols/symbols.tsv` | 本项目整理 | MIT OR Apache-2.0 | 49 组精确符号码表（与 Zime 宿主符号表同源） |
+| `assets/symbols/symbols.tsv` | 本项目整理 | GPL-3.0-only（随本仓库） | 49 组精确符号码表（与 Zime 宿主符号表同源） |
+| `assets/lm/zh_wordfreq.tsv` | 派生自 jieba `dict.txt`（MIT，`Copyright (c) 2013 Sun Junyi`，https://github.com/fxsjy/jieba） | 上游 MIT（全文见 `assets/lm/LICENSE-jieba.txt`）；随本仓库以 GPL-3.0-only 分发 | 中文 unigram 词频表（136,547 条：原表词频 ≥ 5、含中文、无空白，去重取最大）；`engine-compiler build` 读取，仅用于 `ext` / `tencent` 占位权重词条的同码词频校准 |
 
 > `engine-compiler build --source <词库源目录>` 还会读取词库源目录内的 `default.yaml`（标点）、`symbols_v.yaml`（v 面板分类）、`opencc/emoji.txt`（表情附加）、`en_dicts/*`（英文与混输表）；这些文件由使用者自备，其权利与许可随各自上游。
 
