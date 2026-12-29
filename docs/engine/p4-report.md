@@ -148,3 +148,16 @@
   - **C1 17 条 top1 miss**（`q-c1-0045/0060/0062/0068/0084/0098/0101/0119/0141/0155/0157/0176/0219/0239/0241/0246/0255`）：17 条均为 `require=top7`，top7 命中 100%、`require` 违规 0；其中 12 条在旧基线 `baseline/quality-v1.6.7.json` 中同样 top1 未中（0/12 命中），其余 5 条为 P2 新增用例。分数差：4 条 ≤11 分、2 条并列（`jingli` 经理/经历 23033、`chuliqi` 处理器/出力气 16437），其余为词典词频先验差（2k–10.7k），属近音近义并列的期望偏好，不为此过拟合调排序。
   - **`zime-bench` 压力循环**：在隔离服务（`ZIME_DATA_DIR=E:/test/scratch/zime_stress_iso`，副本配置、空用户层）运行 `zime-bench --trials 20 --md E:/test/scratch/bench_iso.md`，1500 轮（HIDE+CAND+FLIP+COMMIT）6000 次请求 **0 失败**，`[PASS] 无请求失败，句柄/GDI 无泄漏`（句柄 +1、GDI -1）；p3 记录的 750 次失败未再复现。
   - **`zime-voice-cli.rs:59` 警告**：`DecodeResult.trace` 冗余（trace 输出已用局部变量），移除字段与构造项；`cargo check --release --offline -p zime-voice` 0 警告；宿主 `cargo test --release --offline --workspace` 仍 **209 passed / 0 failed**。
+
+## 11. 引擎程序完整性检查（2026-12-29，不升版本号）
+
+- **同步核对**：宿主仓库与独立仓库工作树干净、与 `origin/main` 同步（宿主 `26c1c66`、独立 `477a354`，`rev-list --left-right --count` 均为 `0 0`）。受控文件一一对应：宿主 `engine` 目录 61 个 ↔ 独立仓库非 `docs` 目录 61 个；宿主 `docs/engine` 目录 274 个 ↔ 独立 `docs` 目录 274 个（无缺漏、无多余）。
+- **发现并修复**：
+  - 独立仓库 `docs` 目录中 6 个文档（`README.md`、`acceptance.md`、`api-v0.md`、`design.md`、`p2-report.md`、`p4-report.md`）共 29 处残留宿主路径 `docs/engine` 前缀引用 —— 原因是前几次文档同步直接复制宿主文件，未执行 `prepare_split.py` 的 `rewrite_paths`（初始导入 `9458d97` 中原为 0 处）。已按规则把 `docs/engine` 前缀归一化为 `docs`（含命令示例 `--cases docs/cases/...`，独立仓内可直接运行），归一化后逐字节比对：引擎 61/61、docs 274/274 完全一致。
+  - 独立仓库 `.gitignore` 工作区为 CRLF（宿主 LF）：两仓 `core.autocrlf=true`，git 对象层（`git show HEAD:.gitignore`）本均为 LF，属检出形态差异；已把工作区重写为 LF，git 内容层两仓一致。
+  - 清理 ignored 残留：独立仓库 `target/`（104 MB 构建产物）；宿主 `__pycache__` 无残留。
+- **约束与构建复验**：
+  - 禁用名 `rime`：宿主 `engine/` 文件名与内容 0 命中；独立仓库非 `docs/` 区域 0 命中（`docs/` 内命中仅历史记录、旧引擎对拍口径、基线快照与迁移夹具 `docs/cases/fixtures/migrate/rime/`，属应保留资料）。
+  - 脚本语法：`prepare_split.py`、`accept.py`、`gen_double_pinyin.py` `py_compile` 通过（临时缓存前缀，不污染仓库）。
+  - 独立仓 `cargo test --release --offline --workspace`（外部 target 目录）**106 passed / 0 failed**；`engine-core` 依赖仅 `memmap2`；crates 4 个（`engine-core`/`engine-compiler`/`engine-testkit`/`engine-cli`）。
+- **同步口径提示**：之后文档同步到独立仓库必须统一走 `prepare_split.py` 的路径改写（或对其输出做 `docs/engine` 前缀 → `docs` 的归一化），避免再次出现宿主路径残留。
