@@ -24,15 +24,36 @@ pub const MANIFEST_MAGIC: &[u8; 4] = b"ZMAN";
 pub const MANIFEST_VERSION: u32 = 2;
 
 pub const LEX_MAGIC: &[u8; 4] = b"ZLEX";
-pub const LEX_VERSION: u32 = 1;
+pub const LEX_VERSION: u32 = 2;
 
-pub const LEX_HEADER_LEN: usize = 96;
-pub const LEX_KEY_REC_LEN: usize = 12;
-pub const LEX_ENTRY_LEN: usize = 8;
-pub const LEX_WORD_REC_LEN: usize = 8;
+pub const LEX_HEADER_LEN: usize = 128;
+/// 键记录 8 字节（u64 位域）：koff/2(25) | eoff(22) | elen(8) | klen(6) | 保留(3)。
+pub const LEX_KEY_REC_LEN: usize = 8;
+/// 条目记录 5 字节（u40 位域）：word_id(22) | score(18，非负)。
+pub const LEX_ENTRY_LEN: usize = 5;
+/// 词记录 6 字节：文本偏移 u32 | 字节长度 u8 | flags u8。
+pub const LEX_WORD_REC_LEN: usize = 6;
+/// 桶槽 4 字节：key_idx + 1（低 24 位，0 为空槽）| 8 位键哈希标签（高 8 位）。
+/// 标签用于在探测链上跳过绝大多数不匹配的键记录/键区读取。
+pub const LEX_BUCKET_SLOT_LEN: usize = 4;
+pub const LEX_BUCKET_IDX_MASK: u32 = 0x00FF_FFFF;
 pub const LEX_WORD_SINGLE_FLAG: u8 = 1;
+/// 紧凑键记录位域上限（编码端校验）。
+pub const LEX_KEY_MAX_ARENA_BYTES: usize = (1 << 25) * 2;
+pub const LEX_KEY_MAX_ENTRIES: usize = 1 << 22;
+pub const LEX_KEY_MAX_ENTRY_LEN: usize = 0xFF;
+pub const LEX_KEY_MAX_LEN: usize = 0x3F;
+pub const LEX_WORD_MAX_TEXT_BYTES: usize = 0xFF;
+pub const LEX_MAX_KEYS_PER_SLOT: usize = (1 << 24) - 1;
+/// 条目位域上限：word_id 22 位、分值 18 位（非负）。
+pub const LEX_MAX_WORDS: usize = 1 << 22;
+pub const LEX_MAX_ENTRY_SCORE: u32 = (1 << 18) - 1;
+pub const LEX_ENTRY_WORD_ID_MASK: u64 = (1 << 22) - 1;
 
 /// LEX 文件头各字段偏移（字节）。
+/// 版本 2 起在文件末尾追加键布隆过滤器段（`FILTER_OFF`/`FILTER_LEN` 字节、`FILTER_K` 位探测数），
+/// 用于在触达桶表/键记录/键区之前直接排除不存在的键（降低 mmap 驻留页与查询延迟）；
+/// 过滤器为空（`FILTER_LEN=0` 或 `FILTER_K=0`）时等价于不过滤。其余字段与结构同版本 1。
 pub mod lex_offsets {
     pub const MAGIC: usize = 0;
     pub const VERSION: usize = 4;
@@ -49,6 +70,9 @@ pub mod lex_offsets {
     pub const STR_LEN: usize = 72;
     pub const KEY_ARENA_OFF: usize = 80;
     pub const KEY_ARENA_LEN: usize = 88;
+    pub const FILTER_OFF: usize = 96;
+    pub const FILTER_LEN: usize = 104;
+    pub const FILTER_K: usize = 112;
 }
 
 #[derive(Clone, Debug)]
@@ -149,28 +173,21 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 
 #[inline]
 pub(crate) fn rd_u16(b: &[u8], off: usize) -> Option<u16> {
-    Some(u16::from_le_bytes([*b.get(off)?, *b.get(off + 1)?]))
+    let end = off.checked_add(2)?;
+    let s: [u8; 2] = b.get(off..end)?.try_into().ok()?;
+    Some(u16::from_le_bytes(s))
 }
 #[inline]
 pub(crate) fn rd_u32(b: &[u8], off: usize) -> Option<u32> {
-    Some(u32::from_le_bytes([
-        *b.get(off)?,
-        *b.get(off + 1)?,
-        *b.get(off + 2)?,
-        *b.get(off + 3)?,
-    ]))
-}
-#[inline]
-pub(crate) fn rd_i32(b: &[u8], off: usize) -> Option<i32> {
-    rd_u32(b, off).map(|v| v as i32)
+    let end = off.checked_add(4)?;
+    let s: [u8; 4] = b.get(off..end)?.try_into().ok()?;
+    Some(u32::from_le_bytes(s))
 }
 #[inline]
 pub(crate) fn rd_u64(b: &[u8], off: usize) -> Option<u64> {
-    let mut a = [0u8; 8];
-    for (i, slot) in a.iter_mut().enumerate() {
-        *slot = *b.get(off + i)?;
-    }
-    Some(u64::from_le_bytes(a))
+    let end = off.checked_add(8)?;
+    let s: [u8; 8] = b.get(off..end)?.try_into().ok()?;
+    Some(u64::from_le_bytes(s))
 }
 
 // ---------------------------------------------------------------------------
@@ -190,6 +207,38 @@ pub struct Lex {
     words_off: usize,
     str_off: usize,
     key_arena_off: usize,
+    filter_off: usize,
+    filter_len: usize,
+    filter_k: u32,
+}
+
+/// 词典键的桶哈希（FNV-1a 32，小端 u16 序列；编译器与内核共用）。
+#[inline]
+pub fn lex_hash_ids(ids: &[u16]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for &id in ids {
+        h ^= (id & 0xff) as u32;
+        h = h.wrapping_mul(0x0100_0193);
+        h ^= (id >> 8) as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+/// 布隆过滤器第二哈希（与桶哈希独立；返回奇数步长，和 2 的幂位图长度互素）。
+#[inline]
+pub fn lex_bloom_step(ids: &[u16]) -> u32 {
+    let mut h: u32 = 0x1f28_e47c;
+    for &id in ids {
+        h ^= (id & 0xff) as u32;
+        h = h.wrapping_mul(0x0100_0193);
+        h ^= (id >> 8) as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2c1b_3c6d);
+    h ^= h >> 12;
+    h | 1
 }
 
 /// 一次精确查询的结果（借用自 Lex，零拷贝）。
@@ -210,8 +259,12 @@ impl<'a> Lookup<'a> {
             return None;
         }
         let base = self.off + i as usize * LEX_ENTRY_LEN;
-        let word_id = rd_u32(self.lex.bytes(), base)?;
-        let score = rd_i32(self.lex.bytes(), base + 4)?;
+        let b = self.lex.bytes();
+        let lo = rd_u32(b, base)? as u64;
+        let hi = *b.get(base + 4)? as u64;
+        let v = lo | (hi << 32);
+        let word_id = (v & LEX_ENTRY_WORD_ID_MASK) as u32;
+        let score = ((v >> 22) & 0x3_FFFF) as u32 as i32;
         Some((word_id, score))
     }
     #[allow(dead_code)]
@@ -248,19 +301,38 @@ impl Lex {
         let str_len = rd_u64(b, lex_offsets::STR_LEN).unwrap_or(u64::MAX) as usize;
         let key_arena_off = rd_u64(b, lex_offsets::KEY_ARENA_OFF).unwrap_or(u64::MAX) as usize;
         let key_arena_len = rd_u64(b, lex_offsets::KEY_ARENA_LEN).unwrap_or(u64::MAX) as usize;
-        if bucket_count == 0 || !bucket_count.is_power_of_two() {
+        let filter_off = rd_u64(b, lex_offsets::FILTER_OFF).unwrap_or(0) as usize;
+        let filter_len = rd_u64(b, lex_offsets::FILTER_LEN).unwrap_or(0) as usize;
+        let filter_k = rd_u32(b, lex_offsets::FILTER_K).unwrap_or(0);
+        if bucket_count == 0 {
             return Err(OpenError::BadManifest("词典桶数非法".into()));
+        }
+        if key_count as usize > LEX_MAX_KEYS_PER_SLOT
+            || entry_count as usize > LEX_KEY_MAX_ENTRIES
+            || key_arena_len > LEX_KEY_MAX_ARENA_BYTES
+        {
+            return Err(OpenError::BadManifest("词典规模超出紧凑记录上限".into()));
+        }
+        if filter_k > 32 || (filter_len > 0 && !(filter_len >= 8 && filter_len.is_power_of_two())) {
+            return Err(OpenError::BadManifest("词典键过滤器非法".into()));
+        }
+        if word_count as usize > LEX_MAX_WORDS {
+            return Err(OpenError::BadManifest("词文本数超出条目位域上限".into()));
         }
         let len = b.len();
         let checked = |off: usize, size: usize| -> bool {
             off <= len && size <= len.saturating_sub(off)
         };
-        if !checked(buckets_off, bucket_count as usize * 4)
+        let bucket_bytes = (bucket_count as usize)
+            .checked_mul(LEX_BUCKET_SLOT_LEN)
+            .unwrap_or(usize::MAX);
+        if !checked(buckets_off, bucket_bytes)
             || !checked(keys_off, key_count as usize * LEX_KEY_REC_LEN)
             || !checked(entries_off, entry_count as usize * LEX_ENTRY_LEN)
             || !checked(words_off, word_count as usize * LEX_WORD_REC_LEN)
             || !checked(str_off, str_len)
             || !checked(key_arena_off, key_arena_len)
+            || !checked(filter_off, filter_len)
         {
             return Err(OpenError::BadManifest("词典段偏移越界".into()));
         }
@@ -277,6 +349,9 @@ impl Lex {
             words_off,
             str_off,
             key_arena_off,
+            filter_off,
+            filter_len,
+            filter_k,
         })
     }
 
@@ -296,33 +371,30 @@ impl Lex {
     }
 
     #[inline]
-    fn hash_ids(ids: &[u16]) -> u32 {
-        // FNV-1a 32，输入为小端 u16 序列。
-        let mut h: u32 = 0x811c_9dc5;
-        for &id in ids {
-            h ^= (id & 0xff) as u32;
-            h = h.wrapping_mul(0x0100_0193);
-            h ^= (id >> 8) as u32;
-            h = h.wrapping_mul(0x0100_0193);
-        }
-        h
-    }
-
-    #[inline]
     fn bucket(&self, idx: usize) -> u32 {
-        rd_u32(self.bytes(), self.buckets_off + idx * 4).unwrap_or(0)
+        let o = self.buckets_off + idx * LEX_BUCKET_SLOT_LEN;
+        rd_u32(self.bytes(), o).unwrap_or(0)
+    }
+
+    /// 解码第 `key_idx` 个键记录：(key_arena 字节偏移, 键音节数, 条目起始, 条目数)。
+    #[inline]
+    fn key_rec(&self, key_idx: usize) -> Option<(usize, usize, usize, u32)> {
+        let rec = self.keys_off + key_idx * LEX_KEY_REC_LEN;
+        let v = rd_u64(self.bytes(), rec)?;
+        let koff = ((v & 0x01FF_FFFF) as usize) * 2;
+        let eoff = ((v >> 25) & 0x003F_FFFF) as usize;
+        let elen = ((v >> 47) & 0xFF) as u32;
+        let klen = ((v >> 55) & 0x3F) as usize;
+        Some((koff, klen, eoff, elen))
     }
 
     #[inline]
-    fn key_eq(&self, key_idx: usize, ids: &[u16]) -> bool {
-        let b = self.bytes();
-        let rec = self.keys_off + key_idx * LEX_KEY_REC_LEN;
-        let Some(koff) = rd_u32(b, rec) else { return false };
-        let Some(klen) = rd_u16(b, rec + 4) else { return false };
-        if klen as usize != ids.len() {
+    fn key_eq_at(&self, koff: usize, klen: usize, ids: &[u16]) -> bool {
+        if klen != ids.len() {
             return false;
         }
-        let base = self.key_arena_off + koff as usize;
+        let b = self.bytes();
+        let base = self.key_arena_off + koff;
         for (i, id) in ids.iter().enumerate() {
             let Some(v) = rd_u16(b, base + i * 2) else {
                 return false;
@@ -330,6 +402,26 @@ impl Lex {
             if v != *id {
                 return false;
             }
+        }
+        true
+    }
+
+    /// 键布隆过滤器：可能包含该键时返回 true（假阳性率由数据侧 `FILTER_K`/位图大小决定）。
+    #[inline]
+    fn filter_maybe(&self, ids: &[u16], h1: u32) -> bool {
+        if self.filter_len == 0 || self.filter_k == 0 {
+            return true;
+        }
+        let bits = self.filter_len * 8;
+        let mask = bits - 1;
+        let fb = &self.bytes()[self.filter_off..self.filter_off + self.filter_len];
+        let step = (lex_bloom_step(ids) as usize) & mask;
+        let mut pos = (h1 as usize) & mask;
+        for _ in 0..self.filter_k {
+            if fb[pos >> 3] & (1u8 << (pos & 7)) == 0 {
+                return false;
+            }
+            pos = (pos + step) & mask;
         }
         true
     }
@@ -343,25 +435,40 @@ impl Lex {
                 len: 0,
             };
         }
-        let mask = self.bucket_count as usize - 1;
-        let mut slot = (Self::hash_ids(ids) as usize) & mask;
-        for _ in 0..self.bucket_count {
+        let h1 = lex_hash_ids(ids);
+        if !self.filter_maybe(ids, h1) {
+            return Lookup {
+                lex: self,
+                off: self.entries_off,
+                len: 0,
+            };
+        }
+        let bc = self.bucket_count as usize;
+        let mut slot = (h1 as usize) % bc;
+        let tag = (h1 >> 24) as u8;
+        for _ in 0..bc {
             let v = self.bucket(slot);
             if v == 0 {
                 break;
             }
-            let key_idx = (v - 1) as usize;
-            if self.key_eq(key_idx, ids) {
-                let rec = self.keys_off + key_idx * LEX_KEY_REC_LEN;
-                let eoff = rd_u32(self.bytes(), rec + 6).unwrap_or(0) as usize;
-                let elen = rd_u16(self.bytes(), rec + 10).unwrap_or(0) as u32;
-                return Lookup {
-                    lex: self,
-                    off: self.entries_off + eoff * LEX_ENTRY_LEN,
-                    len: elen,
-                };
+            if (v >> 24) as u8 == tag {
+                let key_idx = ((v & LEX_BUCKET_IDX_MASK) - 1) as usize;
+                if key_idx < self.key_count as usize {
+                    if let Some((koff, klen, eoff, elen)) = self.key_rec(key_idx) {
+                        if self.key_eq_at(koff, klen, ids) {
+                            return Lookup {
+                                lex: self,
+                                off: self.entries_off + eoff * LEX_ENTRY_LEN,
+                                len: elen,
+                            };
+                        }
+                    }
+                }
             }
-            slot = (slot + 1) & mask;
+            slot += 1;
+            if slot == bc {
+                slot = 0;
+            }
         }
         Lookup {
             lex: self,
@@ -378,8 +485,8 @@ impl Lex {
         let b = self.bytes();
         let rec = self.words_off + word_id as usize * LEX_WORD_REC_LEN;
         let off = rd_u32(b, rec)?;
-        let len = rd_u16(b, rec + 4)?;
-        let flags = *b.get(rec + 7)?;
+        let len = *b.get(rec + 4)? as u16;
+        let flags = *b.get(rec + 5)?;
         Some((off, len, flags))
     }
 
@@ -406,9 +513,7 @@ impl Lex {
             return None;
         }
         let b = self.bytes();
-        let rec = self.keys_off + key_idx * LEX_KEY_REC_LEN;
-        let koff = rd_u32(b, rec)? as usize;
-        let klen = rd_u16(b, rec + 4)? as usize;
+        let (koff, klen, _, _) = self.key_rec(key_idx)?;
         let base = self.key_arena_off.checked_add(koff)?;
         let end = base.checked_add(klen.checked_mul(2)?)?;
         if end > b.len() {

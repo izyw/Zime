@@ -17,9 +17,12 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use engine_core::data::{
-    ext_tag, lex_offsets, sha256, LexStats, Workspace, LEX_ENTRY_LEN, LEX_HEADER_LEN,
-    LEX_KEY_REC_LEN, LEX_MAGIC, LEX_VERSION, LEX_WORD_REC_LEN, LEX_WORD_SINGLE_FLAG,
-    MANIFEST_MAGIC, MANIFEST_VERSION,
+    ext_tag, lex_bloom_step, lex_hash_ids, lex_offsets, sha256, LexStats, Workspace,
+    LEX_BUCKET_SLOT_LEN, LEX_ENTRY_LEN, LEX_ENTRY_WORD_ID_MASK, LEX_HEADER_LEN,
+    LEX_KEY_MAX_ARENA_BYTES, LEX_KEY_MAX_ENTRIES, LEX_KEY_MAX_ENTRY_LEN, LEX_KEY_MAX_LEN,
+    LEX_KEY_REC_LEN, LEX_MAX_ENTRY_SCORE, LEX_MAX_KEYS_PER_SLOT, LEX_MAX_WORDS, LEX_MAGIC,
+    LEX_VERSION, LEX_WORD_MAX_TEXT_BYTES, LEX_WORD_REC_LEN, LEX_WORD_SINGLE_FLAG, MANIFEST_MAGIC,
+    MANIFEST_VERSION,
 };
 use engine_core::pinyin::{segment, syllable_count, syllable_id, syllable_str};
 use engine_core::rank::score_from_weight;
@@ -718,6 +721,9 @@ fn encode_lex(collected: &Collected) -> Result<(Vec<u8>, Vec<u8>), String> {
     }
     let entry_count = entries.len() as u32;
     let word_count = words.len() as u32;
+    if words.len() > LEX_MAX_WORDS {
+        return Err("词文本数超出条目位域上限（22 位 word_id）".into());
+    }
 
     // 2) 字符串池与键区
     let mut str_pool: Vec<u8> = Vec::new();
@@ -741,34 +747,64 @@ fn encode_lex(collected: &Collected) -> Result<(Vec<u8>, Vec<u8>), String> {
         key_recs.push((koff, k.ids.len() as u16, k.entry_start, k.entry_len));
     }
 
-    // 3) 桶：开放寻址，桶值 = key_idx + 1（0 为空）
-    let mut bucket_count: usize = 8;
-    while bucket_count * 3 < key_count * 4 {
-        bucket_count = bucket_count
-            .checked_mul(2)
-            .ok_or_else(|| "桶数溢出".to_string())?;
+    // 3) 桶：开放寻址，槽 3 字节，桶值 = key_idx + 1（0 为空）；桶数 ≈ 1.6× 键数（负载 ≤ 0.625）
+    if key_count > LEX_MAX_KEYS_PER_SLOT {
+        return Err(format!("键数 {key_count} 超出桶槽 24 位上限"));
     }
-    if bucket_count > (u32::MAX as usize) / 4 {
+    if key_arena.len() > LEX_KEY_MAX_ARENA_BYTES
+        || entries.len() > LEX_KEY_MAX_ENTRIES
+        || key_recs.len() != key_count
+    {
+        return Err("词典规模超出紧凑记录位域上限".into());
+    }
+    let bucket_count: usize = (((key_count as u64) * 8 + 4) / 5).max(8) as usize;
+    if bucket_count > (u32::MAX as usize) / LEX_BUCKET_SLOT_LEN {
         return Err("桶数超出 u32".into());
     }
     let mut buckets: Vec<u32> = vec![0; bucket_count];
-    let mask = bucket_count - 1;
     for (ki, k) in keys.iter().enumerate() {
-        let mut slot = (fnv_ids(&k.ids) as usize) & mask;
+        let h = fnv_ids(&k.ids);
+        let mut slot = (h as usize) % bucket_count;
         while buckets[slot] != 0 {
-            slot = (slot + 1) & mask;
+            slot += 1;
+            if slot == bucket_count {
+                slot = 0;
+            }
         }
-        buckets[slot] = (ki as u32) + 1;
+        let tag = ((h >> 24) as u32) << 24;
+        buckets[slot] = ((ki as u32) + 1) | tag;
     }
 
     // 4) 布局
     let buckets_off = LEX_HEADER_LEN;
-    let keys_off = buckets_off + bucket_count * 4;
+    let keys_off = buckets_off + bucket_count * LEX_BUCKET_SLOT_LEN;
     let entries_off = keys_off + key_recs.len() * LEX_KEY_REC_LEN;
     let words_off = entries_off + entries.len() * LEX_ENTRY_LEN;
     let str_off = words_off + word_recs.len() * LEX_WORD_REC_LEN;
     let key_arena_off = str_off + str_pool.len();
-    let total = key_arena_off + key_arena.len();
+    // 键布隆过滤器（追加于文件末尾）：每位图长度取 2 的幂，每键 ≥ 8 bit；k=4 位探测。
+    // 内核查询不存在的键时先在此命中空位直接返回，避免随机触达桶表/键记录/键区页。
+    let mut filter_bits: u64 = 1 << 16;
+    while filter_bits < (key_count as u64).saturating_mul(8) {
+        filter_bits = filter_bits
+            .checked_mul(2)
+            .ok_or_else(|| "过滤器规模溢出".to_string())?;
+    }
+    let filter_len = (filter_bits / 8) as usize;
+    let filter_k: u32 = 4;
+    let filter_mask = (filter_bits - 1) as usize;
+    let mut filter = vec![0u8; filter_len];
+    for k in &keys {
+        let h1 = lex_hash_ids(&k.ids);
+        let step = (lex_bloom_step(&k.ids) as usize) & filter_mask;
+        let mut pos = (h1 as usize) & filter_mask;
+        for _ in 0..filter_k {
+            filter[pos >> 3] |= 1u8 << (pos & 7);
+            pos = (pos + step) & filter_mask;
+        }
+    }
+    let filter_off = key_arena_off + key_arena.len();
+    let total = filter_off + filter_len;
     if total > u32::MAX as usize {
         return Err("产物超过 4 GiB，v1 不支持".into());
     }
@@ -789,31 +825,51 @@ fn encode_lex(collected: &Collected) -> Result<(Vec<u8>, Vec<u8>), String> {
     put_u64(&mut buf, lex_offsets::STR_LEN, str_pool.len() as u64);
     put_u64(&mut buf, lex_offsets::KEY_ARENA_OFF, key_arena_off as u64);
     put_u64(&mut buf, lex_offsets::KEY_ARENA_LEN, key_arena.len() as u64);
+    put_u64(&mut buf, lex_offsets::FILTER_OFF, filter_off as u64);
+    put_u64(&mut buf, lex_offsets::FILTER_LEN, filter_len as u64);
+    put_u32(&mut buf, lex_offsets::FILTER_K, filter_k);
 
     for (i, v) in buckets.iter().enumerate() {
-        put_u32(&mut buf, buckets_off + i * 4, *v);
+        put_u32(&mut buf, buckets_off + i * LEX_BUCKET_SLOT_LEN, *v);
     }
     for (i, (koff, klen, es, el)) in key_recs.iter().enumerate() {
+        if (*koff as usize) % 2 != 0
+            || *klen as usize > LEX_KEY_MAX_LEN
+            || *el as usize > LEX_KEY_MAX_ENTRY_LEN
+        {
+            return Err("键记录超出紧凑位域上限（音节数/条目数/键区偏移）".into());
+        }
         let rec = keys_off + i * LEX_KEY_REC_LEN;
-        put_u32(&mut buf, rec, *koff);
-        put_u16(&mut buf, rec + 4, *klen);
-        put_u32(&mut buf, rec + 6, *es);
-        put_u16(&mut buf, rec + 10, *el);
+        let w: u64 = (((*koff as u64) / 2) & 0x01FF_FFFF)
+            | (((*es as u64) & 0x003F_FFFF) << 25)
+            | (((*el as u64) & 0xFF) << 47)
+            | (((*klen as u64) & 0x3F) << 55);
+        put_u64(&mut buf, rec, w);
     }
     for (i, (word_id, score)) in entries.iter().enumerate() {
+        if *score < 0 || (*score as u32) > LEX_MAX_ENTRY_SCORE {
+            return Err(format!("词条分值 {score} 超出紧凑条目位域范围（0..={LEX_MAX_ENTRY_SCORE}）"));
+        }
+        if (*word_id as usize) >= LEX_MAX_WORDS {
+            return Err("词条 word_id 超出紧凑条目位域上限".into());
+        }
         let rec = entries_off + i * LEX_ENTRY_LEN;
-        put_u32(&mut buf, rec, *word_id);
-        put_u32(&mut buf, rec + 4, *score as u32);
+        let v: u64 = ((*word_id as u64) & LEX_ENTRY_WORD_ID_MASK)
+            | (((*score as u64) & 0x3_FFFF) << 22);
+        buf[rec..rec + LEX_ENTRY_LEN].copy_from_slice(&v.to_le_bytes()[..LEX_ENTRY_LEN]);
     }
     for (i, (off, len, flags)) in word_recs.iter().enumerate() {
+        if *len as usize > LEX_WORD_MAX_TEXT_BYTES {
+            return Err("词文本超出 255 字节上限".into());
+        }
         let rec = words_off + i * LEX_WORD_REC_LEN;
         put_u32(&mut buf, rec, *off);
-        put_u16(&mut buf, rec + 4, *len);
-        buf[rec + 6] = 0;
-        buf[rec + 7] = *flags;
+        buf[rec + 4] = *len as u8;
+        buf[rec + 5] = *flags;
     }
     buf[str_off..str_off + str_pool.len()].copy_from_slice(&str_pool);
     buf[key_arena_off..key_arena_off + key_arena.len()].copy_from_slice(&key_arena);
+    buf[filter_off..filter_off + filter_len].copy_from_slice(&filter);
     // 简拼索引（tag=6）复用同一份词条与键规划，随词典产物一起产出
     let abbrev = encode_abbrev(&keys, &entries, &words)?;
     Ok((buf, abbrev))
@@ -2590,19 +2646,24 @@ impl LexTextIndex {
         let str_len = lex_rd(b, lex_offsets::STR_LEN, 8)? as usize;
         let key_arena_off = lex_rd(b, lex_offsets::KEY_ARENA_OFF, 8)? as usize;
         let key_arena_len = lex_rd(b, lex_offsets::KEY_ARENA_LEN, 8)? as usize;
+        let filter_off = lex_rd(b, lex_offsets::FILTER_OFF, 8)? as usize;
+        let filter_len = lex_rd(b, lex_offsets::FILTER_LEN, 8)? as usize;
+        let filter_k = lex_rd(b, lex_offsets::FILTER_K, 4)? as u32;
         let len = b.len();
         let fits = |off: usize, size: Option<usize>| match size {
             Some(sz) => off <= len && sz <= len - off,
             None => false,
         };
         if bucket_count == 0
-            || !bucket_count.is_power_of_two()
-            || !fits(buckets_off, bucket_count.checked_mul(4))
+            || !fits(buckets_off, bucket_count.checked_mul(LEX_BUCKET_SLOT_LEN))
             || !fits(keys_off, key_count.checked_mul(LEX_KEY_REC_LEN))
             || !fits(entries_off, entry_count.checked_mul(LEX_ENTRY_LEN))
             || !fits(words_off, word_count.checked_mul(LEX_WORD_REC_LEN))
             || !fits(str_off, Some(str_len))
             || !fits(key_arena_off, Some(key_arena_len))
+            || !fits(filter_off, Some(filter_len))
+            || filter_k > 32
+            || (filter_len > 0 && (filter_len < 8 || !filter_len.is_power_of_two()))
         {
             return Err("词典段偏移越界".into());
         }
@@ -2610,7 +2671,7 @@ impl LexTextIndex {
         for i in 0..word_count {
             let rec = words_off + i * LEX_WORD_REC_LEN;
             let off = lex_rd(b, rec, 4)? as usize;
-            let wlen = lex_rd(b, rec + 4, 2)? as usize;
+            let wlen = lex_rd(b, rec + 4, 1)? as usize;
             if off > str_len || wlen > str_len - off {
                 return Err("词文本越界".into());
             }
@@ -2622,10 +2683,11 @@ impl LexTextIndex {
         let mut by_word: HashMap<String, Vec<u32>> = HashMap::new();
         for ki in 0..key_count {
             let rec = keys_off + ki * LEX_KEY_REC_LEN;
-            let koff = lex_rd(b, rec, 4)? as usize;
-            let klen = lex_rd(b, rec + 4, 2)? as usize;
-            let es = lex_rd(b, rec + 6, 4)? as usize;
-            let el = lex_rd(b, rec + 10, 2)? as usize;
+            let w = lex_rd(b, rec, 8)?;
+            let koff = ((w & 0x01FF_FFFF) as usize) * 2;
+            let es = ((w >> 25) & 0x003F_FFFF) as usize;
+            let el = ((w >> 47) & 0xFF) as usize;
+            let klen = ((w >> 55) & 0x3F) as usize;
             let key_bytes = klen.checked_mul(2).ok_or_else(|| "词典结构溢出".to_string())?;
             if koff
                 .checked_add(key_bytes)
@@ -2645,7 +2707,8 @@ impl LexTextIndex {
             }
             for j in 0..el {
                 let er = entries_off + (es + j) * LEX_ENTRY_LEN;
-                let wid = lex_rd(b, er, 4)? as usize;
+                let v = lex_rd(b, er, LEX_ENTRY_LEN)?;
+                let wid = (v & LEX_ENTRY_WORD_ID_MASK) as usize;
                 let Some(text) = words.get(wid) else {
                     return Err("词条 word_id 越界".into());
                 };

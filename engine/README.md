@@ -63,8 +63,8 @@ cargo test  --release --workspace
 
 | 指标 | 实测 |
 |---|---|
-| 单步延迟（`engine-bench`） | 短词 P50 < 0.01 ms、长输入 Text P99 约 0.3–0.4 ms、退格 P99 约 0.3–0.4 ms |
-| 内存（PSS） | 约 28 MB（用户 1 万词约 31 MB） |
+| 单步延迟（`engine-bench`） | 短词 P50 约 0.02 ms、长输入 Text P99 约 0.4 ms、退格 P99 约 0.44 ms |
+| 内存（PSS） | 约 24 MB（用户 1 万词约 27 MB） |
 | 协议级（宿主集成后 `zime-bench`） | `CAND nihao` P50 0.064 ms、长串 0.182 ms |
 | 候选质量（`engine-replay`，全量 1544 条查询） | 整体 top1 91.85%（1397/1521 有期望项），top7 100%；C1 93.58%、C2 100%、C5 96/96、C7 98.81%、C8 100%、C16 100% |
 | 会话脚本 | 220/220 通过、`EXPECT_COMMIT` 449/449 |

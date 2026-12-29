@@ -161,3 +161,76 @@
   - 脚本语法：`prepare_split.py`、`accept.py`、`gen_double_pinyin.py` `py_compile` 通过（临时缓存前缀，不污染仓库）。
   - 独立仓 `cargo test --release --offline --workspace`（外部 target 目录）**106 passed / 0 failed**；`engine-core` 依赖仅 `memmap2`；crates 4 个（`engine-core`/`engine-compiler`/`engine-testkit`/`engine-cli`）。
 - **同步口径提示**：之后文档同步到独立仓库必须统一走 `prepare_split.py` 的路径改写（或对其输出做 `docs/engine` 前缀 → `docs` 的归一化），避免再次出现宿主路径残留。
+
+## 12. 引擎全方面性能检测与优化（2026-12-29，不升版本号）
+
+任务：对引擎延迟、内存、冷启动与查询路径做全量检测，针对性优化，并在不改候选质量的前提下复验。结果：**两项超标预算（PSS 43.55 MB、1 万用户词 46.12 MB）全部转入预算内（24.19 MB、26.65 MB），全部 13 项可评预算 `within_budget`，延迟整体改善，候选流与优化前逐字节一致**。
+
+### 12.1 检测方法与归因
+
+- **基准**：`engine-bench --data E:/test/engine/data --cases docs/engine/cases/query.tsv --schema pinyin.full --warmup 500 --iters 5000 --out <dir> --gate docs/engine/baseline/perf-v1.6.7.json [--repeats 3]`（高性能电源方案；多轮每轮新 `Workspace`，第 2 轮起 `EmptyWorkingSet` 以重置 OS 驻留页，内存 gate 取最后一轮）。优化前基线存 `E:/test/scratch/bench_before`。
+- **分段归因**：临时探针 `E:/test/scratch/pss_probe`（path 依赖 `engine-core`，只做只读 mmap 与查询，不进仓库）按 `pinyin.full.lex` 头字段把驻留页归类为 `buckets / keys / entries / words / str / key_arena / filter` 并输出 B1（短词 300 步）与 B2（长串全键扫描）两组 PSS 与各段驻留页数。
+- **归因结论**（v1，优化前）：B1 PSS 27.50 MB / lex 驻留 22.39 MB，B2 PSS 41.30 MB / lex 45.99 MB；驻留主要来自键串区与键记录（随机查询每次缺页）；`pinyin.full.lex` 99.94 MB 中键记录 12 B/键、条目 8 B/条、词记录 8 B/词、桶槽 4 B × 4,194,304（2^22）+ 无任何过滤器 → 每次精确查询都必然触达桶页、键页和条目页。延迟侧再叠加：长输入 Text P99 0.46 ms、退格 P99 0.50 ms 接近预算线 1.0×（长输入预算 1.0 ms，退格预算 0.5 ms，1.2× 容差 0.6 ms）。
+
+### 12.2 优化实施（词典格式 v2）
+
+改动文件仅两个：`engine/crates/engine-core/src/data.rs`、`engine/crates/engine-compiler/src/main.rs`（运行期排序/候选逻辑零改动）。`LEX_VERSION=1 → 2`、`LEX_HEADER_LEN=96 → 128`（新增 `FILTER_OFF=96`、`FILTER_LEN=104`、`FILTER_K=112`）。
+
+1. **键布隆过滤器（文件尾）**：位图长度取 2 的幂且 ≥ 每键 8 bit（满词库 16,777,216 bit = 2 MiB），`k=4`；`h1 = lex_hash_ids(ids)`（FNV-1a 32，与桶定位共用），步长 `lex_bloom_step(ids)`（奇步长）；`filter_maybe` 未命中直接返回空结果，不触碰桶/键/条目页。`FILTER_LEN=0` 或 `FILTER_K=0` 表示不过滤（小词库可省），非法值（`k>32`、长度非 2 的幂或 <8）在打开时报“词典键过滤器非法”。
+2. **桶槽 4 B 带 8 位哈希标签 + 1.6× 桶数**：槽值 = `(key_idx+1)`（低 24 位，0 空槽）| `(h>>24)<<24`（高 8 位标签）；桶数 `max(8, (keys×8+4)/5)`（负载 ≤0.625，满词库 2,799,151 桶），探测 `% bucket_count` 线性回绕。查询先比标签，仅标签相等才读键记录与键串 → **键页驻留从 1367 页降到 425 页**（最大单项收益）。键数上限 `LEX_MAX_KEYS_PER_SLOT=(1<<24)-1`、桶数 `u32` 上限均编译期校验。
+3. **紧凑记录**：
+   - 键记录 `LEX_KEY_REC_LEN=8`（v1 12 B），u64 位域 `koff/2(25) | eoff(22) | elen(8) | klen(6) | 保留(3)`；
+   - 条目 `LEX_ENTRY_LEN=5`（v1 8 B），u40 位域 `word_id(22) | score(18，非负)`（`LEX_MAX_ENTRY_SCORE=(1<<18)-1=262143`，实测最大分 74,377、最大 word_id 1,870,618）；编译器越界直接报错；
+   - 词记录 `LEX_WORD_REC_LEN=6`（v1 8 B）：文本偏移 u32 | 字节长 u8 | flags u8。
+   - 同步改 `LexTextIndex`（迁移/文本索引用）的键记录/词记录/条目解码为新布局；`Lookup::get` 改读 u32 + 第 5 字节拼 u64。
+4. **负收益尝试（已完整回退）**：一度在编译器加入“热度聚簇”（按键下最高分降序重排 keys/entries、按词最高分重排 words 并重映射 word_id），期望高频词落在少数页；实测 B1 PSS 23.21 → 28.22 MB、str 段驻留 959 → 1195 页、words 472 → 791 页——随机查询的热词跨键分散，聚簇反而让 B2 全扫描把更多不同页拉入驻留。判定为负收益，整段删除并按原顺序重建，记录为反例。
+
+**数据体积**：`pinyin.full.lex` 104,797,723 B（99.94 MB）→ **84,916,911 B（80.98 MB）**，−19,880,812 B（−18.97%）。其余 7 个产物格式不变：`abbrev.bin`/`emoji.bin`/`english.bin`/`punct.bin`/`symbols.bin`/`traditional.bin` 内容哈希不变，`manifest.bin` 因词典内容哈希变化而更新。`engine-compiler verify --out E:/test/engine/data --source <词库源>` 通过（格式 2，可复现性两次重建 8 文件逐字节一致，内容 sha256 `27f2ec3b…d903bc93`）。`E:/test/engine/data` 已换为 v2；旧 v1 数据备份 `E:/test/scratch/data_v1_backup`。
+
+### 12.3 内存与分段驻留对比（探针，B1 300 步 / B2 全键扫描）
+
+| 指标 | v1（优化前） | v2（优化后） | 变化 |
+|---|---:|---:|---:|
+| B1 PSS | 27.50 MB | **19.50 MB** | −8.00 MB |
+| B1 lex 驻留 | 22.39 MB | **14.86 MB** | −7.53 MB |
+| B2 PSS | 41.30 MB | **22.03 MB** | −19.27 MB |
+| B2 lex 驻留 | 45.99 MB | **20.95 MB** | −25.04 MB |
+| B1 分段驻留页（buckets / keys / entries / words / str / key_arena / filter） | — | 1130 / 425 / 333 / 453 / 533 / 413 / — | 见下 |
+
+（v2 最终 B1 分段：buckets 1130 页 4.41 MB、keys 425 页 1.66 MB、entries 333 页 1.30 MB、words 453 页 1.77 MB、str 533 页 2.08 MB、key_arena 413 页 1.61 MB、filter 512 页 2.00 MB。其中 8 位哈希标签的贡献：未加标签的 v2 同一口径 keys 驻留 1367 页 → 加标签后 425 页。）
+
+### 12.4 基准预算与分位对比（`engine-bench --gate --repeats 3`）
+
+| 检查项 / 场景 | 预算 | v1 优化前 | v2 优化后 | 判定 |
+|---|---:|---:|---:|---|
+| B1 短词 P50 | ≤0.1 ms | 0.0282 | **0.0221** | 通过 |
+| B1 短词 P99 | ≤0.5 ms | 0.3259 | **0.2497** | 通过 |
+| B2 长串 Text P99 | ≤1.0 ms | 0.4613 | **0.4031** | 通过 |
+| B2 长串退格 P99 | ≤0.5 ms | 0.4998 | **0.4400** | 通过 |
+| B3 双拼短词 P99 | ≤0.5 ms | 0.1386 | 0.1413 | 通过 |
+| B3 双拼长串 P99 | ≤1.0 ms | 0.1240 | **0.1072** | 通过 |
+| B4 翻页/选中混合 P99 | ≤0.5 ms | 0.0249 | 0.0252 | 通过 |
+| B5 选项热更新 P99（四类最大） | ≤1.0 ms | 0.1909 | **0.1629** | 通过 |
+| B6 Session::new P99 | ≤1.0 ms | 0.0290 | **0.0247** | 通过 |
+| B6 冷会话首次 step P99 | ≤1.0 ms | 0.3159 | 0.3411 | 通过 |
+| B6 open→首候选 P99 | ≤10.0 ms | 0.7098 | **0.6853** | 通过 |
+| 基准后 PSS | ≤25.0 MB | 43.5520（**否**） | **24.1882** | 通过 |
+| 用户 1 万词 PSS | ≤35.0 MB | 46.1184（**否**） | **26.6542** | 通过 |
+
+- 退出码 0，13 项可评预算全部 `within_budget`（`E:/test/engine/bench-opt-final/bench.json`）。
+- 内存明细：基准后 PSS 24.2 / WS 24.6 / 私有 WS 3.6 / 共享 WS 21.0 / 提交 376.8 MB；用户 1 万条时 PSS 26.7 / WS 27.0 / 私有 WS 6.0 MB。
+- 延迟：长输入 Text、退格、B3 长串、B5 选项、open→首候选与 B1 P50/P99 明显下降；个别小场景（B3 短、B4 混合、B6 首步、B7）在 0.003–0.025 ms 内波动，均远低于预算，属噪声范围。
+- 实测分段（B5 明细）：Fuzzy 0.1629、Traditional 0.1585、Emoji 0.1033、PageSize 0.0008 ms；B4 翻页 P99 0.0011 ms、选中 P99 0.0623 ms。
+
+### 12.5 零回退与一致性验证
+
+- **候选流逐字节一致**：用 `git archive HEAD engine`（优化前提交）构建旧引擎二进制，以 v1 数据跑 `engine-cli batch`，与 v2 新二进制 + v2 数据逐字节 `cmp`：`query.tsv` 1544 例 **完全一致**；`session` 220 脚本 **完全一致**（`QUERY_IDENTICAL_V1_VS_V2`、`SESSION_IDENTICAL_V1_VS_V2`）。
+- **质量门禁**：`engine-replay --cases docs/engine/cases --old snapshot docs/engine/baseline/quality-v1.6.7.json --new "…engine-cli.exe --data E:/test/engine/data" --modes query,session --out E:/test/scratch/replay_opt4 --baseline docs/engine/baseline/quality-v1.6.7.json` 退出码 0：17 gates 全过，`require` 违规 0（旧基线 1 条 `q-c2-0004` 仅参考），整体 top1 91.85%（1397/1521）、top7 100%、同批 94.09%（191/203）vs 基线 92.12%、C1 93.58%、C2 100%、会话 220/220、`EXPECT_COMMIT` 449/449 —— 与优化前逐项一致。
+- **测试**：引擎 `cargo test --release --offline --workspace` **106 passed / 0 failed**（15 个测试二进制）；宿主 `cargo test --release --offline --workspace` **209 passed / 0 failed**（宿主 `crates/` 不直接解析 `pinyin.full.lex`，仅经 `engine-core` 读取，无需改动）。
+- **数据一致性**：`engine-compiler verify` 通过（格式 2、可复现）。
+
+### 12.6 文档与遗留
+
+- 同步更新：`design.md §6`（LEX v2 布局与成因）、`engine/README.md` 性能表（PSS 约 24 MB / 1 万词约 27 MB、分位数字）、`CHANGELOG.md [未发布]` 第 12 条、本报告 §12。
+- **注意**：词典数据格式升至 v2，旧二进制不能读 v2（v2 二进制也不能读 v1）；发布新包前须用新 `engine-compiler` 重新生成 `engine/data/`（`tools/pack.py` 已按编译器重建数据流程，打包时确认 `lex_version=2`）。不升版本号（下一版仍 `1.6.8`）。
+- **已识别但尚未实施的进一步延迟优化方向**（本轮已达全部预算，留作后续）：`translate_path`/`generate` 内的 `Vec`/`HashMap`/`Vec<String>` 复用与 `to_string` 削减、`add_beam` 线性扫描、`beam_arena` 复用、`span_cache` 命中路径、B5 选项热更新（整次 `generate`）与 B2 退格（重新 `generate`）路径。每步须走 `engine-bench --gate` + 候选流逐字节一致 + `engine-replay` 三项验证。
