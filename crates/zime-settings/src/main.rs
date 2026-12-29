@@ -4845,7 +4845,7 @@ impl App {
         .align_y(iced::Alignment::Center);
         let info = column![
             text("许可：GPLv3（GNU General Public License v3.0）").size(12).color(u.muted),
-            text("引擎：自研纯 Rust 拼音引擎 + 内置词库；服务端 / 探针 / 安装器为纯 Rust，设置界面为 iced 0.14。")
+            text("引擎：自研纯 Rust 拼音引擎 + 内置词库；服务端 / 探针 / 安装器 / 设置界面全部为纯 Rust 自研实现。")
                 .size(12)
                 .color(u.muted),
             text("仅支持 64 位宿主进程（x64）；32 位程序内由系统输入法接管。")
