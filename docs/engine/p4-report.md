@@ -437,3 +437,40 @@
 - **真实逐键（`prog_typing.py`，2000 键，旧 rime vs 新引擎）**：P50/P99 **0.172 / 0.608** vs 0.630 / 2.409 ms（mean 0.211 vs 0.764）；每词首键 0.142 / 0.507 vs 0.358 / 0.800；每词末键 0.267 / 0.647 vs 0.621 / 1.367；COMMIT 0.567 / 1.655 vs 1.954 / 5.930 ms。
 - **协议对比（`probe_rime_vs_native.py`）**：HELLO 61.5 vs 104.9 ms；首候选 0.672 vs 66.481 ms；稳态 PSS 49.8 vs 433.5 MB；CAND P50/P99（ms）：`nihao` 0.068/0.213 vs 0.218/0.568、`ni` 0.053/0.163 vs 0.178/0.435、`shijie` 0.092/0.205 vs 0.236/0.446、`zhongguo` 0.071/0.153 vs 0.203/0.542、长串 `jintiantianqihenhao` 0.240/0.541 vs 0.338/0.769；FLIP 0.051/0.116 vs 0.136/0.582；PING 0.014/0.070 vs 0.017/0.027；batch 188 例 3.123 vs 4.317 ms/req。末尾 `RESTORE normal alive: True`、`CAND nihao → LIST 7` 首项「你好」。
 - **不涉改**：`api-v0.md`、`design.md`、`engine/README.md`（无 API/数据/算法变化）；不升版本号（下一版仍 `1.6.8`）。
+
+## 17. 第五轮小额优化：宿主共享文本句柄与引擎边缓冲复用（2026-12-29，不升版本号）
+
+按 §16.2 末尾列出的可选方向逐项实施：引擎侧短语查询零克隆、`phrase_title` 去 `Vec<char>`、`edges_buf` 与去重临时表随 `Scratch` 复用；宿主侧 `spelling`/整页候选改共享句柄（`Arc<str>`/`Arc<Vec<...>>`）消除每键整页/整表克隆。不改候选流、数据格式与 API。
+
+### 17.1 引擎侧（`engine-core`：`user.rs`、`pipeline.rs`）
+
+- `user.rs`：
+  - 新增 `pub fn for_each_phrase(&self, raw: &str, mut f: impl FnMut(&str))`：读锁内按插入序对命中正文逐条回调，零克隆、不构造中间 `Vec`（`phrases_for` 保留为公开 API）；测试补充断言回调版与 `phrases_for` 同序同内容、无命中与大小写不匹配不回调。
+  - `phrase_title` 删除 `Vec<char>` 收集，改用 `char_indices().nth(PHRASE_TITLE_MAX)` 取截断字节位置直接切片，超长时按 `cut + '…'.len_utf8()` 预分配。
+- `pipeline.rs`：
+  - `Scratch` 新增三项会话级复用缓冲：`dups: Vec<usize>`（按文本去重待删下标）、`edges_buf: Vec<EdgeWord>`、`edge_texts: Vec<String>`（非词典边文本池）。
+  - `dedup_by_text(list, dups)` 去掉函数内 `Vec::new()`，每次 `clear()` 复用容量；`finalize_word_candidates`/`finalize_mixed_candidates` 增加 `dups: &mut Vec<usize>` 参数，各调用点传 `&mut scratch.dups`。
+  - `phrase_candidates` 改 `for_each_phrase` 回调式：正文只借用；标题去重由 `HashSet<String>`（每个标题克隆一份去重键）改对已产出项线性比较（同码多条短语通常个位数），保留表内靠前条目与按原始序号计分。
+  - `EdgeWord` 去生命周期：`{ score, used_user, is_single, word_id, own_idx: u32 }`；`DICT_EDGE = u32::MAX` 标记词典边（文本按 `word_id` 取 `schema.lex.word_text`，仍零分配），非词典边文本存入 `Scratch::edge_texts` 按 `own_idx` 索引；新增 `edge_str(schema, own, e)` 统一取文本，去重/排序站点同步替换；`translate_path` 增加 `edges_texts: &mut Vec<String>`，进入新跨度/路径时 `clear()`。边缓冲不再带借用，随 `Scratch` 跨刷新复用，删除每键新建的 `Vec::with_capacity(8)`；删除 `use std::borrow::Cow`。
+- `attach_emoji` 经逐行确认不改：`emoji_value` 返回 `Option<&str>`，仅命中且需拼接时分配，热路径无可省分配。
+
+### 17.2 宿主侧（`crates/zime-server/src/{main.rs,window.rs}`）
+
+- `main.rs`：
+  - 新增 `type SharedStr = Arc<str>` 与共享空值 `empty_shared()`/`empty_words()`/`empty_slots()`（`OnceLock` 缓存，清空/兜底统一指向同一份空值，不再每键构造空 `String`/空 `Vec`）。
+  - 全局状态缓存全部共享句柄化：`LAST_SPELLING`/`LAST_RAW` 改 `Mutex<SharedStr>`，`LAST_EFF`/`VPAGE`/`LAST_PAGE`/`LAST_ITEMS`/`SHOWN_SYMS`/`SHOW_SEEN` 改 `Mutex<(SharedStr, …)>`（值侧 `Arc<Vec<PSlot>>`/`Arc<Vec<String>>`）；`menu_spelling() -> SharedStr`、`LongState.spelling: SharedStr`。
+  - 整页/整表返回与传递改共享：`page_items`/`engine_candidates` 返回 `Arc<Vec<String>>`，`v_panel_show`/`v_sym_show`/`long_flip`/`engine_nonempty_page`/`overflow_flip`/`flip_page` 与 `FlipOut` 字段改 `Arc<Vec<...>>`；写入 `LAST_PAGE`/`LAST_ITEMS`/`SHOWN_SYMS`/`SHOW_SEEN`/`VPAGE` 与读取侧一律 `Arc::clone`，不再深拷贝整页候选或符号表。
+  - `page_items` 末尾去掉 `items.clone()`：先构造 `sp: SharedStr`，`LAST_PAGE` 与 `LAST_ITEMS` 共享同一句柄；`SHOWN_SYMS` 追加先收集 `new_shown`，写回时若拼写未变用 `Arc::make_mut(&mut g.1).extend(new_shown)` 在独占时原地扩展（被共享时才复制）。
+  - `engine_candidates` 每键只为拼写构造一次 `SharedStr`（`eff`），`LAST_SPELLING`/`LAST_EFF`/`LongState.spelling`/`SHOW_SEEN` 共享引用；`v` 分支用共享常量 `"v"`。
+  - 命令处理：CAND 用 `list_response(list.as_slice())` 直接借用共享页；FLIP 从 `LAST_SPELLING` 取共享句柄传给 `window::update_items`；COMMIT 的 `pick` 闭包与 `LAST_ITEMS` 取词统一用 `g.0.as_ref() == eff.as_ref()` 比较，部分提交写回共享句柄；HIDE/清空路径写共享空值。
+- `window.rs`：`State.items` 改 `Arc<Vec<String>>`；`show(spelling: Arc<str>, items: Arc<Vec<String>>, …)` 与 `update_items(spelling: Arc<str>, items: Arc<Vec<String>>, page, is_last)` 直接接管句柄，不再重建 `Arc<str>`/`Arc<[String]>`。
+
+### 17.3 验证（高性能电源；脚本 `finally` 恢复常驻安装版服务）
+
+- **引擎**：独立 workspace 测试 **109 passed / 0 failed**（`engine-core` 55 + 契约 23、`engine-compiler` 7+3+6、`engine-cli` 4、`engine-testkit` 5+3+3）；`engine-cli batch --data E:/test/engine/data --cases docs/engine/cases/query.tsv --out E:/test/scratch/p7_batch.jsonl --max-page 8` 1544 例 0 失败，与上一轮基线 `p5_batch_final.jsonl` 逐字节一致（`QUERY_IDENTICAL`）；`engine-replay`（`--modes query,session`，输出 `replay_opt3`）退出码 0「通过」；`engine-bench --gate docs/engine/baseline/perf-v1.6.7.json --repeats=3 --out E:/test/scratch/p7_bench_opt` 退出码 0「预算判定：通过」。
+- **引擎 bench 对比（`p6_bench_opt` → `p7_bench_opt`）**：B1 全拼短词逐键 P50/P99 0.0241/0.2953 → **0.0215/0.2597 ms**；B2 长输入 P99 0.3979 → 0.4014 ms（持平）；B2 退格 P99 0.4482 → **0.4365 ms**；B2 翻页 P99 0.0268 → 0.0243 ms；选项热更新 P99 0.1533 → 0.1787 ms（噪声范围）；B3 双拼短词/长输入 P99 0.1472/0.1143 → **0.1325/0.1069 ms**；`Session::new` P99 0.0247 → 0.0244 ms；首步 P99 0.3213 → 0.2802 ms；冷启动 open→首候选 P99 0.8109 → **0.7555 ms**；内存 PSS 22.88 → 22.92 MB、1 万用户词 25.03 → 25.27 MB（持平）；可评预算全部 `within_budget`。
+- **宿主**：`cargo build --release --offline -p zime-server` 0 警告；`cargo test --release --offline --workspace` **218 passed / 0 failed**（engine-core 55、contract 23、zime-bench 2、zime-reg 3、zime-server 96、zime-settings 15、zime-setup 4、zime-voice 20）。
+- **逐键归因（`prof_typing.py`，`ZIME_PROF`，1200 键）**：两轮正常值 CAND 总耗时 **137.39 / 138.50 µs**（上轮 138.42 / 141.25），收尾复核 138.83 µs（`engine_candidates` 109.83、`eng_query` 87.56、`win_show` 18.75、`page_items` **6.84**（上轮 7.82 / 7.54）、`long_pieces` **11.35**（上轮 11.33 / 11.80）、`bar` 0.90）；1200 键 0.2858 ms/step。（首跑与复核前各一轮因时段噪声 `eng_query` 239.60 µs，未计入。）
+- **真实逐键（`prog_typing.py`，2000 键）**：新引擎两轮 P50/P99 **0.166/0.642**、0.175/0.663 ms（上轮 0.172/0.608）；复核轮每词首键 0.141/0.509、每词末键 0.250/0.795、COMMIT 0.563/1.916 ms（再前一轮 0.133/0.561、0.240/0.737、0.538/1.859）。
+- **协议对比（`probe_rime_vs_native.py`，旧 rime → 新引擎）**：HELLO 79.5 → 37.8 ms；首候选 54.045 → 0.603 ms；稳态 PSS 429.7 → 51.2 MB；CAND P50/P99（ms）：`nihao` 0.208/0.922 → **0.060/0.184**、`ni` 0.172/0.397 → **0.046/0.082**、`shijie` 0.230/0.791 → **0.077/0.387**、`zhongguo` 0.218/0.519 → **0.116/0.214**、长串 `jintiantianqihenhao` 0.357/1.043 → **0.269/0.528**；FLIP 0.123/0.592 → **0.050/0.123**；PING 0.014/0.110 → 0.013/0.067；batch 188 例 3.730 → 3.054 ms/req。末尾 `RESTORE normal alive: True`、`CAND nihao → LIST 7`。
+- **不涉改**：候选流、数据格式与 API 无变化（`api-v0.md`、`design.md`、`engine/README.md` 不涉改）；不升版本号（下一版仍 `1.6.8`）。

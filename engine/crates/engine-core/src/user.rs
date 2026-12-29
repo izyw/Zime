@@ -450,6 +450,20 @@ impl UserOverlay {
             .collect()
     }
 
+    /// 输入串（小写）精确命中的短语正文逐条回调（读锁内、零克隆，插入序，未展开变量）。
+    /// 查询热路径用：避免为每条命中克隆正文，也不构造中间 `Vec`。
+    pub fn for_each_phrase(&self, raw: &str, mut f: impl FnMut(&str)) {
+        let g = read_lock(&self.inner);
+        if g.phrases.is_empty() {
+            return;
+        }
+        for (c, t) in &g.phrases {
+            if c == raw {
+                f(t.as_str());
+            }
+        }
+    }
+
     // -- TSV 导入导出（引擎格式 v1，见 api-v0 §7.5）-----------------------
 
     /// 导出用户层为确定性 TSV 文本（v1）：注释头 + 表头 + 行
@@ -681,13 +695,17 @@ pub fn normalize_phrase_text(text: &str) -> Option<String> {
 }
 
 /// 候选窗标题：正文首行（去首尾空白），超过 24 字符截断并加 `…`。
+/// 按 `char_indices` 定位截断字节位置直接切片，不收集 `Vec<char>`。
 pub fn phrase_title(body: &str) -> String {
     let first = body.split('\n').next().unwrap_or("").trim();
-    let chars: Vec<char> = first.chars().collect();
-    if chars.len() > PHRASE_TITLE_MAX {
-        format!("{}…", chars[..PHRASE_TITLE_MAX].iter().collect::<String>())
-    } else {
-        first.to_string()
+    match first.char_indices().nth(PHRASE_TITLE_MAX) {
+        Some((cut, _)) => {
+            let mut t = String::with_capacity(cut + '…'.len_utf8());
+            t.push_str(&first[..cut]);
+            t.push('…');
+            t
+        }
+        None => first.to_string(),
     }
 }
 
@@ -811,6 +829,14 @@ mod tests {
         assert_eq!(u.add_phrase("dz", "   "), Err(PhraseError::InvalidText));
         assert_eq!(u.phrases_for("dz"), vec!["地址一".to_string(), "地址二".to_string()]);
         assert_eq!(u.phrases_for("DZ"), Vec::<String>::new(), "按小写输入精确匹配");
+        // 零克隆回调版与 `phrases_for` 同序同内容；无命中不回调
+        let mut seen: Vec<String> = Vec::new();
+        u.for_each_phrase("dz", |b| seen.push(b.to_string()));
+        assert_eq!(seen, vec!["地址一".to_string(), "地址二".to_string()]);
+        let mut n = 0usize;
+        u.for_each_phrase("nomatch", |_| n += 1);
+        u.for_each_phrase("DZ", |_| n += 1);
+        assert_eq!(n, 0);
         assert_eq!(u.remove_phrase("dz"), 2);
         assert_eq!(u.remove_phrase("dz"), 0);
         assert!(u.phrases_for("dz").is_empty());

@@ -1000,14 +1000,38 @@ fn page_layout(engine: &[String], extra: &[&'static str], page_len: usize, ascii
     out
 }
 
+/// 共享拼写串：多个状态表（LAST_SPELLING/LAST_EFF/LAST_PAGE/LAST_ITEMS/SHOWN_SYMS/VPAGE…）
+/// 共用同一份拼写，写状态只加引用计数，不再在每个写入点各 `to_string()` 分配一次。
+type SharedStr = Arc<str>;
+static SHARED_EMPTY: std::sync::OnceLock<SharedStr> = std::sync::OnceLock::new();
+/// 空的共享拼写（复用同一份 Arc，清空/未命中时不新分配）。
+fn empty_shared() -> SharedStr {
+    SHARED_EMPTY.get_or_init(|| Arc::from("")).clone()
+}
+static EMPTY_WORDS: std::sync::OnceLock<Arc<Vec<String>>> = std::sync::OnceLock::new();
+/// 空的共享文本列表（复用同一份 Arc，清空/未命中时不新分配）。
+fn empty_words() -> Arc<Vec<String>> {
+    EMPTY_WORDS.get_or_init(|| Arc::new(Vec::new())).clone()
+}
+static EMPTY_SLOTS: std::sync::OnceLock<Arc<Vec<PSlot>>> = std::sync::OnceLock::new();
+/// 空的共享槽位列表（复用同一份 Arc）。
+fn empty_slots() -> Arc<Vec<PSlot>> {
+    EMPTY_SLOTS.get_or_init(|| Arc::new(Vec::new())).clone()
+}
+
 /// 最近一次 CAND 的拼写：翻页回到首页时也要按同一规则重排候选。
 /// 也用作「当前是否有组合拼写」的判据：CAND 写入，HIDE（提交/取消/失活）清空。
-static LAST_SPELLING: Mutex<String> = Mutex::new(String::new());
+static LAST_SPELLING: std::sync::LazyLock<Mutex<SharedStr>> =
+    std::sync::LazyLock::new(|| Mutex::new(empty_shared()));
 /// 最近一次候选窗请求的宿主 sink 窗口句柄（探针隐藏窗口；Shift 组合中上屏原文的投递目标）。
 static LAST_SINK: AtomicIsize = AtomicIsize::new(0);
 /// 最近一次 CAND 的（原始拼写, 实际送进引擎的拼写）：COMMIT 的拼写来自探针原文，
 /// 非符号面板等直出场景下两者相等（纠错由引擎内部完成，宿主不再改写拼写）。
-static LAST_EFF: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
+static LAST_EFF: std::sync::LazyLock<Mutex<(SharedStr, SharedStr)>> =
+    std::sync::LazyLock::new(|| {
+        let e = empty_shared();
+        Mutex::new((e.clone(), e))
+    });
 
 /// 用户选词频率表（word → 累计选词次数），用于动态词频：用过的词排前、用得多的最前。
 /// 来源两路：服务端每次 COMMIT 自记 `%LOCALAPPDATA%\Zime\userfreq.tsv`（追加写，读时取最大），
@@ -1339,7 +1363,8 @@ static PINNED: Mutex<Option<Arc<Vec<(String, String)>>>> = Mutex::new(None);
 /// 自定义词库：(拼写, 词)；手动加入的词常驻该拼写候选最前。
 static CUSTOM: Mutex<Option<Arc<Vec<(String, String)>>>> = Mutex::new(None);
 /// 最近一次查询的原始拼写（右键菜单改排序后按它刷新候选）。
-static LAST_RAW: Mutex<String> = Mutex::new(String::new());
+static LAST_RAW: std::sync::LazyLock<Mutex<SharedStr>> =
+    std::sync::LazyLock::new(|| Mutex::new(empty_shared()));
 /// 最近一页注入到候选中的人工词：(拼写, 注入词列表)。COMMIT 先按它取词，避免下标错位。
 static LAST_INJECTED: Mutex<(String, Vec<String>)> = Mutex::new((String::new(), Vec::new()));
 
@@ -1608,11 +1633,11 @@ fn pair_matches(sp: &str, spelling: &str) -> bool {
 }
 
 /// 当前候选对应的实际拼写（纠错后），右键菜单与注入用。
-pub(crate) fn menu_spelling() -> String {
+pub(crate) fn menu_spelling() -> SharedStr {
     LAST_EFF
         .lock()
         .map(|g| if g.1.is_empty() { g.0.clone() } else { g.1.clone() })
-        .unwrap_or_default()
+        .unwrap_or_else(|_| empty_shared())
 }
 
 /// 该拼写下某词是否被手动置顶（候选绘制钉子用）。
@@ -1640,7 +1665,7 @@ pub(crate) fn menu_toggle_pin(word: &str) -> bool {
             list.remove(pos);
             false
         } else {
-            list.push((sp.clone(), word.to_string()));
+            list.push((sp.to_string(), word.to_string()));
             true
         }
     };
@@ -1665,7 +1690,7 @@ pub(crate) fn menu_toggle_custom(word: &str) -> bool {
             list.remove(pos);
             false
         } else {
-            list.push((sp.clone(), word.to_string()));
+            list.push((sp.to_string(), word.to_string()));
             true
         }
     };
@@ -2351,7 +2376,7 @@ fn cfg_import(path: &str) -> Option<usize> {
 
 /// 右键菜单操作后重算并刷新候选窗（按最近一次查询的原始拼写）。
 pub(crate) fn menu_refresh() {
-    let raw = LAST_RAW.lock().map(|g| g.clone()).unwrap_or_default();
+    let raw = LAST_RAW.lock().map(|g| g.clone()).unwrap_or_else(|_| empty_shared());
     if raw.is_empty() {
         return;
     }
@@ -2739,7 +2764,7 @@ fn v_panel_ps() -> usize {
 
 /// 生成 v 键符号面板第 page 页（分类名 + SymCat 槽位），并写入 LAST_PAGE/LAST_ITEMS。
 /// 返回（本页分类名，槽位，实际页号，是否面板尾页）。
-fn v_panel_show(page: usize) -> (Vec<String>, Vec<PSlot>, usize, bool) {
+fn v_panel_show(page: usize) -> (Arc<Vec<String>>, Arc<Vec<PSlot>>, usize, bool) {
     let ps = v_panel_ps();
     let total = V_SYMBOL_CATS.len().div_ceil(ps).max(1);
     let page = page.min(total - 1);
@@ -2751,14 +2776,16 @@ fn v_panel_show(page: usize) -> (Vec<String>, Vec<PSlot>, usize, bool) {
         items.push(name.to_string());
         slots.push(PSlot::SymCat(key.to_string()));
     }
+    let items = Arc::new(items);
+    let slots = Arc::new(slots);
     if let Ok(mut g) = V_PANEL.lock() {
         *g = page;
     }
     if let Ok(mut g) = LAST_PAGE.lock() {
-        *g = ("v".to_string(), slots.clone());
+        *g = (Arc::from("v"), Arc::clone(&slots));
     }
     if let Ok(mut g) = LAST_ITEMS.lock() {
-        *g = ("v".to_string(), items.clone());
+        *g = (Arc::from("v"), Arc::clone(&items));
     }
     if let Ok(mut g) = LAST_INJECTED.lock() {
         *g = (String::new(), Vec::new());
@@ -2771,7 +2798,7 @@ static V_SYM: Mutex<(String, usize)> = Mutex::new((String::new(), 0));
 
 /// 生成分类 code 的符号列表第 page 页（数据来自内置 symbols_v），并写入 LAST_PAGE/LAST_ITEMS。
 /// 返回 None 表示 code 不是已知符号分类。
-fn v_sym_show(code: &str, page: usize) -> Option<(Vec<String>, Vec<PSlot>, usize, bool)> {
+fn v_sym_show(code: &str, page: usize) -> Option<(Arc<Vec<String>>, Arc<Vec<PSlot>>, usize, bool)> {
     let syms = symbols_v::lookup(code)?;
     let ps = v_panel_ps();
     let total = syms.len().div_ceil(ps).max(1);
@@ -2784,14 +2811,17 @@ fn v_sym_show(code: &str, page: usize) -> Option<(Vec<String>, Vec<PSlot>, usize
         items.push(s.to_string());
         slots.push(PSlot::VStr(s.to_string()));
     }
+    let items = Arc::new(items);
+    let slots = Arc::new(slots);
     if let Ok(mut g) = V_SYM.lock() {
         *g = (code.to_string(), page);
     }
+    let code_s: SharedStr = SharedStr::from(code);
     if let Ok(mut g) = LAST_PAGE.lock() {
-        *g = (code.to_string(), slots.clone());
+        *g = (code_s.clone(), Arc::clone(&slots));
     }
     if let Ok(mut g) = LAST_ITEMS.lock() {
-        *g = (code.to_string(), items.clone());
+        *g = (code_s, Arc::clone(&items));
     }
     if let Ok(mut g) = LAST_INJECTED.lock() {
         *g = (String::new(), Vec::new());
@@ -2816,28 +2846,34 @@ static OVERFLOW: Mutex<Option<OverflowPage>> = Mutex::new(None);
 
 /// 当前虚拟页状态：(拼写, 页码)。页码 -1 = 正在显示溢出页（引擎 实际停在 0 页）；
 /// 0 = 首页；k≥1 = 引擎 实际第 k 页。翻页时用它判断方向与是否需要回首页/回溢出页。
-static VPAGE: Mutex<(String, i32)> = Mutex::new((String::new(), 0));
+static VPAGE: std::sync::LazyLock<Mutex<(SharedStr, i32)>> =
+    std::sync::LazyLock::new(|| Mutex::new((empty_shared(), 0)));
 
 /// 最近一次排好的页面（实际拼写, 每个显示位置的来源）。
-static LAST_PAGE: Mutex<(String, Vec<PSlot>)> = Mutex::new((String::new(), Vec::new()));
+/// 槽位表用 `Arc<Vec<PSlot>>` 共享：翻页/提交读取只加引用计数，不再整页克隆。
+static LAST_PAGE: std::sync::LazyLock<Mutex<(SharedStr, Arc<Vec<PSlot>>)>> =
+    std::sync::LazyLock::new(|| Mutex::new((empty_shared(), empty_slots())));
 /// 最近一次排好的页面展示文本（实际拼写, 每个显示位置的文本）：COMMIT 在真正选词前
 /// 要按它判断这次上屏的词是否允许写入用户词典（学习门槛）。
-static LAST_ITEMS: Mutex<(String, Vec<String>)> = Mutex::new((String::new(), Vec::new()));
+/// 文本表与候选窗共用同一份 `Arc<Vec<String>>`，写入不再整页克隆。
+static LAST_ITEMS: std::sync::LazyLock<Mutex<(SharedStr, Arc<Vec<String>>)>> =
+    std::sync::LazyLock::new(|| Mutex::new((empty_shared(), empty_words())));
 
 /// 首页已注入的符号候选（拼写, 文本）：后续页从引擎候选里剔除同项，避免同一条符号翻页后又出现。
-static SHOWN_SYMS: Mutex<(String, Vec<String>)> = Mutex::new((String::new(), Vec::new()));
+/// 文本表用 `Arc<Vec<String>>` 共享：非首页/符号追加读取只加引用计数，不克隆整表。
+static SHOWN_SYMS: std::sync::LazyLock<Mutex<(SharedStr, Arc<Vec<String>>)>> =
+    std::sync::LazyLock::new(|| Mutex::new((empty_shared(), empty_words())));
 
 /// 当前拼写在本轮「更早页面」已展示过的候选文本集合（拼写, 文本）：
 /// 首页（含注入符号）→ 溢出页 → 多音节补充字页，按此顺序累加。
 /// 补充字页按它去重；引擎后续页（第 2 页起）也从候选中剔除这些文本，
 /// 避免首页/符号/补充页与引擎后续单字页重复出现（跨页候选必须互不重复）。
 /// 集合用 `Arc<Vec<String>>` 共享：翻页读取只加引用计数，不克隆整份已展示列表。
-static SHOW_SEEN: std::sync::LazyLock<Mutex<(String, Arc<Vec<String>>)>> =
-    std::sync::LazyLock::new(|| Mutex::new((String::new(), Arc::new(Vec::new()))));
-static SHOW_SEEN_EMPTY: std::sync::OnceLock<Arc<Vec<String>>> = std::sync::OnceLock::new();
+static SHOW_SEEN: std::sync::LazyLock<Mutex<(SharedStr, Arc<Vec<String>>)>> =
+    std::sync::LazyLock::new(|| Mutex::new((empty_shared(), empty_words())));
 /// 空的已展示集合（复用同一份 Arc，清空/未命中时不新分配）。
 fn empty_seen() -> Arc<Vec<String>> {
-    SHOW_SEEN_EMPTY.get_or_init(|| Arc::new(Vec::new())).clone()
+    empty_words()
 }
 
 /// 多音节补充候选的长度阈值：拼写能切成不少于这么多音节时启用（单音节走原引擎候选）。
@@ -2923,7 +2959,7 @@ struct LongPiece {
 /// 多音节补充模式的一次会话状态：首页之后先显示按音节补充的常用字页（逐字页），
 /// 翻完再接着进入 引擎的后续页（第 2 页起）。
 struct LongState {
-    spelling: String,
+    spelling: SharedStr,
     syls: LongSyllables,
     pieces: Vec<LongPiece>,
     page_size: usize,
@@ -3128,7 +3164,7 @@ fn long_active(spelling: &str) -> bool {
     LONG_STATE
         .lock()
         .ok()
-        .and_then(|g| g.as_ref().map(|st| st.spelling == spelling))
+        .and_then(|g| g.as_ref().map(|st| st.spelling.as_ref() == spelling))
         .unwrap_or(false)
 }
 
@@ -3140,7 +3176,7 @@ fn long_in_extra(spelling: &str) -> bool {
         .ok()
         .and_then(|g| {
             g.as_ref()
-                .map(|st| st.spelling == spelling && st.extra_page.is_some())
+                .map(|st| st.spelling.as_ref() == spelling && st.extra_page.is_some())
         })
         .unwrap_or(false)
 }
@@ -3152,7 +3188,7 @@ fn engine_nonempty_page(
     spelling: &str,
     forward: bool,
     first: native::Candidates,
-) -> Option<(native::Candidates, Vec<String>, Vec<PSlot>, usize)> {
+) -> Option<(native::Candidates, Arc<Vec<String>>, Arc<Vec<PSlot>>, usize)> {
     let mut c = first;
     for _ in 0..256 {
         let page_no = c.page_no.max(0) as usize;
@@ -3161,8 +3197,8 @@ fn engine_nonempty_page(
             let slots = LAST_PAGE
                 .lock()
                 .ok()
-                .and_then(|g| if g.0 == spelling { Some(g.1.clone()) } else { None })
-                .unwrap_or_default();
+                .and_then(|g| if g.0.as_ref() == spelling { Some(Arc::clone(&g.1)) } else { None })
+                .unwrap_or_else(empty_slots);
             return Some((c, items, slots, page_no));
         }
         if forward {
@@ -3191,11 +3227,11 @@ fn engine_nonempty_page(
 /// 在补充页时 引擎 始终停在首页，离开补充页往引擎方向翻时才让它翻到第 1 页。
 /// 返回（本页文本，本页来源，显示页号，是否尾页）；None 表示不在补充模式或该由 引擎 自己翻页。
 /// 显示页号：首页 0；补充页 1..total；引擎第 p 页（p≥1）为 total+p（保持连续不重号）。
-fn long_flip(spelling: &str, forward: bool) -> Option<(Vec<String>, Vec<PSlot>, usize, bool)> {
+fn long_flip(spelling: &str, forward: bool) -> Option<(Arc<Vec<String>>, Arc<Vec<PSlot>>, usize, bool)> {
     let (extra, cur_page, total, tail_on_first) = {
         let g = LONG_STATE.lock().ok()?;
         let st = g.as_ref()?;
-        if st.spelling != spelling {
+        if st.spelling.as_ref() != spelling {
             return None;
         }
         (
@@ -3208,7 +3244,7 @@ fn long_flip(spelling: &str, forward: bool) -> Option<(Vec<String>, Vec<PSlot>, 
     let set_state = |extra_page: Option<usize>, cur_engine_page: usize, engine_tail_on_first: bool| {
         if let Ok(mut g) = LONG_STATE.lock() {
             if let Some(st) = g.as_mut() {
-                if st.spelling == spelling {
+                if st.spelling.as_ref() == spelling {
                     st.extra_page = extra_page;
                     st.cur_engine_page = cur_engine_page;
                     st.engine_tail_on_first = engine_tail_on_first;
@@ -3216,22 +3252,23 @@ fn long_flip(spelling: &str, forward: bool) -> Option<(Vec<String>, Vec<PSlot>, 
             }
         }
     };
-    let extra_result = |page: usize| -> Option<(Vec<String>, Vec<PSlot>, usize, bool)> {
+    let extra_result = |page: usize| -> Option<(Arc<Vec<String>>, Arc<Vec<PSlot>>, usize, bool)> {
         let g = LONG_STATE.lock().ok()?;
         let st = g.as_ref()?;
-        if st.spelling != spelling {
+        if st.spelling.as_ref() != spelling {
             return None;
         }
-        Some(long_extra_page(st, page))
+        let (items, slots, page, last) = long_extra_page(st, page);
+        Some((Arc::new(items), Arc::new(slots), page, last))
     };
     // 把一次 引擎 翻页结果整理成对外返回：走 page_items（非首页原样透传＋汉字分区）并取回槽位。
-    let engine_page = |c: &native::Candidates, page_no: usize, tail: bool| -> Option<(Vec<String>, Vec<PSlot>, usize, bool)> {
+    let engine_page = |c: &native::Candidates, page_no: usize, tail: bool| -> Option<(Arc<Vec<String>>, Arc<Vec<PSlot>>, usize, bool)> {
         let (items, _) = page_items(spelling, c);
         let slots = LAST_PAGE
             .lock()
             .ok()
-            .and_then(|g| if g.0 == spelling { Some(g.1.clone()) } else { None })
-            .unwrap_or_default();
+            .and_then(|g| if g.0.as_ref() == spelling { Some(Arc::clone(&g.1)) } else { None })
+            .unwrap_or_else(empty_slots);
         Some((items, slots, total + page_no, tail))
     };
     match extra {
@@ -3283,9 +3320,9 @@ fn long_flip(spelling: &str, forward: bool) -> Option<(Vec<String>, Vec<PSlot>, 
                     // 已离开补充页回到溢出页：extra_page 复位为 None（否则在溢出页往回翻会再次落进本分支）
                     set_state(None, 0, tail_on_first);
                     if let Ok(mut g) = VPAGE.lock() {
-                        *g = (spelling.to_string(), -1);
+                        *g = (SharedStr::from(spelling), -1);
                     }
-                    return Some((o.items, o.slots, 1, false));
+                    return Some((Arc::new(o.items), Arc::new(o.slots), 1, false));
                 }
                 let c = with_engine(|r| r.candidates(spelling))?;
                 if c.items.is_empty() {
@@ -3295,8 +3332,8 @@ fn long_flip(spelling: &str, forward: bool) -> Option<(Vec<String>, Vec<PSlot>, 
                 let slots = LAST_PAGE
                     .lock()
                     .ok()
-                    .and_then(|g| if g.0 == spelling { Some(g.1.clone()) } else { None })
-                    .unwrap_or_default();
+                    .and_then(|g| if g.0.as_ref() == spelling { Some(Arc::clone(&g.1)) } else { None })
+                    .unwrap_or_else(empty_slots);
                 set_state(None, 0, c.is_last_page);
                 Some((items, slots, 0, false))
             }
@@ -3307,7 +3344,7 @@ fn long_flip(spelling: &str, forward: bool) -> Option<(Vec<String>, Vec<PSlot>, 
                     // 首页 → 补充字页 0（引擎 停在首页；顺带把溢出页的 vp=-1 复位为首页）
                     set_state(Some(0), 0, tail_on_first);
                     if let Ok(mut g) = VPAGE.lock() {
-                        if g.0 == spelling {
+                        if g.0.as_ref() == spelling {
                             g.1 = 0;
                         }
                     }
@@ -3340,7 +3377,7 @@ fn long_flip(spelling: &str, forward: bool) -> Option<(Vec<String>, Vec<PSlot>, 
                 let _ = with_engine(|r| r.flip(false));
                 set_state(Some(total - 1), 0, tail_on_first);
                 if let Ok(mut g) = VPAGE.lock() {
-                    if g.0 == spelling {
+                    if g.0.as_ref() == spelling {
                         g.1 = 0;
                     }
                 }
@@ -3372,7 +3409,7 @@ fn long_flip(spelling: &str, forward: bool) -> Option<(Vec<String>, Vec<PSlot>, 
                         }
                         set_state(Some(total - 1), 0, tail_on_first);
                         if let Ok(mut g) = VPAGE.lock() {
-                            if g.0 == spelling {
+                            if g.0.as_ref() == spelling {
                                 g.1 = 0;
                             }
                         }
@@ -3398,12 +3435,12 @@ fn arrange_slots(
         // 也不再插在字词中间占字词的位置。每个位置的来源仍是引擎原始下标，COMMIT 取自 c.items 不受影响。
         let shown = SHOWN_SYMS
             .lock()
-            .map(|g| if g.0 == spelling { g.1.clone() } else { Vec::new() })
-            .unwrap_or_default();
+            .map(|g| if g.0.as_ref() == spelling { Arc::clone(&g.1) } else { empty_words() })
+            .unwrap_or_else(|_| empty_words());
         // 前序页（首页 / 溢出页 / 多音节补充字页）已经展示过的文本：引擎后续页不再重复显示
         let seen_all = SHOW_SEEN
             .lock()
-            .map(|g| if g.0 == spelling { g.1.clone() } else { empty_seen() })
+            .map(|g| if g.0.as_ref() == spelling { g.1.clone() } else { empty_seen() })
             .unwrap_or_else(|_| empty_seen());
         let mut words: Vec<(String, PSlot)> = Vec::with_capacity(n);
         let mut others: Vec<(String, PSlot)> = Vec::with_capacity(n);
@@ -3424,7 +3461,7 @@ fn arrange_slots(
             slots.push(sl);
         }
         if let Ok(mut g) = VPAGE.lock() {
-            *g = (spelling.to_string(), c.page_no.max(0));
+            *g = (SharedStr::from(spelling), c.page_no.max(0));
         }
         return (items, slots, false, Vec::new());
     }
@@ -3483,8 +3520,10 @@ fn arrange_slots(
             })
         };
     }
+    // 首页一次分配拼写串，VPAGE 与 SHOWN_SYMS 共用同一份（省掉每键重复 to_string）
+    let sp_home: SharedStr = SharedStr::from(spelling);
     if let Ok(mut g) = VPAGE.lock() {
-        *g = (spelling.to_string(), 0);
+        *g = (sp_home.clone(), 0);
     }
     let mut items = Vec::with_capacity(layout.len());
     let mut slots = Vec::with_capacity(layout.len());
@@ -3510,7 +3549,7 @@ fn arrange_slots(
         }
     }
     if let Ok(mut g) = SHOWN_SYMS.lock() {
-        *g = (spelling.to_string(), shown);
+        *g = (sp_home, Arc::new(shown));
     }
     (items, slots, has_sym, extra)
 }
@@ -3519,7 +3558,7 @@ fn arrange_slots(
 /// 注入词插在已有置顶词之后（保持「置顶 > 自定义 > 词频 > 原顺序」），其余插在页首之前的第一非置顶位置。
 /// 同时记下每个位置的真实来源（LAST_PAGE）供 COMMIT 精确取词。
 /// 返回（最终显示候选, 首页是否含注入的符号类候选）。
-fn page_items(spelling: &str, c: &native::Candidates) -> (Vec<String>, bool) {
+fn page_items(spelling: &str, c: &native::Candidates) -> (Arc<Vec<String>>, bool) {
     let (mut items, mut slots, mut has_sym, extra) = arrange_slots(spelling, c);
     if c.page_no.max(0) == 0 {
         let t = std::time::Instant::now();
@@ -3563,11 +3602,11 @@ fn page_items(spelling: &str, c: &native::Candidates) -> (Vec<String>, bool) {
         // 不替换任何字词，也不占用字词名额；翻页时 SHOWN_SYMS 负责去重。
         // `extra` 直接复用 arrange_slots 的查询结果，不再重读配置/重查符号表。
         if !extra.is_empty() {
-            let mut shown = SHOWN_SYMS
+            let shown = SHOWN_SYMS
                 .lock()
                 .ok()
-                .and_then(|g| if g.0 == spelling { Some(g.1.clone()) } else { None })
-                .unwrap_or_default();
+                .and_then(|g| if g.0.as_ref() == spelling { Some(Arc::clone(&g.1)) } else { None })
+                .unwrap_or_else(empty_words);
             let cap = c.page_size.max(1) as usize + EXTRA_SYM_ON_HOME;
             // 页面补位阶段可能已放入一两个符号，合计不超过 EXTRA_SYM_ON_HOME 个。
             // 只统计非汉字符号（符号表里也含「肆/亖」这类同时是词典词的项，
@@ -3585,17 +3624,20 @@ fn page_items(spelling: &str, c: &native::Candidates) -> (Vec<String>, bool) {
                 .filter(|o| o.spelling == spelling)
                 .map(|o| o.items.as_slice())
                 .unwrap_or(&[]);
+            // 本页新追加的符号先收在局部表里，最后与 SHOWN_SYMS 旧表合并写回（旧表用 Arc 共享，不原地克隆）
+            let mut new_shown: Vec<String> = Vec::new();
             for (si, w) in extra.iter().enumerate() {
                 if added >= EXTRA_SYM_ON_HOME || items.len() >= cap {
                     break;
                 }
                 if items.iter().any(|x| x == w)
                     || shown.iter().any(|x| x == w)
+                    || new_shown.iter().any(|x| x == w)
                     || over_items.iter().any(|x| x == w)
                 {
                     continue;
                 }
-                shown.push((*w).to_string());
+                new_shown.push((*w).to_string());
                 items.push((*w).to_string());
                 slots.push(PSlot::Sym(si));
                 added += 1;
@@ -3603,17 +3645,26 @@ fn page_items(spelling: &str, c: &native::Candidates) -> (Vec<String>, bool) {
             drop(over_guard);
             if added > 0 {
                 has_sym = true;
+                drop(shown);
                 if let Ok(mut g) = SHOWN_SYMS.lock() {
-                    *g = (spelling.to_string(), shown);
+                    if g.0.as_ref() == spelling {
+                        // 独占时原地扩展，不复制旧表
+                        Arc::make_mut(&mut g.1).extend(new_shown);
+                    } else {
+                        *g = (SharedStr::from(spelling), Arc::new(new_shown));
+                    }
                 }
             }
         }
     }
+    // 本页槽位表与文本表各用一份 Arc：写 LAST_PAGE/LAST_ITEMS 与返回/窗口共享，不再整页克隆
+    let sp: SharedStr = SharedStr::from(spelling);
     if let Ok(mut g) = LAST_PAGE.lock() {
-        *g = (spelling.to_string(), slots);
+        *g = (sp.clone(), Arc::new(slots));
     }
+    let items = Arc::new(items);
     if let Ok(mut g) = LAST_ITEMS.lock() {
-        *g = (spelling.to_string(), items.clone());
+        *g = (sp, Arc::clone(&items));
     }
     if let Ok(mut g) = LAST_INJECTED.lock() {
         *g = (String::new(), Vec::new());
@@ -3621,16 +3672,16 @@ fn page_items(spelling: &str, c: &native::Candidates) -> (Vec<String>, bool) {
     (items, has_sym)
 }
 
-fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool) {
+fn engine_candidates(spelling: &str) -> (Arc<Vec<String>>, &'static str, usize, bool) {
     if let Ok(mut g) = LAST_RAW.lock() {
-        *g = spelling.to_string();
+        *g = SharedStr::from(spelling);
     }
     // 新拼写重新评估：先清掉上一轮的溢出页状态（首页重排时会按本次候选重写）
     if let Ok(mut g) = OVERFLOW.lock() {
         *g = None;
     }
     if let Ok(mut g) = VPAGE.lock() {
-        *g = (String::new(), 0);
+        *g = (empty_shared(), 0);
     }
     // 每次重新查询（新的拼写）都重置长句补充状态，稍后在首页按需重建
     if let Ok(mut g) = LONG_STATE.lock() {
@@ -3638,20 +3689,20 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
     }
     // 新的拼写重新累计「已展示候选」，首页算完后再写入首屏内容
     if let Ok(mut g) = SHOW_SEEN.lock() {
-        *g = (String::new(), empty_seen());
+        *g = (empty_shared(), empty_seen());
     }
     // v 键符号面板：单独一个 v 时不问引擎要英文词，改为展示内置符号分类面板；
     // 选中分类后探针会把拼写切成 v<代码>（如 vfh），后续由引擎原生出该分类符号。
     if spelling == "v" {
+        let v_str: SharedStr = Arc::from("v");
         if let Ok(mut g) = LAST_SPELLING.lock() {
-            g.clear();
-            g.push_str("v");
+            *g = v_str.clone();
         }
         if let Ok(mut g) = LAST_EFF.lock() {
-            *g = ("v".to_string(), "v".to_string());
+            *g = (v_str.clone(), v_str.clone());
         }
         if let Ok(mut g) = SHOWN_SYMS.lock() {
-            *g = ("v".to_string(), Vec::new());
+            *g = (v_str, empty_words());
         }
         if let Ok(mut g) = V_SYM.lock() {
             *g = (String::new(), 0);
@@ -3665,15 +3716,15 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
     // v 键符号面板的分类内页：拼写命中符号代码（如 vfh、vyy、v1）时直接用内置符号数据分页显示，
     // 不送 引擎（引擎的 v 模式会把同拼写的拼音词/英文词混进符号里，如 vsz 首页出现"吧在"）。
     if symbols_v::lookup(spelling).is_some() {
+        let vs_str: SharedStr = SharedStr::from(spelling);
         if let Ok(mut g) = LAST_SPELLING.lock() {
-            g.clear();
-            g.push_str(spelling);
+            *g = vs_str.clone();
         }
         if let Ok(mut g) = LAST_EFF.lock() {
-            *g = (spelling.to_string(), spelling.to_string());
+            *g = (vs_str.clone(), vs_str.clone());
         }
         if let Ok(mut g) = SHOWN_SYMS.lock() {
-            *g = (spelling.to_string(), Vec::new());
+            *g = (vs_str, empty_words());
         }
         if let Some((items, _slots, page, is_last)) = v_sym_show(spelling, 0) {
             return (items, "vsym", page, is_last);
@@ -3682,7 +3733,8 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
     if let Ok(mut g) = V_SYM.lock() {
         *g = (String::new(), 0);
     }
-    let eff = spelling.to_string();
+    // 本次键入的拼写只在这里分配一次，后续各状态表共用同一份 Arc
+    let eff: SharedStr = SharedStr::from(spelling);
     // 纠错（模糊音/邻键容错）由引擎会话内部完成，宿主只按原拼写查询
     let t_q = std::time::Instant::now();
     let queried = with_engine(|r| r.candidates(spelling));
@@ -3691,7 +3743,7 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
         *g = eff.clone();
     }
     if let Ok(mut g) = LAST_EFF.lock() {
-        *g = (spelling.to_string(), eff.clone());
+        *g = (eff.clone(), eff.clone());
     }
     if let Some(c) = queried {
         if !c.items.is_empty() {
@@ -3705,10 +3757,10 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
             if page_no == 0 {
                 // 首屏展示集合：首页最终显示项（含注入符号）+ 溢出页待显示的引擎首页剩余项；
                 // 补充字页与引擎后续页都不得再重复它们（跨页候选互不重复）。
-                let mut shown_now: Vec<String> = items.clone();
+                let mut shown_now: Vec<String> = items.as_ref().clone();
                 if let Ok(g) = OVERFLOW.lock() {
                     if let Some(o) = g.as_ref() {
-                        if o.spelling == eff {
+                        if o.spelling.as_str() == eff.as_ref() {
                             for w in &o.items {
                                 if !shown_now.contains(w) {
                                     shown_now.push(w.clone());
@@ -3743,7 +3795,7 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
                     *g = (eff.clone(), Arc::new(shown_now));
                 }
             }
-            let has_sym = page_no == 0 && (items != c.items || layout_has_sym);
+            let has_sym = page_no == 0 && (items.as_slice() != c.items.as_slice() || layout_has_sym);
             return (
                 items,
                 if has_sym { "native+symbols" } else { "native" },
@@ -3769,11 +3821,12 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
             slots.insert(k, slot);
         }
     }
+    let items = Arc::new(items);
     if let Ok(mut g) = LAST_PAGE.lock() {
-        *g = (eff.clone(), slots);
+        *g = (eff.clone(), Arc::new(slots));
     }
     if let Ok(mut g) = LAST_ITEMS.lock() {
-        *g = (eff.clone(), items.clone());
+        *g = (eff, Arc::clone(&items));
     }
     (items, "demo", 0, true)
 }
@@ -3781,7 +3834,7 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
 /// 候选窗里点了「‹ ›」：服务自己翻页并刷新窗口。返回是否翻页成功。
 fn window_flip(forward: bool) -> bool {
     let dir = if forward { "1" } else { "-1" };
-    let sp0 = LAST_SPELLING.lock().map(|g| g.clone()).unwrap_or_default();
+    let sp0 = LAST_SPELLING.lock().map(|g| g.clone()).unwrap_or_else(|_| empty_shared());
     match flip_page(&sp0, forward) {
         Some(r) => {
             log(&format!(
@@ -3796,9 +3849,10 @@ fn window_flip(forward: bool) -> bool {
 }
 
 /// 一次翻页的结果（候选文本、槽位、展示页号、是否尾页）。
+/// 文本表与槽位表用 `Arc` 与 LAST_PAGE/LAST_ITEMS/候选窗共享，翻页不再整页克隆。
 struct FlipOut {
-    items: Vec<String>,
-    slots: Vec<PSlot>,
+    items: Arc<Vec<String>>,
+    slots: Arc<Vec<PSlot>>,
     page: usize,
     is_last: bool,
 }
@@ -3819,7 +3873,7 @@ fn overflow_flip(sp: &str, forward: bool) -> Option<FlipOut> {
     };
     let vp = {
         let g = VPAGE.lock().ok()?;
-        if g.0 != sp {
+        if g.0.as_ref() != sp {
             return None;
         }
         g.1
@@ -3827,11 +3881,11 @@ fn overflow_flip(sp: &str, forward: bool) -> Option<FlipOut> {
     if forward && vp == 0 {
         // 首页 → 溢出页：引擎 会话保持在首页，COMMIT 直接按首页下标选词
         if let Ok(mut g) = VPAGE.lock() {
-            *g = (sp.to_string(), -1);
+            *g = (SharedStr::from(sp), -1);
         }
         return Some(FlipOut {
-            items: over.items,
-            slots: over.slots,
+            items: Arc::new(over.items),
+            slots: Arc::new(over.slots),
             page: 1,
             is_last: over.last && !long_active(sp),
         });
@@ -3843,7 +3897,7 @@ fn overflow_flip(sp: &str, forward: bool) -> Option<FlipOut> {
             return None;
         }
         let (items, _) = page_items(sp, &c);
-        let slots = LAST_PAGE.lock().ok().map(|g| g.1.clone()).unwrap_or_default();
+        let slots = LAST_PAGE.lock().ok().map(|g| g.1.clone()).unwrap_or_else(empty_slots);
         return Some(FlipOut {
             items,
             slots,
@@ -3855,11 +3909,11 @@ fn overflow_flip(sp: &str, forward: bool) -> Option<FlipOut> {
         // 引擎 第 1 页 → 溢出页：先把 引擎 翻回首页，再显示溢出页
         let _ = with_engine(|r| r.flip(false));
         if let Ok(mut g) = VPAGE.lock() {
-            *g = (sp.to_string(), -1);
+            *g = (SharedStr::from(sp), -1);
         }
         return Some(FlipOut {
-            items: over.items,
-            slots: over.slots,
+            items: Arc::new(over.items),
+            slots: Arc::new(over.slots),
             page: 1,
             is_last: over.last,
         });
@@ -3871,8 +3925,8 @@ fn overflow_flip(sp: &str, forward: bool) -> Option<FlipOut> {
         }
         // 溢出页已是最后一页：原地不动（is_last 让窗口/探针不再往后翻）
         return Some(FlipOut {
-            items: over.items,
-            slots: over.slots,
+            items: Arc::new(over.items),
+            slots: Arc::new(over.slots),
             page: 1,
             is_last: true,
         });
@@ -3913,20 +3967,22 @@ fn flip_page(sp: &str, forward: bool) -> Option<FlipOut> {
         }
     }
     if let Some(r) = overflow_flip(sp, forward) {
+        let sps: SharedStr = SharedStr::from(sp);
         if let Ok(mut g) = LAST_PAGE.lock() {
-            *g = (sp.to_string(), r.slots.clone());
+            *g = (sps.clone(), Arc::clone(&r.slots));
         }
         if let Ok(mut g) = LAST_ITEMS.lock() {
-            *g = (sp.to_string(), r.items.clone());
+            *g = (sps, Arc::clone(&r.items));
         }
         return Some(r);
     }
     if let Some((items, slots, page, is_last)) = long_flip(sp, forward) {
+        let sps: SharedStr = SharedStr::from(sp);
         if let Ok(mut g) = LAST_PAGE.lock() {
-            *g = (sp.to_string(), slots.clone());
+            *g = (sps.clone(), Arc::clone(&slots));
         }
         if let Ok(mut g) = LAST_ITEMS.lock() {
-            *g = (sp.to_string(), items.clone());
+            *g = (sps, Arc::clone(&items));
         }
         return Some(FlipOut {
             items,
@@ -4745,7 +4801,7 @@ fn hotkey_action(idx: usize) {
 /// 没有组合拼写时就是普通的中/英切换。
 fn shift_toggle_ascii() {
     let kb_flags = hotkey::last_shift_tap_flags();
-    let raw = LAST_RAW.lock().map(|g| g.clone()).unwrap_or_default();
+    let raw = LAST_RAW.lock().map(|g| g.clone()).unwrap_or_else(|_| empty_shared());
     let mut st = status_now();
     if !raw.is_empty() {
         let sink = {
@@ -4764,13 +4820,13 @@ fn shift_toggle_ascii() {
             };
         if posted {
             if let Ok(mut g) = LAST_RAW.lock() {
-                g.clear();
+                *g = empty_shared();
             }
             if let Ok(mut g) = LAST_SPELLING.lock() {
-                g.clear();
+                *g = empty_shared();
             }
             if let Ok(mut g) = LAST_EFF.lock() {
-                *g = (String::new(), String::new());
+                *g = (empty_shared(), empty_shared());
             }
         }
         st.ascii = true;
@@ -6735,7 +6791,7 @@ fn handle_line(line: &str) -> (String, bool) {
                     let py_cx = raw_cx.filter(|c| (x, y) == (raw_x, raw_y) && pos_sane(*c, raw_y));
                     let sp = menu_spelling();
                     let t_resp = std::time::Instant::now();
-                    let resp = list_response(&list);
+                    let resp = list_response(list.as_slice());
                     prof_add(4, t_resp);
                     let t_win = std::time::Instant::now();
                     window::show(sp, list, x, y, py_cx, page, is_last, sink);
@@ -6755,7 +6811,7 @@ fn handle_line(line: &str) -> (String, bool) {
             let t_all = std::time::Instant::now();
             let dir = it.next().unwrap_or("1");
             let forward = !dir.starts_with('-');
-            let sp = LAST_SPELLING.lock().map(|g| g.clone()).unwrap_or_default();
+            let sp = LAST_SPELLING.lock().map(|g| g.clone()).unwrap_or_else(|_| empty_shared());
             match flip_page(&sp, forward) {
                 Some(r) => {
                     log(&format!(
@@ -6767,9 +6823,9 @@ fn handle_line(line: &str) -> (String, bool) {
                         r.items.first().map(|s| s.as_str()).unwrap_or("")
                     ));
                     log_candidates(|| format!("FLIPFULL {} {:?}", dir, r.items));
-                    window::update_items(sp, r.items.clone(), r.page, r.is_last);
+                    window::update_items(sp, Arc::clone(&r.items), r.page, r.is_last);
                     bar::note_input();
-                    let resp = list_response(&r.items);
+                    let resp = list_response(r.items.as_slice());
                     prof_add(21, t_all);
                     (resp, false)
                 }
@@ -6791,13 +6847,13 @@ fn handle_line(line: &str) -> (String, bool) {
                 *g = None;
             }
             if let Ok(mut g) = SHOW_SEEN.lock() {
-                *g = (String::new(), empty_seen());
+                *g = (empty_shared(), empty_seen());
             }
             if let Ok(mut g) = OVERFLOW.lock() {
                 *g = None;
             }
             if let Ok(mut g) = VPAGE.lock() {
-                *g = (String::new(), 0);
+                *g = (empty_shared(), 0);
             }
             if let Ok(mut g) = V_PANEL.lock() {
                 *g = 0;
@@ -6807,13 +6863,13 @@ fn handle_line(line: &str) -> (String, bool) {
             }
             // 组合结束（提交/取消/失活）：清掉「当前正在组合」的痕迹，避免 Shift 误判
             if let Ok(mut g) = LAST_RAW.lock() {
-                g.clear();
+                *g = empty_shared();
             }
             if let Ok(mut g) = LAST_SPELLING.lock() {
-                g.clear();
+                *g = empty_shared();
             }
             if let Ok(mut g) = LAST_EFF.lock() {
-                *g = (String::new(), String::new());
+                *g = (empty_shared(), empty_shared());
             }
             ("OK\n".to_string(), false)
         }
@@ -7824,22 +7880,22 @@ fn handle_line(line: &str) -> (String, bool) {
                     prof_add(20, t_hide);
                     let t_prep = std::time::Instant::now();
                     // 自动纠错：复用最近一次 CAND 得到的（原拼写 → 实际引擎拼写）映射
-                    let eff = LAST_EFF
+                    let eff: SharedStr = LAST_EFF
                         .lock()
                         .map(|g| {
-                            if g.0 == spelling {
+                            if g.0.as_ref() == spelling.as_str() {
                                 g.1.clone()
                             } else {
-                                spelling.clone()
+                                SharedStr::from(spelling.as_str())
                             }
                         })
-                        .unwrap_or_else(|_| spelling.clone());
+                        .unwrap_or_else(|_| SharedStr::from(spelling.as_str()));
                     let cfg = load_config_fast();
                     let mut src = "native";
                     // 按最近一次排好的页面（LAST_PAGE）取词：注入词直接上屏并清组合，
                     // 引擎词按原始下标 commit_ex，符号查符号表。页面缓存缺失时现场按同规则重排一次。
-                    let pick = |g: &(String, Vec<PSlot>)| -> Option<PSlot> {
-                        if g.0 == eff && idx < g.1.len() { g.1.get(idx).cloned() } else { None }
+                    let pick = |g: &(SharedStr, Arc<Vec<PSlot>>)| -> Option<PSlot> {
+                        if g.0.as_ref() == eff.as_ref() && idx < g.1.len() { g.1.get(idx).cloned() } else { None }
                     };
                     let mut slot = LAST_PAGE.lock().ok().and_then(|g| pick(&g));
                     if slot.is_none() {
@@ -7940,7 +7996,7 @@ fn handle_line(line: &str) -> (String, bool) {
                                 .lock()
                                 .ok()
                                 .and_then(|g| {
-                                    if g.0 == eff {
+                                    if g.0.as_ref() == eff.as_ref() {
                                         g.1.get(idx).cloned()
                                     } else {
                                         None
@@ -7991,10 +8047,10 @@ fn handle_line(line: &str) -> (String, bool) {
                         }
                     }
                     if let Ok(mut g) = LAST_PAGE.lock() {
-                        *g = (String::new(), Vec::new());
+                        *g = (empty_shared(), empty_slots());
                     }
                     if let Ok(mut g) = LAST_ITEMS.lock() {
-                        *g = (String::new(), Vec::new());
+                        *g = (empty_shared(), empty_words());
                     }
                     if let Ok(mut g) = LONG_STATE.lock() {
                         *g = None;
@@ -8003,7 +8059,7 @@ fn handle_line(line: &str) -> (String, bool) {
                         *g = None;
                     }
                     if let Ok(mut g) = VPAGE.lock() {
-                        *g = (String::new(), 0);
+                        *g = (empty_shared(), 0);
                     }
                     if let Ok(mut g) = V_PANEL.lock() {
                         *g = 0;
@@ -8015,17 +8071,17 @@ fn handle_line(line: &str) -> (String, bool) {
                     // 避免探针未发 HIDE 时下一次单击 Shift 被误判为组合中。
                     if rest.is_none() {
                         if let Ok(mut g) = LAST_RAW.lock() {
-                            g.clear();
+                            *g = empty_shared();
                         }
                         if let Ok(mut g) = LAST_SPELLING.lock() {
-                            g.clear();
+                            *g = empty_shared();
                         }
                         if let Ok(mut g) = LAST_EFF.lock() {
-                            *g = (String::new(), String::new());
+                            *g = (empty_shared(), empty_shared());
                         }
                     } else if let Ok(mut g) = LAST_RAW.lock() {
                         // 部分提交：组合继续，当前拼写变为剩余部分
-                        *g = rest.clone().unwrap_or_default();
+                        *g = SharedStr::from(rest.as_deref().unwrap_or(""));
                     }
                     // v 键符号面板选了分类：不上屏，回 ENTER <hex代码>，探针把拼写换成 v<代码> 继续出候选
                     if let Some(code) = enter {
@@ -8040,10 +8096,10 @@ fn handle_line(line: &str) -> (String, bool) {
                         with_engine(|r| r.clear());
                         src = "demo";
                         let list = candidates(&eff);
-                        text = Some(list.get(idx).cloned().unwrap_or_else(|| eff.clone()));
+                        text = Some(list.get(idx).cloned().unwrap_or_else(|| eff.to_string()));
                         rest = None;
                     }
-                    let mut text = text.unwrap_or_else(|| eff.clone());
+                    let mut text = text.unwrap_or_else(|| eff.to_string());
                     // 动态词频：整词上屏成功记一次（部分提交、符号、演示词表、长句补充字、短语正文都不计）
                     if rest.is_none()
                         && !phrase_expanded
@@ -8810,7 +8866,7 @@ mod tests {
     fn long_extra_pages_split_and_number() {
         // 不依赖词典：手工构造 18 个补充字、每页 7 个 → 3 页（7 / 7 / 4）
         let mk = |n: usize, tail: bool| LongState {
-            spelling: "zzlongtest".into(),
+            spelling: SharedStr::from("zzlongtest"),
             syls: LongSyllables::from_static_parts(&["zz", "long", "test"]),
             pieces: (0..n)
                 .map(|i| LongPiece { syl: i / 6, word: format!("字{}", i).into() })

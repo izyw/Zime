@@ -298,7 +298,7 @@ struct State {
     visible: bool,
     /// 当前候选对应的实际拼写（纠错后），随候选一起传入
     spelling: Arc<str>,
-    items: Arc<[String]>,
+    items: Arc<Vec<String>>,
     selected: usize,
     page: usize,
     is_last: bool,
@@ -2903,8 +2903,8 @@ pub fn start() {
 /// 显示候选窗。`spelling` 为实际拼写（置顶查询用），`x,y` 是预编辑文本右下角（左下方）的
 /// 屏幕坐标，`cx` 是预编辑文本水平中心（单行形态对齐首选项用）。
 pub fn show(
-    spelling: String,
-    items: Vec<String>,
+    spelling: Arc<str>,
+    items: Arc<Vec<String>>,
     x: i32,
     y: i32,
     cx: Option<i32>,
@@ -2915,8 +2915,8 @@ pub fn show(
     if let Ok(mut g) = STATE.lock() {
         *g = Some(State {
             visible: true,
-            spelling: spelling.into(),
-            items: items.into(),
+            spelling,
+            items,
             selected: 0,
             page,
             is_last,
@@ -2936,16 +2936,16 @@ pub fn show(
 }
 
 /// 更新候选内容与页信息（翻页/右键菜单刷新时用），保持当前位置与可见状态。
-pub fn update_items(spelling: String, items: Vec<String>, page: usize, is_last: bool) {
+pub fn update_items(spelling: Arc<str>, items: Arc<Vec<String>>, page: usize, is_last: bool) {
     let changed = if let Ok(mut g) = STATE.lock() {
         if let Some(s) = g.as_mut() {
-            let c = s.items.as_ref() != items.as_slice() || s.spelling.as_ref() != spelling.as_str();
+            let c = s.items.as_slice() != items.as_slice() || &*s.spelling != &*spelling;
             // 翻页（页号变了且窗口已在显示）：下一帧做一次内容淡入，给翻页一个可见反馈
             if s.visible && s.page != page {
                 s.fade_in = true;
             }
-            s.spelling = spelling.into();
-            s.items = items.into();
+            s.spelling = spelling;
+            s.items = items;
             s.selected = 0;
             s.visible = true;
             s.page = page;

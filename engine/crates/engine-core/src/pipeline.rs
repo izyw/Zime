@@ -16,7 +16,6 @@
 //! - 整词精确命中（词典边恰覆盖整串且 `hit.cost == 0`）：2–3 音节加 `EXACT_WORD_BONUS`，
 //!   ≥4 音节长词加 `EXACT_LONG_WORD_BONUS`（`EXACT_LONG_WORD_MIN_SYLLABLES`）。
 
-use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
@@ -254,6 +253,12 @@ pub(crate) struct Scratch {
     span_cache: HashMap<SpanKey, CachedEdges>,
     /// 每切分路径的 DP 束表（外层按需扩到 `k+1`，内层容量保留）。
     beams: Vec<Vec<BeamState>>,
+    /// 按文本去重时的待删下标表（跨刷新清空复用容量）。
+    dups: Vec<usize>,
+    /// 当前跨度的 DP 边缓冲（跨刷新/跨路径清空复用容量，不带生命周期，见 `EdgeWord`）。
+    edges_buf: Vec<EdgeWord>,
+    /// 非词典边的自有文本池：`EdgeWord.own_idx` 指向这里（避免把词文本的借用塞进 `Scratch`）。
+    edge_texts: Vec<String>,
 }
 
 /// 日期/时间候选：同一触发词下按产出顺序递减 1 分（保持 lua 格式顺序）。
@@ -725,12 +730,13 @@ fn sort_candidates_unique(list: &mut [ScoredCandidate]) {
 /// 排序后按文本去重：保留排序靠前（分数/序更优）的一条。
 /// 整串规则候选（如英文前缀补全的不同键可产出同一文本）与简繁转换（不同简体词可能
 /// 转换到同一繁体文本）都可能产生重复文本，按 api-v0 §5.5“去重按 text 精确”。
-fn dedup_by_text(list: &mut Vec<ScoredCandidate>) {
+fn dedup_by_text(list: &mut Vec<ScoredCandidate>, dups: &mut Vec<usize>) {
     if list.len() <= 1 {
         return;
     }
     // 以 &str 借用作去重键：不克隆任何候选文本；重复下标通常极少数，逆序删除。
-    let mut dups: Vec<usize> = Vec::new();
+    // `dups` 由会话级 `Scratch` 复用容量，跨刷新不再分配。
+    dups.clear();
     {
         let mut seen: HashSet<&str> = HashSet::with_capacity(list.len());
         for (i, sc) in list.iter().enumerate() {
@@ -772,6 +778,7 @@ fn finalize_word_candidates(
     ws: &Workspace,
     opts: &SessionOptions,
     out: &mut Vec<ScoredCandidate>,
+    dups: &mut Vec<usize>,
 ) {
     attach_emoji(ws, opts, out);
     // 简繁转换（api-v0 §7）：在 Emoji 附加之后作用于候选文本（英文/符号/Emoji 等表外字符不变）。
@@ -779,7 +786,7 @@ fn finalize_word_candidates(
         apply_traditional(ws, out);
         // 转换后不同简体词可能落到同一繁体文本：保留稳定排序再按文本去重。
         sort_candidates(out);
-        dedup_by_text(out);
+        dedup_by_text(out, dups);
     } else {
         // 候选表按文本去重，文本两两不同，比较器无并列：原地无序排序免临时分配。
         sort_candidates_unique(out);
@@ -793,13 +800,14 @@ fn finalize_mixed_candidates(
     ws: &Workspace,
     opts: &SessionOptions,
     out: &mut Vec<ScoredCandidate>,
+    dups: &mut Vec<usize>,
 ) {
     attach_emoji(ws, opts, out);
     if opts.traditional {
         apply_traditional(ws, out);
     }
     sort_candidates(out);
-    dedup_by_text(out);
+    dedup_by_text(out, dups);
     out.truncate(MAX_STREAM);
 }
 
@@ -816,35 +824,33 @@ fn phrase_candidates(
     let Some(u) = user.filter(|u| !u.is_empty()) else {
         return Vec::new();
     };
-    let bodies = u.phrases_for(raw);
-    if bodies.is_empty() {
-        return Vec::new();
-    }
     let end = raw.len() as u32;
-    let mut seen: HashSet<String> = HashSet::with_capacity(bodies.len());
-    let mut out = Vec::with_capacity(bodies.len());
-    for (idx, body) in bodies.iter().enumerate() {
+    let mut out: Vec<ScoredCandidate> = Vec::new();
+    let mut idx: usize = 0;
+    // 逐条回调借用正文（不克隆正文、不建中间 Vec）；同码多条短语通常个位数，
+    // 标题去重用对已产出项线性比较，不为每个标题克隆一份去重键。
+    u.for_each_phrase(raw, |body| {
         let title = crate::user::phrase_title(body);
-        // 同码多条短语标题可能相同：保留表内靠前的一条。
-        if !seen.insert(title.clone()) {
-            continue;
+        // 同码多条短语标题可能相同：保留表内靠前的一条（分数仍按表内原始序号）。
+        if !out.iter().any(|sc| sc.cand.text == title) {
+            let commit = crate::user::expand_phrase(body, context.now.as_ref());
+            out.push(ScoredCandidate {
+                cand: Candidate {
+                    text: title,
+                    comment: None,
+                    source: CandidateSource::UserPhrase,
+                    kind: CandidateKind::Phrase,
+                    span: Span::new(0, end),
+                    score: Score(PHRASE_BASE_SCORE - idx as i64),
+                },
+                raw_end: end,
+                canonical: None,
+                learn_text: None,
+                commit_text: Some(commit),
+            });
         }
-        let commit = crate::user::expand_phrase(body, context.now.as_ref());
-        out.push(ScoredCandidate {
-            cand: Candidate {
-                text: title,
-                comment: None,
-                source: CandidateSource::UserPhrase,
-                kind: CandidateKind::Phrase,
-                span: Span::new(0, end),
-                score: Score(PHRASE_BASE_SCORE - idx as i64),
-            },
-            raw_end: end,
-            canonical: None,
-            learn_text: None,
-            commit_text: Some(commit),
-        });
-    }
+        idx += 1;
+    });
     out
 }
 
@@ -960,7 +966,7 @@ pub(crate) fn generate(
             }
             list.extend(phrase_cands);
             crate::prof::timed(crate::prof::STAGE_SORT, || {
-                finalize_mixed_candidates(ws, opts, &mut list);
+                finalize_mixed_candidates(ws, opts, &mut list, &mut scratch.dups);
             });
             *out = list;
             return None;
@@ -979,7 +985,7 @@ pub(crate) fn generate(
                     // 同文本保留分数更高者，避免短语标题与简拼词条重复展示）。
                     let mut combined = merge_scored(abbrev, std::mem::take(&mut phrase_cands));
                     crate::prof::timed(crate::prof::STAGE_SORT, || {
-                        finalize_word_candidates(ws, opts, &mut combined);
+                        finalize_word_candidates(ws, opts, &mut combined, &mut scratch.dups);
                     });
                     *out = combined;
                     return None;
@@ -1043,11 +1049,11 @@ pub(crate) fn generate(
         sort_candidates(&mut candidates);
         // 英文精确/混输/前缀候选来自不同键与表节，可能产出同一文本；排序后先按文本去重
         // （保留分数/序更优者），简繁转换后再去重一次。见 api-v0 §5.5。
-        dedup_by_text(&mut candidates);
+        dedup_by_text(&mut candidates, &mut scratch.dups);
         if opts.traditional {
             apply_traditional(ws, &mut candidates);
             sort_candidates(&mut candidates);
-            dedup_by_text(&mut candidates);
+            dedup_by_text(&mut candidates, &mut scratch.dups);
         }
         candidates.truncate(MAX_STREAM);
         *out = candidates;
@@ -1077,8 +1083,7 @@ pub(crate) fn generate(
     if scratch.span_cache.len() > SPAN_CACHE_MAX {
         scratch.span_cache.clear();
     }
-    // 每个跨度复用的边缓冲（按路径/跨度复用，跨切分路径共享同一份分配）。
-    let mut edges_buf: Vec<EdgeWord<'_>> = Vec::with_capacity(8);
+    // 边缓冲与自有文本池随 `Scratch` 跨刷新复用（见 `EdgeWord`）。
     crate::prof::timed(crate::prof::STAGE_TRANSLATE, || {
         for path in &paths {
             translate_path(
@@ -1093,7 +1098,8 @@ pub(crate) fn generate(
                 &mut scratch.beam_arena,
                 &mut scratch.span_cache,
                 &mut scratch.beams,
-                &mut edges_buf,
+                &mut scratch.edges_buf,
+                &mut scratch.edge_texts,
             );
         }
         // 日期候选与词典候选叠加（双拼键位下触发词也可能解码成音节，由分数决出前后）。
@@ -1124,7 +1130,7 @@ pub(crate) fn generate(
             sc.cand.text = key;
             sc
         }));
-        finalize_word_candidates(ws, opts, out);
+        finalize_word_candidates(ws, opts, out, &mut scratch.dups);
     });
     // 首条规范切分在循环结束后直接移出，避免每步克隆 ids/byte_ends。
     paths.into_iter().next()
@@ -1316,14 +1322,28 @@ fn add_beam(
     }
 }
 
-struct EdgeWord<'a> {
-    /// 词典边借用 `Lex` 里的词文本（不分配）；用户/置顶边为自有字符串。
-    text: Cow<'a, str>,
+/// 边文本来源为词典（`own_idx == DICT_EDGE` 时取 `schema.lex.word_text(word_id)`，不分配）
+/// 或 `Scratch::edge_texts` 文本池（用户学习/置顶词，按 `own_idx` 索引）。
+/// 这样边缓冲不带借用生命周期，可以跨刷新复用容量，不必每次查询新建 `Vec`。
+const DICT_EDGE: u32 = u32::MAX;
+
+struct EdgeWord {
     score: i64,
     used_user: bool,
     is_single: bool,
     /// 词典词条 id（跨切分路径缓存边表用）；非词典边为 0。
     word_id: u32,
+    /// 非词典边在 `edge_texts` 中的下标；词典边为 `DICT_EDGE`。
+    own_idx: u32,
+}
+
+#[inline]
+fn edge_str<'s>(schema: &'s Schema, own: &'s [String], e: &EdgeWord) -> &'s str {
+    if e.own_idx == DICT_EDGE {
+        schema.lex.word_text(e.word_id)
+    } else {
+        own.get(e.own_idx as usize).map(|s| s.as_str()).unwrap_or("")
+    }
 }
 
 /// 跨切分路径缓存的单个跨度的词典边表（仅 `i > 0`、无用户层、未开模糊时启用：
@@ -1467,7 +1487,8 @@ fn translate_path<'a>(
     beam_arena: &mut Vec<u8>,
     span_cache: &mut HashMap<SpanKey, CachedEdges>,
     beams: &mut Vec<Vec<BeamState>>,
-    edges_buf: &mut Vec<EdgeWord<'a>>,
+    edges_buf: &mut Vec<EdgeWord>,
+    edges_texts: &mut Vec<String>,
 ) {
     let ids = &path.ids;
     let k = ids.len();
@@ -1571,14 +1592,15 @@ fn translate_path<'a>(
                         continue;
                     }
                     edges_buf.clear();
+                    edges_texts.clear();
                     for idx in 0..ce.len as usize {
                         let c = &ce.items[idx];
                         edges_buf.push(EdgeWord {
-                            text: Cow::Borrowed(schema.lex.word_text(c.word_id)),
                             score: c.score,
                             used_user: false,
                             is_single: c.is_single,
                             word_id: c.word_id,
+                            own_idx: DICT_EDGE,
                         });
                     }
                     cached = true;
@@ -1662,7 +1684,8 @@ fn translate_path<'a>(
             }
             let dict_scan = want.min(hits.len());
             edges_buf.clear();
-            let edges: &mut Vec<EdgeWord<'a>> = edges_buf;
+            edges_texts.clear();
+            let edges: &mut Vec<EdgeWord> = edges_buf;
             crate::prof::timed(crate::prof::STAGE_EMIT, || {
                 let mut direct_emitted = 0usize;
                 for idx in 0..dict_scan {
@@ -1727,11 +1750,11 @@ fn translate_path<'a>(
                     // 参与 DP 的边只需要每个码的少量高分条目
                     if edges.len() < 2 {
                         edges.push(EdgeWord {
-                            text: Cow::Borrowed(text),
                             score: es,
                             used_user,
                             is_single: single,
                             word_id,
+                            own_idx: DICT_EDGE,
                         });
                     }
                     if edges.len() >= 2 && (!need_direct || direct_emitted >= direct_limit) {
@@ -1767,18 +1790,20 @@ fn translate_path<'a>(
                         );
                         direct_emitted += 1;
                     }
+                    let own_idx = edges_texts.len() as u32;
+                    edges_texts.push(rec.text.clone());
                     edges.push(EdgeWord {
-                        text: Cow::Owned(rec.text.clone()),
                         score: es,
                         used_user: true,
                         is_single: single,
                         word_id: 0,
+                        own_idx,
                     });
                 }
                 // 仅存在于置顶表的词（词典未收/已删/未学/超出扫描限额）：作为用户词边补入并带置顶加成；
                 // 若词典或用户记录已产出同词则已在上面加过分，这里跳过。
                 for ptext in &pinned {
-                    if edges.iter().any(|e| e.text.as_ref() == ptext.as_str()) {
+                    if edges.iter().any(|e| edge_str(schema, edges_texts, e) == ptext.as_str()) {
                         continue;
                     }
                     let single = crate::rank::is_one_char(&ptext);
@@ -1801,12 +1826,14 @@ fn translate_path<'a>(
                         );
                         direct_emitted += 1;
                     }
+                    let own_idx = edges_texts.len() as u32;
+                    edges_texts.push(ptext.clone());
                     edges.push(EdgeWord {
-                        text: Cow::Owned(ptext.clone()),
                         score: es,
                         used_user: true,
                         is_single: single,
                         word_id: 0,
+                        own_idx,
                     });
                 }
             });
@@ -1818,9 +1845,11 @@ fn translate_path<'a>(
             }
             if edges_buf.len() > 1 {
                 edges_buf.sort_by(|a, b| {
-                    b.score
-                        .cmp(&a.score)
-                        .then_with(|| a.text.as_bytes().cmp(b.text.as_bytes()))
+                    b.score.cmp(&a.score).then_with(|| {
+                        edge_str(schema, edges_texts.as_slice(), a)
+                            .as_bytes()
+                            .cmp(edge_str(schema, edges_texts.as_slice(), b).as_bytes())
+                    })
                 });
             }
             if cacheable {
@@ -1870,7 +1899,7 @@ fn translate_path<'a>(
                             beam_arena,
                             st.off,
                             st.len,
-                            e.text.as_ref(),
+                            edge_str(schema, edges_texts.as_slice(), e),
                             st.score + e.score,
                             st.used_user || e.used_user,
                             st.word_edges + if e.is_single { 0 } else { 1 },
