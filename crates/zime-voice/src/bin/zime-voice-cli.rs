@@ -56,7 +56,6 @@ struct DecodeResult {
     final_ms: f64,
     decode_ms: f64,
     updates: u32,
-    trace: Vec<(f64, f64, String)>,
 }
 
 /// 找出语音起点：10ms 帧 RMS 首次超过 0.01 的位置（毫秒）。
@@ -155,7 +154,7 @@ fn decode_realtime(engine: &Arc<Engine>, samples: &[f32], realtime: bool) -> Res
     }
     let onset_ms = detect_onset_ms(samples);
     let first_onset_ms = if first_ms >= 0.0 && onset_ms >= 0.0 { first_ms - onset_ms } else { -1.0 };
-    Ok(DecodeResult { text, audio_ms, onset_ms, first_ms, first_onset_ms, final_ms, decode_ms, updates, trace })
+    Ok(DecodeResult { text, audio_ms, onset_ms, first_ms, first_onset_ms, final_ms, decode_ms, updates })
 }
 
 fn cmd_devices() {

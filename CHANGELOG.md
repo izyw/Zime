@@ -28,6 +28,7 @@ P3 收尾记录：**未升版本号、尚未重新出包/发布**（下一版号
    - **G4 第 9 项回退验证**：以 `E:/test/backup/zime_install_pre_p3e` 副本启动旧引擎验证 `HELLO/PING/CONF/CAND/FLIP` 正常（`nihao → 你好,拟好,你是,不好,你还…`），恢复当前服务后 `nihao → 你好,拟好,你,尼,泥,逆,拟`；真实用户数据/配置哈希前后一致。
    - **测试**：宿主 `cargo test --release --workspace` **209/0**；引擎 **102/0**（14 套件）；`tools/regress.py --no-ui` **387/387 PASS**。详见 `docs/engine/p4-report.md §9`。
 9. **`engine-cli batch` 扩展 JSONL 输入与 `.zscript` 播放（2026-12-29，不升版本号）**：`--cases` 自动识别 TSV / `.jsonl`/`.ndjson`（每行对象或 JSON 数组，字段 `id/cat/schema/options/input/expect/require`，`expect` 支持 `a|b` 或数组，其它字段忽略可回灌）/ `.zscript` 单文件或目录（复用 `engine-testkit::script` 逐脚本断言，输出 `{"kind":"script",…}` JSONL，有失败退出码 1）；实测 TSV 1544 例 0 失败、JSONL 冒烟 4/4、会话脚本目录 220/220（5440 步、449 提交全过）、失败路径退出码 1；`engine-cli` 新增 4 个单元测试，引擎测试 **106/0**（15 个测试二进制）。详见 `docs/engine/api-v0.md §9`、`docs/engine/p4-report.md §10`。
+10. **小项核查（2026-12-29，不升版本号）**：C1 17 条 top1 miss 全部 `require=top7`（top7 100%、违规 0；12 条旧基线亦未中、4 条分差 ≤11、2 条并列），属词典词频先验/近音并列，不改排序；`zime-bench` 压力循环在隔离服务复跑 1500 轮/6000 请求 **0 失败 `[PASS]`**（原 750 次失败不复现）；`zime-voice-cli.rs` `DecodeResult.trace` 未读字段警告移除（`cargo check -p zime-voice` 0 警告，宿主测试仍 209/0）。详见 `docs/engine/p4-report.md §10`。
 
 ## [V1.6.7] — 2026-12-28
 

@@ -79,7 +79,8 @@
 
 - **实际拆仓执行**：已执行，见 §8。
 - **同步策略（用户确认）**：宿主仓库 `docs/engine/` 为开发期权威主副本，`prepare_split.py` 单向同步到独立仓库。
-- 可选后续：C1 17 条 miss 调优；`zime-bench` 压力循环基准脚本缺陷；旧用户数据 `%LOCALAPPDATA%\Zime\rime\user` 迁移/清理决策；旧 `userfreq.tsv` 单字计数迁移降权（§9.3）。
+- 小项核查（2026-12-29，详见 §10 末条）：C1 17 条 top1 miss 已分析（均为 `require=top7` 近音先验并列，不改排序）；`zime-bench` 压力循环隔离复跑 0 失败 `[PASS]`；`zime-voice-cli` 未读字段警告已消除。
+- 剩余可选：旧用户数据 `%LOCALAPPDATA%\Zime\rime\user` 迁移/清理决策；旧 `userfreq.tsv` 单字计数迁移降权（§9.3）。
 - 已完成（本轮）：`engine-cli batch` JSONL 输入与 `.zscript` 播放模式，见 §10。
 
 ## 8. 实际拆仓执行（2026-12-29）
@@ -143,3 +144,7 @@
   - `.zscript`：单脚本 `c13_01_learn_to_front.zscript` → `passed=true steps=20 commit_ok=2/2`；整目录 `docs/engine/cases/session` **220 个脚本全部通过**（5440 步、449 次提交全部成功，退出码 0）；断言失败脚本（`ASSERT_PAGE 根本不存在`）输出 `passed=false` 与失败上下文（期望/实际/最近输出）且退出码 1。
 - **测试**：`engine-cli` 新增 4 个单元测试（JSONL 默认值与 `expect` 两种写法、JSON 数组、错误路径、类型识别/嗅探）；`cargo test --release --offline --workspace` **106 passed / 0 failed**（15 个测试二进制；较 §9.5 的 102 增加 4 个 `engine-cli` 单测，其余套件不变）。
 - **文档**：`api-v0.md §9` 更新命令形态与三种输入说明；`c-abi-eval.md` 同步描述。
+- **其他小项核查（2026-12-29）**：
+  - **C1 17 条 top1 miss**（`q-c1-0045/0060/0062/0068/0084/0098/0101/0119/0141/0155/0157/0176/0219/0239/0241/0246/0255`）：17 条均为 `require=top7`，top7 命中 100%、`require` 违规 0；其中 12 条在旧基线 `baseline/quality-v1.6.7.json` 中同样 top1 未中（0/12 命中），其余 5 条为 P2 新增用例。分数差：4 条 ≤11 分、2 条并列（`jingli` 经理/经历 23033、`chuliqi` 处理器/出力气 16437），其余为词典词频先验差（2k–10.7k），属近音近义并列的期望偏好，不为此过拟合调排序。
+  - **`zime-bench` 压力循环**：在隔离服务（`ZIME_DATA_DIR=E:/test/scratch/zime_stress_iso`，副本配置、空用户层）运行 `zime-bench --trials 20 --md E:/test/scratch/bench_iso.md`，1500 轮（HIDE+CAND+FLIP+COMMIT）6000 次请求 **0 失败**，`[PASS] 无请求失败，句柄/GDI 无泄漏`（句柄 +1、GDI -1）；p3 记录的 750 次失败未再复现。
+  - **`zime-voice-cli.rs:59` 警告**：`DecodeResult.trace` 冗余（trace 输出已用局部变量），移除字段与构造项；`cargo check --release --offline -p zime-voice` 0 警告；宿主 `cargo test --release --offline --workspace` 仍 **209 passed / 0 failed**。
