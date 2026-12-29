@@ -571,7 +571,7 @@ fn emit_prefix_key(
         if user.map_or(false, |u| u.is_erased(key_ids, &rec.text)) {
             continue;
         }
-        let single = rec.text.chars().count() == 1;
+        let single = crate::rank::is_one_char(&rec.text);
         let mut score = edge_score(user_base_score(rec.count) as i32, single) - penalty;
         if let Some(u) = user {
             if u.is_pinned(key_ids, &rec.text) {
@@ -586,7 +586,7 @@ fn emit_prefix_key(
         if emitted.iter().any(|t| t == ptext) {
             continue;
         }
-        let single = ptext.chars().count() == 1;
+        let single = crate::rank::is_one_char(&ptext);
         let score = edge_score(user_base_score(1) as i32, single) + PIN_BOOST - penalty;
         emitted.push(ptext.clone());
         push(ptext, single, true, score);
@@ -1505,7 +1505,7 @@ fn translate_path<'a>(
                             continue;
                         }
                     }
-                    let single = btxt.chars().count() == 1;
+                    let single = crate::rank::is_one_char(&btxt);
                     emit_candidate(
                         map,
                         btxt,
@@ -1740,7 +1740,7 @@ fn translate_path<'a>(
                 }
                 for uh in user_records.iter().take(3) {
                     let rec = &uh.rec;
-                    let single = rec.text.chars().count() == 1;
+                    let single = crate::rank::is_one_char(&rec.text);
                     let mut es = edge_score(user_base_score(rec.count) as i32, single)
                         - FUZZY_SYLLABLE_PENALTY * uh.cost as i64;
                     if let Some(u) = user {
@@ -1781,7 +1781,7 @@ fn translate_path<'a>(
                     if edges.iter().any(|e| e.text.as_ref() == ptext.as_str()) {
                         continue;
                     }
-                    let single = ptext.chars().count() == 1;
+                    let single = crate::rank::is_one_char(&ptext);
                     let es = edge_score(user_base_score(1) as i32, single) + PIN_BOOST;
                     if i == 0 && direct_emitted < direct_limit.max(2) && (is_full || aligned_end)
                     {
@@ -1894,7 +1894,7 @@ fn translate_path<'a>(
                     continue;
                 }
             }
-            let single = btxt.chars().count() == 1;
+            let single = crate::rank::is_one_char(&btxt);
             emit_candidate(
                 map,
                 btxt,

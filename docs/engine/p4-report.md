@@ -402,3 +402,38 @@
 - **引擎零改动**：`engine/` 工作树无改动；`zime-engine` 独立仓无改动；`engine-bench --gate docs/engine/baseline/perf-v1.6.7.json --repeats 3` 退出码 0、预算判定通过（B1 P50/P99 0.0211/0.2578 ms、B2 Text 0.0314/0.3667 ms、B3 双拼短词 0.0083/0.1298 ms、`Session::new` 0.0131/0.0249 ms、open→首候选 P50/P99 0.3629/0.7041 ms）；`engine-cli batch` 1544 例 0 失败，连续两次输出逐字节一致（`SELF_DETERMINISTIC`）。
 - **文档**：本报告 §15；`CHANGELOG.md [未发布]` 第 14 条；`api-v0.md`、`design.md`、`engine/README.md` 不涉改（引擎 API/数据/算法未变）。
 - **收尾**：常驻安装版服务恢复（`HELLO` / `CAND nihao` 正常），电源保持高性能不还原；不升版本号（下一版仍 `1.6.8`）。
+
+## 16. 第四轮小额优化：引擎计数字符优化与宿主每键分配复用（2026-12-29，不升版本号）
+
+按 §15 末尾列出的可选方向全部实施：引擎侧去 `chars().count()`、`pipeline.rs` 规则候选短路评估；宿主侧 `split_syllables` 每键分配复用、`long_pieces` 与 `page_items` 压缩。全部改动不改变候选流、数据格式与 API，候选流经逐字节比对一致。
+
+### 16.1 引擎侧（`engine-core`：`rank.rs`、`pipeline.rs`、`punct.rs`、`user.rs`）
+
+- `rank.rs`：新增 `pub(crate) fn is_one_char(s: &str) -> bool`——按 UTF-8 首字节推算期望字节长度并与 `s.len()` 比较，O(1) 替代 `chars().count() == 1`；首字节非法（续字节/越界）时保守退回 `chars().count() == 1`。`text_char_len` 提为 `pub(crate)`（`cmp_candidates_text` 的显式早退亦在上一轮后一并提交）。
+- `chars().count()` 替换为 `is_one_char` / `text_char_len`：`pipeline.rs` 6 处（`rec.text`/`ptext`/`btxt` 单字判断）、`punct.rs` 2 处（`l`/`left` 长度计算）、`user.rs` 1 处（`PHRASE_TEXT_MAX` 比较）。
+- `pipeline.rs` 规则候选短路经逐函数阅读确认：`phrase_candidates`、`date::candidates`、`symbol_candidates`、`english_candidates`、`abbrev_candidates` 在无匹配时已天然早退且不做堆分配，额外短路无收益，故未改动。
+
+### 16.2 宿主侧（`crates/zime-server/src/{correct.rs,main.rs}`）
+
+- `correct.rs`：
+  - `split_syllables` 的三份 DP `Vec` 改线程局部 `SPLIT_SCRATCH: RefCell<(Vec<usize>, Vec<usize>, Vec<(u32, u32)>)>` 复用：`split_core(s, dp, prev, out) -> bool`，`pub fn with_split_ranges<R>(s, f: impl FnOnce(&[(u32, u32)]) -> R) -> Option<R>`（`try_borrow_mut` 失败（重入）时退回局部缓冲），`split_syllables` 改为基于 `with_split_ranges` 映射切片。
+  - 新增 `pub fn dp_first_syllables(schema, spelling) -> Option<Vec<&'static str>>`：`codec::decode(sc, 8)` 按序取首条全部 id 均能映射 `engine_core::syllable_str` 的非空路径，与 `dp_syllable_paths().into_iter().next()` 同口径。
+  - 新增单测 `split_ranges_match_split_syllables_and_dp_first_matches_paths`（`mingming`/`zhuangtai`/`baoxiangongsi`/`lueguo`/`a` 区间切分与 `split_syllables` 一致；`zzz`/空串返回 `None`；双拼三方案与 `lo` 首路径一致；非双拼、奇数键返回 `None`）。
+- `main.rs`：
+  - 新增 `LongSyllables { text: String, ends: Vec<u32> }`（`from_static_parts`、`from_ranges`、`len`、`parts`、`prefix`、`suffix`），替代「每音节一个 `String`」的音节组；`LongState.syls: LongSyllables`，`long_syllables` 返回 `Option<LongSyllables>`。
+  - `LongPiece.word: Arc<str>`（去 `Box<str>` + `String` 双分配）；`long_pieces_for` 改用 `FastHashSet<Arc<str>>`（新字仅一次分配）、扁平 `word_chars: Vec<char>` + `word_spans: Vec<(u32, u32)>` 替代 `Vec<Vec<char>>`、按 `syls.parts()` 迭代。
+  - `long_flip` 的 `PSlot::Long` 分支锁内只拼 `prefix`/`suffix`/`fallback` 并 `Arc::clone` 词文本，不再克隆整组音节。
+  - `SHOW_SEEN` 改 `std::sync::LazyLock<Mutex<(String, Arc<Vec<String>>)>>` + `OnceLock<Arc<Vec<String>>>` 空表（`empty_seen()`），写入一律 `Arc::new(...)`，清空走空表，读侧共享不再整表克隆。
+  - `arrange_slots` 返回四元组 `(items, slots, has_sym, extra: Vec<&'static str>)`（非首页 `Vec::new()`）；首页 `rank_items` 结果 `let (mut eng, orig)`，`Slot::Engine` 用 `std::mem::take(eng.get_mut(ei))` 移走文本而非克隆。
+  - `page_items` 复用 `arrange_slots` 返回的 `extra`（不再二次调 `symbol_slice(spelling, load_config_fast().emoji)`）；溢出页文本在锁内借用 `over_guard`/`&[String]`，`drop(over_guard)` 后再追加。
+  - `engine_candidates` 用 `p.word.to_string()` 收集去重集并 `SHOW_SEEN` 写 `Arc::new(shown_now)`；相关单测随类型调整（`.as_ref()`、`LongSyllables::from_static_parts`、四元组解构）。
+- 未动（留作后续可选）：`LAST_ITEMS`/`LAST_PAGE` 末尾整页克隆、`SHOWN_SYMS` 非首页整表克隆、`spelling.to_string()` 若干热路径调用；引擎 `user.rs::phrases_for` 每键克隆 `Vec<String>`、`pipeline.rs` `edges_buf` 每键新建、`dedup_by_text`/`attach_emoji`/`phrase_title` 等。
+
+### 16.3 验证（高性能电源；脚本 `finally` 恢复常驻安装版服务）
+
+- **引擎**：workspace 测试全部通过；`engine-cli batch --data E:/test/engine/data --cases docs/engine/cases/query.tsv --out E:/test/scratch/p6_batch.jsonl --max-page 8` 1544 例 0 失败，与上一轮基线 `p5_batch_final.jsonl` 逐字节一致（`QUERY_IDENTICAL`）；`engine-replay`（`--modes query,session`，输出 `replay_opt2`）退出码 0「通过」；`engine-bench --gate docs/engine/baseline/perf-v1.6.7.json --repeats=3 --out E:/test/scratch/p6_bench_opt` 退出码 0「预算判定：通过」。
+- **宿主**：`cargo build --release --offline -p zime-server` 0 警告；`cargo test --release --offline --workspace` 全过（`zime-server` **96 passed / 0 failed**，其余 55+23+15+20+4+3+2 不变）。
+- **逐键归因（`prof_typing.py`，`ZIME_PROF`，1200 键，两轮正常值）**：CAND 总耗时 **138.42 / 141.25 µs**（上一轮 145.55 / 145.79）；`engine_candidates` 109.75 / 113.88；`eng_query` 86.37 / 90.34；`win_show` 20.16 / 20.14；**`page_items` 7.82 / 7.54**（上一轮 8.36 / 8.54）；**`long_pieces` 11.33 / 11.80**（上一轮 13.45 / 13.03）；`bar` 2.05 / 1.23 µs；1200 键 0.2847–0.2894 ms/step。（本轮首跑一轮因机器时段噪声 CAND 292.23 µs，未计入。）
+- **真实逐键（`prog_typing.py`，2000 键，旧 rime vs 新引擎）**：P50/P99 **0.172 / 0.608** vs 0.630 / 2.409 ms（mean 0.211 vs 0.764）；每词首键 0.142 / 0.507 vs 0.358 / 0.800；每词末键 0.267 / 0.647 vs 0.621 / 1.367；COMMIT 0.567 / 1.655 vs 1.954 / 5.930 ms。
+- **协议对比（`probe_rime_vs_native.py`）**：HELLO 61.5 vs 104.9 ms；首候选 0.672 vs 66.481 ms；稳态 PSS 49.8 vs 433.5 MB；CAND P50/P99（ms）：`nihao` 0.068/0.213 vs 0.218/0.568、`ni` 0.053/0.163 vs 0.178/0.435、`shijie` 0.092/0.205 vs 0.236/0.446、`zhongguo` 0.071/0.153 vs 0.203/0.542、长串 `jintiantianqihenhao` 0.240/0.541 vs 0.338/0.769；FLIP 0.051/0.116 vs 0.136/0.582；PING 0.014/0.070 vs 0.017/0.027；batch 188 例 3.123 vs 4.317 ms/req。末尾 `RESTORE normal alive: True`、`CAND nihao → LIST 7` 首项「你好」。
+- **不涉改**：`api-v0.md`、`design.md`、`engine/README.md`（无 API/数据/算法变化）；不升版本号（下一版仍 `1.6.8`）。

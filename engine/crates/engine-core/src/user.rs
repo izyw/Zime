@@ -674,7 +674,7 @@ pub fn normalize_phrase_text(text: &str) -> Option<String> {
         .replace("\r\n", "\n")
         .replace('\r', "\n")
         .replace("\\n", "\n");
-    if t.is_empty() || t.chars().count() > PHRASE_TEXT_MAX || t.contains('\t') || t.contains('\0') {
+    if t.is_empty() || crate::rank::text_char_len(&t) > PHRASE_TEXT_MAX || t.contains('\t') || t.contains('\0') {
         return None;
     }
     Some(t)

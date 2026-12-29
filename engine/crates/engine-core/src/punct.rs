@@ -45,7 +45,7 @@ pub fn pair_complete(s: &str) -> Option<(String, u16)> {
         let mut t = String::with_capacity(l.len() + r.len());
         t.push_str(l);
         t.push_str(r);
-        (t, l.chars().count() as u16)
+        (t, crate::rank::text_char_len(l) as u16)
     })
 }
 
@@ -126,7 +126,7 @@ pub fn punct(
                     let right = cands[1];
                     return Some(PunctOutput {
                         text: format!("{left}{right}"),
-                        caret: Some(left.chars().count() as u16),
+                        caret: Some(crate::rank::text_char_len(left) as u16),
                     });
                 }
                 if let Some((text, caret)) = pair_complete(first) {

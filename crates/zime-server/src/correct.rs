@@ -734,6 +734,33 @@ pub fn dp_syllable_paths(schema: &str, spelling: &str) -> Vec<Vec<String>> {
     out
 }
 
+/// 双拼键串解码出的首条规范音节路径（音节是静态音节表的 `&'static str`，不分配字符串）。
+/// 与 `dp_syllable_paths().into_iter().next()` 同口径：按路径顺序取首条每个音节 id 都能
+/// 映射到静态音节表且非空的路径（单条路径有未知 id 时跳过它，和 `dp_syllable_paths` 一致）。
+pub fn dp_first_syllables(schema: &str, spelling: &str) -> Option<Vec<&'static str>> {
+    let kind = double_pinyin_kind(schema)?;
+    if spelling.is_empty()
+        || !spelling
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic() || b == b'\'' || b == b';')
+    {
+        return None;
+    }
+    engine_core::pinyin::codec::decode(spelling, kind, 8)
+        .into_iter()
+        .find_map(|p| {
+            let mut syls = Vec::with_capacity(p.ids.len());
+            for id in p.ids {
+                syls.push(engine_core::syllable_str(id)?);
+            }
+            if syls.is_empty() {
+                None
+            } else {
+                Some(syls)
+            }
+        })
+}
+
 /// 纯判定：候选词读音串（逗号分隔多读音）是否与任一规范拼音串一致。
 /// `lue/nue` 别名按规范音节归一后再比；不依赖词典，便于单测。
 pub fn pinyin_matches_spellings(pinyin: &str, spellings: &[String]) -> bool {
@@ -870,15 +897,31 @@ pub fn fuzzy_hit_with_pinyin(pinyin: &str, spelling: &str, fuzzy: &FuzzyFold) ->
         .any(|p| p != spelling && fuzzy.fold_pinyin(p) == folded_want)
 }
 
-/// 把无空格拼写切成最少个数的合法音节（DP 回溯）；切不动返回 None。
-pub fn split_syllables(s: &str) -> Option<Vec<&str>> {
+thread_local! {
+    /// 音节切分复用缓冲：(dp, prev, 区间输出)。
+    /// 键路径每次按键都要切分拼写，复用后不再每键分配三个临时 Vec。
+    static SPLIT_SCRATCH: std::cell::RefCell<(Vec<usize>, Vec<usize>, Vec<(u32, u32)>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+}
+
+/// 切分核心：最少音节数 DP + 回溯，把各音节的字节区间 `[start, end)` 按序写入 `out`
+/// （先清空）。输入非纯小写字母或切不动返回 false。`dp`/`prev` 由调用方复用。
+fn split_core(
+    s: &str,
+    dp: &mut Vec<usize>,
+    prev: &mut Vec<usize>,
+    out: &mut Vec<(u32, u32)>,
+) -> bool {
+    out.clear();
     let b = s.as_bytes();
     if b.is_empty() || !b.iter().all(|c| c.is_ascii_lowercase()) {
-        return None;
+        return false;
     }
     let n = b.len();
-    let mut dp = vec![usize::MAX; n + 1];
-    let mut prev = vec![0usize; n + 1];
+    dp.clear();
+    dp.resize(n + 1, usize::MAX);
+    prev.clear();
+    prev.resize(n + 1, 0);
     dp[0] = 0;
     for j in 1..=n {
         let lo = j.saturating_sub(6);
@@ -894,17 +937,48 @@ pub fn split_syllables(s: &str) -> Option<Vec<&str>> {
         }
     }
     if dp[n] == usize::MAX {
-        return None;
+        return false;
     }
-    let mut out = Vec::new();
+    // 回溯得到逆序区间，再原地反转成正序（每项 `(start, end)` 自身方向不变）。
     let mut j = n;
     while j > 0 {
         let i = prev[j];
-        out.push(&s[i..j]);
+        out.push((i as u32, j as u32));
         j = i;
     }
     out.reverse();
-    Some(out)
+    true
+}
+
+/// 以字节区间形式切分（复用线程局部缓冲，零分配）：`f` 收到按序的音节区间。
+/// 不可切分（空串/非小写字母/切不动）返回 None。闭包内不得再重入切分（重入时退回局部缓冲）。
+pub fn with_split_ranges<R>(s: &str, f: impl FnOnce(&[(u32, u32)]) -> R) -> Option<R> {
+    SPLIT_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            let (dp, prev, ranges) = &mut *guard;
+            if !split_core(s, dp, prev, ranges) {
+                return None;
+            }
+            Some(f(ranges))
+        } else {
+            // 极少数重入场景（闭包内再次切分）：退回局部缓冲，行为不变。
+            let (mut dp, mut prev, mut ranges) = (Vec::new(), Vec::new(), Vec::new());
+            if !split_core(s, &mut dp, &mut prev, &mut ranges) {
+                return None;
+            }
+            Some(f(&ranges))
+        }
+    })
+}
+
+/// 把无空格拼写切成最少个数的合法音节（DP 回溯）；切不动返回 None。
+pub fn split_syllables(s: &str) -> Option<Vec<&str>> {
+    with_split_ranges(s, |ranges| {
+        ranges
+            .iter()
+            .map(|&(a, b)| &s[a as usize..b as usize])
+            .collect()
+    })
 }
 
 /// 标准汉语拼音音节表（无声调、ü 写作 v 的拼写亦接受）。
@@ -1190,5 +1264,35 @@ mod tests {
         let ng = FuzzyFold::from_csv("in=ing");
         assert_eq!(ng.fold_spelling("lue"), "lve");
         assert_eq!(ng.fold_spelling("lueguo"), "lveguo");
+    }
+
+    #[test]
+    fn split_ranges_match_split_syllables_and_dp_first_matches_paths() {
+        // 区间切分（复用缓冲）与 split_syllables 结果一致；不可切分时同为 None
+        for s in ["mingming", "zhuangtai", "baoxiangongsi", "lueguo", "a"] {
+            let want = split_syllables(s).unwrap();
+            let got: Vec<&str> = with_split_ranges(s, |rs| {
+                rs.iter().map(|&(a, b)| &s[a as usize..b as usize]).collect()
+            })
+            .unwrap();
+            assert_eq!(got, want, "{s}");
+        }
+        assert!(split_syllables("zzz").is_none());
+        assert!(with_split_ranges("zzz", |_| ()).is_none());
+        assert!(with_split_ranges("", |_| ()).is_none());
+        // 双拼首路径（静态音节、零字符串分配）与 dp_syllable_paths 首条一致
+        for (schema, code) in [
+            ("double_pinyin", "nihk"),
+            ("double_pinyin_mspy", "nihk"),
+            ("double_pinyin_flypy", "nihc"),
+            ("double_pinyin", "lo"),
+        ] {
+            let first = dp_first_syllables(schema, code).unwrap();
+            let paths = dp_syllable_paths(schema, code);
+            let want: Vec<&str> = paths[0].iter().map(|s| s.as_str()).collect();
+            assert_eq!(first, want, "{schema} {code}");
+        }
+        assert!(dp_first_syllables("rime_ice", "nihao").is_none());
+        assert!(dp_first_syllables("double_pinyin", "nih").is_none());
     }
 }

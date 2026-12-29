@@ -2831,7 +2831,14 @@ static SHOWN_SYMS: Mutex<(String, Vec<String>)> = Mutex::new((String::new(), Vec
 /// 首页（含注入符号）→ 溢出页 → 多音节补充字页，按此顺序累加。
 /// 补充字页按它去重；引擎后续页（第 2 页起）也从候选中剔除这些文本，
 /// 避免首页/符号/补充页与引擎后续单字页重复出现（跨页候选必须互不重复）。
-static SHOW_SEEN: Mutex<(String, Vec<String>)> = Mutex::new((String::new(), Vec::new()));
+/// 集合用 `Arc<Vec<String>>` 共享：翻页读取只加引用计数，不克隆整份已展示列表。
+static SHOW_SEEN: std::sync::LazyLock<Mutex<(String, Arc<Vec<String>>)>> =
+    std::sync::LazyLock::new(|| Mutex::new((String::new(), Arc::new(Vec::new()))));
+static SHOW_SEEN_EMPTY: std::sync::OnceLock<Arc<Vec<String>>> = std::sync::OnceLock::new();
+/// 空的已展示集合（复用同一份 Arc，清空/未命中时不新分配）。
+fn empty_seen() -> Arc<Vec<String>> {
+    SHOW_SEEN_EMPTY.get_or_init(|| Arc::new(Vec::new())).clone()
+}
 
 /// 多音节补充候选的长度阈值：拼写能切成不少于这么多音节时启用（单音节走原引擎候选）。
 /// 2~3 音节的「名字 / 逐字」输入（huxiaowei、xiaowei）同样需要能逐音节选到常用字。
@@ -2840,18 +2847,84 @@ const LONG_MIN_SYLLABLES: usize = 2;
 /// 取 15：hu 的第 6 位是「胡」、wei 的第 13 位是「伟」——名字里常见的字也要覆盖到。
 const LONG_CHARS_PER_SYL: usize = 15;
 
+/// 多音节补充的音节序列：全部音节按序拼成一段文本 + 每个音节结束的字节偏移。
+/// 取代 `Vec<String>`（每音节一次字符串分配）；访问用 `parts()`/`prefix()`/`suffix()`。
+#[derive(Clone, Default)]
+struct LongSyllables {
+    text: String,
+    ends: Vec<u32>,
+}
+
+impl LongSyllables {
+    /// 由静态音节切片（双拼解码出的规范音节，来自引擎静态音节表）构建。
+    fn from_static_parts(parts: &[&'static str]) -> Self {
+        let total: usize = parts.iter().map(|s| s.len()).sum();
+        let mut text = String::with_capacity(total);
+        let mut ends = Vec::with_capacity(parts.len());
+        for s in parts {
+            text.push_str(s);
+            ends.push(text.len() as u32);
+        }
+        Self { text, ends }
+    }
+
+    /// 全拼：音节是拼写本身的切片，正文直接拷贝整段拼写，只记各音节结束偏移。
+    fn from_ranges(spelling: &str, ranges: &[(u32, u32)]) -> Self {
+        Self {
+            text: spelling.to_string(),
+            ends: ranges.iter().map(|&(_, b)| b).collect(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// 按序迭代各音节文本。
+    fn parts(&self) -> impl Iterator<Item = &str> {
+        let mut start = 0usize;
+        self.ends.iter().map(move |&e| {
+            let end = e as usize;
+            let p = &self.text[start..end];
+            start = end;
+            p
+        })
+    }
+
+    /// 前 `n` 个音节的拼接文本（`n` 超过长度按全长；`n = 0` 为空串）。
+    fn prefix(&self, n: usize) -> &str {
+        if n == 0 || self.ends.is_empty() {
+            ""
+        } else {
+            let idx = n.min(self.ends.len()) - 1;
+            &self.text[..self.ends[idx] as usize]
+        }
+    }
+
+    /// 第 `from` 个音节起到末尾的拼接文本（`from >= len` 为空串）。
+    fn suffix(&self, from: usize) -> &str {
+        if from >= self.ends.len() {
+            ""
+        } else {
+            let start = if from == 0 { 0 } else { self.ends[from - 1] as usize };
+            &self.text[start..]
+        }
+    }
+}
+
 #[derive(Clone)]
 struct LongPiece {
     /// 该字对应的音节下标（从 0 起）
     syl: usize,
-    word: String,
+    /// 候选字文本（`Arc<str>`：去重集合与补充字表共享同一份分配，翻页克隆零分配）
+    word: Arc<str>,
 }
 
 /// 多音节补充模式的一次会话状态：首页之后先显示按音节补充的常用字页（逐字页），
 /// 翻完再接着进入 引擎的后续页（第 2 页起）。
 struct LongState {
     spelling: String,
-    syls: Vec<String>,
+    syls: LongSyllables,
     pieces: Vec<LongPiece>,
     page_size: usize,
     /// 当前停留在补充字第几页（None = 在 引擎页里）
@@ -2906,19 +2979,18 @@ fn long_pieces(
     spelling: &str,
     words: &[String],
     exclude: &[String],
-) -> Option<(Vec<String>, Vec<LongPiece>)> {
+) -> Option<(LongSyllables, Vec<LongPiece>)> {
     long_pieces_for("rime_ice", spelling, words, exclude)
 }
 
-/// 按输入方案取音节序列：双拼键串先解码为规范音节（多路径取首条），全拼走 DP 切分。
-fn long_syllables(schema: &str, spelling: &str) -> Option<Vec<String>> {
+/// 按输入方案取音节序列：双拼键串先解码为规范音节（只取首条路径，音节为静态表切片），
+/// 全拼走复用的 DP 切分缓冲并直接记偏移（不逐音节分配字符串）。
+fn long_syllables(schema: &str, spelling: &str) -> Option<LongSyllables> {
     if correct::double_pinyin_kind(schema).is_some() {
-        return correct::dp_syllable_paths(schema, spelling)
-            .into_iter()
-            .next();
+        let parts = correct::dp_first_syllables(schema, spelling)?;
+        return Some(LongSyllables::from_static_parts(&parts));
     }
-    correct::split_syllables(spelling)
-        .map(|syls| syls.into_iter().map(str::to_string).collect())
+    correct::with_split_ranges(spelling, |ranges| LongSyllables::from_ranges(spelling, ranges))
 }
 
 /// 长句补充候选生成（按哪个方案解释 `spelling` 由 `schema` 决定）：
@@ -2928,7 +3000,7 @@ fn long_pieces_for(
     spelling: &str,
     words: &[String],
     exclude: &[String],
-) -> Option<(Vec<String>, Vec<LongPiece>)> {
+) -> Option<(LongSyllables, Vec<LongPiece>)> {
     if spelling.is_empty() || !spelling.bytes().all(|b| b.is_ascii_lowercase()) {
         return None;
     }
@@ -2944,7 +3016,8 @@ fn long_pieces_for(
     let mut pieces: Vec<LongPiece> = Vec::with_capacity(n_syls * 24 + 32);
     // 去重与排除集合化：长输入时补充字可达上千个，线性 contains 是主要热点。
     // 用轻量 Fx 风格哈希器（免 SipHash 随机态）；排除集通常只有首页几项，过小改线性扫描省一次建表。
-    let mut seen: FastHashSet<Box<str>> =
+    // 共享文本用 Arc<str>：去重集合与补充字表共用同一份分配，新字只分配一次。
+    let mut seen: FastHashSet<Arc<str>> =
         FastHashSet::with_capacity_and_hasher(n_syls * 24 + 32, Default::default());
     let exclude_set: Option<FastHashSet<&str>> = if exclude.len() > 8 {
         Some(exclude.iter().map(|s| s.as_str()).collect())
@@ -2959,18 +3032,25 @@ fn long_pieces_for(
             Some(set) => set.contains(w),
             None => exclude.iter().any(|x| x.as_str() == w),
         };
-        if !excluded && seen.insert(w.into()) {
-            pieces.push(LongPiece { syl, word: w.to_string() });
+        if excluded {
+            return;
+        }
+        let word: Arc<str> = Arc::from(w);
+        if seen.insert(Arc::clone(&word)) {
+            pieces.push(LongPiece { syl, word });
         }
     };
-    // 候选词按汉字拆好：每个音节循环里复用，避免「音节数 × 词数」重复收集
-    let word_chars: Vec<Vec<char>> = words
-        .iter()
-        .map(|w| w.chars().filter(|&c| correct::is_han_char(c)).collect())
-        .collect();
+    // 候选词按汉字拆好：扁平存储 + 每词区间，每个音节循环里复用（避免每词一次 Vec 分配）
+    let mut word_chars: Vec<char> = Vec::new();
+    let mut word_spans: Vec<(u32, u32)> = Vec::with_capacity(words.len());
+    for w in words {
+        let start = word_chars.len();
+        word_chars.extend(w.chars().filter(|&c| correct::is_han_char(c)));
+        word_spans.push((start as u32, word_chars.len() as u32));
+    }
     let index_ready = correct::syllable_index_ready();
     prof_add(25, t_prep);
-    for (i, s) in syls.iter().enumerate() {
+    for (i, s) in syls.parts().enumerate() {
         let t_a = std::time::Instant::now();
         for w in correct::syllable_chars_slice(s, LONG_CHARS_PER_SYL) {
             add(i, w);
@@ -2978,7 +3058,8 @@ fn long_pieces_for(
         prof_add(26, t_a);
         let t_b = std::time::Instant::now();
         // 候选词中出现过的字
-        for chars in &word_chars {
+        for &(a, b) in &word_spans {
+            let chars = &word_chars[a as usize..b as usize];
             if chars.len() == n_syls {
                 // 字数等于音节数的整词：第 k 个字对应第 k 个音节；
                 // 字典可用时再核读音，读音不属于该音节（引擎近音/纠错候选）就不算该音节的字
@@ -3030,7 +3111,7 @@ fn long_extra_page(st: &LongState, page: usize) -> (Vec<String>, Vec<PSlot>, usi
     let mut items = Vec::with_capacity(end.saturating_sub(start));
     let mut slots = Vec::with_capacity(end.saturating_sub(start));
     for pi in start..end {
-        items.push(st.pieces[pi].word.clone());
+        items.push(st.pieces[pi].word.to_string());
         slots.push(PSlot::Long(pi));
     }
     (
@@ -3304,7 +3385,12 @@ fn long_flip(spelling: &str, forward: bool) -> Option<(Vec<String>, Vec<PSlot>, 
 }
 
 /// 把一页引擎候选按首页规则排列，同时给出每个显示位置对应的引擎原始下标/符号下标。
-fn arrange_slots(spelling: &str, c: &native::Candidates) -> (Vec<String>, Vec<PSlot>, bool) {
+/// 返回（显示候选, 槽位, 是否含符号, 本页精确符号候选表）：首页算出的符号表随结果返回，
+/// `page_items` 末尾追加符号时直接复用，不再重复读配置或查符号表。
+fn arrange_slots(
+    spelling: &str,
+    c: &native::Candidates,
+) -> (Vec<String>, Vec<PSlot>, bool, Vec<&'static str>) {
     let n = c.items.len();
     if c.page_no.max(0) != 0 {
         // 非首页：剔除首页已注入过的符号项（它们已经在首页出现过），其余候选按「汉字词在前、
@@ -3317,8 +3403,8 @@ fn arrange_slots(spelling: &str, c: &native::Candidates) -> (Vec<String>, Vec<PS
         // 前序页（首页 / 溢出页 / 多音节补充字页）已经展示过的文本：引擎后续页不再重复显示
         let seen_all = SHOW_SEEN
             .lock()
-            .map(|g| if g.0 == spelling { g.1.clone() } else { Vec::new() })
-            .unwrap_or_default();
+            .map(|g| if g.0 == spelling { g.1.clone() } else { empty_seen() })
+            .unwrap_or_else(|_| empty_seen());
         let mut words: Vec<(String, PSlot)> = Vec::with_capacity(n);
         let mut others: Vec<(String, PSlot)> = Vec::with_capacity(n);
         for (i, w) in c.items.iter().enumerate() {
@@ -3340,7 +3426,7 @@ fn arrange_slots(spelling: &str, c: &native::Candidates) -> (Vec<String>, Vec<PS
         if let Ok(mut g) = VPAGE.lock() {
             *g = (spelling.to_string(), c.page_no.max(0));
         }
-        return (items, slots, false);
+        return (items, slots, false, Vec::new());
     }
     // 先读一次配置（50ms 内复用共享快照，不重复 stat/克隆），rank_items 即可纯内存命中缓存
     let t = std::time::Instant::now();
@@ -3350,7 +3436,7 @@ fn arrange_slots(spelling: &str, c: &native::Candidates) -> (Vec<String>, Vec<PS
     let (eng0, orig0) = ordered_engine(spelling, &c.items);
     prof_add(33, t);
     let t = std::time::Instant::now();
-    let (eng, orig) = rank_items(spelling, &eng0, &orig0);
+    let (mut eng, orig) = rank_items(spelling, &eng0, &orig0);
     prof_add(34, t);
     let t = std::time::Instant::now();
     let extra = symbol_slice(spelling, cfg.emoji);
@@ -3407,8 +3493,9 @@ fn arrange_slots(spelling: &str, c: &native::Candidates) -> (Vec<String>, Vec<PS
     for sl in layout {
         match sl {
             Slot::Engine(ei) => {
-                if let Some(w) = eng.get(ei) {
-                    items.push(w.clone());
+                // 排序后的临时列表在本循环后不再使用：直接移动文本，少一次整页克隆
+                if let Some(w) = eng.get_mut(ei) {
+                    items.push(std::mem::take(w));
                     slots.push(PSlot::Engine(orig.get(ei).copied().unwrap_or(ei)));
                 }
             }
@@ -3425,7 +3512,7 @@ fn arrange_slots(spelling: &str, c: &native::Candidates) -> (Vec<String>, Vec<PS
     if let Ok(mut g) = SHOWN_SYMS.lock() {
         *g = (spelling.to_string(), shown);
     }
-    (items, slots, has_sym)
+    (items, slots, has_sym, extra)
 }
 
 /// 一页的最终显示候选：首页排序结果 + 注入的人工词（置顶/自定义词库）。
@@ -3433,7 +3520,7 @@ fn arrange_slots(spelling: &str, c: &native::Candidates) -> (Vec<String>, Vec<PS
 /// 同时记下每个位置的真实来源（LAST_PAGE）供 COMMIT 精确取词。
 /// 返回（最终显示候选, 首页是否含注入的符号类候选）。
 fn page_items(spelling: &str, c: &native::Candidates) -> (Vec<String>, bool) {
-    let (mut items, mut slots, mut has_sym) = arrange_slots(spelling, c);
+    let (mut items, mut slots, mut has_sym, extra) = arrange_slots(spelling, c);
     if c.page_no.max(0) == 0 {
         let t = std::time::Instant::now();
         let inj = inject_words(spelling, &items);
@@ -3474,7 +3561,7 @@ fn page_items(spelling: &str, c: &native::Candidates) -> (Vec<String>, bool) {
         // 精确符号码（如 si→④、yinhao→“”）额外追加在首页末尾：
         // 字词槽位已按 page_size 排满、溢出词已入溢出页，此处只在末尾追加符号，
         // 不替换任何字词，也不占用字词名额；翻页时 SHOWN_SYMS 负责去重。
-        let extra = symbol_slice(spelling, load_config_fast().emoji);
+        // `extra` 直接复用 arrange_slots 的查询结果，不再重读配置/重查符号表。
         if !extra.is_empty() {
             let mut shown = SHOWN_SYMS
                 .lock()
@@ -3489,16 +3576,15 @@ fn page_items(spelling: &str, c: &native::Candidates) -> (Vec<String>, bool) {
                 .iter()
                 .filter(|w| !is_word_text(w) && items.iter().any(|x| x.as_str() == **w))
                 .count();
-            // 溢出页里即将显示的候选（如被首页字词挤出的表情项）：首页末尾不再重复追加同一符号
-            let over_items: Vec<String> = OVERFLOW
-                .lock()
-                .ok()
-                .and_then(|g| {
-                    g.as_ref()
-                        .filter(|o| o.spelling == spelling)
-                        .map(|o| o.items.clone())
-                })
-                .unwrap_or_default();
+            // 溢出页里即将显示的候选（如被首页字词挤出的表情项）：首页末尾不再重复追加同一符号。
+            // 只在锁内借用溢出页列表，不克隆整页文本。
+            let over_guard = OVERFLOW.lock().ok();
+            let over_items: &[String] = over_guard
+                .as_ref()
+                .and_then(|g| g.as_ref())
+                .filter(|o| o.spelling == spelling)
+                .map(|o| o.items.as_slice())
+                .unwrap_or(&[]);
             for (si, w) in extra.iter().enumerate() {
                 if added >= EXTRA_SYM_ON_HOME || items.len() >= cap {
                     break;
@@ -3514,6 +3600,7 @@ fn page_items(spelling: &str, c: &native::Candidates) -> (Vec<String>, bool) {
                 slots.push(PSlot::Sym(si));
                 added += 1;
             }
+            drop(over_guard);
             if added > 0 {
                 has_sym = true;
                 if let Ok(mut g) = SHOWN_SYMS.lock() {
@@ -3551,7 +3638,7 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
     }
     // 新的拼写重新累计「已展示候选」，首页算完后再写入首屏内容
     if let Ok(mut g) = SHOW_SEEN.lock() {
-        *g = (String::new(), Vec::new());
+        *g = (String::new(), empty_seen());
     }
     // v 键符号面板：单独一个 v 时不问引擎要英文词，改为展示内置符号分类面板；
     // 选中分类后探针会把拼写切成 v<代码>（如 vfh），后续由引擎原生出该分类符号。
@@ -3636,7 +3723,7 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
                     // pieces 已按 exclude（即 shown_now）过滤且内部去重，直接追加；
                     // 原来逐项线性 contains 在长输入（上千补充字）下是 O(n²)。
                     shown_now.reserve(pieces.len());
-                    shown_now.extend(pieces.iter().map(|p| p.word.clone()));
+                    shown_now.extend(pieces.iter().map(|p| p.word.to_string()));
                     LongState {
                         spelling: eff.clone(),
                         syls,
@@ -3653,7 +3740,7 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
                     *g = st;
                 }
                 if let Ok(mut g) = SHOW_SEEN.lock() {
-                    *g = (eff.clone(), shown_now);
+                    *g = (eff.clone(), Arc::new(shown_now));
                 }
             }
             let has_sym = page_no == 0 && (items != c.items || layout_has_sym);
@@ -6704,7 +6791,7 @@ fn handle_line(line: &str) -> (String, bool) {
                 *g = None;
             }
             if let Ok(mut g) = SHOW_SEEN.lock() {
-                *g = (String::new(), Vec::new());
+                *g = (String::new(), empty_seen());
             }
             if let Ok(mut g) = OVERFLOW.lock() {
                 *g = None;
@@ -7807,13 +7894,25 @@ fn handle_line(line: &str) -> (String, bool) {
                         Some(PSlot::Long(pi)) => {
                             // 长句补充字：上屏「前缀整句 + 该字」，剩余音节留给探针继续组合
                             src = "long";
+                            // 锁内只拼出本次需要的三段文本（前缀音节串、剩余音节串、逐字兜底），
+                            // 不再克隆整组音节；补充字本身是 Arc<str>，克隆只增引用计数。
                             let info = LONG_STATE.lock().ok().and_then(|g| {
-                                g.as_ref().map(|s| (s.syls.clone(), s.pieces.get(pi).cloned()))
+                                let st = g.as_ref()?;
+                                let p = st.pieces.get(pi)?;
+                                let prefix_sp = st.syls.prefix(p.syl).to_string();
+                                let rest_s = st.syls.suffix(p.syl + 1).to_string();
+                                let fallback: String = st
+                                    .syls
+                                    .parts()
+                                    .take(p.syl)
+                                    .filter_map(|s| {
+                                        correct::syllable_chars(s, 1).into_iter().next()
+                                    })
+                                    .collect();
+                                Some((prefix_sp, rest_s, fallback, Arc::clone(&p.word)))
                             });
                             match info {
-                                Some((syls, Some(p))) => {
-                                    let prefix_sp: String = syls[..p.syl].concat();
-                                    let rest_s: String = syls[p.syl + 1..].concat();
+                                Some((prefix_sp, rest_s, fallback, word)) => {
                                     let prefix_text = if prefix_sp.is_empty() {
                                         String::new()
                                     } else {
@@ -7824,16 +7923,13 @@ fn handle_line(line: &str) -> (String, bool) {
                                             t
                                         } else {
                                             // 拿不到整句候选时退回「前面各音节取首字」拼接
-                                            syls[..p.syl]
-                                                .iter()
-                                                .filter_map(|s| correct::syllable_chars(s, 1).into_iter().next())
-                                                .collect()
+                                            fallback
                                         }
                                     };
-                                    text = Some(format!("{}{}", prefix_text, p.word));
+                                    text = Some(format!("{}{}", prefix_text, word));
                                     rest = if rest_s.is_empty() { None } else { Some(rest_s) };
                                 }
-                                _ => {
+                                None => {
                                     text = None;
                                 }
                             }
@@ -8667,13 +8763,13 @@ mod tests {
         ] {
             let (syls, pieces) = long_pieces_for(schema, code, &words, &[])
                 .unwrap_or_else(|| panic!("{schema} {code} 应可解为双音节"));
-            assert_eq!(syls, vec!["ni".to_string(), "hao".to_string()], "{schema}");
+            assert_eq!(syls.parts().collect::<Vec<_>>(), vec!["ni", "hao"], "{schema}");
             assert!(
-                pieces.iter().any(|p| p.word == "你" && p.syl == 0),
+                pieces.iter().any(|p| p.word.as_ref() == "你" && p.syl == 0),
                 "{schema} 你应归首音节"
             );
             assert!(
-                pieces.iter().any(|p| p.word == "好" && p.syl == 1),
+                pieces.iter().any(|p| p.word.as_ref() == "好" && p.syl == 1),
                 "{schema} 好应归次音节"
             );
         }
@@ -8689,21 +8785,21 @@ mod tests {
         // 否则词里有、翻页却没有这个单字（生僻词逐字选的典型卡点）。
         let words = vec!["遇晗".to_string(), "御寒".to_string()];
         let (syls, pieces) = long_pieces("yuhan", &words, &[]).expect("yuhan 应可拆音节");
-        assert_eq!(syls, vec!["yu".to_string(), "han".to_string()]);
-        let han = pieces.iter().find(|p| p.word == "晗").expect("晗应进入补充字表");
+        assert_eq!(syls.parts().collect::<Vec<_>>(), vec!["yu", "han"]);
+        let han = pieces.iter().find(|p| p.word.as_ref() == "晗").expect("晗应进入补充字表");
         assert_eq!(han.syl, 1, "晗属于第二音节 han");
-        let yu = pieces.iter().find(|p| p.word == "遇").expect("遇应进入补充字表");
+        let yu = pieces.iter().find(|p| p.word.as_ref() == "遇").expect("遇应进入补充字表");
         assert_eq!(yu.syl, 0, "遇属于第一音节 yu");
-        assert_eq!(pieces.iter().filter(|p| p.word == "遇").count(), 1, "重复字只留一次");
+        assert_eq!(pieces.iter().filter(|p| p.word.as_ref() == "遇").count(), 1, "重复字只留一次");
         // 三音节：字数等于音节数的整词按位置归音节
         let words3 = vec!["鞠婧祎".to_string()];
         let (syls3, pieces3) = long_pieces("jujingyi", &words3, &[]).expect("jujingyi 应可拆音节");
         // 首页/溢出页已展示过的字不得再进补充字表（跨页去重）
         let (_, pieces_ex) = long_pieces("jujingyi", &words3, &["鞠".to_string()]).expect("jujingyi 应可拆音节");
-        assert!(pieces_ex.iter().all(|p| p.word != "鞠"), "排除集中的字不得重复进入补充页");
-        assert!(pieces_ex.iter().any(|p| p.word == "婧"), "未排除的字仍保留");
+        assert!(pieces_ex.iter().all(|p| p.word.as_ref() != "鞠"), "排除集中的字不得重复进入补充页");
+        assert!(pieces_ex.iter().any(|p| p.word.as_ref() == "婧"), "未排除的字仍保留");
         assert_eq!(syls3.len(), 3);
-        let jing = pieces3.iter().find(|p| p.word == "婧").expect("婧应进入补充字表");
+        let jing = pieces3.iter().find(|p| p.word.as_ref() == "婧").expect("婧应进入补充字表");
         assert_eq!(jing.syl, 1, "婧属于第二音节 jing");
         assert!(pieces3.iter().all(|p| p.syl < 3));
         // 词典未加载且候选词里没有可归位的汉字时返回 None（不产生空补充表）
@@ -8715,9 +8811,9 @@ mod tests {
         // 不依赖词典：手工构造 18 个补充字、每页 7 个 → 3 页（7 / 7 / 4）
         let mk = |n: usize, tail: bool| LongState {
             spelling: "zzlongtest".into(),
-            syls: vec!["zz".into(), "long".into(), "test".into()],
+            syls: LongSyllables::from_static_parts(&["zz", "long", "test"]),
             pieces: (0..n)
-                .map(|i| LongPiece { syl: i / 6, word: format!("字{}", i) })
+                .map(|i| LongPiece { syl: i / 6, word: format!("字{}", i).into() })
                 .collect(),
             page_size: 7,
             extra_page: None,
@@ -8768,7 +8864,7 @@ mod tests {
             is_last_page: true,
             ..Default::default()
         };
-        let (items, slots, flag) = arrange_slots("zzlongtest", &c);
+        let (items, slots, flag, _) = arrange_slots("zzlongtest", &c);
         assert_eq!(items, vec!["中国", "你好", "😄", "https", "🇨🇳"]);
         assert!(matches!(slots[0], PSlot::Engine(1)));
         assert!(matches!(slots[1], PSlot::Engine(3)));

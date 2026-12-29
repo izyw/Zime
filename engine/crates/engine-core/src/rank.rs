@@ -167,13 +167,50 @@ pub(crate) fn cmp_candidates_text(
     b: &Candidate,
     b_text: &str,
 ) -> Ordering {
-    b.score
-        .0
-        .cmp(&a.score.0)
-        .then_with(|| source_rank(a.source).cmp(&source_rank(b.source)))
-        .then_with(|| b_text.chars().count().cmp(&a_text.chars().count()))
-        .then_with(|| a_text.as_bytes().cmp(b_text.as_bytes()))
-        .then_with(|| source_id(a.source).cmp(&source_id(b.source)))
+    // 显式早退：分数/来源类别不同时不再走闭包链，排序热路径少一层状态机。
+    let ord = b.score.0.cmp(&a.score.0);
+    if ord != Ordering::Equal {
+        return ord;
+    }
+    let ord = source_rank(a.source).cmp(&source_rank(b.source));
+    if ord != Ordering::Equal {
+        return ord;
+    }
+    let ord = text_char_len(b_text).cmp(&text_char_len(a_text));
+    if ord != Ordering::Equal {
+        return ord;
+    }
+    let ord = a_text.as_bytes().cmp(b_text.as_bytes());
+    if ord != Ordering::Equal {
+        return ord;
+    }
+    source_id(a.source).cmp(&source_id(b.source))
+}
+
+/// 文本的 Unicode 标量个数（等价 `s.chars().count()`）：UTF-8 非续字节数即码点数，
+/// 逐字节查位掩码比解码迭代更省（仅用于排序 tie-break 与长度门槛判断）。
+#[inline]
+pub(crate) fn text_char_len(s: &str) -> usize {
+    s.as_bytes().iter().filter(|b| (**b & 0xC0) != 0x80).count()
+}
+
+/// 是否恰好一个 Unicode 标量（等价 `s.chars().count() == 1`）：看首字节对应的
+/// UTF-8 序列长度是否等于总字节数，O(1) 判定，不做解码遍历。
+#[inline]
+pub(crate) fn is_one_char(s: &str) -> bool {
+    let b = s.as_bytes();
+    let Some(&first) = b.first() else {
+        return false;
+    };
+    let need = match first {
+        0x00..=0x7F => 1,
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        // 非法首字节不在合法 &str 中，保守退回通用口径。
+        _ => return s.chars().count() == 1,
+    };
+    b.len() == need
 }
 
 #[cfg(test)]
