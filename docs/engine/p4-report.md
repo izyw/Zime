@@ -487,3 +487,31 @@
 - 版本沿革与规则：`0.0.1`（P0–P2 开发期占位）→ **`0.1.0`（2026-12-29，当前）**——首个对外独立发布版本：P1–P4 完成（契约、双拼三方案、词典格式 v2、工具链）、接入 Zime 宿主并替换旧引擎、开源拆仓（`izyw/zime-engine`）、候选池宽度与排序优化及多轮性能优化落地；0.x 阶段契约可破（契约/公开 API 不兼容变更 minor +1），向后兼容的功能/性能/修复 patch +1，1.0 起严格 semver；引擎版本不随宿主出包自动递增。规则写入 `api-v0.md §10`，`engine/README.md` 顶部标注当前版本。
 - 验证：`cargo build --release --offline --workspace --bins --examples` 通过（`Compiling engine-core v0.1.0` 等）；`engine-cli --version` → `engine-cli 0.1.0`、`engine-compiler --version` → `engine-compiler 0.1.0`、`engine-oracle --version` → `engine-oracle 0.1.0`；引擎 workspace 测试 **109 passed / 0 failed**；引擎行为零改动（仅版本字段与文档）；宿主 Zime 版本不随动（仍 `1.6.7`，下一版 `1.6.8`）。
 - 不涉改：`QUICKSTART.md`、`design.md`、`p1–p3-report.md`（无版本字段引用）；c-abi-eval.md 不变。
+
+## 20. 回归修复：拼音串与首候选中心线垂直对齐（2026-12-29，不升版本号）
+
+用户定义：「拼音串和第一候选词中心线垂直对齐」，V1.6.7 第 2 条已实现单栏形态（`CAND` 带可选 `cx`，窗口左缘 = `cx − 首选项词条中心`），本轮排查发现同一约定在 ① 首键 ② 双行/面板 两处没有成立，一并修复并加防回归测试。
+
+### 20.1 根因
+
+1. **单栏首键（每段新拼写的第一个字母）拿不到 `cx`**：新组合（`has_comp=false`）走 `StartComposition → comp.GetRange → SetText → apply_display_attr → place_caret_end`，此刻宿主还没排版出新串，`view.GetTextExt` 对整段 range 量不到外接矩形（`pt` 无效、`cx=None`），探针退回 `caret_point_of` / `caret_fallback` 时把 `cx` 置 `None`，宿主 `refresh_window` 于是把窗口贴在光标右下角（旧行为）。第 2 键起能拿到（探针日志实证：修复前 `candidates(n) → cx=None`、`candidates(bu) → cx=Some(1309)`）。单测抓不到——`window.rs` 只验 `cx=Some(…)` 的路径，探针返回值没人测。
+2. **双行 / 面板的窗内拼音串从未居中**：`Kind::Double` 的 `py_left = pad_l`（或 EN 徽标后）、`Kind::Panel` 的 `py_left = ftx = pad_x + 4`，拼音串左对齐画在序号「1」上方，不是首选项词条中心线上——旧 #11 的 `cx` 位移只覆盖单行（`Single` / `SingleWrap`）窗口形态。
+
+### 20.2 修复
+
+- **探针** `crates/zime-tsf-probe/src/lib.rs::place_caret_end`：整段 `GetTextExt` 拿不到 `cx` 且回退点 `p` 有效时，克隆 range → `Collapse(ec, TF_ANCHOR_START)` → 对串首插入点再 `GetTextExt` 取 `rc.left`，若有效且 `rc.left <= p.0` 则 `cx = Some((rc.left + p.0) / 2)`（串首左缘与串尾回退点的水平中点）；`view` 改为 `Option<ITfContextView>` 以便补算时复用。其余早退分支与 `caret_point_of` / `caret_fallback` / `valid_point` 不动。
+- **宿主** `crates/zime-server/src/window.rs`：新增三个纯函数 `first_word_center(&Layout)`（首选项词条中心 = `word_rects[0].left + word_w[0] / 2`）、`py_center_left(anchor, py_w, min_left)`（拼音串左缘 = `anchor − py_w / 2`，不越过内边距 / EN 徽标后起点，反而太长时由既有 `py_limit` / 截断渐隐处理）、`single_want_x(kind, cx, layout, sx)`（`Single` / `SingleWrap`：`cx − 首选项词条中心`，取不到时机退回 `sx`）。`Kind::Double` 与 `Kind::Panel` 非空候选分支的 `py_left` 改 `py_center_left(first_word_center(&l), py_w, py_min_left)`；`refresh_window` 的 `want_x` 改调 `single_want_x`。空候选态、`Vertical`（不画拼音串）、单栏行为本身不变。
+- **防回归测试** `window::tests::preedit_center_aligns_with_first_word`（`#[cfg(test)]`，带 `THEME_LOCK` 串行化全局 `theme::cand_style`）：`double` / `panel` 断言 `py_rect` 水平中心与 `first_word_center` 相差 ≤1px；`single` / `single_wrap` 断言 `single_want_x(Some(cx)) + first_word_center == cx`、`single_want_x(None) == sx`、且 `py_draw == false`。既有测试 `single_compact_widens_without_wrap_and_single_wrap_wraps` 也加锁。
+- 顺带：`engine/crates/engine-core/src/pipeline.rs` 顶部注释「`SessionOptions` 中尚未实现的开关先保留接口」已过时（9 个开关全部实装），改为实装现状描述（纯注释，零行为）。
+
+### 20.3 验证（高性能电源；常驻服务已部署本轮构建）
+
+- **单元测试**：`cargo test --release --offline -p zime-server window::tests` **4 passed / 0 failed**（含新增 `preedit_center_aligns_with_first_word`）；`cargo build --release --offline -p zime-server` / `-p zime-tsf-probe` 通过、0 警告。全量：宿主 `cargo test --release --offline --workspace` **219 passed / 0 failed**（16 套件，上轮 218，新增 1 条）；引擎 `cargo test --release --offline --workspace` **109 passed / 0 failed**（14 套件，仅注释改动后复跑）。
+- **部署**：`zime-server.exe` 3,062,272 B 与 `zime-tsf-probe.dll` 525,824 B（旧 524,288 B）已覆盖 `C:\Program Files\Zime`（旧件备份 `.old.*`），重启后 `check_alive.py` → `HELLO OK 5 zime-server-1.6.7`、`CAND → LIST 1 e4bda0e5a5bd`。
+- **实机（记事本深色，`test_firstkey_center.py` 逐形态跑 `nihao` 与首键 `n`，截图 + 批注线中心实测）**：
+  - 探针日志：首键 **`candidates(n)= ["你",…,"你们"] @1073,585 cx=Some(1068)`**（修复前 `cx=None`）；`ni → cx=Some(1070)`、`nih → Some(1075)`、`niha → Some(1079)`、`nihao → @1104,585 cx=Some(1084)`。
+  - **单栏 `single`**：`nihao` 窗 `(1046,585)-(1334,629)`，窗内批注线中心 157.5 ↔ 预编辑字形中心 157.5（**0px**）；首键 `n` 窗 `(1038,585)-(1450,629)`，批注线中心 150.0 ↔ 字形中心 151.0（**1px**，单字母侧边距）。窗口左缘 + 首选项中心（38 / 30）= `cx` 算术自洽。
+  - **双行 `double`**：`nihao` 窗 `(1104,585)-(1392,655)`，窗内顶部拼音串墨迹中心 158.5（含末尾光标 159.5）↔ 批注线中心 157.5（**≤1.5px**）；首键 `n` 窗 `(1073,585)-(1485,655)`，字形中心 150.5（含光标 151.0）↔ 批注线 150.0（**≤1px**）。
+  - **面板 `panel`**：`nihao` 窗 `(1104,585)-(1496,665)`，底栏拼音串字形中心 159.5 ↔ 批注线中心 159.5（**0px**）；首键 `n` 窗 `(1073,585)-(1465,699)`，字形中心 151.0 ↔ 批注线 152.0（**1px**）。
+  - 测后已恢复用户配置 `SET cand_style single` 并核对 `config.ini` `cand_style=single`、`CONF` 应答 `cand_style=single`（`SET` 会写盘，不可不恢复）。
+- **不升版本号**（下一版仍 `1.6.8`）；引擎版本仍 `0.1.0`；`api-v0.md` / `design.md` / `engine/README.md` 不涉改；候选流、数据格式无变化。

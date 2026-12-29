@@ -51,6 +51,12 @@ P3 收尾记录：**未升版本号、尚未重新出包/发布**（下一版号
 
 17. **引擎独立版本号启用（2026-12-29，宿主不升版本号）**：`engine/Cargo.toml` 的 `[workspace.package] version` 由占位 `0.0.1` 定为 **`0.1.0`**（引擎首个独立对外发布版本，与 Zime 宿主版本号解耦；`engine-core`/`engine-compiler`/`engine-cli`/`engine-testkit` 继承，`engine/Cargo.lock` 同步）；规则写入 `docs/engine/api-v0.md §10`（0.x 契约可破：不兼容变更 minor+1、向后兼容功能/性能/修复 patch+1，1.0 起严格 semver；不随宿主出包自动递增），`engine/README.md` 顶部标注当前版本；`engine-cli --version` → `0.1.0`、`engine-compiler --version` → `0.1.0`、`engine-oracle --version` → `0.1.0`；引擎 workspace 测试 **109/0**；宿主 Zime 版本仍 `1.6.7`（下一版 `1.6.8`）。报告 `docs/engine/p4-report.md §19`。
 
+18. **修复：拼音串与第一候选词中心线垂直对齐回归（2026-12-29，不升版本号）**：用户定义「拼音串和第一候选词中心线垂直对齐」，V1.6.7 第 2 条只覆盖单栏窗口形态，本轮查实两处缺口并修复——
+    - **单栏首键拿不到 `cx`**：每段新拼写首键（新组合）宿主还没排版出新串，探针 `place_caret_end`（`crates/zime-tsf-probe/src/lib.rs`）整段 `GetTextExt` 量不到外接矩形，回退时把 `cx` 置 `None`，候选窗退回贴光标（修复前日志 `candidates(n) → cx=None`，第 2 键起才有）。修复：整段拿不到 `cx` 且回退点有效时，克隆 range → `Collapse(TF_ANCHOR_START)` → 对串首插入点 `GetTextExt` 取左缘，`cx = (左缘 + 回退点 x) / 2`；`view` 改 `Option`。
+    - **双行 / 面板窗内拼音串从未居中**：`crates/zime-server/src/window.rs` 新增纯函数 `first_word_center` / `py_center_left` / `single_want_x`；`Kind::Double` 与 `Kind::Panel` 的 `py_left` 改按首选项词条中心居中（不越过内边距 / EN 徽标后起点），`refresh_window` 调 `single_want_x`；单栏行为、空候选态、`Vertical` 不变。
+    - **防回归**：单测 `window::tests::preedit_center_aligns_with_first_word`（`double`/`panel` 断言 `py_rect` 中心与首选项词条中心 ≤1px；`single`/`single_wrap` 断言窗口左缘 + 词条中心 == `cx`、无 `cx` 时退回 `sx`），`THEME_LOCK` 串行化全局 `cand_style`。
+    - **验证**：宿主 `cargo test --release --offline --workspace` **219/0**（上轮 218，新增 1 条；`window::tests` 4/4）、引擎 **109/0**（仅 `pipeline.rs` 顶部过时注释改准）；新构建覆盖安装（探针 525,824 B、server 3,062,272 B，旧件备份 `.old.*`），`HELLO OK 5 zime-server-1.6.7`。实机记事本逐形态截图实测（批注线中心 ↔ 拼音串字形中心）：`single` `nihao` 0px / 首键 `n` 1px；`double` ≤1.5px / ≤1px；`panel` 0px / 1px；首键日志 `candidates(n) ... cx=Some(1068)`。测后恢复 `cand_style=single` 并核对 `config.ini`。报告 `docs/engine/p4-report.md §20`。
+
 ## [V1.6.7] — 2026-12-28
 
 版本号 `1.6.6 → 1.6.7`。本版修复升级后候选栏首次透明、单栏首选项居中、右键候选后左键不上屏三处问题，并统一状态栏配色与图标、安装默认值、设置页信息架构（11 项）：

@@ -711,6 +711,45 @@ fn page_text(page: usize, is_last: bool) -> String {
 
 // ---------------------------------------------------------------- 布局
 
+/// 首选项词条（序号右侧的文字）的水平中心（窗内坐标，以选中加粗宽度计）；
+/// 取不到（空态/异常布局）时返回 `None`。
+fn first_word_center(l: &Layout) -> Option<i32> {
+    match (l.word_rects.first(), l.word_w.first()) {
+        (Some(wr), Some(ww)) if *ww > 0 => Some(wr.left + *ww / 2),
+        _ => None,
+    }
+}
+
+/// 让窗内拼音串的中心线对准首选项词条中心时的拼音串左缘（窗内坐标），
+/// 不越过 `min_left`（左内边距，或 EN 徽标之后的起点）。拼音串比「2×锚点到左缘」
+/// 还长时自然退回左对齐，交给调用方按既有规则截断渐隐。
+fn py_center_left(anchor: Option<i32>, py_w: i32, min_left: i32) -> i32 {
+    anchor
+        .map(|a| a - py_w / 2)
+        .unwrap_or(min_left)
+        .max(min_left)
+}
+
+/// 单行形态（紧凑 / 折行）把首选项词条中心对准预编辑拼音串中心 `cx` 时的窗口左缘；
+/// 量不到 `cx` 或词条中心时退回贴光标右下角 `sx`（旧行为）。双行/面板/竖排在窗内
+/// 画各自的拼音串，不走这里。
+fn single_want_x(kind: Kind, cx: Option<i32>, layout: &Layout, sx: i32) -> i32 {
+    if !matches!(kind, Kind::Single | Kind::SingleWrap) {
+        return sx;
+    }
+    let local = match (cx, first_word_center(layout)) {
+        (Some(_), Some(c)) => Some(c),
+        (Some(_), None) if layout.hint_rect.right > layout.hint_rect.left => {
+            Some((layout.hint_rect.left + layout.hint_rect.right) / 2)
+        }
+        _ => None,
+    };
+    match (cx, local) {
+        (Some(c), Some(lc)) => c - lc,
+        _ => sx,
+    }
+}
+
 fn compute_layout(
     hdc: HDC,
     items: &[String],
@@ -1055,7 +1094,9 @@ fn compute_layout(
             let en = l.en_badge && l.py_draw;
             let en_w = sc(18);
             let en_gap = sc(8);
-            let py_left = if en { pad_l + en_w + en_gap } else { pad_l };
+            // 拼音串中心线对准首选项词条中心（与单栏同一约定）；左侧不越过内边距 / EN 徽标
+            let py_min_left = if en { pad_l + en_w + en_gap } else { pad_l };
+            let py_left = py_center_left(first_word_center(&l), py_w, py_min_left);
             if en {
                 l.en_rect = RECT {
                     left: pad_l,
@@ -1236,7 +1277,9 @@ fn compute_layout(
             let en = l.en_badge && l.py_draw;
             let en_w = sc(18);
             let en_gap = sc(8);
-            let py_left = if en { ftx + en_w + en_gap } else { ftx };
+            // 底栏拼音串中心线对准首选项词条中心（与单栏/双行同一约定）
+            let py_min_left = if en { ftx + en_w + en_gap } else { ftx };
+            let py_left = py_center_left(first_word_center(&l), py_w, py_min_left);
             if en {
                 l.en_rect = RECT {
                     left: ftx,
@@ -2334,24 +2377,11 @@ fn refresh_window() {
         // 双保险：若服务误传了 (0,0)，前面已沿用窗口上一次的位置，绝不贴屏幕左上角。
         let (sx, sy) = (ax, ay);
         let wa = work_area(sx, sy);
-        // 单行形态（紧凑 / 折行）：候选窗不在光标右端展开，而是把首选项词条（划红线的
-        // 候选字/词）的水平中心对准预编辑拼音串中心，正落在拼音串下方，减少极速输入时
-        // 的眼动。拿不到拼音串中心或首选项宽度时退回旧行为（左上角贴光标右下角）。
-        let want_x = if matches!(st.layout.kind, Kind::Single | Kind::SingleWrap) {
-            let local = match (st.cx, st.layout.word_rects.first(), st.layout.word_w.first()) {
-                (Some(_), Some(wr), Some(ww)) if *ww > 0 => Some(wr.left + *ww / 2),
-                (Some(_), _, _) if st.layout.hint_rect.right > st.layout.hint_rect.left => {
-                    Some((st.layout.hint_rect.left + st.layout.hint_rect.right) / 2)
-                }
-                _ => None,
-            };
-            match (st.cx, local) {
-                (Some(cx), Some(lc)) => cx - lc,
-                _ => sx,
-            }
-        } else {
-            sx
-        };
+        // 单行形态（紧凑 / 折行）：把首选项词条（划红线的候选字/词）的水平中心对准
+        // 预编辑拼音串中心，正落在拼音串下方，减少极速输入时的眼动（双行/面板在窗内
+        // 把拼音串画到首选项中心线上，见 py_center_left）。拿不到拼音串中心或首选项
+        // 宽度时退回旧行为（左上角贴光标右下角）。
+        let want_x = single_want_x(st.layout.kind, st.cx, &st.layout, sx);
         let (x, y) = clamp_candidate_pos(want_x, sy, w, hgt, sc(28), wa);
         let (fresh, need_pos, need_rgn) = WIN_GEO.with(|cell| {
             let c = cell.borrow();
@@ -3022,6 +3052,9 @@ pub fn hide() {
 mod tests {
     use super::*;
 
+    /// `theme::cand_style` 是进程级全局状态：改它的布局测试必须串行，避免互相踩。
+    static THEME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn r(l: i32, t: i32, rr: i32, b: i32) -> RECT {
         RECT { left: l, top: t, right: rr, bottom: b }
     }
@@ -3056,6 +3089,7 @@ mod tests {
     /// 单行折行（single_wrap）沿用 MAX_W 上限，放不下时折到第二行。
     #[test]
     fn single_compact_widens_without_wrap_and_single_wrap_wraps() {
+        let _guard = THEME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 两页双字候选共 11 项，总宽必然超过 MAX_W（452）
         let items: Vec<String> = [
             "唯一", "为宜", "位移", "卫衣", "尾翼", "偎依", "委以", "唯以", "维以", "藩篱", "唯意",
@@ -3107,4 +3141,45 @@ mod tests {
             let (x, y) = clamp_candidate_pos(5700, 2140, 300, 120, 28, right);
             assert!(x + 300 <= right.2 && y + 120 <= right.3);
         }
+
+    /// 防回归：拼音串与第一候选词中心线垂直对齐（用户定义，不得回归）。
+    /// - 双行 / 面板：窗内拼音串矩形的水平中心 == 首选项词条中心（±1px 整数取整）；
+    /// - 单栏紧凑 / 折行：窗口左缘 + 首选项词条中心 == 预编辑串中心 `cx`；
+    /// - 拿不到 `cx` 时只退回贴光标（旧行为），不能把窗口甩到别处。
+    #[test]
+    fn preedit_center_aligns_with_first_word() {
+        let _guard = THEME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let items: Vec<String> = ["你好", "拟好", "你", "尼", "泥", "逆", "拟"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        unsafe {
+            let dc = GetDC(None);
+            assert!(!dc.0.is_null(), "取屏幕 DC 失败");
+            for (style, kind) in [("double", Kind::Double), ("panel", Kind::Panel)] {
+                theme::set_cand_style(style);
+                let l = compute_layout(dc, &items, "nihao", 0, false, 100, 100);
+                assert_eq!(l.kind, kind, "{style} 形态判定");
+                assert!(l.py_draw, "{style} 应绘制拼音串");
+                let anchor = first_word_center(&l).expect("首选项词条中心");
+                let py_center = (l.py_rect.left + l.py_rect.right) / 2;
+                assert!(
+                    (py_center - anchor).abs() <= 1,
+                    "{style}: 拼音串中心 {py_center} 未对齐首选项词条中心 {anchor}"
+                );
+            }
+            for style in ["single", "single_wrap"] {
+                theme::set_cand_style(style);
+                let l = compute_layout(dc, &items, "nihao", 0, false, 100, 100);
+                let anchor = first_word_center(&l).expect("首选项词条中心");
+                let cx = 640;
+                let x = single_want_x(l.kind, Some(cx), &l, 700);
+                assert_eq!(x + anchor, cx, "{style}: 首选项中心未落在拼音串中心下方");
+                assert_eq!(single_want_x(l.kind, None, &l, 700), 700);
+                assert!(!l.py_draw, "{style} 窗内不应绘制拼音串");
+            }
+            theme::set_cand_style("double");
+            ReleaseDC(None, dc);
+        }
+    }
 }

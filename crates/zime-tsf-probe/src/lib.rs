@@ -1906,7 +1906,8 @@ fn place_caret_end(
     // 会返回全 0，旧逻辑退回 getcaretpos 又因跨线程拿不到值落到 (0,0) → 候选窗贴到屏幕左上角。
     let mut pt: Option<(i32, i32)> = None;
     let mut cx: Option<i32> = None;
-    if let Ok(view) = unsafe { context.GetActiveView() } {
+    let view = unsafe { context.GetActiveView() }.ok();
+    if let Some(view) = &view {
         let mut rc = windows::Win32::Foundation::RECT::default();
         let mut clipped = BOOL(0);
         if unsafe { view.GetTextExt(ec, range, &mut rc, &mut clipped) }.is_ok()
@@ -1953,7 +1954,26 @@ fn place_caret_end(
             None => p,
         }
     };
-    (p.0, p.1, if pt.is_some() { cx } else { None })
+    // 首键新组合时宿主还没排版出新串：整段 range 的 GetTextExt 量不到外接矩形
+    // （cx=None、pt=None，退回 caret_point_of）。此刻「串尾插入点」已有效，用串首
+    // 插入点与串尾点的水平中点补出预编辑串中心，保证首键也能让候选窗首选项居中。
+    if cx.is_none() && valid_point(p.0, p.1) {
+        if let Some(view) = &view {
+            if let Ok(start) = unsafe { range.Clone() } {
+                if unsafe { start.Collapse(ec, TF_ANCHOR_START) }.is_ok() {
+                    let mut rc = windows::Win32::Foundation::RECT::default();
+                    let mut clipped = BOOL(0);
+                    if unsafe { view.GetTextExt(ec, &start, &mut rc, &mut clipped) }.is_ok()
+                        && valid_point(rc.left, rc.bottom)
+                        && rc.left <= p.0
+                    {
+                        cx = Some((rc.left + p.0) / 2);
+                    }
+                }
+            }
+        }
+    }
+    (p.0, p.1, cx)
 }
 
 macro_rules! step {
