@@ -480,3 +480,10 @@
 - `crates/zime-server/src/main.rs`：`OverflowPage.spelling` 由 `String` 改 `SharedStr`（溢出页不再每键首页一次 `spelling.to_string()`）；`arrange_slots` 首页分支把 `sp_home: SharedStr` 的构造提前到写溢出页之前，溢出页与 `VPAGE`/`SHOWN_SYMS` 共用同一句柄；`page_items` 入口一次构造 `sp: SharedStr`，溢出页写回、`SHOWN_SYMS` 换新分支与 `LAST_PAGE`/`LAST_ITEMS` 共用；四处比较改 `o.spelling.as_ref() == …`（`overflow_flip`、`extra_result` 回退、`page_items` 复用判断、`engine_candidates` 首屏展示集合）。
 - 验证（高性能电源）：`cargo build --release --offline -p zime-server` 0 警告；`cargo test --release --offline --workspace` **218 passed / 0 failed**（`zime-server` 96）；`prof_typing.py` 复跑 CAND **141.99 µs**（`engine_candidates` 114.07、`eng_query` 89.97、`win_show` 18.55、`page_items` 7.76、`long_pieces` 12.07；首轮 `eng_query` 239.33 为时段噪声未计入）；隔离翻页冒烟（`E:/test/scratch/overflow_probe.py`，10 个拼写 CAND→FLIP±）输出正常、无报错，常驻服务恢复（`hao` 到末页后再 `FLIP 1` 返回同一页，属引擎末页既有行为，与本轮无关）；引擎零改动（三项门禁结论沿用 §17）。
 - 不涉改：`api-v0.md`、`design.md`、`engine/README.md`；不升版本号（下一版仍 `1.6.8`）。
+
+## 19. 引擎独立版本号启用：0.1.0（2026-12-29）
+
+- 此前引擎四个 crate 共用占位 `[workspace.package] version = "0.0.1"`，与 Zime 宿主版本号（`1.6.7`）无区分。本轮起引擎维护独立版本号：`engine/Cargo.toml` 的 `[workspace.package] version = "0.1.0"`，`engine-core` / `engine-compiler` / `engine-cli` / `engine-testkit` 以 `version.workspace = true` 继承，`engine/Cargo.lock` 同步更新。
+- 版本沿革与规则：`0.0.1`（P0–P2 开发期占位）→ **`0.1.0`（2026-12-29，当前）**——首个对外独立发布版本：P1–P4 完成（契约、双拼三方案、词典格式 v2、工具链）、接入 Zime 宿主并替换旧引擎、开源拆仓（`izyw/zime-engine`）、候选池宽度与排序优化及多轮性能优化落地；0.x 阶段契约可破（契约/公开 API 不兼容变更 minor +1），向后兼容的功能/性能/修复 patch +1，1.0 起严格 semver；引擎版本不随宿主出包自动递增。规则写入 `api-v0.md §10`，`engine/README.md` 顶部标注当前版本。
+- 验证：`cargo build --release --offline --workspace --bins --examples` 通过（`Compiling engine-core v0.1.0` 等）；`engine-cli --version` → `engine-cli 0.1.0`、`engine-compiler --version` → `engine-compiler 0.1.0`、`engine-oracle --version` → `engine-oracle 0.1.0`；引擎 workspace 测试 **109 passed / 0 failed**；引擎行为零改动（仅版本字段与文档）；宿主 Zime 版本不随动（仍 `1.6.7`，下一版 `1.6.8`）。
+- 不涉改：`QUICKSTART.md`、`design.md`、`p1–p3-report.md`（无版本字段引用）；c-abi-eval.md 不变。

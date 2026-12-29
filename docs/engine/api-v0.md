@@ -484,7 +484,9 @@ engine-bench --data <dir> [--schema …] [--warmup N] --iters N --out <json/md> 
 
 ## 10. 版本与兼容
 
-- Rust API：0.x 可破；1.0 起 semver，公开枚举 `#[non_exhaustive]`，只增不改；弃用走 `#[deprecated]` 至少 2 个次版本。
+- 引擎独立版本号（与 Zime 宿主版本号互相独立）：当前 **0.1.0**，由 `engine/Cargo.toml` 的 `[workspace.package] version` 维护，四个 crate 以 `version.workspace = true` 继承，`engine-cli --version` / `engine-compiler --version` / `engine-oracle --version` 打印的 `CARGO_PKG_VERSION` 即该值（`engine-bench` 的 JSON `meta.tool_version` 同步）。
+- 版本沿革：`0.0.1` 为 P0–P2 开发期占位；**`0.1.0`（2026-12-29，当前）** 为首个对外独立发布版本——P1–P4 完成（契约、四方案、词典 v2、工具链）、接入 Zime 宿主并替换旧引擎、开源拆仓（`izyw/zime-engine`）、词池宽度与排序优化及多轮性能优化落地。
+- 递增规则：0.x 阶段 API 契约（本文件）可破，契约/公开 API 不兼容变更 minor +1；向后兼容的功能、性能、缺陷修复 patch +1；1.0 起严格 semver，公开枚举 `#[non_exhaustive]`，只增不改；弃用走 `#[deprecated]` 至少 2 个次版本。引擎版本不随 Zime 宿主出包自动递增，单独维护。
 - 数据格式有独立 `format` 版本号与哈希；引擎只读同主版本数据；不兼容时 `OpenError::UnsupportedFormat`，不静默降级。
 - 方案数据（schema）是数据不是脚本：字段固定、强校验、不支持任意表达式。
 

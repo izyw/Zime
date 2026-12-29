@@ -8,7 +8,9 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.1"
+# 引擎独立版本号（与 Zime 宿主版本号无关）：0.x 阶段 API 契约可破，1.0 起严格 semver；
+# 规则与当前版本见 docs/engine/api-v0.md §10。
+version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 publish = false
