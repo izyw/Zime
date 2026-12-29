@@ -515,3 +515,29 @@
   - **面板 `panel`**：`nihao` 窗 `(1104,585)-(1496,665)`，底栏拼音串字形中心 159.5 ↔ 批注线中心 159.5（**0px**）；首键 `n` 窗 `(1073,585)-(1465,699)`，字形中心 151.0 ↔ 批注线 152.0（**1px**）。
   - 测后已恢复用户配置 `SET cand_style single` 并核对 `config.ini` `cand_style=single`、`CONF` 应答 `cand_style=single`（`SET` 会写盘，不可不恢复）。
 - **不升版本号**（下一版仍 `1.6.8`）；引擎版本仍 `0.1.0`；`api-v0.md` / `design.md` / `engine/README.md` 不涉改；候选流、数据格式无变化。
+
+## 21. 打不出汉字 / Shift 切不了中英文：安装目录引擎数据 v1 与 v2 不匹配 + 探针 TF_E_READONLY 纠错（2026-12-29，不升版本号）
+
+### 21.1 现象与根因
+
+用户报告「现在打不出汉字来了，按 shift 也切换不了中英文」。
+
+- **根因（数据格式版本不匹配）**：`C:\Program Files\Zime\engine\data\` 仍是词典 v1 数据（`pinyin.full.lex` 104,797,723 B，魔数 `ZLEX\x01`；`abbrev.bin` 34,683,002 B），而 22:56 部署的 `zime-server.exe` 只支持 v2。启动日志：`native: 加载失败: 打开引擎数据失败（C:\Program Files\Zime\engine\data）：UnsupportedFormat { found: 1, supported: 2 }`；`Native::load` 失败只记日志不 panic，服务以无引擎状态继续运行。
+- **连锁现象一（打不出汉字）**：`engine_candidates`（`crates/zime-server/src/main.rs`）在 `with_engine(|r| r.candidates(spelling))` 无引擎时落到演示词表兜底并返回 `src="demo"`，候选不是词典汉字。
+- **连锁现象二（Shift 切不了）**：`status_now()` 无引擎时退回 `load_config()`；`apply_status` 保存配置时强制 `c.ascii = false`，所以 `SET ascii 1` 后 `STATUS` 仍回 0、Shift 单击（`hotkey.rs` 低级钩子 → `shift_toggle_ascii` → `apply_status`/`bar_set`）写入失败后读回恒为 0，表现为切不动。`SET full 1` 正常是因为 `full_shape` 能正常落盘，曾误导排查方向。
+- **误判纠错**：SDK `msctf.h` / windows-rs 中 `TF_E_SYNCHRONOUS = 0x80040208`，`TF_E_READONLY = 0x80040209`；此前把 0x80040209 当作 `TF_E_SYNCHRONOUS` 是错的。Chromium `ui/base/ime/win/tsf_text_store.cc` 的 `GetStatus` 在 `is_empty_text_store_` 时置 `TS_SD_READONLY`、`RequestLock` 对空文本存储返回 `E_FAIL`——空/只读文本存储上 `RequestEditSession` 回 `TF_E_READONLY`，与同步锁无关；`TF_ES_ASYNCDONTCARE` 优先尝试同步，被拒时不会自动转异步。
+
+### 21.2 修复
+
+- **数据部署**：先把安装目录 v1 数据 `cp -a` 备份到 `E:/test/temp-archive/zime-install-data-v1-20261229/`（8 文件，含 `pinyin.full.lex` 104,797,723 B、`abbrev.bin` 34,683,002 B、`manifest.bin` 919 B 等），再把 `E:/test/engine/data/*` 覆盖到 `C:\Program Files\Zime\engine\data\`（v2：`pinyin.full.lex` 82,002,235 B `ZLEX\x02`、`abbrev.bin` 35,207,290 B `ZABV\x02`、`emoji.bin` 162,062、`english.bin` 778,089、`traditional.bin` 2,087,652、`symbols.bin` 30,156、`punct.bin` 839、`manifest.bin` 919），重启 `zime-server.exe`（pid 15624）。
+- **探针 `request_edit_ex`（`crates/zime-tsf-probe/src/lib.rs`）**：改为仅 `hr == TF_E_SYNCHRONOUS (0x80040208)` 时以 `TF_ES_ASYNC | TF_ES_READWRITE` 重试（`hr == TF_S_ASYNC` 后 `pump_edit_session(800)`）；`hr == TF_E_READONLY (0x80040209)` 记 `RequestEditSession readonly 0x…（文档不可写，放弃）` 并立即返回 `(false, false)`，不再空等 800ms；同步成功路径不变，注释与日志按正确定义改写。
+- Shift 钩子、`shift_toggle_ascii`、引擎与数据格式均无需改动。
+
+### 21.3 验证（高性能电源）
+
+- 重启后启动日志：`native: 用户层已载入 158 条（C:\Users\lenovo\AppData\Local\Zime\user）`、`native: engine ready schema=rime_ice user_entries=142 data=C:\Program Files\Zime\engine\data ms=3 warm_us=510.1`；`check_alive.py` → `OK 5 zime-server-1.6.7`、`CAND → LIST 7 e4bda0e5a5bd e68b9fe5a5bd e4bda0 e5b0bc e6b3a5 e98086 e68b9f`。
+- 状态与 Shift：`SET ascii 1 → STATUS ascii=1 → SET ascii 0 → STATUS ascii=0`；`shift_test.py` 两次 Shift 单击 `STATUS ascii` 0→1→0，`SHIFT tap ascii=1 flags=0x90` / `ascii=0 flags=0x90`。
+- 实机中文输入（`sync_verify.py`，用 `daily_use_test.Notepad` 核验 `focus_hwnd()==edit`，新进程加载 23:33 探针 528,896 B）：记事本 `a` → `OnKeyDown vk=0x41 want=true` → `RequestEditSession ok hr=0x00000000 ran=true edit_ok=true`；`nihao` → `candidates(nihao)= ["你好", "拟好", "你", "尼", "泥", "逆", "拟"]` → 空格 → `action=Commit("你好")` → 读回文本 `'你好'`。
+- 探针只读分支（`typora_test.py`，Typora 空文档只读上下文）：`OnKeyDown vk=0x41 want=true` 后立即 `RequestEditSession readonly 0x80040209 (文档不可写，放弃)`（旧版会空等 800ms 再失败）。
+- 新探针需重启宿主进程才生效（WorkBuddy 当时 pid 27032 仍加载旧 DLL）；主故障已由数据对齐修复，不依赖新探针。
+- 不升版本号（宿主 `1.6.7` / 下一版 `1.6.8`，引擎 `0.1.0`）。

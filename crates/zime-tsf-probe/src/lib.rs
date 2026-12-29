@@ -33,8 +33,8 @@ use windows::Win32::UI::TextServices::{
     ITfInputProcessorProfileMgr, ITfInsertAtSelection, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, INSERT_TEXT_AT_SELECTION_FLAGS,
     ITfProperty, ITfRange, ITfTextInputProcessor, ITfTextInputProcessor_Impl, ITfThreadMgr,
     ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl, TF_AE_END, TF_ANCHOR_END, TF_ANCHOR_START, TF_ATTR_INPUT, TF_CONTEXT_EDIT_CONTEXT_FLAGS, TF_CT_NONE,
-    TF_DA_COLOR, TF_DA_COLOR_0, TF_DEFAULT_SELECTION, TF_DISPLAYATTRIBUTE, TF_ES_ASYNCDONTCARE, TF_ES_READ,
-    TF_ES_READWRITE, TF_ES_SYNC, TF_IAS_QUERYONLY, TF_LS_DOT, TF_SELECTION, TF_SELECTIONSTYLE, TF_S_ASYNC, CLSID_TF_CategoryMgr,
+    TF_DA_COLOR, TF_DA_COLOR_0, TF_DEFAULT_SELECTION, TF_DISPLAYATTRIBUTE, TF_ES_ASYNCDONTCARE, TF_ES_ASYNC,
+    TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC, TF_E_READONLY, TF_E_SYNCHRONOUS, TF_IAS_QUERYONLY, TF_LS_DOT, TF_SELECTION, TF_SELECTIONSTYLE, TF_S_ASYNC, CLSID_TF_CategoryMgr,
     CLSID_TF_InputProcessorProfiles, GUID_PROP_ATTRIBUTE, GUID_TFCAT_TIP_KEYBOARD,
 };
 
@@ -3174,35 +3174,99 @@ fn commit_candidate(context: &ITfContext, index: usize) {
     apply_commit(context, res);
 }
 
-/// 返回 (会话是否真正执行, 是否成功)。
-/// hr 为失败码（TF_E_READONLY / TF_E_DISCONNECTED 等）时会话根本没执行 → (false, false)。
-fn request_edit_ex(context: &ITfContext, action: Action) -> (bool, bool) {
-    let tid = with_host(|host| host.client_id);
-    let session: ITfEditSession = EditSession { action }.into();
-    let flags: TF_CONTEXT_EDIT_CONTEXT_FLAGS = TF_ES_SYNC | TF_ES_READWRITE;
-    EDIT_OK.with(|c| c.set(false));
-    EDIT_RAN.with(|c| c.set(false));
-    match unsafe { context.RequestEditSession(tid, &session, flags) } {
-        Ok(hr) => {
-            let edit_ok = EDIT_OK.with(|c| c.get());
-            let ran = EDIT_RAN.with(|c| c.get());
-            log(&format!(
-                "  RequestEditSession ok hr=0x{:08X} ran={} edit_ok={}",
-                hr.0 as u32, ran, edit_ok
-            ));
-            if prof_on() {
-                log(&format!("  prof re_ret at={:.2}", key_at()));
+/// 异步编辑会话时在本线程抽消息泵，直到 `DoEditSession` 跑完或超时（毫秒）。
+fn pump_edit_session(max_ms: u64) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(max_ms);
+    let mut msg: MSG = unsafe { zeroed() };
+    while !EDIT_RAN.with(|c| c.get()) && std::time::Instant::now() < deadline {
+        let got = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) };
+        if got.as_bool() {
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
-            (ran, ran && edit_ok && hr.0 >= 0)
-        }
-        Err(e) => {
-            log(&format!(
-                "  RequestEditSession FAIL 0x{:08X}",
-                e.code().0 as u32
-            ));
-            (false, false)
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }
+}
+
+/// 返回 (会话是否真正执行, 是否成功)。
+/// phrSession 为失败码（TF_E_READONLY / TF_E_DISCONNECTED 等）时会话根本没执行 → (false, false)。
+/// 常规宿主（Win11 记事本等）支持同步编辑会话：`TF_ES_SYNC` 直接在本调用内跑完 `DoEditSession`。
+/// 只有 `TF_E_SYNCHRONOUS`（0x80040208：同步会话被宿主文档锁拒绝）才值得改用
+/// `TF_ES_ASYNC | TF_ES_READWRITE` 强制异步重试（成功时 phrSession = `TF_S_ASYNC`，会话在宿主
+/// 后续消息循环里回调，本线程抽消息泵等 `DoEditSession` 跑完，≤800ms；返回时动作已生效，
+/// 调用方语义不变）。
+/// 注意区分 `TF_E_READONLY`（0x80040209：文档只读，例如 Chromium 的 TSFTextStore 在文本存储为空或
+/// 非编辑输入框时置只读标志）：这种重试多少次都没用（实测 SYNC / ASYNCDONTCARE / ASYNC 都回
+/// 0x80040209 且 ran=false），直接记日志返回，不做泵等待。
+/// `TF_ES_ASYNCDONTCARE`（0）按文档是「由 TSF 管理器决定、优先尝试同步」，同步被拒时不会自动
+/// 转异步（实测同样回 0x80040209 且 ran=false），所以这里不用它做回退。
+fn request_edit_ex(context: &ITfContext, action: Action) -> (bool, bool) {
+    let tid = with_host(|host| host.client_id);
+    EDIT_OK.with(|c| c.set(false));
+    EDIT_RAN.with(|c| c.set(false));
+    let session: ITfEditSession = EditSession {
+        action: action.clone(),
+    }
+    .into();
+    let flags: TF_CONTEXT_EDIT_CONTEXT_FLAGS = TF_ES_SYNC | TF_ES_READWRITE;
+    let first = unsafe { context.RequestEditSession(tid, &session, flags) };
+    let mut hr = match &first {
+        Ok(h) => h.0,
+        Err(e) => e.code().0,
+    };
+    let mut failed = first.is_err();
+    let mut ran = EDIT_RAN.with(|c| c.get());
+    if !ran && hr == TF_E_SYNCHRONOUS.0 {
+        log(&format!(
+            "  sync edit session rejected 0x{:08X} (TF_E_SYNCHRONOUS), retry ASYNC",
+            hr as u32
+        ));
+        EDIT_OK.with(|c| c.set(false));
+        EDIT_RAN.with(|c| c.set(false));
+        let session2: ITfEditSession = EditSession { action }.into();
+        let flags2: TF_CONTEXT_EDIT_CONTEXT_FLAGS = TF_ES_ASYNC | TF_ES_READWRITE;
+        match unsafe { context.RequestEditSession(tid, &session2, flags2) } {
+            Ok(h) => {
+                hr = h.0;
+                failed = false;
+                if hr == TF_S_ASYNC.0 {
+                    pump_edit_session(800);
+                } else {
+                    log(&format!("  ASYNC request not scheduled hr=0x{:08X}", hr as u32));
+                }
+            }
+            Err(e) => {
+                hr = e.code().0;
+                failed = true;
+            }
+        }
+        ran = EDIT_RAN.with(|c| c.get());
+    } else if !ran && hr == TF_E_READONLY.0 {
+        log(&format!(
+            "  RequestEditSession readonly 0x{:08X} (文档不可写，放弃)",
+            hr as u32
+        ));
+        return (false, false);
+    }
+    let edit_ok = EDIT_OK.with(|c| c.get());
+    if failed && !ran {
+        log(&format!("  RequestEditSession FAIL 0x{:08X}", hr as u32));
+        return (false, false);
+    }
+    log(&format!(
+        "  RequestEditSession ok hr=0x{:08X} ran={} edit_ok={}",
+        hr as u32, ran, edit_ok
+    ));
+    if prof_on() {
+        log(&format!("  prof re_ret at={:.2}", key_at()));
+    }
+    (ran, ran && edit_ok && hr >= 0)
 }
 
 fn request_edit(context: &ITfContext, action: Action) -> bool {
