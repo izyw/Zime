@@ -474,3 +474,9 @@
 - **真实逐键（`prog_typing.py`，2000 键）**：新引擎两轮 P50/P99 **0.166/0.642**、0.175/0.663 ms（上轮 0.172/0.608）；复核轮每词首键 0.141/0.509、每词末键 0.250/0.795、COMMIT 0.563/1.916 ms（再前一轮 0.133/0.561、0.240/0.737、0.538/1.859）。
 - **协议对比（`probe_rime_vs_native.py`，旧 rime → 新引擎）**：HELLO 79.5 → 37.8 ms；首候选 54.045 → 0.603 ms；稳态 PSS 429.7 → 51.2 MB；CAND P50/P99（ms）：`nihao` 0.208/0.922 → **0.060/0.184**、`ni` 0.172/0.397 → **0.046/0.082**、`shijie` 0.230/0.791 → **0.077/0.387**、`zhongguo` 0.218/0.519 → **0.116/0.214**、长串 `jintiantianqihenhao` 0.357/1.043 → **0.269/0.528**；FLIP 0.123/0.592 → **0.050/0.123**；PING 0.014/0.110 → 0.013/0.067；batch 188 例 3.730 → 3.054 ms/req。末尾 `RESTORE normal alive: True`、`CAND nihao → LIST 7`。
 - **不涉改**：候选流、数据格式与 API 无变化（`api-v0.md`、`design.md`、`engine/README.md` 不涉改）；不升版本号（下一版仍 `1.6.8`）。
+
+## 18. 第五轮补充：`OverflowPage.spelling` 共享句柄化（2026-12-29，不升版本号）
+
+- `crates/zime-server/src/main.rs`：`OverflowPage.spelling` 由 `String` 改 `SharedStr`（溢出页不再每键首页一次 `spelling.to_string()`）；`arrange_slots` 首页分支把 `sp_home: SharedStr` 的构造提前到写溢出页之前，溢出页与 `VPAGE`/`SHOWN_SYMS` 共用同一句柄；`page_items` 入口一次构造 `sp: SharedStr`，溢出页写回、`SHOWN_SYMS` 换新分支与 `LAST_PAGE`/`LAST_ITEMS` 共用；四处比较改 `o.spelling.as_ref() == …`（`overflow_flip`、`extra_result` 回退、`page_items` 复用判断、`engine_candidates` 首屏展示集合）。
+- 验证（高性能电源）：`cargo build --release --offline -p zime-server` 0 警告；`cargo test --release --offline --workspace` **218 passed / 0 failed**（`zime-server` 96）；`prof_typing.py` 复跑 CAND **141.99 µs**（`engine_candidates` 114.07、`eng_query` 89.97、`win_show` 18.55、`page_items` 7.76、`long_pieces` 12.07；首轮 `eng_query` 239.33 为时段噪声未计入）；隔离翻页冒烟（`E:/test/scratch/overflow_probe.py`，10 个拼写 CAND→FLIP±）输出正常、无报错，常驻服务恢复（`hao` 到末页后再 `FLIP 1` 返回同一页，属引擎末页既有行为，与本轮无关）；引擎零改动（三项门禁结论沿用 §17）。
+- 不涉改：`api-v0.md`、`design.md`、`engine/README.md`；不升版本号（下一版仍 `1.6.8`）。

@@ -2834,8 +2834,8 @@ fn v_sym_show(code: &str, page: usize) -> Option<(Arc<Vec<String>>, Arc<Vec<PSlo
 /// 引擎 自己的下一页从第 10 项开始，被挤掉的项若不顺延就永远翻不到。
 #[derive(Clone)]
 struct OverflowPage {
-    /// 实际引擎拼写（纠错后的）
-    spelling: String,
+    /// 实际引擎拼写（纠错后的），与其余状态表共享同一份句柄
+    spelling: SharedStr,
     items: Vec<String>,
     /// 每个位置对应 引擎 第 0 页的原始下标（COMMIT 直接选它）
     slots: Vec<PSlot>,
@@ -3312,7 +3312,7 @@ fn long_flip(spelling: &str, forward: bool) -> Option<(Arc<Vec<String>>, Arc<Vec
                 let over = {
                     let g = OVERFLOW.lock().ok()?;
                     match g.as_ref() {
-                        Some(o) if o.spelling == spelling && !o.items.is_empty() => Some(o.clone()),
+                        Some(o) if o.spelling.as_ref() == spelling && !o.items.is_empty() => Some(o.clone()),
                         _ => None,
                     }
                 };
@@ -3508,20 +3508,20 @@ fn arrange_slots(
             over_slots.push(PSlot::Engine(orig.get(ei).copied().unwrap_or(ei)));
         }
     }
+    // 首页一次分配拼写串，溢出页、VPAGE 与 SHOWN_SYMS 共用同一份（省掉每键重复 to_string）
+    let sp_home: SharedStr = SharedStr::from(spelling);
     if let Ok(mut g) = OVERFLOW.lock() {
         *g = if over_items.is_empty() {
             None
         } else {
             Some(OverflowPage {
-                spelling: spelling.to_string(),
+                spelling: sp_home.clone(),
                 items: over_items,
                 slots: over_slots,
                 last: c.is_last_page,
             })
         };
     }
-    // 首页一次分配拼写串，VPAGE 与 SHOWN_SYMS 共用同一份（省掉每键重复 to_string）
-    let sp_home: SharedStr = SharedStr::from(spelling);
     if let Ok(mut g) = VPAGE.lock() {
         *g = (sp_home.clone(), 0);
     }
@@ -3559,6 +3559,8 @@ fn arrange_slots(
 /// 同时记下每个位置的真实来源（LAST_PAGE）供 COMMIT 精确取词。
 /// 返回（最终显示候选, 首页是否含注入的符号类候选）。
 fn page_items(spelling: &str, c: &native::Candidates) -> (Arc<Vec<String>>, bool) {
+    // 本页拼写句柄只分配一次：溢出页、LAST_PAGE 与 LAST_ITEMS 共用（省掉每键重复 to_string）
+    let sp: SharedStr = SharedStr::from(spelling);
     let (mut items, mut slots, mut has_sym, extra) = arrange_slots(spelling, c);
     if c.page_no.max(0) == 0 {
         let t = std::time::Instant::now();
@@ -3585,10 +3587,10 @@ fn page_items(spelling: &str, c: &native::Candidates) -> (Arc<Vec<String>>, bool
                     o.last = last;
                 };
                 match g.as_mut() {
-                    Some(o) if o.spelling == spelling => push_front(o, over_items, over_slots),
+                    Some(o) if o.spelling.as_ref() == spelling => push_front(o, over_items, over_slots),
                     _ => {
                         *g = Some(OverflowPage {
-                            spelling: spelling.to_string(),
+                            spelling: sp.clone(),
                             items: over_items,
                             slots: over_slots,
                             last,
@@ -3621,7 +3623,7 @@ fn page_items(spelling: &str, c: &native::Candidates) -> (Arc<Vec<String>>, bool
             let over_items: &[String] = over_guard
                 .as_ref()
                 .and_then(|g| g.as_ref())
-                .filter(|o| o.spelling == spelling)
+                .filter(|o| o.spelling.as_ref() == spelling)
                 .map(|o| o.items.as_slice())
                 .unwrap_or(&[]);
             // 本页新追加的符号先收在局部表里，最后与 SHOWN_SYMS 旧表合并写回（旧表用 Arc 共享，不原地克隆）
@@ -3651,14 +3653,13 @@ fn page_items(spelling: &str, c: &native::Candidates) -> (Arc<Vec<String>>, bool
                         // 独占时原地扩展，不复制旧表
                         Arc::make_mut(&mut g.1).extend(new_shown);
                     } else {
-                        *g = (SharedStr::from(spelling), Arc::new(new_shown));
+                        *g = (sp.clone(), Arc::new(new_shown));
                     }
                 }
             }
         }
     }
     // 本页槽位表与文本表各用一份 Arc：写 LAST_PAGE/LAST_ITEMS 与返回/窗口共享，不再整页克隆
-    let sp: SharedStr = SharedStr::from(spelling);
     if let Ok(mut g) = LAST_PAGE.lock() {
         *g = (sp.clone(), Arc::new(slots));
     }
@@ -3760,7 +3761,7 @@ fn engine_candidates(spelling: &str) -> (Arc<Vec<String>>, &'static str, usize, 
                 let mut shown_now: Vec<String> = items.as_ref().clone();
                 if let Ok(g) = OVERFLOW.lock() {
                     if let Some(o) = g.as_ref() {
-                        if o.spelling.as_str() == eff.as_ref() {
+                        if o.spelling.as_ref() == eff.as_ref() {
                             for w in &o.items {
                                 if !shown_now.contains(w) {
                                     shown_now.push(w.clone());
@@ -3867,7 +3868,7 @@ fn overflow_flip(sp: &str, forward: bool) -> Option<FlipOut> {
     let over = {
         let g = OVERFLOW.lock().ok()?;
         match g.as_ref() {
-            Some(o) if o.spelling == sp && !o.items.is_empty() => o.clone(),
+            Some(o) if o.spelling.as_ref() == sp && !o.items.is_empty() => o.clone(),
             _ => return None,
         }
     };
