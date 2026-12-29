@@ -25,13 +25,17 @@ pub fn candidates(raw: &str, now: &CivilTime, utc_offset_minutes: i32) -> Option
     let mi = now.minute;
     let s = now.second;
     match raw {
-        "rq" => Some(vec![
-            format!("{y:04}-{mo:02}-{d:02}"),
-            format!("{y:04}/{mo:02}/{d:02}"),
-            format!("{y:04}.{mo:02}.{d:02}"),
-            format!("{y:04}{mo:02}{d:02}"),
-            chinese_date(y, mo, d),
-        ]),
+        "rq" => {
+            let wkc = ["日", "一", "二", "三", "四", "五", "六"][(now.weekday % 7) as usize];
+            Some(vec![
+                format!("{y:04}-{mo:02}-{d:02}"),
+                format!("{y:04}/{mo:02}/{d:02}"),
+                format!("{y:04}.{mo:02}.{d:02}"),
+                format!("{y:04}{mo:02}{d:02}"),
+                chinese_date(y, mo, d),
+                format!("{} 星期{wkc}", chinese_date(y, mo, d)),
+            ])
+        }
         "sj" => {
             // 时段：5..11 早上 / 11..13 中午 / 13..18 下午 / 18..24 晚上 / 其余凌晨
             let period = match h {
@@ -48,6 +52,8 @@ pub fn candidates(raw: &str, now: &CivilTime, utc_offset_minutes: i32) -> Option
                 format!("{h:02}:{mi:02}:{s:02}"),
                 format!("{period} {h12:02}:{mi:02}"),
                 format!("{h12:02}:{mi:02} {ampm}"),
+                format!("{period} {h12}:{mi:02}"),
+                format!("{h12}:{mi:02} {ampm}"),
             ])
         }
         "xq" => {
@@ -311,12 +317,20 @@ mod tests {
                 "2026/03/05",
                 "2026.03.05",
                 "20260305",
-                "2026年3月5日"
+                "2026年3月5日",
+                "2026年3月5日 星期四"
             ]
         );
         assert_eq!(
             candidates("sj", &now, 480).unwrap(),
-            vec!["09:07", "09:07:04", "早上 09:07", "09:07 AM"]
+            vec![
+                "09:07",
+                "09:07:04",
+                "早上 09:07",
+                "09:07 AM",
+                "早上 9:07",
+                "9:07 AM"
+            ]
         );
         // 周日
         let sun = t(2026, 12, 27, 0, 0, 0);
@@ -327,7 +341,14 @@ mod tests {
         assert_eq!(weekday(2026, 12, 28), 1);
         assert_eq!(
             candidates("sj", &pm, 480).unwrap(),
-            vec!["13:05", "13:05:09", "下午 01:05", "01:05 PM"]
+            vec![
+                "13:05",
+                "13:05:09",
+                "下午 01:05",
+                "01:05 PM",
+                "下午 1:05",
+                "1:05 PM"
+            ]
         );
         assert_eq!(candidates("xq", &pm, 480).unwrap(), vec!["星期一", "礼拜一", "周一"]);
         // 中午 12:30 -> 12:30 PM；凌晨 2:00 -> 凌晨 02:00 / 02:00 AM；深夜 23:59 -> 11:59 PM

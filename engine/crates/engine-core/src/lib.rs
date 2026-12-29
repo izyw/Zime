@@ -41,6 +41,9 @@ pub mod tools;
 /// 公历转农历（1901–2100 内置数据表）。
 pub mod lunar;
 
+/// 公历日历（`rl`）：日期条目与整月月历文本。
+pub mod calendar;
+
 /// 数字与金额大写（`R`/`r` + 数字）。
 pub mod rmb;
 

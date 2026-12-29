@@ -5,6 +5,8 @@
 //! - Unicode 码位：`U` + 至少 2 位十六进制（如 `U4f60` → 你）
 //! - 今日农历：`nl`（依赖注入的 `ExternalContext.now`）
 //! - 公历转农历：`N` + `YYYYMMDD`（8 位数字，范围 1901-02-19 … 2101-01-28）
+//! - 日历：`rl` 今日（公历+星期+农历+本月月历），`rl` + `YYYYMMDD` 指定日，
+//!   `rl` + `YYYYMM` 指定月月历（`rl` 依赖注入的 `ExternalContext.now`）
 //!
 //! 每个工具都是纯函数（UUID 随机源除外），不读配置、不读写用户层；未命中返回空。
 
@@ -29,14 +31,24 @@ pub fn candidates(
         return Vec::new();
     };
     match first {
-        b'R' | b'r' => crate::rmb::candidates(raw)
-            .into_iter()
-            .map(|(text, comment)| ToolCandidate {
-                text,
-                comment: Some(comment.to_string()),
-                kind: CandidateKind::Number,
-            })
-            .collect(),
+        b'R' | b'r' => {
+            let b = raw.as_bytes();
+            if b.len() >= 2
+                && matches!(b[0], b'r' | b'R')
+                && matches!(b[1], b'l' | b'L')
+            {
+                calendar_candidates(raw, now)
+            } else {
+                crate::rmb::candidates(raw)
+                    .into_iter()
+                    .map(|(text, comment)| ToolCandidate {
+                        text,
+                        comment: Some(comment.to_string()),
+                        kind: CandidateKind::Number,
+                    })
+                    .collect()
+            }
+        }
         b'c' | b'C' => crate::calc::candidates(raw)
             .into_iter()
             .map(|(text, comment)| ToolCandidate {
@@ -95,6 +107,48 @@ fn unicode_candidate(raw: &str) -> Option<ToolCandidate> {
     })
 }
 
+/// 日历类：`rl` 今日（需注入时间）、`rl` + 8 位 `YYYYMMDD` 指定日、`rl` + 6 位 `YYYYMM` 指定月。
+/// 候选项为单行概览（日期+星期+农历）与整月月历文本（多行，`\n` 分行）。
+fn calendar_candidates(raw: &str, now: Option<&CivilTime>) -> Vec<ToolCandidate> {
+    let low = raw.to_ascii_lowercase();
+    let Some(rest) = low.strip_prefix("rl") else {
+        return Vec::new();
+    };
+    let digits_ok = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    let pairs: Vec<(String, Option<String>)> = if rest.is_empty() {
+        let Some(n) = now else {
+            return Vec::new();
+        };
+        let mut v = crate::calendar::date_entries(n.year, n.month, n.day);
+        v.extend(crate::calendar::month_entries(n.year, n.month));
+        v
+    } else if rest.len() == 8 && digits_ok(rest) {
+        match (
+            rest[0..4].parse::<i32>(),
+            rest[4..6].parse::<u8>(),
+            rest[6..8].parse::<u8>(),
+        ) {
+            (Ok(y), Ok(m), Ok(d)) => crate::calendar::date_entries(y, m, d),
+            _ => Vec::new(),
+        }
+    } else if rest.len() == 6 && digits_ok(rest) {
+        match (rest[0..4].parse::<i32>(), rest[4..6].parse::<u8>()) {
+            (Ok(y), Ok(m)) => crate::calendar::month_entries(y, m),
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    pairs
+        .into_iter()
+        .map(|(text, comment)| ToolCandidate {
+            text,
+            comment,
+            kind: CandidateKind::Date,
+        })
+        .collect()
+}
+
 /// 农历类：`nl`（今日，需注入时间）、`nl`/`n` + 8 位 `YYYYMMDD`（公历转农历）。
 fn lunar_candidates(raw: &str, now: Option<&CivilTime>) -> Vec<ToolCandidate> {
     if raw == "nl" {
@@ -142,6 +196,10 @@ pub fn tool_input_active(raw: &str) -> bool {
             && rest
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || is_calc_symbol(b));
+    }
+    // 日历：`rl` 后最多 8 位日期数字（6 位年月或 8 位年月日）。
+    if let Some(rest) = raw.strip_prefix("rl") {
+        return rest.is_empty() || (rest.len() <= 8 && rest.bytes().all(|b| b.is_ascii_digit()));
     }
     // 农历：`nl` 后最多 8 位日期数字；兼容 `n` + 数字。
     if let Some(rest) = raw.strip_prefix("nl") {
@@ -279,6 +337,49 @@ mod tests {
         let mut cache2 = None;
         let c = candidates("uuid", None, &mut cache2);
         assert_ne!(c[0].text, *t);
+    }
+
+    #[test]
+    fn calendar_route_entries_and_grid() {
+        let mut cache = None;
+        // 未注入时间：rl 不产出；指定日/指定月不依赖当前时间
+        assert!(candidates("rl", None, &mut cache).is_empty());
+        let now = CivilTime {
+            year: 2026,
+            month: 12,
+            day: 30,
+            hour: 9,
+            minute: 0,
+            second: 0,
+            weekday: 3,
+        };
+        let rl = candidates("rl", Some(&now), &mut cache);
+        assert_eq!(rl.len(), 5);
+        assert_eq!(rl[0].text, "2026年12月30日 星期三 农历十一月廿二");
+        assert_eq!(rl[0].comment.as_deref(), Some("丙午马年十一月廿二"));
+        assert_eq!(rl[0].kind, CandidateKind::Date);
+        assert_eq!(rl[1].text, "2026-12-30 星期三");
+        assert_eq!(rl[2].text, "丙午马年十一月廿二");
+        assert_eq!(rl[3].text, "2026年12月 共31天");
+        assert!(rl[4].text.starts_with("2026年12月\n日　一　二　三　四　五　六\n"));
+        // 大写 RL 同样命中
+        assert_eq!(candidates("RL", Some(&now), &mut cache).len(), 5);
+        // 指定日：rl + YYYYMMDD（不依赖注入时间）
+        let d = candidates("rl20261230", None, &mut cache);
+        assert_eq!(d.len(), 3);
+        assert_eq!(d[0].text, "2026年12月30日 星期三 农历十一月廿二");
+        assert_eq!(d[1].text, "2026-12-30 星期三");
+        // 指定月：rl + YYYYMM → 月概览 + 月历
+        let m = candidates("rl202603", None, &mut cache);
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[0].text, "2026年3月 共31天");
+        assert_eq!(m[0].comment.as_deref(), Some("1日星期日 · 31日星期二"));
+        assert!(m[1].text.starts_with("2026年3月\n"));
+        // 非法日期/月份不产出
+        assert!(candidates("rl20260230", None, &mut cache).is_empty());
+        assert!(candidates("rl202613", None, &mut cache).is_empty());
+        // 不占用金额规则：r123 仍走金额
+        assert_eq!(candidates("r123", None, &mut cache)[0].text, "一百二十三");
     }
 
     #[test]

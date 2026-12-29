@@ -184,6 +184,8 @@ impl T {
     const P_FOOT_MT: i32 = 4;
     const P_PGBTN: i32 = 24;
     const P_PGBTN_RADIUS: i32 = 8;
+    // —— 多行候选（含换行文本，如日历月历）：每行行距 + 独占一行的块高度按行数撑开 ——
+    const MLINE_STEP: i32 = 28;
     // —— 竖向（兼容保留）——
     const V_ROW_H: i32 = 34;
     const V_PAD_X: i32 = 6;
@@ -287,6 +289,8 @@ struct Layout {
     pager: bool,
     /// 生成本布局时的缩放（×1000）：缩放变化后布局需重算
     scale_q: i32,
+    /// 多行候选项（正文含 `\n`）的行距（物理像素，已按缩放）
+    line_h: i32,
     font_word: i32,
     font_idx: i32,
     font_py: i32,
@@ -651,6 +655,19 @@ fn text_width(hdc: HDC, s: &str) -> i32 {
     size.cx
 }
 
+/// 用 GDI 量宽（不改调用方 DC 的当前字体）。
+fn text_width_gdi(hdc: HDC, f: HFONT, s: &str) -> i32 {
+    if s.is_empty() {
+        return 0;
+    }
+    unsafe {
+        let old = SelectObject(hdc, f.into());
+        let w = text_width(hdc, s);
+        SelectObject(hdc, old);
+        w
+    }
+}
+
 /// 从字体句柄反查 DirectWrite 绘制/量宽参数：(字号 px, 字重, 字体族名)。
 /// 等宽（kind=1）统一 Consolas + 500（与 make_font 里 GDI 的 w=500 对应 Regular）。
 fn font_dw_meta(f: HFONT) -> Option<(i32, u32, String)> {
@@ -673,6 +690,11 @@ fn font_dw_meta(f: HFONT) -> Option<(i32, u32, String)> {
 fn tw(hdc: HDC, f: HFONT, s: &str) -> i32 {
     if s.is_empty() {
         return 0;
+    }
+    if s.contains('\n') {
+        // 多行文本（日历月历等）：宽度取最长行，避免整串按单行量成超宽。
+        // 逐行走 GDI 量宽：与多行逐行 GDI 绘制同一套度量（DirectWrite 排全角数字按半角宽，列会错位）
+        return s.split('\n').map(|ln| text_width_gdi(hdc, f, ln)).max().unwrap_or(0);
     }
     if let Some((px, weight, face)) = font_dw_meta(f) {
         let w = crate::emojitext::measure_face(s, px, weight, &face);
@@ -986,10 +1008,14 @@ fn compute_layout(
     // 到可用宽度、文字用省略号收尾。
     // 每项按「常规 + 选中加粗」两种字重量宽取较大者预留下来：选中状态不重算布局
     // （只切换高亮），预留不够会把加粗后的拉丁字母/符号裁成省略号（如 DeepSeek → DeepSe…）。
-    // 返回（各行中最右端的 x，行数）。
+    // 多行候选项（正文含 `\n`，如日历月历）：独占一行，块高按行数撑开；其余候选仍单行
+    // 横向流式排布，布局不变。多行块之后的项强制另起一行。
+    // 返回（各行中最右端的 x，最后一行底部 y）。
+    let line_h = sc(T::MLINE_STEP);
+    l.line_h = line_h;
     let flow = |l: &mut Layout,
                 x_start: i32,
-                item_top: i32,
+                row_top0: i32,
                 limit_right: i32,
                 row_step: i32,
                 f_idx: HFONT,
@@ -997,9 +1023,23 @@ fn compute_layout(
                 f_bold: HFONT|
      -> (i32, i32) {
         let mut x = x_start;
-        let mut rows: i32 = 1;
+        let mut row_top = row_top0;
+        let mut row_h = row_step;
         let mut max_x = x_start;
+        let mut force_break = false;
         for (i, it) in items.iter().enumerate() {
+            let lines = if it.contains('\n') {
+                it.matches('\n').count() + 1
+            } else {
+                0
+            };
+            let multi = lines > 1;
+            if force_break || (multi && x != x_start) {
+                row_top += row_h;
+                row_h = row_step;
+                x = x_start;
+                force_break = false;
+            }
             let extra = if pins[i] { pin_w + pin_gap } else { 0 };
             let nw = tw(hdc, f_idx, &(i + 1).to_string());
             let ww_n = item_width(hdc, it, l.font_word, f_word, theme::font_weight());
@@ -1008,23 +1048,29 @@ fn compute_layout(
             let head = x == x_start;
             let mut pad_l_i = if head { 0 } else { pad_item };
             let mut total = pad_l_i + nw + gap + extra + ww + pad_item;
-            if !head && x + total > limit_right {
+            if !multi && !head && x + total > limit_right {
                 // 本行剩余宽度放不下：另起一行（换行后的行首不留项间距，与首行对齐）
+                row_top += row_h;
+                row_h = row_step;
                 x = x_start;
-                rows += 1;
                 pad_l_i = 0;
                 total = nw + gap + extra + ww + pad_item;
             }
-            if x == x_start && x + total > limit_right {
+            if !multi && x == x_start && x + total > limit_right {
                 // 行首这一项就比整行宽：截到可用宽度，文字用省略号收尾
                 total = (limit_right - x).max(pad_l_i + nw + gap + pad_item + sc(12));
             }
-            let top = item_top + (rows - 1) * row_step;
+            let top = if multi {
+                row_top
+            } else {
+                row_top + (row_step - item_h) / 2
+            };
+            let height = if multi { lines as i32 * line_h } else { item_h };
             let r = RECT {
                 left: x,
                 top,
                 right: x + total,
-                bottom: top + item_h,
+                bottom: top + height,
             };
             let num = RECT {
                 left: x + pad_l_i,
@@ -1038,7 +1084,7 @@ fn compute_layout(
                 left: wl,
                 top,
                 right: word_right,
-                bottom: top + item_h,
+                bottom: top + height,
             };
             let uw = (ww_b.min(word_right - wl)).max(0);
             l.rects.push(r);
@@ -1050,10 +1096,14 @@ fn compute_layout(
             } else {
                 0
             });
+            if multi {
+                row_h = height.max(row_h);
+                force_break = true;
+            }
             x += total;
             max_x = max_x.max(x);
         }
-        (max_x, rows)
+        (max_x, row_top + row_h)
     };
 
     match kind {
@@ -1078,11 +1128,10 @@ fn compute_layout(
             let more_w = sc(T::MORE);
             let more_ml = sc(T::MORE_ML);
             let row_top = pad_t + top_h + vgap;
-            let item_top = row_top + (row_h - item_h) / 2;
             let limit_right = max_w - pad_r - more_ml - more_w;
 
-            // 一行放不下就换行：rows 行把整页候选全部排出来（不再截断隐藏）
-            let (x_end, rows) = flow(&mut l, pad_l, item_top, limit_right, row_h, f_idx, f_word, f_bold);
+            // 一行放不下就换行：rows 行把整页候选全部排出来（不再截断隐藏）；多行候选独占一行
+            let (x_end, rows_end) = flow(&mut l, pad_l, row_top, limit_right, row_h, f_idx, f_word, f_bold);
             let mut w = x_end + more_ml + more_w + pad_r;
             w = w.max(sc(T::MIN_W));
 
@@ -1150,7 +1199,7 @@ fn compute_layout(
             };
 
             l.w = w;
-            l.h = row_top + rows * row_h + pad_b;
+            l.h = rows_end + pad_b;
         }
         Kind::Single | Kind::SingleWrap => {
             l.font_word = sc(font_px_word());
@@ -1180,7 +1229,7 @@ fn compute_layout(
             l.py_draw = false;
             let x = pad_l;
 
-            let (x_end, rows) = flow(&mut l, x, row_top, limit_right, row_h, f_idx, f_word, f_bold);
+            let (x_end, rows_end) = flow(&mut l, x, row_top, limit_right, row_h, f_idx, f_word, f_bold);
             let mut w = x_end + more_ml + more_w + pad_r;
             w = w.max(sc(T::MIN_W));
             let more_left = w - pad_r - more_w;
@@ -1192,7 +1241,7 @@ fn compute_layout(
                 bottom: more_top + more_w,
             };
             l.w = w;
-            l.h = row_top + rows * row_h + pad_b;
+            l.h = rows_end + pad_b;
         }
         Kind::Panel => {
             l.font_word = sc(font_px_word());
@@ -1545,6 +1594,27 @@ fn draw_gdi(
     }
 }
 
+/// 纯 GDI 单行绘制（多行候选逐行用）：不走 DirectWrite。
+/// DirectWrite 排版把全角数字按半角宽排，月历网格会错列；GDI 下全角数字与汉字等宽（量宽同源）。
+fn draw_gdi_line(dc: HDC, s: &str, rc: RECT, f: HFONT, fg: (u8, u8, u8)) {
+    if s.is_empty() {
+        return;
+    }
+    let mut r = rc;
+    let mut w: Vec<u16> = s.encode_utf16().collect();
+    unsafe {
+        let old = SelectObject(dc, f.into());
+        SetTextColor(dc, rgb(fg));
+        DrawTextW(
+            dc,
+            &mut w[..],
+            &mut r,
+            DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+        );
+        SelectObject(dc, old);
+    }
+}
+
 /// 候选项正文：全部文字走 DirectWrite 灰度 AA（`face` 取字体句柄对应的字体族），失败退回 GDI。
 /// `bg` 为该项底色（有悬停/按下底色时传 None）：同底色下结果走位图缓存。
 fn draw_word(
@@ -1556,10 +1626,37 @@ fn draw_word(
     weight: u32,
     fg: (u8, u8, u8),
     bg: Option<(u8, u8, u8)>,
+    line_h: i32,
 ) {
     let _ = (px, weight);
+    let mut item = item;
     if item.is_empty() {
         return;
+    }
+    if item.contains('\n') {
+        let n = item.matches('\n').count() + 1;
+        let avail_h = (rc.bottom - rc.top).max(0);
+        if line_h > 0 && avail_h >= n as i32 * line_h {
+            // 多行候选块（日历月历等）：逐行 GDI 单行排版绘制，行高固定；
+            // 不走 DirectWrite（它按半角宽排全角数字，月历会错列）
+            let mut y = rc.top;
+            for ln in item.split('\n') {
+                let lr = RECT {
+                    left: rc.left,
+                    top: y,
+                    right: rc.right,
+                    bottom: y + line_h,
+                };
+                draw_gdi_line(dc, ln, lr, f, fg);
+                y += line_h;
+            }
+            return;
+        }
+        // 固定格子形态（面板/竖排）放不下多行：只画首行，沿用单行截断
+        item = item.split('\n').next().unwrap_or("");
+        if item.is_empty() {
+            return;
+        }
     }
     if let Some((fpx, fw, face)) = font_dw_meta(f) {
         if crate::emojitext::draw_text(
@@ -1934,7 +2031,7 @@ fn paint(h: HWND, dc: HDC) {
             let item_bg = if is_press || is_hover { None } else { Some(under) };
             if timing {
                 let tw = std::time::Instant::now();
-                draw_word(dc, item, wr, f, l.font_word, weight, t.ink, item_bg);
+                draw_word(dc, item, wr, f, l.font_word, weight, t.ink, item_bg, l.line_h);
                 let dt = tw.elapsed().as_secs_f64() * 1000.0;
                 if crate::emojitext::needs(item) {
                     t_emoji += dt;
@@ -1942,11 +2039,12 @@ fn paint(h: HWND, dc: HDC) {
                     t_word += dt;
                 }
             } else {
-                draw_word(dc, item, wr, f, l.font_word, weight, t.ink, item_bg);
+                draw_word(dc, item, wr, f, l.font_word, weight, t.ink, item_bg, l.line_h);
             }
             // 选中批注线：位于正文视觉下沿下方（留 3px 呼吸间距，不贴字），2px 直条（GDI 填充）。
             // 位置随字号走：行垂直中心 + 字号一半 + 1 + 3；放不下时上移贴着项底，保证 2px 完整。
-            if sel {
+            // 多行候选块（月历）不画批注线（占满整块底部会失真，选中由浅底/加粗/朱砂序号表达）。
+            if sel && !item.contains('\n') {
                 let uw = l.word_w.get(i).copied().unwrap_or(0);
                 if uw > 0 {
                     let rh = r.bottom - r.top;
@@ -3178,6 +3276,67 @@ mod tests {
                 assert_eq!(single_want_x(l.kind, None, &l, 700), 700);
                 assert!(!l.py_draw, "{style} 窗内不应绘制拼音串");
             }
+            theme::set_cand_style("double");
+            ReleaseDC(None, dc);
+        }
+    }
+
+    /// 多行候选项（日历月历含 `\n`）：独占一行、按行数撑高；其余候选单行布局不变；
+    /// 面板固定格子不撑高（绘制层降级只画首行）。
+    #[test]
+    fn multi_line_candidate_gets_own_row_block() {
+        let _guard = THEME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cal = "2026年12月\n日 一 二 三 四 五 六\n       1  2  3  4  5\n 6  7  8  9 10 11 12\n13 14 15 16 17 18 19\n20 21 22 23 24 25 26\n27 28 29 30 31";
+        let items: Vec<String> = vec![
+            "丙午马年十一月廿二".to_string(),
+            "2026年12月30日 星期三 农历十一月廿二".to_string(),
+            "2026-12-30 星期三".to_string(),
+            cal.to_string(),
+            "2026年12月 共31天".to_string(),
+        ];
+        let cal_lines = cal.matches('\n').count() + 1;
+        unsafe {
+            let dc = GetDC(None);
+            assert!(!dc.0.is_null(), "取屏幕 DC 失败");
+            for (style, kind) in [
+                ("single", Kind::Single),
+                ("double", Kind::Double),
+                ("single_wrap", Kind::SingleWrap),
+            ] {
+                theme::set_cand_style(style);
+                let l = compute_layout(dc, &items, "rl", 0, true, 100, 100);
+                assert_eq!(l.kind, kind, "{style} 形态判定");
+                assert!(l.line_h > 0, "{style} 行距未设置");
+                assert_eq!(l.rects.len(), items.len(), "{style} 每项都应有热区");
+                let item_h = sc(T::ITEM_H);
+                for i in 0..3 {
+                    let h = l.rects[i].bottom - l.rects[i].top;
+                    assert_eq!(h, item_h, "{style} 第{}项应为单行高", i + 1);
+                }
+                let cal_r = l.rects[3];
+                let cal_h = cal_r.bottom - cal_r.top;
+                assert_eq!(cal_h, cal_lines as i32 * l.line_h, "{style} 月历块高应按行数撑开");
+                assert_eq!(cal_r.left, l.rects[0].left, "{style} 月历块应独占一行（行首对齐）");
+                assert!(
+                    cal_r.top >= l.rects[2].bottom,
+                    "{style} 月历块不得与上一项重叠"
+                );
+                assert_eq!(
+                    l.word_rects[3].bottom - l.word_rects[3].top,
+                    cal_h,
+                    "{style} 月历正文矩形应覆盖整块"
+                );
+                assert_eq!(l.rects[4].left, l.rects[0].left, "{style} 月历后的项应另起一行");
+                assert!(l.rects[4].top >= cal_r.bottom, "{style} 月历后的项应在块下方");
+                assert!(l.h >= cal_r.bottom, "{style} 窗高应容纳月历块");
+            }
+            theme::set_cand_style("panel");
+            let l = compute_layout(dc, &items, "rl", 0, true, 100, 100);
+            assert_eq!(
+                l.rects[3].bottom - l.rects[3].top,
+                sc(T::ITEM_H),
+                "panel 格子固定高度（多行降级首行绘制）"
+            );
             theme::set_cand_style("double");
             ReleaseDC(None, dc);
         }

@@ -737,3 +737,45 @@ Emoji 候选形态：旧版会把 emoji 混进首页候选槽（`a` 首页第 5 
 
 - 引擎各 crate `0.1.0 → 0.1.2`（`engine/Cargo.toml [workspace.package] version`），宿主 `Cargo.toml` `1.6.7 → 1.6.8`（`tools/regress.py` 默认期望同步）；`api-v0.md §10` 版本沿革与递增规则更新为「末位 +1、逢九进一」。
 - 全量验证：引擎 workspace 测试全过、宿主 workspace 测试全过、`engine-replay` 退出 0、`engine-bench --gate --repeats 3` 退出 0、`engine-compiler verify` 通过；常驻服务保持运行；电源维持高性能。未出包。
+
+## 24. 日历与日期/时间多格式、月历全角网格（2026-12-30，引擎 0.1.3 / 宿主 1.6.9，未出包）
+
+对应用户补充需求：① 之前只做了农历，补日历；② `rq` 输入出今天日期的多种格式候选；③ `sj` 输入出当前时间的多种格式候选（24/12 小时制）；④ C1 top1 未满 100% 的原因说明；⑤ 收尾遗留项。
+
+### 24.1 日历（`rl`）
+
+- 新模块 `engine/crates/engine-core/src/calendar.rs`：`days_in_month`/`weekday_cn`/`month_grid`/`date_entries`/`month_entries`，只依赖调用方传入的公历日期（`ExternalContext.now` 或数字串），与 `tools.rs`/`lib.rs` 接线。
+- 触发：`rl` → 今日条目 3 项（公历日期+星期+农历、ISO 日期+星期、完整农历）+ 本月条目 2 项（`{Y}年{M}月 共{N}天`、整月月历）= 5 项；`rlYYYYMM` → 指定月 2 项；`rlYYYYMMDD` → 指定日 3 项；非法日期/月份不出候选；农历年份超出 1901–2100 时省略农历部分。
+- 月历全角等宽网格：每列 2 个全角宽，日期数字**左对齐**列起点（个位 `６　`、十位 `１０`、空位 `　　`），星期行 `日　一　二　三　四　五　六`，行尾去全角空格；2026-12 期望文本：`2026年12月` 换行 `日　一　二　三　四　五　六` 换行 `　　　　１　２　３　４　５` 换行 `６　７　８　９　１０１１１２` 换行 `１３１４１５１６１７１８１９` 换行 `２０２１２２２３２４２５２６` 换行 `２７２８２９３０３１`。
+
+### 24.2 日期 `rq` / 时间 `sj` 多格式（`date.rs`）
+
+- `rq` 6 格式：`{Y}-{MM}-{DD}`、`{Y}/{MM}/{DD}`、`{Y}.{MM}.{DD}`、`{Y}{MM}{DD}`、`{Y}年{M}月{D}日`、`{Y}年{M}月{D}日 星期X`。
+- `sj` 6 格式：`HH:MM`、`HH:MM:SS`、`{period} HH12:MM`、`HH12:MM AM|PM`、`{period} H12:MM`、`H12:MM AM|PM`；`period` 为 `早上`（5–10 时）/`中午`（11–12）/`下午`（13–17）/`晚上`（18–23）/`凌晨`（其余）；0 时写 `12`；`AM` 取 `h<12`。
+- 契约测试同步断言（`2026年3月5日 星期四`、`09:07 AM` 及上午/下午/中午/深夜各时段样例）；`c13_06_phrase_context.zscript` 同步。
+
+### 24.3 宿主多行候选项 GDI 度量（`crates/zime-server/src/window.rs`）
+
+- 根因：DirectWrite 把全角数字按半角宽排版（`１０` 每数字 ~14.7px，汉字/全角空格 30px），而 GDI `Microsoft YaHei UI` 21px 下全角数字/汉字/全角空格均 21px 等宽——月历列错位。
+- 修复：新增 `text_width_gdi(hdc, f, s)`（不改调用方 DC 当前字体）与 `draw_gdi_line`；`tw` 对含换行的候选取最长行的 GDI 量宽，`draw_word` 多行分支逐行 `draw_gdi_line`；单行候选仍走 DirectWrite。
+- 实测截图 + 像素投影确认 7 列对齐（列起点 30px 等距）。
+
+### 24.4 宿主 `sj` 重复候选修复（`crates/zime-server/src/native.rs`）
+
+- 真机 `sj` 返回两条「凌晨」/两条 `02:xx`：`is_emoji_attachment_tail` 把 `02:28` 当表情尾巴拆分成独立项。
+- 收紧判定：ASCII 仅 `$` 计入符号、其他 ASCII 标点直接 false；纯 ASCII 数字/标点串（`02:28`、`2:28`、`02:28:19`、`2026-12-30`、`20261230`、`1.5`、`+1`）均返回 false；负例补进单测 `emoji_attachment_tails_cover_text_symbols_but_not_english_words`。
+
+### 24.5 C1 top1 94.72% 归因（用户第 4 问）
+
+- 本轮 C1 top1 **94.72%（251/265，基线 92.15%，+2.57pp）**，整体 top1 **92.04%（1400/1521）**，top7 100%，`require` 违规 0。
+- 剩余 14 条 miss 均为 `require=top7` 设计内（top7 内命中），属词典先验/近音并列，同前轮归因（12 条旧基线亦未中、4 条分差 ≤11、2 条并列），不是排序缺陷；继续压缩 `base` 真实词频先验在 1509 例上净亏（4 套朴素方案 worse 远多于 better），且会波及传统字/C8/C9 等类别，故不动。
+
+### 24.6 数据与验证（#40）
+
+- 数据：`zime_extra.dict.yaml` 蔚来权重 `550000 → 490000`（`weilai` top1 未来；两份备份词源同改）；数据重建 `E:/test/engine/data`，`engine-compiler verify` 退出 0（`manifest.bin` sha 因编译器版本 0.1.3 写入由 `d825540e…` 变 `90a4d316…`，其余 7 文件逐字节不变；旧 manifest 备份 `E:/test/temp-archive/zime-engine-data-0.1.2/`）。
+- 版本：引擎 `0.1.2 → 0.1.3`、宿主 `1.6.8 → 1.6.9`（`tools/regress.py` 默认期望同步）。
+- 测试：引擎 `cargo test --release` **136/0**；宿主 `cargo test --release --workspace` **246/0**；`tools/regress.py --no-ui` **387/387 PASS**。
+- 对拍：`engine-replay` 退出 0——整体 top1 92.04%（1400/1521）、top7 100%、C1 94.72%（251/265）、C2 100%、C12 13/18（72.22%）、C3 36.63%、C4 85.96%、C5 100%、C6 97.37%、C7 98.81%、C8 100%、C9 82.00%、C10 97.79%、C11 93.02%、C15 95.65%、C16 100%、同批 203 例 94.58%（192/203，基线 92.12%，+2.46pp）、会话 220/220、`EXPECT_COMMIT` 449/449、`require` 违规 0、差异用例 196。
+- 性能：`engine-bench --gate --repeats 3` 退出 0——B1 P50/P99 0.0224/0.2608 ms、B2 长串 P99 0.3976 / 退格 P99 0.4083 ms、B3 短 0.1366 / 长 0.1084 ms、翻页选中 0.0250 ms、选项 0.1433 ms、Session::new 0.0214 ms、首步 0.2986 ms、open→首候选 0.8447 ms；PSS **25.3983 MB**（超 25 预算但在 1.2× 容差 30 内）、1 万词 28.3983 MB（预算 35 内）。
+- 部署：`deploy_169_data.py` 停服务 0.10 s → `zime-server.exe`（sha256 `ad388c55935000a4b1cc13709680ab6a4e8301d40129c4d392ea9eed2d21a4b5`）与 0.1.3 数据（manifest `90a4d316…`、lex `1bbfaf83…`）→ `HELLO OK 5 zime-server-1.6.9`；真机探针 `rq` 6 格式、`sj` 6 格式、`rl` 5 项、`rl20261230` 3 项、`rl202603` 2 项、`weilai` top1 未来。
+- 其他：发现电源方案被改回「节能」，已切回「高性能」并常驻；旧 `%LOCALAPPDATA%\Zime\rime`（74 MB，旧 rime 用户目录）已移至 `E:/test/temp-archive/zime-legacy-rime-user-20261230`；WSL rustup 安装完成（cargo/rustc 1.101.0、gcc/ld 就绪，未重拷最新源码复测 Linux）。

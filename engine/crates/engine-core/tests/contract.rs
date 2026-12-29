@@ -761,8 +761,28 @@ fn date_rules() {
 
     // 注入时间后：各触发词精确文本（按固定格式顺序输出）
     let cases: [(&str, &[&str]); 7] = [
-        ("rq", &["2026-12-28", "2026/12/28", "2026.12.28", "20261228", "2026年12月28日"]),
-        ("sj", &["13:45", "13:45:00", "下午 01:45", "01:45 PM"]),
+        (
+            "rq",
+            &[
+                "2026-12-28",
+                "2026/12/28",
+                "2026.12.28",
+                "20261228",
+                "2026年12月28日",
+                "2026年12月28日 星期一",
+            ],
+        ),
+        (
+            "sj",
+            &[
+                "13:45",
+                "13:45:00",
+                "下午 01:45",
+                "01:45 PM",
+                "下午 1:45",
+                "1:45 PM",
+            ],
+        ),
         ("xq", &["星期一", "礼拜一", "周一"]),
         (
             "dt",
@@ -2967,4 +2987,100 @@ fn user_time_decay_and_negative_feedback() {
         "弱单字记录不应压过词典单字默认排序：{:?}",
         texts(&out)
     );
+}
+
+#[test]
+fn date_time_calendar_triggers_and_uppercase() {
+    let Some(ws) = open_ws() else { return };
+    let opts10 = || {
+        let mut o = SessionOptions::default();
+        o.page_size = 10;
+        o
+    };
+    let now = ExternalContext {
+        now: Some(CivilTime {
+            year: 2026,
+            month: 12,
+            day: 30,
+            hour: 9,
+            minute: 7,
+            second: 4,
+            weekday: 3,
+        }),
+        utc_offset_minutes: 480,
+    };
+
+    // RQ（大写）：小写化后命中日期触发词，首项为 yyyy-MM-dd，多格式齐全。
+    let mut s = Session::new(&ws, SchemaId::new("pinyin.full"), opts10(), None).unwrap();
+    s.set_context(now);
+    let out = feed(&mut s, "RQ");
+    let t = texts(&out);
+    assert_eq!(t[0], "2026-12-30", "RQ top1：{:?}", t);
+    assert_eq!(out.page[0].source, CandidateSource::DateRule);
+    assert_eq!(out.page[0].kind, CandidateKind::Date);
+    for want in [
+        "2026-12-30",
+        "2026/12/30",
+        "2026.12.30",
+        "20261230",
+        "2026年12月30日",
+        "2026年12月30日 星期三",
+    ] {
+        assert!(t.contains(&want), "RQ 缺格式 {want}: {:?}", t);
+    }
+
+    // SJ（大写）：24 小时制与 12 小时制并存。
+    let mut s = Session::new(&ws, SchemaId::new("pinyin.full"), opts10(), None).unwrap();
+    s.set_context(now);
+    let out = feed(&mut s, "SJ");
+    let t = texts(&out);
+    assert_eq!(t[0], "09:07", "SJ top1：{:?}", t);
+    for want in [
+        "09:07",
+        "09:07:04",
+        "早上 09:07",
+        "09:07 AM",
+        "早上 9:07",
+        "9:07 AM",
+    ] {
+        assert!(t.contains(&want), "SJ 缺格式 {want}: {:?}", t);
+    }
+
+    // RL（大写）：今日日历卡 + 月历。
+    let mut s = Session::new(&ws, SchemaId::new("pinyin.full"), opts10(), None).unwrap();
+    s.set_context(now);
+    let out = feed(&mut s, "RL");
+    let t = texts(&out);
+    assert_eq!(
+        t[0], "2026年12月30日 星期三 农历十一月廿二",
+        "RL top1：{:?}",
+        t
+    );
+    assert_eq!(out.page[0].source, CandidateSource::ToolRule);
+    assert_eq!(out.page[0].comment.as_deref(), Some("丙午马年十一月廿二"));
+    assert!(
+        t.iter()
+            .any(|x| x.starts_with("2026年12月\n日　一　二　三　四　五　六\n")),
+        "RL 月历：{:?}",
+        t
+    );
+
+    // rl + 指定日 / 指定月（不依赖注入时间）。
+    let mut s = Session::new(&ws, SchemaId::new("pinyin.full"), opts10(), None).unwrap();
+    let out = feed(&mut s, "rl20261230");
+    assert_eq!(texts(&out)[0], "2026年12月30日 星期三 农历十一月廿二");
+    let mut s = Session::new(&ws, SchemaId::new("pinyin.full"), opts10(), None).unwrap();
+    let out = feed(&mut s, "rl202603");
+    assert_eq!(texts(&out)[0], "2026年3月 共31天");
+    assert_eq!(
+        out.page[0].comment.as_deref(),
+        Some("1日星期日 · 31日星期二")
+    );
+
+    // 工具输入门控：rl 后可继续键入日期数字（不 Beep）。
+    let mut s = Session::new(&ws, SchemaId::new("pinyin.full"), opts10(), None).unwrap();
+    let _ = feed(&mut s, "rl");
+    let out = s.step(Event::Text(Arc::from("2")));
+    assert!(out.effects.iter().all(|e| !matches!(e, Effect::Beep)));
+    assert_eq!(out.preedit.as_ref().unwrap().raw, "rl2");
 }

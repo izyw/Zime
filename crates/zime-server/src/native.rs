@@ -152,8 +152,10 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// emoji 附加表尾部的一项是否属于表情/符号：不含汉字与空白，且至少含一个
-/// 非 ASCII 字母数字的字符（覆盖 ⌚ ® © ¥ ™ ◼ ⏰ € $ 等文本默认表情与货币符号）；
-/// 纯英文词（York、OK）不算，避免把「New York」「卡拉 OK」这类带空格词误拆。
+/// 非 ASCII 字符或货币符号 `$`（覆盖 ⌚ ® © ¥ ™ ◼ ⏰ € $ HK$ MOP$ 等文本默认表情与货币符号）；
+/// 纯英文词（York、OK）不算，避免把「New York」「卡拉 OK」这类带空格词误拆；
+/// 纯 ASCII 数字/标点串（`02:28`、`2026-12-30`、`1.5`）也不算，避免把「凌晨 02:28」
+/// 这类日期/时间候选误拆成两项。
 fn is_emoji_attachment_tail(t: &str) -> bool {
     if t.is_empty() {
         return false;
@@ -163,7 +165,13 @@ fn is_emoji_attachment_tail(t: &str) -> bool {
         if c.is_whitespace() || crate::correct::is_han_char(c) {
             return false;
         }
-        if !c.is_ascii_alphanumeric() {
+        if c.is_ascii() {
+            if c == '$' {
+                symbol = true;
+            } else if !c.is_ascii_alphanumeric() {
+                return false;
+            }
+        } else {
             symbol = true;
         }
     }
@@ -951,6 +959,10 @@ mod tests {
         }
         for t in ["York", "OK", "A股", "汉", "😊汉", "", "MOP 元"] {
             assert!(!is_emoji_attachment_tail(t), "不应识别为表情/符号尾部：{t:?}");
+        }
+        // 时间/日期/数字候选的空格后半段（纯 ASCII 数字与标点）不能当成表情尾巴
+        for t in ["02:28", "2:28", "02:28:19", "2026-12-30", "20261230", "1.5", "+1"] {
+            assert!(!is_emoji_attachment_tail(t), "纯 ASCII 数字标点不应识别为表情尾部：{t:?}");
         }
     }
 }

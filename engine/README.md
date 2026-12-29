@@ -2,7 +2,7 @@
 
 纯 Rust 实现的拼音输入法引擎内核：**只做拼音**（全拼 + 自然码 / 微软 / 小鹤双拼），面向低延迟、低内存与整句输入质量，由 [Zime 输入法](../README.md) 作为默认（且唯一）输入引擎使用。
 
-> 当前版本：**0.1.2**（引擎独立版本号，与 Zime 宿主版本号无关；规则见 [api-v0.md §10](../docs/engine/api-v0.md)）。
+> 当前版本：**0.1.3**（引擎独立版本号，与 Zime 宿主版本号无关；规则见 [api-v0.md §10](../docs/engine/api-v0.md)）。
 
 - 内核无 `unsafe`（唯一例外是 `data::map_readonly` 的 `mmap` 建立，就地 `allow`；`#![deny(unsafe_code)]`）
 - `engine-core` 运行时只依赖 `memmap2`；不访问网络、不创建线程、不在 `step()` 内做文件 IO
