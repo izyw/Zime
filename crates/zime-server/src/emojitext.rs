@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, ID2D1DCRenderTarget,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, ID2D1DCRenderTarget,
     ID2D1Factory,
 };
 use windows::Win32::Graphics::DirectWrite::{
@@ -403,6 +403,8 @@ pub fn draw_bg(
 }
 
 /// 进程内首次 emoji 绘制的冷启动预热：提前建立 DWrite 工厂/文本格式、D2D DC 渲染目标
+/// （渲染目标固定 SOFTWARE：DEFAULT 会建硬件 D3D 设备，实测 Intel 驱动在启动时为它预留
+/// 约 90 MB 私有内存与 300 MB 提交内存；软件光栅化文本外观一致且色彩字形照常支持）
 /// 与 emoji 字体回退表（首次 `BindDC` + 字体加载是 80~100 ms 级），在候选窗线程进入消息
 /// 循环前调一次，把这次冷启动挪出用户按键热路径；之后每进程首次出现某个表情只剩字形光栅化。
 /// 失败无副作用（后续 draw 会自行初始化）。
@@ -480,8 +482,10 @@ fn draw_impl(
     };
     let ok = with_ctx(|ctx| unsafe {
         if ctx.rt.is_none() {
+            // 固定 SOFTWARE：DEFAULT 会按可用硬件建 D3D11 设备，实测 Intel 驱动为此在启动期
+            // 预留约 90 MB 私有内存；软件光栅化文本外观一致且彩色字形照常支持。
             let props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     alphaMode: D2D1_ALPHA_MODE_IGNORE,
@@ -540,4 +544,65 @@ fn draw_impl(
         ));
     }
     ok.is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 软件渲染目标回归：彩色 emoji（应有彩色像素）与中文（应有深色像素）都要能画出来；
+    /// 若误改回硬件渲染目标会重新拉起 D3D 设备占用大量私有内存，故锁定此路径。
+    #[test]
+    fn software_render_target_draws_text_and_color_emoji() {
+        assert!(ensure_scratch(420, 48), "scratch DIB 创建失败");
+        unsafe {
+            let screen = GetDC(None);
+            let dc = CreateCompatibleDC(Some(screen));
+            ReleaseDC(None, screen);
+            for (text, want_color) in [("\u{1F600}\u{1F44B}", true), ("你好世界", false)] {
+                let ok = draw_text(
+                    dc,
+                    text,
+                    RECT {
+                        left: 0,
+                        top: 0,
+                        right: 300,
+                        bottom: 44,
+                    },
+                    28,
+                    400,
+                    FACE_DEFAULT,
+                    (30, 30, 30),
+                    ALIGN_LEFT,
+                    Some((255, 255, 255)),
+                );
+                assert!(ok, "draw_text 失败: {}", text);
+                let (mut colored, mut dark) = (0usize, 0usize);
+                SCRATCH.with(|s| {
+                    let sb = s.borrow();
+                    let d = sb.as_ref().unwrap();
+                    for y in 0..44 {
+                        for x in 0..300 {
+                            let p = *d.bits.add((y * d.w + x) as usize);
+                            let (r, g, b) = ((p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff);
+                            if (r as i32 - g as i32).abs() > 40
+                                || (g as i32 - b as i32).abs() > 40
+                                || (r as i32 - b as i32).abs() > 40
+                            {
+                                colored += 1;
+                            }
+                            if r < 200 && g < 200 && b < 200 {
+                                dark += 1;
+                            }
+                        }
+                    }
+                });
+                if want_color {
+                    assert!(colored > 80, "{} 彩色像素过少: {}", text, colored);
+                }
+                assert!(dark > 80, "{} 深色像素过少: {}", text, dark);
+            }
+            let _ = DeleteDC(dc);
+        }
+    }
 }

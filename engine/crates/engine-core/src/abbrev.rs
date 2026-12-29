@@ -6,7 +6,7 @@
 //! 查询端枚举两种解释分别查表。
 //!
 //! `abbrev.bin` 由 `engine-compiler` 在构建词典的同一次构建中产出：
-//! - 头 32 字节：`magic(4)="ZABV" | version(4) | n_keys(4) | n_entries(4) | key_off(4) | entry_off(4) | str_off(4) | 保留(4)`；
+//! - 头 32 字节：`magic(4)="ZABV" | version(4) | n_keys(4) | n_entries(4) | key_off(4) | entry_off(4) | str_off(4) | filter_off(4)`（v2 起末字段为键布隆过滤器偏移，文件尾追加位图，长度由 `n_keys` 推导；0 表示无过滤器）；
 //! - key 记录 16 字节：`u32 str_off（文件内绝对偏移）| u16 key_len | u16 保留 | u32 entry_start | u32 n_entries`
 //!   （按 key 字节序升序，查询端二分）；
 //! - entry 记录 12 字节：`u32 word_id | i32 score | u32 lex_key_idx`（`lex_key_idx` 为词典
@@ -17,12 +17,17 @@
 use crate::data::Workspace;
 
 pub const ABBREV_MAGIC: &[u8; 4] = b"ZABV";
-pub const ABBREV_VERSION: u32 = 1;
+pub const ABBREV_VERSION: u32 = 2;
 pub const ABBREV_HEAD_LEN: usize = 32;
 pub const ABBREV_KEY_REC_LEN: usize = 16;
 pub const ABBREV_ENTRY_REC_LEN: usize = 12;
 /// `expand_keys` 产出的候选码数量上限（防御病态输入下的组合爆炸）。
 pub const EXPAND_LIMIT: usize = 64;
+/// 简拼键布隆过滤器：每键 ≥4 bit（位图长度取 2 的幂、不小于 256 bit），k=4 位探测。
+/// 简拼查询绝大多数未命中（实测约 7/8），先过过滤器可避免 ~19 层二分随机触达键记录页。
+pub const ABBREV_FILTER_BITS_PER_KEY: u64 = 4;
+pub const ABBREV_FILTER_K: u32 = 4;
+pub const ABBREV_FILTER_MIN_BITS: usize = 256;
 
 const OFF_VERSION: usize = 4;
 const OFF_N_KEYS: usize = 8;
@@ -30,6 +35,44 @@ const OFF_N_ENTRIES: usize = 12;
 const OFF_KEY_OFF: usize = 16;
 const OFF_ENTRY_OFF: usize = 20;
 const OFF_STR_OFF: usize = 24;
+/// v2 新增：键布隆过滤器在文件内的偏移（u32，0 表示无过滤器）。
+const OFF_FILTER_OFF: usize = 28;
+
+/// 按键数推导布隆过滤器位图位数（2 的幂、≥ `ABBREV_FILTER_MIN_BITS`、≥ 每键 4 bit）。
+/// 编译器写位与查询端探测共用同一推导，文件头只需存过滤器偏移。
+pub fn abbrev_filter_bits(n_keys: usize) -> usize {
+    let mut bits = ABBREV_FILTER_MIN_BITS;
+    let want = (n_keys as u64).saturating_mul(ABBREV_FILTER_BITS_PER_KEY);
+    while (bits as u64) < want && bits < (1usize << 40) {
+        bits <<= 1;
+    }
+    bits
+}
+
+/// 简拼键布隆过滤器主哈希（FNV-1a 32，编译器写位、查询端探测共用）。
+#[inline]
+pub fn abbrev_key_hash(key: &str) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in key.as_bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+/// 简拼键布隆过滤器第二哈希（独立初值，混洗后返回奇数步长）。
+#[inline]
+pub fn abbrev_key_step(key: &str) -> u32 {
+    let mut h: u32 = 0x9e37_79b9;
+    for &b in key.as_bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x85eb_ca6b);
+    }
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2c1b_3c6d);
+    h ^= h >> 12;
+    h | 1
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AbbrevStats {
@@ -51,6 +94,8 @@ struct Layout {
     key_off: usize,
     entry_off: usize,
     str_off: usize,
+    filter_off: usize,
+    filter_len: usize,
     len: usize,
 }
 
@@ -89,6 +134,7 @@ fn layout(data: &[u8]) -> Option<Layout> {
     let key_off = rd_u32(data, OFF_KEY_OFF)? as usize;
     let entry_off = rd_u32(data, OFF_ENTRY_OFF)? as usize;
     let str_off = rd_u32(data, OFF_STR_OFF)? as usize;
+    let filter_off = rd_u32(data, OFF_FILTER_OFF)? as usize;
     let len = data.len();
     let key_bytes = n_keys.checked_mul(ABBREV_KEY_REC_LEN)?;
     let entry_bytes = n_entries.checked_mul(ABBREV_ENTRY_REC_LEN)?;
@@ -113,12 +159,26 @@ fn layout(data: &[u8]) -> Option<Layout> {
             return None;
         }
     }
+    let filter_len = if filter_off == 0 {
+        0
+    } else {
+        if filter_off < ABBREV_HEAD_LEN {
+            return None;
+        }
+        let fl = abbrev_filter_bits(n_keys) / 8;
+        if filter_off.checked_add(fl)? > len {
+            return None;
+        }
+        fl
+    };
     Some(Layout {
         n_keys,
         n_entries,
         key_off,
         entry_off,
         str_off,
+        filter_off,
+        filter_len,
         len,
     })
 }
@@ -213,6 +273,25 @@ pub fn expand_keys(raw: &str) -> Vec<String> {
     out
 }
 
+/// 简拼键布隆过滤器：可能包含该键返回 true；过滤器为空时恒 true。
+#[inline]
+fn filter_maybe(data: &[u8], lay: &Layout, key: &str) -> bool {
+    if lay.filter_len == 0 {
+        return true;
+    }
+    let mask = lay.filter_len * 8 - 1;
+    let fb = &data[lay.filter_off..lay.filter_off + lay.filter_len];
+    let step = (abbrev_key_step(key) as usize) & mask;
+    let mut pos = (abbrev_key_hash(key) as usize) & mask;
+    for _ in 0..ABBREV_FILTER_K {
+        if fb[pos >> 3] & (1u8 << (pos & 7)) == 0 {
+            return false;
+        }
+        pos = (pos + step) & mask;
+    }
+    true
+}
+
 /// 按缩写码二分查找索引，返回该码下前 `limit` 条（保持索引内顺序）。
 /// 坏数据、未命中或 `key` 非小写字母时返回空。
 pub(crate) fn lookup(data: &[u8], key: &str, limit: usize) -> Vec<AbbrevEntry> {
@@ -220,6 +299,9 @@ pub(crate) fn lookup(data: &[u8], key: &str, limit: usize) -> Vec<AbbrevEntry> {
         return Vec::new();
     };
     if key.is_empty() || limit == 0 || lay.n_keys == 0 {
+        return Vec::new();
+    }
+    if !filter_maybe(data, &lay, key) {
         return Vec::new();
     }
     let kb = key.as_bytes();
@@ -376,5 +458,41 @@ mod tests {
         let mut bad = sample(&[("zg", &[(1, 500, 10)])]);
         put_u32(&mut bad, OFF_STR_OFF, u32::MAX);
         assert!(stats(&bad).is_none());
+    }
+
+    #[test]
+    fn filter_skips_absent_keys_and_hits_present() {
+        let mut d = sample(&[("bj", &[(7, 900, 3)]), ("zg", &[(1, 500, 10)])]);
+        // 在尾部追加 v2 键布隆过滤器并写入两个存在的键
+        let bits = abbrev_filter_bits(2);
+        assert_eq!(bits, ABBREV_FILTER_MIN_BITS);
+        let filter_off = d.len();
+        d.resize(filter_off + bits / 8, 0);
+        put_u32(&mut d, OFF_FILTER_OFF, filter_off as u32);
+        let mask = bits - 1;
+        for key in ["bj", "zg"] {
+            let step = (abbrev_key_step(key) as usize) & mask;
+            let mut pos = (abbrev_key_hash(key) as usize) & mask;
+            for _ in 0..ABBREV_FILTER_K {
+                d[filter_off + (pos >> 3)] |= 1u8 << (pos & 7);
+                pos = (pos + step) & mask;
+            }
+        }
+        let lay = layout(&d).unwrap();
+        assert_eq!(lay.filter_len, bits / 8);
+        assert!(filter_maybe(&d, &lay, "bj"));
+        assert!(filter_maybe(&d, &lay, "zg"));
+        // 被过滤器拒绝的不存在键直接返回空；存在的键结果不受影响
+        let absent = (0..100)
+            .map(|i| format!("zz{i}"))
+            .find(|k| !filter_maybe(&d, &lay, k))
+            .expect("256-bit 4 位探测应存在过滤器未命中的键");
+        assert!(lookup(&d, &absent, 10).is_empty());
+        assert_eq!(lookup(&d, "zg", 10)[0].word_id, 1);
+        assert!(lookup(&d, "zz", 10).is_empty());
+        // 过滤器偏移越界 → 视为坏数据
+        let bad_off = d.len() as u32;
+        put_u32(&mut d, OFF_FILTER_OFF, bad_off);
+        assert!(stats(&d).is_none());
     }
 }

@@ -18,7 +18,8 @@ use std::time::Instant;
 
 use engine_core::data::{
     ext_tag, lex_bloom_step, lex_hash_ids, lex_offsets, sha256, LexStats, Workspace,
-    LEX_BUCKET_SLOT_LEN, LEX_ENTRY_LEN, LEX_ENTRY_WORD_ID_MASK, LEX_HEADER_LEN,
+    LEX_BUCKET_SLOT_LEN, LEX_BUCKET_TAG_MASK, LEX_BUCKET_TAG_SHIFT, LEX_ENTRY_LEN,
+    LEX_ENTRY_WORD_ID_MASK, LEX_HEADER_LEN,
     LEX_KEY_MAX_ARENA_BYTES, LEX_KEY_MAX_ENTRIES, LEX_KEY_MAX_ENTRY_LEN, LEX_KEY_MAX_LEN,
     LEX_KEY_REC_LEN, LEX_MAX_ENTRY_SCORE, LEX_MAX_KEYS_PER_SLOT, LEX_MAX_WORDS, LEX_MAGIC,
     LEX_VERSION, LEX_WORD_MAX_TEXT_BYTES, LEX_WORD_REC_LEN, LEX_WORD_SINGLE_FLAG, MANIFEST_MAGIC,
@@ -581,10 +582,11 @@ struct KeyPlan {
 }
 
 const ABBREV_MAGIC: &[u8; 4] = b"ZABV";
-const ABBREV_VERSION: u32 = 1;
+const ABBREV_VERSION: u32 = 2;
 const ABBREV_HEAD_LEN: usize = 32;
 const ABBREV_KEY_REC_LEN: usize = 16;
 const ABBREV_ENTRY_REC_LEN: usize = 12;
+const ABBREV_OFF_FILTER_OFF: usize = 28;
 
 /// 简拼索引（`abbrev.bin`，tag=6）：对词典每个键（规范音节序列）取每个音节全拼的
 /// 首字母拼成全缩写码（如 `zhong guo` → `zg`），把该键下的全部词条挂到缩写码下。
@@ -643,9 +645,13 @@ fn encode_abbrev(
     let entry_off = key_off + n_keys * ABBREV_KEY_REC_LEN;
     let str_off = entry_off + n_entries * ABBREV_ENTRY_REC_LEN;
     let str_len: usize = groups.keys().map(|k| k.len()).sum();
-    let total = str_off + str_len;
+    // v2：文件尾追加键布隆过滤器（位图长度由 n_keys 推导），未命中查询免去二分触页。
+    let filter_bits = engine_core::abbrev::abbrev_filter_bits(n_keys);
+    let filter_len = filter_bits / 8;
+    let filter_off = str_off + str_len;
+    let total = filter_off + filter_len;
     if total > u32::MAX as usize {
-        return Err("简拼索引超过 4 GiB，v1 不支持".into());
+        return Err("简拼索引超过 4 GiB，不支持".into());
     }
     let mut buf = vec![0u8; total];
     buf[0..4].copy_from_slice(ABBREV_MAGIC);
@@ -655,6 +661,7 @@ fn encode_abbrev(
     put_u32(&mut buf, 16, key_off as u32);
     put_u32(&mut buf, 20, entry_off as u32);
     put_u32(&mut buf, 24, str_off as u32);
+    put_u32(&mut buf, ABBREV_OFF_FILTER_OFF, filter_off as u32);
     let mut entry_cursor = 0usize;
     let mut str_cursor = str_off;
     for (i, (code, list)) in groups.iter().enumerate() {
@@ -674,6 +681,15 @@ fn encode_abbrev(
             put_u32(&mut buf, er + 4, score as u32);
             put_u32(&mut buf, er + 8, key_idx);
             entry_cursor += 1;
+        }
+    }
+    let fmask = filter_bits - 1;
+    for code in groups.keys() {
+        let step = (engine_core::abbrev::abbrev_key_step(code) as usize) & fmask;
+        let mut pos = (engine_core::abbrev::abbrev_key_hash(code) as usize) & fmask;
+        for _ in 0..engine_core::abbrev::ABBREV_FILTER_K {
+            buf[filter_off + (pos >> 3)] |= 1u8 << (pos & 7);
+            pos = (pos + step) & fmask;
         }
     }
     Ok(buf)
@@ -747,9 +763,11 @@ fn encode_lex(collected: &Collected) -> Result<(Vec<u8>, Vec<u8>), String> {
         key_recs.push((koff, k.ids.len() as u16, k.entry_start, k.entry_len));
     }
 
-    // 3) 桶：开放寻址，槽 3 字节，桶值 = key_idx + 1（0 为空）；桶数 ≈ 1.6× 键数（负载 ≤ 0.625）
+    // 3) 桶：开放寻址，槽 4 字节，桶值 = key_idx + 1（低 21 位，0 为空）+ 11 位哈希标签；
+    //    桶数 ≈ 4/3× 键数（负载 ≤ 0.75）。11 位标签把误配率压到 1/2048，收紧桶数后探测链
+    //    仍几乎不触达键记录/键区，同时桶表总页数和驻留页同步减少。
     if key_count > LEX_MAX_KEYS_PER_SLOT {
-        return Err(format!("键数 {key_count} 超出桶槽 24 位上限"));
+        return Err(format!("键数 {key_count} 超出桶槽 21 位索引上限"));
     }
     if key_arena.len() > LEX_KEY_MAX_ARENA_BYTES
         || entries.len() > LEX_KEY_MAX_ENTRIES
@@ -757,7 +775,7 @@ fn encode_lex(collected: &Collected) -> Result<(Vec<u8>, Vec<u8>), String> {
     {
         return Err("词典规模超出紧凑记录位域上限".into());
     }
-    let bucket_count: usize = (((key_count as u64) * 8 + 4) / 5).max(8) as usize;
+    let bucket_count: usize = (((key_count as u64) * 4 + 2) / 3).max(8) as usize;
     if bucket_count > (u32::MAX as usize) / LEX_BUCKET_SLOT_LEN {
         return Err("桶数超出 u32".into());
     }
@@ -771,7 +789,8 @@ fn encode_lex(collected: &Collected) -> Result<(Vec<u8>, Vec<u8>), String> {
                 slot = 0;
             }
         }
-        let tag = ((h >> 24) as u32) << 24;
+        let tag =
+            ((h >> LEX_BUCKET_TAG_SHIFT) & LEX_BUCKET_TAG_MASK) << LEX_BUCKET_TAG_SHIFT;
         buckets[slot] = ((ki as u32) + 1) | tag;
     }
 
@@ -782,16 +801,18 @@ fn encode_lex(collected: &Collected) -> Result<(Vec<u8>, Vec<u8>), String> {
     let words_off = entries_off + entries.len() * LEX_ENTRY_LEN;
     let str_off = words_off + word_recs.len() * LEX_WORD_REC_LEN;
     let key_arena_off = str_off + str_pool.len();
-    // 键布隆过滤器（追加于文件末尾）：每位图长度取 2 的幂，每键 ≥ 8 bit；k=4 位探测。
-    // 内核查询不存在的键时先在此命中空位直接返回，避免随机触达桶表/键记录/键区页。
+    // 键布隆过滤器（追加于文件末尾）：位图长度取 2 的幂，每键 ≥ 4 bit（满词库 2^23 bit =
+    // 1 MiB，实际 4.79 bit/键，误判率 ≈10%）；k=3 位探测（该负载下最优）。过滤器对 13 万+
+    // 查询的未命中以少量误判换取常驻页减半（2 MiB → 1 MiB）；误判仅多一次桶探测（11 位标签
+    // 过滤后不触达键记录/键区）。
     let mut filter_bits: u64 = 1 << 16;
-    while filter_bits < (key_count as u64).saturating_mul(8) {
+    while filter_bits < (key_count as u64).saturating_mul(4) {
         filter_bits = filter_bits
             .checked_mul(2)
             .ok_or_else(|| "过滤器规模溢出".to_string())?;
     }
     let filter_len = (filter_bits / 8) as usize;
-    let filter_k: u32 = 4;
+    let filter_k: u32 = 3;
     let filter_mask = (filter_bits - 1) as usize;
     let mut filter = vec![0u8; filter_len];
     for k in &keys {
@@ -1493,16 +1514,35 @@ fn parse_emoji_txt(text: &str) -> Vec<(String, String)> {
     map.into_iter().collect()
 }
 
-/// 编码 `emoji.bin`：`ZEMJ` + u32 ver(1) + u32 条数 + 条（词、附加文本）。
+/// 编码 `emoji.bin`：`ZEMJ` + u32 ver(2) + u32 条数 + 条数 × u32 记录偏移（升序）
+/// + 记录（词、附加文本）。偏移表支持查询端在 mmap 字节上直接二分（零堆分配）；
+/// 调用方保证 `rows` 按词 UTF-8 字节序升序（`parse_emoji_txt` 用 `BTreeMap`）。
 fn encode_emoji(rows: &[(String, String)]) -> Result<Vec<u8>, String> {
-    let mut v = Vec::new();
+    let count = rows.len();
+    let header = 12usize;
+    let table_len = count
+        .checked_mul(4)
+        .ok_or_else(|| "Emoji 词条数溢出".to_string())?;
+    let base = header
+        .checked_add(table_len)
+        .ok_or_else(|| "Emoji 偏移表超大".to_string())?;
+    let mut recs = Vec::new();
+    let mut offs = Vec::with_capacity(table_len);
+    for (k, t) in rows {
+        let off = base
+            .checked_add(recs.len())
+            .ok_or_else(|| "Emoji 记录区溢出".to_string())?;
+        let off_u32 = u32::try_from(off).map_err(|_| "Emoji 记录偏移超出 u32".to_string())?;
+        offs.extend_from_slice(&off_u32.to_le_bytes());
+        push_str16(&mut recs, k, "Emoji 词条")?;
+        push_str16(&mut recs, t, "Emoji 附加文本")?;
+    }
+    let mut v = Vec::with_capacity(base + recs.len());
     v.extend_from_slice(&engine_core::symbols::EMOJI_MAGIC);
     v.extend_from_slice(&engine_core::symbols::EMOJI_VERSION.to_le_bytes());
-    v.extend_from_slice(&(rows.len() as u32).to_le_bytes());
-    for (k, t) in rows {
-        push_str16(&mut v, k, "Emoji 词条")?;
-        push_str16(&mut v, t, "Emoji 附加文本")?;
-    }
+    v.extend_from_slice(&(count as u32).to_le_bytes());
+    v.extend_from_slice(&offs);
+    v.extend_from_slice(&recs);
     Ok(v)
 }
 
@@ -4103,6 +4143,12 @@ recognizer:
             u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
             2
         );
+        // v2：偏移表紧随头部，依次指向两条记录（键升序：「你好」<「微笑」）
+        let off0 = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+        let off1 = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+        assert_eq!(off0, 20);
+        assert!(off1 > off0 && off1 < bytes.len());
+        assert_eq!(&bytes[off0..off0 + 5], &[6, 0, 0xe4, 0xbd, 0xa0]);
 
         // 真实数据存在时：264 类 / 4826 条目；emoji.txt 4857 行
         let shared = real_shared();

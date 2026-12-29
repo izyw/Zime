@@ -33,6 +33,8 @@ pub struct Session {
     preedit_path: Option<pinyin::SyllablePath>,
     dirty: bool,
     context: ExternalContext,
+    /// 跨刷新复用的候选生成工作区（候选表/束表/arena/跨度缓存的容量保留）。
+    scratch: pipeline::Scratch,
 }
 
 impl Session {
@@ -71,6 +73,7 @@ impl Session {
             preedit_path: None,
             dirty: true,
             context: ExternalContext::default(),
+            scratch: pipeline::Scratch::default(),
         })
     }
 
@@ -333,7 +336,9 @@ impl Session {
         if !self.dirty {
             return;
         }
-        let generated = pipeline::generate(
+        // 候选流写回原 `self.candidates` 缓冲（先移出避免与其它字段借用冲突），复用其容量。
+        let mut out = std::mem::take(&mut self.candidates);
+        let preedit_path = pipeline::generate(
             &self.ws,
             &self.schema,
             &self.raw,
@@ -341,9 +346,11 @@ impl Session {
             Some(&self.user),
             &self.fuzzy,
             &self.context,
+            &mut self.scratch,
+            &mut out,
         );
-        self.candidates = generated.candidates;
-        self.preedit_path = generated.preedit_path;
+        self.candidates = out;
+        self.preedit_path = preedit_path;
         self.dirty = false;
     }
 

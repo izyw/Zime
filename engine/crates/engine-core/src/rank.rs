@@ -145,34 +145,29 @@ fn source_id(src: CandidateSource) -> u8 {
 
 /// tie-break 全序：分数降序 → 先验类别序 → 词条长度降序 → 词文本字节序升序 → 来源 id 升序。
 pub fn cmp_candidates(a: &Candidate, b: &Candidate) -> Ordering {
-    b.score
-        .0
-        .cmp(&a.score.0)
-        .then_with(|| source_rank(a.source).cmp(&source_rank(b.source)))
-        .then_with(|| {
-            b.text
-                .chars()
-                .count()
-                .cmp(&a.text.chars().count())
-        })
-        .then_with(|| a.text.as_bytes().cmp(b.text.as_bytes()))
-        .then_with(|| source_id(a.source).cmp(&source_id(b.source)))
+    cmp_candidates_text(a, &a.text, b, &b.text)
 }
 
 /// 与 `cmp_candidates` 全序相同，但 `b` 的文本由外部给出（`b.text` 视为空）。
 /// 供候选表以键保存文本、值内文本置空时做比较（避免每次插入都克隆文本）。
 pub(crate) fn cmp_candidate_with_text(a: &Candidate, b: &Candidate, b_text: &str) -> Ordering {
+    cmp_candidates_text(a, &a.text, b, b_text)
+}
+
+/// 与 `cmp_candidates` 全序相同，两边文本都由外部给出：用于候选文本尚未（或
+/// 不）分配 `String` 时的比较（候选表键存文本 / 发射去分配路径），不产生任何分配。
+pub(crate) fn cmp_candidates_text(
+    a: &Candidate,
+    a_text: &str,
+    b: &Candidate,
+    b_text: &str,
+) -> Ordering {
     b.score
         .0
         .cmp(&a.score.0)
         .then_with(|| source_rank(a.source).cmp(&source_rank(b.source)))
-        .then_with(|| {
-            b_text
-                .chars()
-                .count()
-                .cmp(&a.text.chars().count())
-        })
-        .then_with(|| a.text.as_bytes().cmp(b_text.as_bytes()))
+        .then_with(|| b_text.chars().count().cmp(&a_text.chars().count()))
+        .then_with(|| a_text.as_bytes().cmp(b_text.as_bytes()))
         .then_with(|| source_id(a.source).cmp(&source_id(b.source)))
 }
 

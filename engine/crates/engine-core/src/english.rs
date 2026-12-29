@@ -29,7 +29,6 @@ pub(crate) const SEC_LEN: usize = 16;
 pub(crate) const REC_LEN: usize = 16;
 
 struct Sec {
-    tag: u8,
     n: usize,
     rec: usize,
 }
@@ -37,7 +36,7 @@ struct Sec {
 struct Layout {
     n_eng: usize,
     eng_rec: usize,
-    sections: Vec<Sec>,
+    n_sec: usize,
 }
 
 fn layout(data: &[u8]) -> Option<Layout> {
@@ -64,23 +63,34 @@ fn layout(data: &[u8]) -> Option<Layout> {
     {
         return None;
     }
-    let mut sections = Vec::with_capacity(n_sec);
     for i in 0..n_sec {
         let base = HEAD_LEN + i * SEC_LEN;
-        let tag = *data.get(base)?;
+        let _tag = *data.get(base)?;
         let n = rd_u32(data, base + 4)? as usize;
         let rec = rd_u32(data, base + 8)? as usize;
         let _str = rd_u32(data, base + 12)?;
         if rec.checked_add(n.checked_mul(REC_LEN)?)? > data.len() {
             return None;
         }
-        sections.push(Sec { tag, n, rec });
     }
     Some(Layout {
         n_eng,
         eng_rec,
-        sections,
+        n_sec,
     })
+}
+
+/// 在若干小 section 头（≤16）里按 tag 查节信息；不建临时 Vec（每步两次查询零分配）。
+fn find_sec(data: &[u8], lay: &Layout, tag: u8) -> Option<Sec> {
+    for i in 0..lay.n_sec {
+        let base = HEAD_LEN + i * SEC_LEN;
+        if *data.get(base)? == tag {
+            let n = rd_u32(data, base + 4)? as usize;
+            let rec = rd_u32(data, base + 8)? as usize;
+            return Some(Sec { n, rec });
+        }
+    }
+    None
 }
 
 /// 读第 `i` 条记录：`(key, text, weight)`；越界或非 UTF-8 返回 None（不 panic）。
@@ -144,7 +154,7 @@ pub(crate) fn lookup_mix<'a>(data: &'a [u8], codec_tag: u8, raw: &str) -> Vec<&'
     let Some(lay) = layout(data) else {
         return Vec::new();
     };
-    let Some(sec) = lay.sections.iter().find(|s| s.tag == codec_tag) else {
+    let Some(sec) = find_sec(data, &lay, codec_tag) else {
         return Vec::new();
     };
     exact_texts(data, sec.rec, sec.n, raw)

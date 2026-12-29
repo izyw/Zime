@@ -234,3 +234,83 @@
 - 同步更新：`design.md §6`（LEX v2 布局与成因）、`engine/README.md` 性能表（PSS 约 24 MB / 1 万词约 27 MB、分位数字）、`CHANGELOG.md [未发布]` 第 12 条、本报告 §12。
 - **注意**：词典数据格式升至 v2，旧二进制不能读 v2（v2 二进制也不能读 v1）；发布新包前须用新 `engine-compiler` 重新生成 `engine/data/`（`tools/pack.py` 已按编译器重建数据流程，打包时确认 `lex_version=2`）。不升版本号（下一版仍 `1.6.8`）。
 - **已识别但尚未实施的进一步延迟优化方向**（本轮已达全部预算，留作后续）：`translate_path`/`generate` 内的 `Vec`/`HashMap`/`Vec<String>` 复用与 `to_string` 削减、`add_beam` 线性扫描、`beam_arena` 复用、`span_cache` 命中路径、B5 选项热更新（整次 `generate`）与 B2 退格（重新 `generate`）路径。每步须走 `engine-bench --gate` + 候选流逐字节一致 + `engine-replay` 三项验证。
+
+## 13. 第二轮性能优化（2026-12-29，不升版本号）
+
+针对「与最后一版旧引擎对比」列出的 5 条方向逐项实施（宿主 CAND 热路径、启动首 CAND/瞬态内存、引擎内核分配复用、词典 v2 内存微调、质量兼容）。性能类改动（§13.1–§13.4）均以**候选流逐字节一致 / 质量零回退 / 门禁预算内**为前提；质量兼容见 §14。数据口径：高性能电源，`engine-bench --gate --repeats 3`，候选流基线与旧版逐字节对比（`E:/test/tmp/b5_query_before.jsonl` / `b5_session_before.jsonl`）。
+
+### 13.1 宿主 CAND 热路径（#20）
+
+- **归因工具**：`ZIME_PROF` 分段计时（`main.rs` 槽位 0–43，覆盖 `eng_query`、`engine_candidates`、`page_items`、`as_rank`、`rank_items`、`long_pieces`、`win_show`、`bar` 等），单命令探针 `E:/test/scratch/warm_native_only.py` / `probe_*`。
+- **实施**（`crates/zime-server/src/{main.rs,native.rs,correct.rs}`）：
+  - 协议写回：LIST 响应单缓冲直写、`hex_decode` 查表化；`native.rs` `PageItem` 普通候选零拷贝（`Option<Box<str>>`）、小写借用 `Cow`、时区偏移缓存、内联表情拆分、`ordered_engine` 无英文词早退、`pinyin_matches` 零分配。
+  - 候选装配：配置共享快照 + 50 ms stat 窗口与 `load_config_fast`；`render_page` 普通候选免表情拆分；`rank_items` 缓存命中不再克隆整表；`long_pieces` 改切片 + 哈希去重、`exclude_set` 复用；`SHOW_SEEN` 向量去重优化；`inject_words` 降频；`bar_set`/`set_ascii_mode` 无变化快速路径；日志与逐行读取削减分配。
+  - 用户层与词表：`correct.rs` 改紧凑表（arena + 分块并行解析 + radix sort + 分组索引，替代 `HashMap<String, WordInfo>`），`n_threads` 上限 8→12；`persist_batch` 常驻文件句柄并按拼写失效排序缓存；`COMMIT` 路径减少锁与克隆。
+- **结果**：`CAND ni` P50 由 0.148 ms 降到 0.025–0.072 ms（不同轮次/预热口径），`nihao` 0.069/0.258、`shijie` 0.076/0.259、`zhongguo` 0.088/0.252、长串 0.113/0.446 ms，均接近或快于旧 rime 基线（`ni` 0.062/0.191、`nihao` 0.113/0.301、`shijie` 0.145/0.377、`zhongguo` 0.165/0.523、长串 0.233/0.486）；压力 1500 轮/6000 请求 0 失败、耗时 0.89 s（基线 1.12 s）；`cargo test --release --offline --workspace` 全过。
+
+### 13.2 启动首 CAND 与瞬态内存（#21）
+
+- **归因**：`first_cand_prof.py` 时间线 + `vmprof.exe` 区域归因；两处主因：① 启动期 `correct::init` 构建 55 万词条 `HashMap<String, WordInfo>`（瞬时私有内存 + 首 CAND 等待），改为 §13.1 的紧凑 arena 表与后台并行构建；② `window.rs` 候选窗创建后 `emojitext::warmup` 触达 Direct2D `DEFAULT` 渲染目标，使 Intel 核显建 D3D11 设备，预留约 90 MB 私有内存 / 300 MB 提交（加载 `igc64/igdgmm/igd10um`）——改为 `D2D1_RENDER_TARGET_TYPE_SOFTWARE`（仅加载 `d3d10warp.dll`，文本外观与彩色 emoji 不变），并加单元测试锁定该路径。
+- **结果**：稳态 PSS 147–154 MB → **约 55 MB**（WS 63.9 / 私有 40.1 / 提交 535.5 MB）；服务热路径 WS 60.6 / 私有 46.4 MB（改前 142.4/134.7）。首 CAND：409 ms → 143 ms → **29.7–35.3 ms**（HELLO 89.8–104 ms），低于旧 rime 46.571 ms；第二 CAND 0.20–0.25 ms。`cargo test --release --offline --workspace` 210/0（新增软件渲染目标测试）。
+
+### 13.3 引擎内核分配复用与热路径去分配（#22）
+
+- **实施**：`pipeline.rs` 新增会话级 `Scratch { map, direct_first_done, aligned, beam_arena, span_cache(≤2048), beams }` 挂到 `Session`；`generate(..., scratch, out)` 输出缓冲由 `Session.candidates` 复用；`translate_path`/`add_beam`/`emit_candidate`/`drain_scored`/`finalize_*` 原地改写与借用文本；非简繁路径 `sort_unstable_by`；`dedup_by_text` 改借用 `HashSet<&str>`；纠错递归用独立子 `Scratch`。`rank.rs` 文本长度比较改字节长度/预取长度；`english.rs::Layout` 去掉 `sections` 堆分配。Emoji 附加表改 v2 零堆二分（详见 §13.4）。
+- **结果**：候选流逐字节一致（query 1544 / session 220），`engine-replay` 退出码 0，引擎测试全过；短词 P50 0.0277→0.0184 ms、长串退格 P99 0.4627→0.3931 ms；门禁 PSS 24.42 / 1 万词 26.98 MB（均预算内）。
+
+### 13.4 词典 v2 内存微调（#23）
+
+在首版 v2（`docs/engine/p4-report.md §12`）基础上继续压缩 mmap 驻留页与私有内存：
+
+1. **桶槽 21+11 位 + 1.333× 桶数**：槽值 = `(key_idx+1)`（低 21 位）| `(h>>21)<<21`（高 11 位标签）；桶数 `max(8, (keys×4+2)/3)`（负载 ≤0.75，满库 2,332,625 桶）；`LEX_MAX_KEYS_PER_SLOT=(1<<21)-1`。桶表 10.68→8.90 MB，B1 buckets 驻留 1130→1111 页、keys 425→432 页。
+2. **键布隆过滤器 2 MiB k=4 → 1 MiB k=3**：位图 ≥4 bit/键（满库 4.79 bit/键），误判约 10%；B1 filter 驻留 512→256 页（1.00 MB），lex 文件 83,050,811→**82,002,235 B（78.20 MB）**。
+3. **简拼索引 abbrev v2 过滤器**：`ZABV` v2 头 offset 28 为 `filter_off`，文件尾追加键布隆过滤器（2 的幂、≥256 bit、≥4 bit/键，567,254 键 → 2^21 bit = 256 KiB，`k=4`）；二分前先过滤，未命中不触达键页。abbrev.bin 34.68→**33.58 MB（35,207,290 B）**，B1 驻留约 1.99→**1.15 MB**（新增测试 `filter_skips_absent_keys_and_hits_present`）。
+4. **`emoji.bin` v2 零堆查询**：头部加偏移表，查询端在 mmap 字节上按 UTF-8 键序二分，删除 `WorkspaceInner.emoji_map: OnceLock<HashMap<String,String>>` 懒加载（原先一次解析 4857 条 × 2 个 `String`，B5 阶段私有内存 +0.69 MB）；`ZEMJ` v2，`EMOJI_VERSION=2`，数据 162,062 B。
+5. **探针补全**：`pss_probe` 分段改为 7 段（buckets/keys/entries/words/str/key_arena/filter），修正边界与旧版过滤器缺失。
+
+**结果（`E:/test/engine/data`，格式 2，内容 sha256 `0663f4e4623f32efbbcc106845948ee0e7f29ebdb9c13ad772ac6e2fc76d26e0`；两次重建 8 文件逐字节一致，`verify` 通过）**：
+
+| 阶段 | 基准后 PSS | 1 万用户词 PSS | 备注 |
+|---|---:|---:|---|
+| v1（优化前） | 43.5520 MB | 46.1184 MB | 首版 v2 前 |
+| 首版 v2 | 24.1882 MB | 26.6542 MB | §12 |
+| #22 内核复用 | 24.42 MB | 26.98 MB | 门禁复测 |
+| #23 桶 21+11 + 1.333× | 24.2215 MB | 26.8488 MB | a4 |
+| #23 + abbrev 过滤器 | 23.3694 MB | 25.8091 MB | a5 |
+| #23 + filter 1 MiB k=3 | 23.3192 MB | 25.8527 MB | a6 |
+| **#23 + emoji 零堆 v2** | **22.6202 MB** | **24.9182 MB** | a7，退出码 0，13 项可评预算全部预算内 |
+
+- a7 关键分位（ms）：B1 P50/P99 0.0195/0.2530、B2 Text P99 0.3633、退格 P99 0.3831、B3 短/长 P99 0.1381/0.1122、B4 翻页/选中混合 P99 0.0233、B5 选项 P99 0.1284、B6 Session::new P99 0.0247、首步 P99 0.3324、open→首候选 P99 1.1968（预算 10 ms，本轮有噪声尖峰）；内存明细：PSS 22.62 / WS 22.98 / 私有 WS 3.18 / 共享 WS 19.81 MB。
+- B1 探针：PSS 18.11 MB，私有 WS 1.45 MB；lex 驻留 buckets 4.34 / keys 1.69 / entries 1.31 / words 1.75 / str 2.07 / key_arena 1.65 / filter 1.00 MB，abbrev 1.15 MB、english 0.66 MB。
+- **零回退**：候选流与改动前逐字节一致（`query.tsv` 1544 例、`session` 220 脚本）；`engine-replay --cases docs/engine/cases --old snapshot docs/engine/baseline/quality-v1.6.7.json --modes query,session` 退出码 0；引擎 workspace 测试全过（`contract` 54 等全部套件 0 失败）；`engine-compiler verify --out E:/test/engine/data --source E:/test/scratch/rollback_install/rime/shared` 通过且两次重建逐字节一致（8 文件）。
+- **文档同步**：`design.md §6`（21+11 位、1.333×、1 MiB k=3、abbrev v2、emoji v2、新数字）、`api-v0.md`（emoji v2 零堆 + 会话级复用热路径）、`engine/README.md`（PSS 22.6/24.9 MB）、本报告 §13。
+
+## 14. 质量兼容（2026-12-29，不升版本号）
+
+本轮性能优化（§13）全程以“候选流逐字节一致 / 质量零回退”约束，对拍中新旧宿主对比发现的三类质量差异逐项归因并修复（宿主 emoji 附加候选排序、双拼 `u` 键回退、短输入候选池宽度评估）。
+
+### 14.1 宿主 emoji 附加候选的尾项拆分（`shijian` / `zhuce` / `renminbi` 排序修复）
+
+- **现象**：隔离探针（`emoji=1;fuzzy=en=eng,in=ing;page=7`）下 `shijian` 首候选为「时间 ⌚」的整串且被排到末位（第 7 位）、`zhuce` 首候选「注册 ®」不在首位、`renminbi` 首候选「人民币 ¥」不在首位；旧 rime 宿主（无引擎侧附加变换，或表情被单独拆分）下三词首候均为纯词。
+- **根因**：引擎 `emoji=1` 对词条候选做「词 + 空格 + emoji」附加（`api-v0.md §7`，如 `时间 ⌚`、`注册 ®`、`人民币 ¥`）。宿主 `crates/zime-server/src/native.rs::render_page` 原只用 `engine_core::is_emoji_text` 判尾部，而 `⌚ U+231A`、`® U+00AE`、`© U+00A9`、`¥ U+00A5`、`™ U+2122`、`◼ U+25FC`、`⏰ U+23F0`、`฿`、`€`、`$`、`HK$`、`MOP$` 等“文本默认表情 / 货币符号”不在 `is_emoji_text` 的码位范围（`1F000–1FAFF`、`2600–27BF` 等）内 → 整串不拆分 → 文本 `词 空格 符号` 既非纯汉字词也非英文词（`is_han_word`/`is_word_text` 为 false、`word_tier=0`、`freq=0`），在 `rank_items` 中被排到末位。对 `opencc/emoji.txt`（4857 行）统计：91 条头为非纯汉字（英文词 / `开party` 等），其余尾 token 含空格、`$`、`⌚`、`®`、`©`、`™`、`¥`、`⏰`、`◼`、`⬛`、`฿` 或多 token（`🧑‍🩰 🕺`、`🤧 😩`、`$ 💵 💲`、`HK$`、`MOP$`）。
+- **修复**：`native.rs` 新增 `is_emoji_attachment_tail(t)`——非空、不含空白与汉字、且至少含一个非 ASCII 字母数字字符（即符号/表情），`render_page` 的拆分条件由“尾部全为 `is_emoji_text`”改为“头部非 `is_emoji_text` 且尾部全部满足 `is_emoji_attachment_tail`”。按此谓词复核 `emoji.txt`：误拆坏尾 token 数为 0；纯英文词（`York`、`OK`）不算，`New York`、`卡拉 OK` 这类带空格词不被误拆。拆分后词回到 `word_tier=2` 按词频加权重排（首位恢复），符号作为独立 `PageItem` 共引擎下标（选词上屏原词、选符号只上屏符号不学习，学习语义不变）。新增单测 `emoji_attachment_tails_cover_text_symbols_but_not_english_words`（正例 `😊 ⌚ ® © ¥ ™ ◼ ⏰ ฿ € $ HK$ MOP$ 1️⃣`；反例 `York OK A股 汉 😊汉 "" MOP 元`）。
+- **实测（隔离目录，`probe24.py`）**：`shijian` → `时间 事件 实践 世间 是件 时艰 视奸`；`zhuce` → `注册 住 主 注 助 著 朱`；`renminbi` → `人民币 人民比 人民必 人名比 人民 人名 人`；恢复常驻安装版服务后 `CAND nihao` 正常（`你好 拟好 你 尼 泥 逆 拟`）。
+
+### 14.2 双拼 `j/q/x/y + u → ü` 键回退
+
+- **现象**：自然码下输入 `igxu`（想打「程序」）无结果；用例 `uijm`（「时间」）在三套双拼下切分失败或首候非「时间」。
+- **根因**：`ü` 在双拼中占独立键位（自然码 / 小鹤 `v`，微软 `y`），用户沿用全拼习惯把 `ju/qu/xu/yu` 敲成 `j/q/x/y` 后跟 `u` 时解码表查不到。
+- **修复**：`engine/crates/engine-core/src/pinyin/codec.rs::decode` 键码查表未命中时，若 `first ∈ {j,q,x,y}` 且 `second == b'u'`，按方案改用对应 `ü` 键（`CodecKind::DoublePinyinMs` → `y`，其余 → `v`）再查一次；原码已在表内时保持原义优先（`lu`/`lv` 等有独立键位，不参与替换）。新增测试 `decode_accepts_full_pinyin_u_for_umlaut_after_j_q_x_y`（三方案 `ju/qu/xu/yu` 各解为自身音节；自然码 `igxu` → `["cheng","xu"]`；`lu`/`lv` 不变；`bb` 仍为空）。
+- **实测**：`engine-cli --schema pinyin.double.ziran` 输入 `igxu` 首候选「程序」（2 称许…）；三方案 `uijm` 均 `segments=[shi jian]`，序号 0 时间、1 事件、2 实践。
+
+### 14.3 短输入候选池宽度评估（不改）
+
+与旧 rime 版 `warm_rime_bench.md §3` 对比，新引擎协议级候选总数偏小：`a` 10 vs 217、`de` 8 vs 217、`ni` 27 vs 94、`hao` 31 vs 39、`yi` 145 vs 157、`nihao` 61 vs 59、`shijie` 158 vs 193、`zhongguo` 53 vs 55、`jintian` 131 vs 77、`tianqi` 130 vs 160、`xuexiao` 94 vs 120、`jisuanji` 152 vs 143、`shurufa` 93 vs 93。差异来自引擎有意设计：`DIRECT_SINGLE_SYLLABLE=160`（单音节直出上限）、`MAX_STREAM=256`（候选流 stdout 上限）、单页 7/9 项由宿主补充字页与后续页接住；宿主 203 例质量前 9 命中由 202/203 升到 203/203、首候选 191/203（94.1%）追平旧 rime，跨页扫描无重复无空页（§5）。**结论：不为“看起来更长”而放宽单音节直出/流上限**（会推高 P99 与内存且不改善常用候选），记为设计取舍。
+
+### 14.4 验证结果
+
+- **测试**：宿主 `cargo test --release --offline --workspace` **213/0**（含新增 emoji 尾项单测）；引擎（`ZIME_PYTHON=python`）`cargo test --release --offline --workspace` 全部套件 0 失败（含 `pinyin::codec` 新增测试；修正 `engine-compiler` 自身一处测试断言：emoji 记录首字段按 `push_str16` 语义应为 UTF-8 字节长 6 而非字符数 3）。
+- **零回归**：`engine-cli batch` 1544 例与改动前 `b5_query_p4c.jsonl` 逐字节一致（`cmp` → `QUERY_IDENTICAL`）；`engine-replay --cases docs/engine/cases --old snapshot docs/engine/baseline/quality-v1.6.7.json --modes query,session` 退出码 0，`require` 违规 0，整体 top1 **91.85%（1397/1521）**、top7 100%、同批 203 例 **94.09%（191/203，基线 92.12%，Δ+1.97pp）**、会话 220/220、`EXPECT_COMMIT` 449/449；分类 C1 93.58% / C2 100% / C3 36.63% / C4 85.96% / C5 96/96 / C6 97.37% / C7 98.81% / C8 100% / C9 82% / C10 97.79% / C11 93.02% / C12 72.22% / C15 95.65% / C16 100%。
+- **引擎门禁**（高性能电源，`engine-bench --gate --repeats 3`）：退出码 0，13 项可评预算全部 `within_budget`；PSS **22.1486 MB**、1 万用户词 **24.8015 MB**（较 a7 22.6202 / 24.9182 略优，属噪声范围）；B1 P50/P99 0.0179/0.2654 ms、B2 Text P99 0.3518、退格 P99 0.3897、B3 短/长 P99 0.1353/0.1026、B4 0.0238、B5 0.1035、B6 `Session::new` P99 0.0223、首步 P99 0.2706、open→首候选 P99 0.6045 ms。
+- **宿主基准**（隔离服务，`warm_native_only.py --warm 10 --trials 100`，高性能电源）：§5 四方案各 **29/29** 首候选与前 9 命中（修复 `uijm`）；§6 203 例首候选 **191/203（94.1%）**、前 9 **203/203（100%）**（旧 rime 为 191/203、202/203）、平均每页 7.0；`CAND` 延迟 P50/P99（ms）：`ni` 0.028/0.073、`nih` 0.062/0.426、`nihao` 0.071/0.275、`shijie` 0.084/0.264、`zhongguo` 0.080/0.251、长串 `jintiantianqihenhao` 0.122/0.327，`nihao` 新建连接 0.218/0.477，均优于旧 rime 基线（`ni` 0.062/0.191、`nihao` 0.113/0.301、`shijie` 0.145/0.377、`zhongguo` 0.165/0.523、长串 0.233/0.486）。
+- **文档同步**：`api-v0.md §7.9`（双拼 `u → ü` 回退、宿主 emoji 附加拆分口径）与 §12 变更记录；`design.md §5`（双拼回退一句）；`CHANGELOG.md [未发布]` 第 13 条；本报告 §14。数据格式未变（codec 与宿主为查询端改动，`E:/test/engine/data` 无需重建，sha256 `0663f4e4…26e0`）。

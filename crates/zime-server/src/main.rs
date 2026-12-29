@@ -233,9 +233,17 @@ fn config_path() -> std::path::PathBuf {
     data_home().join("config.ini")
 }
 
-/// 配置缓存：每次 CAND / COMMIT / PUNCT 都要读 config.ini，但文件极少变。
+/// 配置缓存：CAND / COMMIT / PUNCT 等热路径都会读 config.ini，但文件极少变。
+/// 缓存保存 `Arc<Config>`，读调用方克隆 Arc 即可（不复制 ~30 个 String 字段）。
 /// 按 (修改时间, 长度) 命中缓存，外部改动（编辑器保存）会重新读盘；save_config 写盘后清空。
-static CFG_CACHE: Mutex<Option<((std::time::SystemTime, u64), Config)>> = Mutex::new(None);
+static CFG_CACHE: Mutex<Option<((std::time::SystemTime, u64), Arc<Config>)>> = Mutex::new(None);
+/// 最近一次配置元数据检查的单调时间（ms）；`load_config_fast` 在同一个 50ms 窗口内复用缓存，
+/// 避免每键两次 `metadata` 系统调用。外部编辑最迟 50ms 后生效；设置界面自身保存会立即清空缓存。
+static CFG_LAST_STAT_MS: AtomicU64 = AtomicU64::new(0);
+fn mono_ms() -> u64 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
 /// 配置代次：每次磁盘配置被重新读取（含外部编辑）递增，作为排序缓存键的一部分，
 /// 让 `rank_items` 命中缓存时无需再读 config.ini / 克隆整个 Config。
 static CFG_GEN: AtomicU64 = AtomicU64::new(1);
@@ -243,7 +251,8 @@ fn bump_cfg_gen() {
     CFG_GEN.fetch_add(1, Ordering::SeqCst);
 }
 
-fn load_config() -> Config {
+/// 精确读取配置（检查磁盘元数据；有变化就重读，返回共享快照）。
+fn load_config_exact() -> Arc<Config> {
     let path = config_path();
     let meta = std::fs::metadata(&path)
         .ok()
@@ -252,7 +261,7 @@ fn load_config() -> Config {
         if let Ok(g) = CFG_CACHE.lock() {
             if let Some((k, c)) = g.as_ref() {
                 if *k == key {
-                    return c.clone();
+                    return Arc::clone(c);
                 }
             }
         }
@@ -397,12 +406,34 @@ fn load_config() -> Config {
             }
         }
     }
+    let arc = Arc::new(c);
     if let Some(key) = meta {
         if let Ok(mut g) = CFG_CACHE.lock() {
-            *g = Some((key, c.clone()));
+            *g = Some((key, Arc::clone(&arc)));
         }
     }
     bump_cfg_gen();
+    arc
+}
+
+/// 配置读取（可修改调用方）：返回独立副本，语义与旧实现一致（每次检查磁盘元数据）。
+fn load_config() -> Config {
+    (*load_config_exact()).clone()
+}
+
+/// 热路径配置读取：50ms 内复用缓存（不重复 stat、不克隆 String 字段）。
+fn load_config_fast() -> Arc<Config> {
+    let now = mono_ms();
+    let last = CFG_LAST_STAT_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 50 {
+        if let Ok(g) = CFG_CACHE.lock() {
+            if let Some((_, c)) = g.as_ref() {
+                return Arc::clone(c);
+            }
+        }
+    }
+    let c = load_config_exact();
+    CFG_LAST_STAT_MS.store(mono_ms(), Ordering::Relaxed);
     c
 }
 
@@ -791,8 +822,6 @@ fn init_engine() {
     let data_dir = native_data_dir();
     let user = native_user_dir();
     let fuzzy = fuzzy_list(&cfg.fuzzy);
-    // 宿主辅助表（词频/读音/单字表）后台预热，不阻塞引擎加载
-    correct::init(&host_dict_dir());
     let t0 = std::time::Instant::now();
     match native::Native::load(
         &data_dir,
@@ -806,17 +835,24 @@ fn init_engine() {
     ) {
         Ok(mut n) => {
             let load_ms = t0.elapsed().as_millis();
+            // 引擎首查预热：首次 step 要把词典页从磁盘换入（约 20ms 缺页），
+            // 在服务就绪前先走一遍，避免把这份一次性成本算到用户首个 CAND 上。
+            let t_warm = std::time::Instant::now();
+            let _ = n.candidates("nihao");
+            n.clear();
+            let warm_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
             let entries = n.user_count();
             let cur = n.current_schema();
             if let Ok(mut g) = ENGINE.lock() {
                 g.0 = Some(Backend::Native(n));
             }
             log(&format!(
-                "native: engine ready schema={} user_entries={} data={} ms={}",
+                "native: engine ready schema={} user_entries={} data={} ms={} warm_us={:.1}",
                 cur,
                 entries,
                 data_dir.display(),
-                load_ms
+                load_ms,
+                warm_ms * 1000.0
             ));
             apply_status(bar::Status {
                 ascii: false,
@@ -888,20 +924,26 @@ fn ordered_engine(spelling: &str, items: &[String]) -> (Vec<String>, Vec<usize>)
     if !ascii_word_input(spelling) || items.len() <= 1 {
         return (items.to_vec(), orig);
     }
+    // 热路径早退：候选里没有英文词（最常见的汉字输入）时不做下划线/小写归一化分配。
+    if !items.iter().any(|s| is_ascii_word(s)) {
+        return (items.to_vec(), orig);
+    }
     let key = spelling.to_ascii_lowercase();
     let mut hits: Vec<usize> = Vec::new();
     let mut rest: Vec<usize> = Vec::new();
     for (i, s) in items.iter().enumerate() {
-        let norm: String = s
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .map(|c| c.to_ascii_lowercase())
-            .collect();
-        if is_ascii_word(s) && !norm.is_empty() && norm == key {
-            hits.push(i);
-        } else {
-            rest.push(i);
+        if is_ascii_word(s) {
+            let norm: String = s
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if !norm.is_empty() && norm == key {
+                hits.push(i);
+                continue;
+            }
         }
+        rest.push(i);
     }
     if hits.is_empty() {
         return (items.to_vec(), orig);
@@ -1021,7 +1063,9 @@ fn is_han_word(s: &str) -> bool {
 }
 
 /// COMMIT 成功后记一次选词频率（只记纯汉字词）；追加写到 userfreq.tsv。
-fn bump_freq(word: &str) {
+/// `spelling` 为本次实际拼写：词频变化只影响该拼写的排序，因此只失效该拼写的排序缓存，
+/// 不递增全局代次（否则每上屏一次都会让其他拼写的排序缓存全部作废）。
+fn bump_freq(spelling: &str, word: &str) {
     if !is_han_word(word) {
         return;
     }
@@ -1037,13 +1081,39 @@ fn bump_freq(word: &str) {
         *e = e.saturating_add(1);
         *e
     };
-    bump_rank_gen();
-    let p = freq_file();
-    if let Some(dir) = p.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    invalidate_rank_for(spelling);
+    // 复用常驻追加句柄：避免每次上屏都 open/close 文件（隔离测量下单次 COMMIT 约省 0.1ms）
+    if let Ok(mut g) = FREQ_FILE_HANDLE.lock() {
+        if g.is_none() {
+            let p = freq_file();
+            if let Some(dir) = p.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+                *g = Some(f);
+            }
+        }
+        if let Some(f) = g.as_mut() {
+            use std::io::Write as _;
+            let _ = writeln!(f, "{}\t{}", word, new_n);
+        }
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
-        let _ = writeln!(f, "{}\t{}", word, new_n);
+}
+
+/// userfreq.tsv 常驻追加句柄（写失败/文件被重写或删除时由 `freq_handle_reset` 丢弃）。
+static FREQ_FILE_HANDLE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+fn freq_handle_reset() {
+    if let Ok(mut g) = FREQ_FILE_HANDLE.lock() {
+        *g = None;
+    }
+}
+
+/// 排序缓存按拼写失效（拼写变动的事件只影响该拼写的候选顺序）。
+fn invalidate_rank_for(spelling: &str) {
+    if let Ok(mut g) = RANK_CACHE.lock() {
+        if let Some(map) = g.as_mut() {
+            map.retain(|k, _| k.0 != spelling);
+        }
     }
 }
 
@@ -1822,6 +1892,7 @@ fn write_freq_entries(entries: &[(String, u32)]) {
     if let Err(e) = atomic_write(&p, s.as_bytes()) {
         log(&format!("ZFREQ write freq fail: {}", e));
     }
+    freq_handle_reset();
     if let Ok(mut g) = USER_FREQ.lock() {
         *g = None;
     }
@@ -1978,6 +2049,7 @@ fn zfreq_clear(kind: &str) -> Option<usize> {
     if all || kind == "freq" {
         let before = freq_file_entries();
         removed += before.len();
+        freq_handle_reset();
         let _ = std::fs::remove_file(freq_file());
         if let Ok(mut g) = USER_FREQ.lock() {
             *g = None;
@@ -2150,6 +2222,7 @@ fn cfg_parse_backup(text: &str) -> Option<(String, Vec<(String, String)>)> {
 
 /// 清空所有用户词表内存缓存（导入 / 大范围恢复后调用）。
 fn clear_user_data_caches() {
+    freq_handle_reset();
     if let Ok(mut g) = USER_FREQ.lock() { *g = None; }
     if let Ok(mut g) = LEARNED.lock() { *g = None; }
     if let Ok(mut g) = PINNED.lock() { *g = None; }
@@ -2389,11 +2462,15 @@ fn rank_items(spelling: &str, items: &[String], orig: &[usize]) -> (Vec<String>,
             }
         }
     }
+    let t = std::time::Instant::now();
     let freq = freq_map();
+    prof_add(38, t);
+    let t = std::time::Instant::now();
     let pinned = pinned_list();
     let custom = custom_list();
     let learned = learned_list();
     let suppressed = suppressed_list();
+    prof_add(39, t);
     let syllables = correct::syllable_count(spelling);
     let multi_syllable = syllables >= 2;
     let ascii_input = ascii_word_input(spelling);
@@ -2401,10 +2478,12 @@ fn rank_items(spelling: &str, items: &[String], orig: &[usize]) -> (Vec<String>,
     // 只读一次配置：全拼方案启用拼音匹配校验（双拼的拼写是键位码，不参与校验）；
     // 模糊开启时把词典读音与拼写都按当前规则折叠后再比，
     // 否则 mingming / minmin 这类变体会被「精确匹配位」区别对待，候选顺序完全不同。
+    let t = std::time::Instant::now();
     let cfg = load_config();
     let exact_check = cfg.schema == "rime_ice";
     let fuzzy = correct::FuzzyFold::from_csv(&cfg.fuzzy);
     let folded_want = fuzzy.fold_spelling(spelling);
+    prof_add(40, t);
     let pinyin_match = |w: &str| -> Option<bool> {
         if fuzzy.is_inert() {
             correct::pinyin_matches(w, spelling)
@@ -2457,25 +2536,11 @@ fn rank_items(spelling: &str, items: &[String], orig: &[usize]) -> (Vec<String>,
     };
     // 拼音精确匹配位：1 = 精确匹配（或模糊音下与拼写等价）或词典查不到读音（用户词/自造词，
     // 不主动压后）；0 = 引擎模糊/邻键纠错候选（拼音与拼写明确不一致）。
-    let exact_rank = |w: &str| -> u8 {
-        if !exact_check {
-            return 1;
-        }
-        match pinyin_match(w) {
-            Some(false) => 0,
-            _ => 1,
-        }
-    };
     // 选词次数只给「拼音匹配拼写」或「词典查不到读音（自造词/用户词）」的词加权；
     // 拼音明确不一致（邻键纠错带进来的词）不给加权，避免在别处被选过很多次后靠次数顶到精确词前面。
-    // 非全拼方案（双拼等）保持原行为。
-    let freq_weight = |w: &str| -> u32 {
-        if exact_check && matches!(pinyin_match(w), Some(false)) {
-            return 0;
-        }
-        freq.get(w).copied().unwrap_or(0)
-    };
+    // 非全拼方案（双拼等）保持原行为。每个候选只查一次读音。
     let mut order: Vec<usize> = (0..items.len()).collect();
+    let t = std::time::Instant::now();
     let scores: Vec<(u8, u8, u8, u8, u8, u8, u32)> = (0..items.len())
         .map(|i| {
             let w = &items[i];
@@ -2485,9 +2550,20 @@ fn rank_items(spelling: &str, items: &[String], orig: &[usize]) -> (Vec<String>,
             let keep = !suppressed
                 .iter()
                 .any(|e| e.word == *w && (e.spelling.is_empty() || e.spelling == spelling));
-            (keep as u8, p, c, l, word_tier(w), exact_rank(w), freq_weight(w))
+            let pm = if exact_check { pinyin_match(w) } else { None };
+            let exact = match pm {
+                Some(false) => 0,
+                _ => 1,
+            };
+            let fw = if exact_check && matches!(pm, Some(false)) {
+                0
+            } else {
+                freq.get(w).copied().unwrap_or(0)
+            };
+            (keep as u8, p, c, l, word_tier(w), exact, fw)
         })
         .collect();
+    prof_add(41, t);
     order.sort_by(|&a, &b| {
         let (ka, pa, ca, la, ta, ea, fa) = scores[a];
         let (kb, pb, cb, lb, tb, eb, fb) = scores[b];
@@ -2755,6 +2831,34 @@ struct LongState {
 
 static LONG_STATE: Mutex<Option<LongState>> = Mutex::new(None);
 
+/// 轻量 FxHash 风格哈希器：宿主候选热路径里的小集合去重（长句补充字、排除集）用，
+/// 比标准库默认 SipHash 快数倍；不用于对抗性输入场景（候选词均来自本地词典）。
+#[derive(Default, Clone, Copy)]
+struct FastHasher(u64);
+
+impl std::hash::Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ b as u64).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type FastHashSet<T> =
+    std::collections::HashSet<T, std::hash::BuildHasherDefault<FastHasher>>;
+
 /// 长句判定与补充候选生成：纯字母、能切成不少于 LONG_MIN_SYLLABLES 个音节时，
 /// 按音节顺序生成每个音节的候选单字：
 /// 1) 该音节词频前 LONG_CHARS_PER_SYL 个常用字；
@@ -2771,55 +2875,91 @@ fn long_pieces(
     if spelling.is_empty() || !spelling.bytes().all(|b| b.is_ascii_lowercase()) {
         return None;
     }
+    let t_split = std::time::Instant::now();
     let syls = correct::split_syllables(spelling)?;
+    prof_add(24, t_split);
     if syls.len() < LONG_MIN_SYLLABLES {
         return None;
     }
-    let mut pieces: Vec<LongPiece> = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
-    let mut add = |syl: usize, w: String| {
-        if !w.is_empty() && !seen.contains(&w) && !exclude.iter().any(|x| x == &w) {
-            seen.push(w.clone());
-            pieces.push(LongPiece { syl, word: w });
+    let t_prep = std::time::Instant::now();
+    let n_syls = syls.len();
+    // 估算容量：每音节常用字 + 第二音节起全量字表
+    let mut pieces: Vec<LongPiece> = Vec::with_capacity(n_syls * 24 + 32);
+    // 去重与排除集合化：长输入时补充字可达上千个，线性 contains 是主要热点。
+    // 用轻量 Fx 风格哈希器（免 SipHash 随机态）；排除集通常只有首页几项，过小改线性扫描省一次建表。
+    let mut seen: FastHashSet<Box<str>> =
+        FastHashSet::with_capacity_and_hasher(n_syls * 24 + 32, Default::default());
+    let exclude_set: Option<FastHashSet<&str>> = if exclude.len() > 8 {
+        Some(exclude.iter().map(|s| s.as_str()).collect())
+    } else {
+        None
+    };
+    let mut add = |syl: usize, w: &str| {
+        if w.is_empty() {
+            return;
+        }
+        let excluded = match &exclude_set {
+            Some(set) => set.contains(w),
+            None => exclude.iter().any(|x| x.as_str() == w),
+        };
+        if !excluded && seen.insert(w.into()) {
+            pieces.push(LongPiece { syl, word: w.to_string() });
         }
     };
+    // 候选词按汉字拆好：每个音节循环里复用，避免「音节数 × 词数」重复收集
+    let word_chars: Vec<Vec<char>> = words
+        .iter()
+        .map(|w| w.chars().filter(|&c| correct::is_han_char(c)).collect())
+        .collect();
+    let index_ready = correct::syllable_index_ready();
+    prof_add(25, t_prep);
     for (i, s) in syls.iter().enumerate() {
-        for w in correct::syllable_chars(s, LONG_CHARS_PER_SYL) {
+        let t_a = std::time::Instant::now();
+        for w in correct::syllable_chars_slice(s, LONG_CHARS_PER_SYL) {
             add(i, w);
         }
+        prof_add(26, t_a);
+        let t_b = std::time::Instant::now();
         // 候选词中出现过的字
-        for w in words {
-            let chars: Vec<char> = w.chars().filter(|&c| correct::is_han_char(c)).collect();
-            if chars.len() == syls.len() {
+        for chars in &word_chars {
+            if chars.len() == n_syls {
                 // 字数等于音节数的整词：第 k 个字对应第 k 个音节；
                 // 字典可用时再核读音，读音不属于该音节（引擎近音/纠错候选）就不算该音节的字
                 if let Some(c) = chars.get(i) {
-                    let cs = c.to_string();
-                    if !correct::syllable_index_ready() || correct::syllable_has_char(s, &cs) {
+                    let mut buf = [0u8; 4];
+                    let cs = c.encode_utf8(&mut buf);
+                    if !index_ready || correct::syllable_has_char(s, cs) {
                         add(i, cs);
                     }
                 }
             } else {
                 // 词长不齐（单字覆盖词、超长短语等）：按该字读音归到所在音节
-                for c in &chars {
-                    let cs = c.to_string();
-                    if correct::syllable_has_char(s, &cs) {
+                for c in chars {
+                    let mut buf = [0u8; 4];
+                    let cs = c.encode_utf8(&mut buf);
+                    if correct::syllable_has_char(s, cs) {
                         add(i, cs);
                     }
                 }
             }
         }
+        prof_add(27, t_b);
         // 后续音节补全量字表（第一音节由 引擎 单字页覆盖）
         if i >= 1 {
-            for w in correct::syllable_chars(s, usize::MAX) {
+            let t_c = std::time::Instant::now();
+            for w in correct::syllable_chars_slice(s, usize::MAX) {
                 add(i, w);
             }
+            prof_add(28, t_c);
         }
     }
+    let t_tail = std::time::Instant::now();
     if pieces.is_empty() {
         return None;
     }
-    Some((syls.iter().map(|s| s.to_string()).collect(), pieces))
+    let out = Some((syls.iter().map(|s| s.to_string()).collect(), pieces));
+    prof_add(29, t_tail);
+    out
 }
 
 /// 补充候选的第 page 页（从 0 起）：每页 page_size 个常用字，来源记 PSlot::Long。
@@ -3145,14 +3285,24 @@ fn arrange_slots(spelling: &str, c: &native::Candidates) -> (Vec<String>, Vec<PS
         }
         return (items, slots, false);
     }
-    // 先读一次配置（含外部编辑检测并推进 CFG_GEN），rank_items 即可纯内存命中缓存
-    let cfg = load_config();
+    // 先读一次配置（50ms 内复用共享快照，不重复 stat/克隆），rank_items 即可纯内存命中缓存
+    let t = std::time::Instant::now();
+    let cfg = load_config_fast();
+    prof_add(32, t);
+    let t = std::time::Instant::now();
     let (eng0, orig0) = ordered_engine(spelling, &c.items);
+    prof_add(33, t);
+    let t = std::time::Instant::now();
     let (eng, orig) = rank_items(spelling, &eng0, &orig0);
+    prof_add(34, t);
+    let t = std::time::Instant::now();
     let extra = symbol_slice(spelling, cfg.emoji);
+    prof_add(35, t);
     // 命中精确符号码时不在 page_layout 的空位补符号，统一交给 page_items 在首页末尾追加，
     // 既保证符号可见，也绝不占用字词槽位或与其他路径重复注入。
+    let t = std::time::Instant::now();
     let layout = page_layout(&eng, &extra, c.page_size.max(1) as usize, ascii_word_input(spelling));
+    prof_add(36, t);
     // 首页没能排进去的 引擎 首页候选（被 emoji/符号注入挤掉的尾部项）：
     // 按重排后的顺序记下来，下一翻页先显示它们，避免这些字永远翻不到。
     let mut used = vec![false; eng.len()];
@@ -3228,7 +3378,9 @@ fn arrange_slots(spelling: &str, c: &native::Candidates) -> (Vec<String>, Vec<PS
 fn page_items(spelling: &str, c: &native::Candidates) -> (Vec<String>, bool) {
     let (mut items, mut slots, mut has_sym) = arrange_slots(spelling, c);
     if c.page_no.max(0) == 0 {
+        let t = std::time::Instant::now();
         let inj = inject_words(spelling, &items);
+        prof_add(37, t);
         if !inj.is_empty() {
             let pos = items.iter().take_while(|w| is_pinned_item(spelling, w)).count();
             for (k, slot) in inj.into_iter().enumerate() {
@@ -3265,7 +3417,7 @@ fn page_items(spelling: &str, c: &native::Candidates) -> (Vec<String>, bool) {
         // 精确符号码（如 si→④、yinhao→“”）额外追加在首页末尾：
         // 字词槽位已按 page_size 排满、溢出词已入溢出页，此处只在末尾追加符号，
         // 不替换任何字词，也不占用字词名额；翻页时 SHOWN_SYMS 负责去重。
-        let extra = symbol_slice(spelling, load_config().emoji);
+        let extra = symbol_slice(spelling, load_config_fast().emoji);
         if !extra.is_empty() {
             let mut shown = SHOWN_SYMS
                 .lock()
@@ -3388,7 +3540,9 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
     }
     let eff = spelling.to_string();
     // 纠错（模糊音/邻键容错）由引擎会话内部完成，宿主只按原拼写查询
+    let t_q = std::time::Instant::now();
     let queried = with_engine(|r| r.candidates(spelling));
+    prof_add(7, t_q);
     if let Ok(mut g) = LAST_SPELLING.lock() {
         *g = eff.clone();
     }
@@ -3398,7 +3552,9 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
     if let Some(c) = queried {
         if !c.items.is_empty() {
             let page_no = c.page_no.max(0) as usize;
+            let t_pi = std::time::Instant::now();
             let (items, layout_has_sym) = page_items(&eff, &c);
+            prof_add(8, t_pi);
             // 多音节拼写（音节数 ≥ 2）：准备按音节补充的常用字候选。
             // 首页仍按原规则排列；翻页顺序为 首页 → 溢出页(若有) → 补充字页 → 引擎第 2 页起（见 long_flip）。
             let mut long_on = false;
@@ -3417,12 +3573,12 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
                         }
                     }
                 }
+                let t_lp = std::time::Instant::now();
                 let st = long_pieces(&eff, &c.items, &shown_now).map(|(syls, pieces)| {
-                    for p in &pieces {
-                        if !shown_now.contains(&p.word) {
-                            shown_now.push(p.word.clone());
-                        }
-                    }
+                    // pieces 已按 exclude（即 shown_now）过滤且内部去重，直接追加；
+                    // 原来逐项线性 contains 在长输入（上千补充字）下是 O(n²)。
+                    shown_now.reserve(pieces.len());
+                    shown_now.extend(pieces.iter().map(|p| p.word.clone()));
                     LongState {
                         spelling: eff.clone(),
                         syls,
@@ -3433,6 +3589,7 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
                         engine_tail_on_first: c.is_last_page,
                     }
                 });
+                prof_add(9, t_lp);
                 long_on = st.is_some();
                 if let Ok(mut g) = LONG_STATE.lock() {
                     *g = st;
@@ -4680,19 +4837,105 @@ pub(crate) fn log(msg: &str) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() % 1_000_000)
         .unwrap_or(0);
-    let line = format!(
-        "[{:06}][pid {}] {}\n",
-        ms,
-        unsafe { GetCurrentProcessId() },
-        msg
-    );
     if let Some(s) = g.as_mut() {
-        s.buf.push_str(&line);
+        // 直接写进缓冲，省掉每行一次临时 String 分配
+        use std::fmt::Write as _;
+        let _ = writeln!(s.buf, "[{:06}][pid {}] {}", ms, unsafe { GetCurrentProcessId() }, msg);
         // 缓冲满或滞留超时：顺带落盘；否则留待主循环 100ms 定时冲刷
         if s.buf.len() >= LOG_FLUSH_BYTES || s.last_flush.elapsed().as_millis() >= LOG_FLUSH_MS {
             let _ = log_flush_locked(&mut g);
         }
     }
+}
+
+// ---------------------------------------------------------------- 可选分段计时（仅诊断）
+// 默认完全关闭；设置 ZIME_PROF=1 时累计各阶段耗时并在 SHUTDOWN 时写出 logs/prof.txt，
+// 用于定位宿主热路径（CAND / FLIP / COMMIT）的剩余开销，不影响协议响应内容。
+const PROF_N: usize = 44;
+static PROF_ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+fn prof_on() -> bool {
+    *PROF_ONCE.get_or_init(|| {
+        std::env::var_os("ZIME_PROF")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
+static PROF_NS: [AtomicU64; PROF_N] = [const { AtomicU64::new(0) }; PROF_N];
+static PROF_CNT: [AtomicU64; PROF_N] = [const { AtomicU64::new(0) }; PROF_N];
+/// 记一段耗时：`t` 为该阶段开始时取的时刻。
+fn prof_add(i: usize, t: std::time::Instant) {
+    if prof_on() {
+        PROF_NS[i].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        PROF_CNT[i].fetch_add(1, Ordering::Relaxed);
+    }
+}
+fn prof_dump() {
+    if !prof_on() {
+        return;
+    }
+    const NAMES: [&str; PROF_N] = [
+        "CAND total",
+        "  hex",
+        "  engine_candidates",
+        "  log",
+        "  list_resp",
+        "  win_show",
+        "  bar",
+        "    eng_query",
+        "    page_items",
+        "    long_pieces",
+        "  eng_other",
+        "COMMIT total",
+        "  prep",
+        "  (unused)",
+        "  eng_commit",
+        "  bump_freq",
+        "  learn_gate",
+        "  fullwidth",
+        "  log",
+        "  resp",
+        "  hide",
+        "FLIP total",
+        "PING total",
+        "hex_decode",
+        "  lp_split",
+        "  lp_prep",
+        "  lp_loop_freq",
+        "  lp_loop_words",
+        "  lp_loop_full",
+        "  lp_tail",
+        "  slot30",
+        "  slot31",
+        "    as_cfg",
+        "    as_ordered",
+        "    as_rank",
+        "    as_sym",
+        "    as_layout",
+        "    pi_inject",
+        "    rk_freqmap",
+        "    rk_lists",
+        "    rk_cfg",
+        "    rk_scores",
+        "    slot42",
+        "    slot43",
+    ];
+    let mut out = String::new();
+    for i in 0..PROF_N {
+        let cnt = PROF_CNT[i].load(Ordering::Relaxed);
+        if cnt == 0 {
+            continue;
+        }
+        let ns = PROF_NS[i].load(Ordering::Relaxed);
+        out.push_str(&format!(
+            "{:<20} n={:<6} avg_us={:>9.2} total_ms={:.2}\n",
+            NAMES[i],
+            cnt,
+            ns as f64 / cnt as f64 / 1000.0,
+            ns as f64 / 1e6
+        ));
+    }
+    let p = logs_dir().join("prof.txt");
+    let _ = std::fs::write(&p, out);
 }
 
 /// 引擎无候选时的演示兜底词表（与探针原先的 7 词一致）。
@@ -4877,12 +5120,35 @@ fn commit_text_fullwidth(text: String, full: bool, phrase_expanded: bool) -> Str
     }
 }
 
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+/// 追加以小写十六进制编码的文本（避免每字节 `format!` 分配；热路径响应直接写同一缓冲）。
+fn push_hex(out: &mut String, s: &str) {
+    let b = s.as_bytes();
+    out.reserve(b.len() * 2);
+    for &x in b {
+        out.push(HEX_DIGITS[(x >> 4) as usize] as char);
+        out.push(HEX_DIGITS[(x & 0x0f) as usize] as char);
+    }
+}
+
 fn hex_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 2);
-    for b in s.as_bytes() {
-        out.push_str(&format!("{:02x}", b));
-    }
+    push_hex(&mut out, s);
     out
+}
+
+/// 把 `LIST <n> <hex...>\n` 响应写入单个预分配缓冲（热路径，避免逐项临时 String）。
+fn list_response(items: &[String]) -> String {
+    let mut resp = String::with_capacity(24 + items.len() * 32);
+    resp.push_str("LIST ");
+    resp.push_str(&items.len().to_string());
+    for c in items {
+        resp.push(' ');
+        push_hex(&mut resp, c);
+    }
+    resp.push('\n');
+    resp
 }
 
 fn hex_decode(h: &str) -> Option<String> {
@@ -6100,7 +6366,12 @@ fn handle_line(line: &str) -> (String, bool) {
             }
             _ => (format!("ERR version expect {}\n", PROTO_VERSION), false),
         },
-        "PING" => ("PONG\n".to_string(), false),
+        "PING" => {
+            let t = std::time::Instant::now();
+            let r = ("PONG\n".to_string(), false);
+            prof_add(22, t);
+            r
+        }
         // HOTCHECK <hex|->：只读探测组合键占用情况（0 空闲 / 1 外部占用 / 2 本服务占用 / 3 非法）
         "HOTCHECK" => match dash_or_hex(it.next().unwrap_or("")) {
             Some(spec) => (format!("OK hotcheck {}\n", hotkey::probe(&spec)), false),
@@ -6287,6 +6558,7 @@ fn handle_line(line: &str) -> (String, bool) {
         }
         // CAND <hex拼写> <x> <y> <sink句柄> [<预编辑串中心x>]：算候选并弹出候选窗 → LIST <n> <hex1> ...
         "CAND" => {
+            let t_all = std::time::Instant::now();
             let hex = it.next().unwrap_or("");
             let raw_x: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
             let raw_y: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -6297,7 +6569,11 @@ fn handle_line(line: &str) -> (String, bool) {
             }
             match hex_decode(hex) {
                 Some(spelling) => {
+                    prof_add(1, t_all);
+                    let t_eng = std::time::Instant::now();
                     let (list, src, page, is_last) = engine_candidates(&spelling);
+                    prof_add(2, t_eng);
+                    let t_log = std::time::Instant::now();
                     log(&format!(
                         "CAND {:?} src={} n={} page={} last={} first={:?}",
                         spelling,
@@ -6308,19 +6584,22 @@ fn handle_line(line: &str) -> (String, bool) {
                         list.first().map(|s| s.as_str()).unwrap_or("")
                     ));
                     log_candidates(|| format!("CANDFULL {:?} {:?}", spelling, list));
+                    prof_add(3, t_log);
                     let (x, y) = sane_cand_pos(raw_x, raw_y);
                     // 预编辑串中心仅在与锚点同一组有效坐标时采信（单行形态对齐首选项用）
                     let py_cx = raw_cx.filter(|c| (x, y) == (raw_x, raw_y) && pos_sane(*c, raw_y));
                     let sp = menu_spelling();
-                    let mut resp = format!("LIST {}", list.len());
-                    for c in &list {
-                        resp.push(' ');
-                        resp.push_str(&hex_encode(c));
-                    }
-                    resp.push('\n');
+                    let t_resp = std::time::Instant::now();
+                    let resp = list_response(&list);
+                    prof_add(4, t_resp);
+                    let t_win = std::time::Instant::now();
                     window::show(sp, list, x, y, py_cx, page, is_last, sink);
+                    prof_add(5, t_win);
+                    let t_bar = std::time::Instant::now();
                     bar_set(cached_status());
                     bar::note_input();
+                    prof_add(6, t_bar);
+                    prof_add(0, t_all);
                     (resp, false)
                 }
                 None => ("ERR badarg\n".to_string(), false),
@@ -6328,6 +6607,7 @@ fn handle_line(line: &str) -> (String, bool) {
         }
         // FLIP <+1|-1>：翻页并更新候选窗 → LIST <n> <hex1> ...
         "FLIP" => {
+            let t_all = std::time::Instant::now();
             let dir = it.next().unwrap_or("1");
             let forward = !dir.starts_with('-');
             let sp = LAST_SPELLING.lock().map(|g| g.clone()).unwrap_or_default();
@@ -6344,12 +6624,8 @@ fn handle_line(line: &str) -> (String, bool) {
                     log_candidates(|| format!("FLIPFULL {} {:?}", dir, r.items));
                     window::update_items(sp, r.items.clone(), r.page, r.is_last);
                     bar::note_input();
-                    let mut resp = format!("LIST {}", r.items.len());
-                    for x in &r.items {
-                        resp.push(' ');
-                        resp.push_str(&hex_encode(x));
-                    }
-                    resp.push('\n');
+                    let resp = list_response(&r.items);
+                    prof_add(21, t_all);
                     (resp, false)
                 }
                 None => ("OK\n".to_string(), false),
@@ -6359,12 +6635,7 @@ fn handle_line(line: &str) -> (String, bool) {
         // → LIST <n> <hex1> ...
         "CURITEMS" => {
             let items = window::items();
-            let mut resp = format!("LIST {}", items.len());
-            for c in &items {
-                resp.push(' ');
-                resp.push_str(&hex_encode(c));
-            }
-            resp.push('\n');
+            let resp = list_response(&items);
             (resp, false)
         }
         // HIDE：只收候选窗并清空组合痕迹；不隐藏状态栏（状态栏显隐由输入活动 + 自动隐藏计时驱动）
@@ -7396,12 +7667,17 @@ fn handle_line(line: &str) -> (String, bool) {
         // COMMIT <hex拼写> [候选序号（0 起）]：取第 N 个候选上屏并收起候选窗
         // 回复：TEXT <hex上屏文本>，部分提交时追加 ` REM <hex剩余拼写>`（如 telangpu 选「特」→ 特 + langpu）
         "COMMIT" => {
+            let t_all = std::time::Instant::now();
             let hex = it.next().unwrap_or("");
             let idx: usize = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
             match hex_decode(hex) {
                 Some(spelling) => {
+                    prof_add(23, t_all);
+                    let t_hide = std::time::Instant::now();
                     window::hide();
                     bar::note_input();
+                    prof_add(20, t_hide);
+                    let t_prep = std::time::Instant::now();
                     // 自动纠错：复用最近一次 CAND 得到的（原拼写 → 实际引擎拼写）映射
                     let eff = LAST_EFF
                         .lock()
@@ -7413,7 +7689,7 @@ fn handle_line(line: &str) -> (String, bool) {
                             }
                         })
                         .unwrap_or_else(|_| spelling.clone());
-                    let extra = symbol_slice(&eff, load_config().emoji);
+                    let cfg = load_config_fast();
                     let mut src = "native";
                     // 按最近一次排好的页面（LAST_PAGE）取词：注入词直接上屏并清组合，
                     // 引擎词按原始下标 commit_ex，符号查符号表。页面缓存缺失时现场按同规则重排一次。
@@ -7430,13 +7706,14 @@ fn handle_line(line: &str) -> (String, bool) {
                         }
                         slot = LAST_PAGE.lock().ok().and_then(|g| pick(&g));
                     }
+                    prof_add(12, t_prep);
                     let mut text: Option<String>;
                     let mut rest: Option<String> = None;
                     let mut phrase_expanded = false;
                     // v 键符号面板选了某个分类：回复 ENTER <hex代码>，探针把组合拼写切成该代码继续出候选
                     let mut enter: Option<String> = None;
                     // 学习门槛：真正选词前按本页展示文本判断这次是否允许 引擎 学词
-                    let learning_on = load_config().learn;
+                    let learning_on = cfg.learn;
                     let mut gate_word = String::new();
                     let mut gate_allow = false;
                     let mut gate_track = false;
@@ -7466,6 +7743,7 @@ fn handle_line(line: &str) -> (String, bool) {
                         }
                         Some(PSlot::Sym(si)) => {
                             src = "symbol";
+                            let extra = symbol_slice(&eff, cfg.emoji);
                             text = extra.get(si).map(|s| s.to_string());
                         }
                         Some(PSlot::Long(pi)) => {
@@ -7516,21 +7794,27 @@ fn handle_line(line: &str) -> (String, bool) {
                                 })
                                 .unwrap_or_default();
                             if learning_on {
+                                let t_lg = std::time::Instant::now();
                                 let (allow, track) = learn_gate_plan(&eff, &word);
                                 gate_word = word.clone();
                                 gate_allow = allow;
                                 gate_track = track;
+                                prof_add(16, t_lg);
                             }
                             if !learning_on || gate_allow {
                                 // 学习关闭沿用旧行为；门槛放行（旧词 / 新词第二次上屏）正常提交并学词
+                                let t_ec = std::time::Instant::now();
                                 let (t, r2) = with_engine(|r| r.commit_ex(&eff, oi))
                                     .unwrap_or((None, None));
+                                prof_add(14, t_ec);
                                 text = t;
                                 rest = r2;
                             } else {
                                 // 门槛不放行：安静提交，不触发 引擎 的 commit 事件（不写用户词库）
+                                let t_ec = std::time::Instant::now();
                                 let (t, r2) = with_engine(|r| r.commit_quiet(&eff, oi))
                                     .unwrap_or((None, None));
+                                prof_add(14, t_ec);
                                 match (t, r2) {
                                     (Some(p), Some(r)) => {
                                         text = Some(p);
@@ -7614,7 +7898,9 @@ fn handle_line(line: &str) -> (String, bool) {
                         && src != "demo"
                         && src != "long"
                     {
-                        bump_freq(&text);
+                        let t_bf = std::time::Instant::now();
+                        bump_freq(&eff, &text);
+                        prof_add(15, t_bf);
                     }
                     // 学习门槛记账：只对完整上屏的引擎词生效（部分提交/符号/注入/演示不算）
                     if learning_on
@@ -7624,12 +7910,17 @@ fn handle_line(line: &str) -> (String, bool) {
                         && !gate_word.is_empty()
                         && text == gate_word
                     {
+                        let t_lc = std::time::Instant::now();
                         learn_gate_commit(&eff, &gate_word, gate_allow);
+                        prof_add(16, t_lc);
                     }
                     // 全角开关：引擎的 full_shape 只作用于标点映射，字母/数字仍是半角。
                     // 这里在上屏前把 ASCII 可打印字符统一换成全角（空格 → 全角空格）；
                     // 自定义短语正文（含展开的日期/时间）保持原样，不被全角化。
+                    let t_fw = std::time::Instant::now();
                     text = commit_text_fullwidth(text, status_now().full, phrase_expanded);
+                    prof_add(17, t_fw);
+                    let t_log = std::time::Instant::now();
                     // 短语正文可能很长且含个人信息，日志只记长度，不落盘正文
                     let text_for_log = if phrase_expanded {
                         format!("<phrase {} chars>", text.chars().count())
@@ -7648,12 +7939,16 @@ fn handle_line(line: &str) -> (String, bool) {
                             None => String::new(),
                         }
                     ));
+                    prof_add(18, t_log);
+                    let t_resp = std::time::Instant::now();
                     let mut resp = format!("TEXT {}", hex_encode(&text));
                     if let Some(r) = rest {
                         resp.push_str(" REM ");
                         resp.push_str(&hex_encode(&r));
                     }
                     resp.push('\n');
+                    prof_add(19, t_resp);
+                    prof_add(11, t_all);
                     (resp, false)
                 }
                 None => ("ERR badarg\n".to_string(), false),
@@ -7846,6 +8141,7 @@ fn worker(name: Arc<Vec<u16>>) {
         }
         let mut buf = [0u8; 4096];
         let mut acc = String::new();
+        let mut linebuf = String::new();
         let mut shutdown = false;
         loop {
             let mut n = 0u32;
@@ -7856,8 +8152,11 @@ fn worker(name: Arc<Vec<u16>>) {
             acc.push_str(&String::from_utf8_lossy(&buf[..n as usize]));
             let mut conn_broken = false;
             while let Some(pos) = acc.find('\n') {
-                let line: String = acc.drain(..=pos).collect();
-                let (reply, quit) = handle_line(&line);
+                // 复用行缓冲，避免每条请求新建一次 String
+                linebuf.clear();
+                linebuf.push_str(&acc[..=pos]);
+                acc.drain(..=pos);
+                let (reply, quit) = handle_line(&linebuf);
                 if !write_all(h, reply.as_bytes()) {
                     conn_broken = true;
                     break;
@@ -7876,6 +8175,7 @@ fn worker(name: Arc<Vec<u16>>) {
         }
         if shutdown {
             log("shutdown requested, exiting");
+            prof_dump();
             // 缓冲日志：退出走进程级 exit，必须在此显式冲刷，否则最后 ~100ms 的日志会丢
             log_flush();
             SHUTDOWN.store(true, Ordering::SeqCst);
@@ -7934,6 +8234,9 @@ fn main() {
         // HANDLE 不是 RAII 类型，不显式关闭就一直持有到进程退出，由系统释放
         let _ = single;
     }
+    // 宿主辅助词表（词频/读音/单字表）后台加载尽早开始，与窗口/热键/引擎加载并行：
+    // 词表读 base+8105 约 17 MB，冷读要上百毫秒；晚到首 CAND 来时才建会直接卡住首个候选。
+    correct::init(&host_dict_dir());
     let name = Arc::new(wide0(PIPE_NAME));
     log(&format!(
         "server starting proto={} ver={}",

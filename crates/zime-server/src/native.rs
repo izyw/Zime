@@ -92,9 +92,9 @@ fn filter_fuzzy_codes(codes: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn local_now() -> (CivilTime, i32) {
+fn local_now() -> CivilTime {
     let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    let ct = CivilTime {
+    CivilTime {
         year: st.wYear as i32,
         month: st.wMonth as u8,
         day: st.wDay as u8,
@@ -102,15 +102,26 @@ fn local_now() -> (CivilTime, i32) {
         minute: st.wMinute as u8,
         second: st.wSecond as u8,
         weekday: st.wDayOfWeek as u8,
-    };
-    let offset = unsafe {
+    }
+}
+
+fn local_tz_offset() -> i32 {
+    unsafe {
         use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
         let mut tz = TIME_ZONE_INFORMATION::default();
         let _ = GetTimeZoneInformation(&mut tz);
         // Bias 是「UTC = 本地 + Bias」的分钟数
         -(tz.Bias as i32)
-    };
-    (ct, offset)
+    }
+}
+
+/// 小写化：已全小写时零拷贝。
+fn lower_cow(spelling: &str) -> std::borrow::Cow<'_, str> {
+    if spelling.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(spelling.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(spelling)
+    }
 }
 
 fn tsv_escape(s: &str) -> String {
@@ -140,6 +151,25 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     r
 }
 
+/// emoji 附加表尾部的一项是否属于表情/符号：不含汉字与空白，且至少含一个
+/// 非 ASCII 字母数字的字符（覆盖 ⌚ ® © ¥ ™ ◼ ⏰ € $ 等文本默认表情与货币符号）；
+/// 纯英文词（York、OK）不算，避免把「New York」「卡拉 OK」这类带空格词误拆。
+fn is_emoji_attachment_tail(t: &str) -> bool {
+    if t.is_empty() {
+        return false;
+    }
+    let mut symbol = false;
+    for c in t.chars() {
+        if c.is_whitespace() || crate::correct::is_han_char(c) {
+            return false;
+        }
+        if !c.is_ascii_alphanumeric() {
+            symbol = true;
+        }
+    }
+    symbol
+}
+
 fn raw_of(out: Option<&StepOutput>) -> String {
     out.and_then(|o| o.preedit.as_ref())
         .map(|p| p.raw.clone())
@@ -154,7 +184,9 @@ const JOURNAL_COMPACT_LINES: usize = 2048;
 #[derive(Clone)]
 struct PageItem {
     engine_index: u16,
-    text: String,
+    /// 展示/上屏需要覆盖引擎原文时才存（带表情的词条拆出的原词或表情）；
+    /// 普通候选留空复用引擎 `Effect::Commit` 文本，避免每个候选多分配一份 String。
+    text: Option<Box<str>>,
     is_emoji: bool,
 }
 
@@ -176,6 +208,8 @@ pub struct Native {
     full_shape: bool,
     ascii_punct: bool,
     journal_lines: usize,
+    /// 本地时区偏移（分钟）；每键查询只更新时钟，不再每键调 `GetTimeZoneInformation`。
+    tz_offset: i32,
 }
 
 impl Native {
@@ -234,6 +268,7 @@ impl Native {
             full_shape: false,
             ascii_punct: false,
             journal_lines,
+            tz_offset: local_tz_offset(),
         };
         n.refresh_context();
         if loaded > 0 {
@@ -247,10 +282,10 @@ impl Native {
     }
 
     pub fn refresh_context(&mut self) {
-        let (now, offset) = local_now();
+        let now = local_now();
         self.session.set_context(ExternalContext {
             now: Some(now),
-            utc_offset_minutes: offset,
+            utc_offset_minutes: self.tz_offset,
         });
     }
 
@@ -293,12 +328,43 @@ impl Native {
                     .join(" ");
             }
             for (ei, cand) in out.page.iter().enumerate() {
-                for (text, is_emoji) in split_emoji_candidate(&cand.text) {
-                    c.items.push(text.clone());
+                // 普通候选：零拆分开销，仅分配一份展示文本；PageItem 不重复存文本。
+                // 带表情词条（`词 emoji...`）才拆成独立项，并记录覆盖文本/是否表情。
+                let text = cand.text.as_str();
+                let mut split = false;
+                if let Some((head, rest)) = text.split_once(' ') {
+                    let tails: Vec<&str> = rest.split_whitespace().collect();
+                    if !head.is_empty()
+                        && !tails.is_empty()
+                        && !head.contains(char::is_whitespace)
+                        && !engine_core::is_emoji_text(head)
+                        && tails.iter().all(|t| is_emoji_attachment_tail(t))
+                    {
+                        split = true;
+                        let head_s = head.to_string();
+                        c.items.push(head_s.clone());
+                        map.push(PageItem {
+                            engine_index: ei as u16,
+                            text: Some(head_s.into_boxed_str()),
+                            is_emoji: false,
+                        });
+                        for t in tails {
+                            let ts = t.to_string();
+                            c.items.push(ts.clone());
+                            map.push(PageItem {
+                                engine_index: ei as u16,
+                                text: Some(ts.into_boxed_str()),
+                                is_emoji: true,
+                            });
+                        }
+                    }
+                }
+                if !split {
+                    c.items.push(text.to_string());
                     map.push(PageItem {
                         engine_index: ei as u16,
-                        text,
-                        is_emoji,
+                        text: None,
+                        is_emoji: false,
                     });
                 }
             }
@@ -315,7 +381,7 @@ impl Native {
         self.out = None;
         self.page_map = vec![PageItem {
             engine_index: 0,
-            text: sp.clone(),
+            text: None,
             is_emoji: false,
         }];
         Candidates {
@@ -377,7 +443,7 @@ impl Native {
         if self.ascii_mode {
             return self.ascii_candidates(spelling);
         }
-        let sp = spelling.to_ascii_lowercase();
+        let sp = lower_cow(spelling);
         self.sync_state(&sp);
         if self.out.is_some() {
             self.render_page()
@@ -409,7 +475,7 @@ impl Native {
             Some(it) => it.clone(),
             None => PageItem {
                 engine_index: index as u16,
-                text: String::new(),
+                text: None,
                 is_emoji: false,
             },
         };
@@ -433,9 +499,9 @@ impl Native {
             // 越界/无候选：不改会话状态（与旧适配层失败返回一致）
             return (None, None);
         };
-        if !item.text.is_empty() {
+        if let Some(over) = &item.text {
             // 附带表情的词条：展示/上屏只取原词；拆出的表情只上屏表情本身。
-            text = item.text.clone();
+            text = over.to_string();
         }
         if effective_learn {
             for e in &out.effects {
@@ -458,7 +524,7 @@ impl Native {
         if self.ascii_mode {
             return self.ascii_commit(spelling, index);
         }
-        let sp = spelling.to_ascii_lowercase();
+        let sp = lower_cow(spelling);
         self.sync_state(&sp);
         if self.out.is_none() {
             return (None, None);
@@ -473,7 +539,7 @@ impl Native {
         if self.ascii_mode {
             return self.ascii_commit(spelling, index);
         }
-        let sp = spelling.to_ascii_lowercase();
+        let sp = lower_cow(spelling);
         self.sync_state(&sp);
         if self.out.is_none() {
             return (None, None);
@@ -831,28 +897,6 @@ impl Native {
 
 /// 载入用户层：先读快照 `user.tsv`，再重放学习日志 `user.log`；有日志则顺手压缩成快照。
 /// 返回（合并导入行数, 当前日志行数）。
-/// 把引擎「词 + 空格 + emoji…」的附加候选拆回「词」与独立表情项。
-/// 非此类文本原样返回单元素；宿主据此还原旧界面「词与表情并列、表情可单独上屏」的行为。
-fn split_emoji_candidate(text: &str) -> Vec<(String, bool)> {
-    if let Some((head, rest)) = text.split_once(' ') {
-        let tails: Vec<&str> = rest.split_whitespace().collect();
-        if !head.is_empty()
-            && !tails.is_empty()
-            && !head.contains(char::is_whitespace)
-            && !engine_core::is_emoji_text(head)
-            && tails.iter().all(|t| engine_core::is_emoji_text(t))
-        {
-            let mut out = Vec::with_capacity(tails.len() + 1);
-            out.push((head.to_string(), false));
-            for t in tails {
-                out.push((t.to_string(), true));
-            }
-            return out;
-        }
-    }
-    vec![(text.to_string(), false)]
-}
-
 fn has_content_rows(tsv: &str) -> bool {
     tsv.lines().any(|l| {
         let t = l.trim();
@@ -894,4 +938,19 @@ fn load_user_store(user: &UserOverlay, dir: &Path) -> (usize, usize) {
         }
     }
     (loaded, lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_emoji_attachment_tail;
+
+    #[test]
+    fn emoji_attachment_tails_cover_text_symbols_but_not_english_words() {
+        for t in ["😊", "⌚", "®", "©", "¥", "™", "◼", "⏰", "฿", "€", "$", "HK$", "MOP$", "1️⃣"] {
+            assert!(is_emoji_attachment_tail(t), "应识别为表情/符号尾部：{t:?}");
+        }
+        for t in ["York", "OK", "A股", "汉", "😊汉", "", "MOP 元"] {
+            assert!(!is_emoji_attachment_tail(t), "不应识别为表情/符号尾部：{t:?}");
+        }
+    }
 }

@@ -12,83 +12,535 @@ use std::sync::OnceLock;
 const FREQ_MIN_WEIGHT: u32 = 500;
 
 static DICT_DIR: OnceLock<PathBuf> = OnceLock::new();
-/// 词典词条信息：权重 + 读音（去空格小写拼音，多音字用逗号分隔）。
-struct WordInfo {
-    freq: u32,
-    pinyin: String,
-}
-static INFO: OnceLock<HashMap<String, WordInfo>> = OnceLock::new();
 
-/// 设置词库目录并后台预热词频表（不阻塞服务启动）。
+/// 紧凑词表条目：词与读音都放在 `DictIndex::arenas` 里，只存偏移/长度/权重（16 字节）。
+/// 偏移高 4 位是所属 arena 分块下标、低 28 位是块内字节偏移：并行解析出的各分块
+/// 不需要拷贝合并进同一块 arena，零拷贝直接拼成索引。
+const PART_SHIFT: u32 = 28;
+const OFF_MASK: u32 = (1 << PART_SHIFT) - 1;
+
+#[derive(Clone, Copy)]
+struct Entry {
+    w_off: u32,
+    py_off: u32,
+    freq: u32,
+    w_len: u16,
+    py_len: u16,
+}
+
+struct DictIndex {
+    /// 并行解析的各个分块 arena（末位是合并重复词时追加读音的 extra 块）
+    arenas: Vec<String>,
+    entries: Vec<Entry>,
+    /// 开放寻址哈希表：值 = 条目下标 + 1（0 = 空槽）
+    table: Vec<u32>,
+    mask: usize,
+}
+
+/// 按编码偏移取分块里的字节切片。
+#[inline]
+fn part_slice<'a>(arenas: &'a [impl AsRef<[u8]>], off: u32, len: usize) -> &'a [u8] {
+    let p = (off >> PART_SHIFT) as usize;
+    let o = (off & OFF_MASK) as usize;
+    &arenas[p].as_ref()[o..o + len]
+}
+
+#[inline]
+fn hash_word(b: &[u8]) -> u32 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &c in b {
+        h ^= c as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (h ^ (h >> 32)) as u32
+}
+
+/// 哈希槽位：32 位哈希做 Fibonacci 乘法取高位，落到 2^k-1 掩码。
+/// 建表按哈希有序插入，若直接取低位会成簇；乘散后均匀铺开。
+#[inline]
+fn slot_of(h: u32, mask: usize) -> usize {
+    (((h as u64).wrapping_mul(0x9E37_79B1) >> 32) as usize) & mask
+}
+
+impl DictIndex {
+    #[inline]
+    fn word_of(&self, e: &Entry) -> &str {
+        // 切片均来自原样写入的合法 UTF-8 词串
+        unsafe { std::str::from_utf8_unchecked(part_slice(&self.arenas, e.w_off, e.w_len as usize)) }
+    }
+    #[inline]
+    fn pinyin_of(&self, e: &Entry) -> &str {
+        unsafe { std::str::from_utf8_unchecked(part_slice(&self.arenas, e.py_off, e.py_len as usize)) }
+    }
+    #[inline]
+    fn find(&self, word: &str) -> Option<usize> {
+        if self.table.is_empty() {
+            return None;
+        }
+        let mask = self.mask;
+        let mut i = slot_of(hash_word(word.as_bytes()), mask);
+        loop {
+            let v = self.table[i];
+            if v == 0 {
+                return None;
+            }
+            let idx = (v - 1) as usize;
+            if self.word_of(&self.entries[idx]) == word {
+                return Some(idx);
+            }
+            i = (i + 1) & mask;
+        }
+    }
+    #[inline]
+    fn freq(&self, word: &str) -> u32 {
+        self.find(word).map(|i| self.entries[i].freq).unwrap_or(0)
+    }
+    #[inline]
+    fn pinyin(&self, word: &str) -> Option<&str> {
+        let i = self.find(word)?;
+        let e = &self.entries[i];
+        if e.py_len == 0 {
+            return None;
+        }
+        Some(self.pinyin_of(e))
+    }
+}
+
+static DICT: OnceLock<DictIndex> = OnceLock::new();
+
+/// 设置词库目录并后台预热词频表与单字表（不阻塞服务启动）。
 pub fn init(dict_dir: &std::path::Path) {
     let _ = DICT_DIR.set(dict_dir.to_path_buf());
     let _ = std::thread::Builder::new()
         .name("zime-correct-freq".into())
         .spawn(|| {
-            let _ = info_map();
+            let _ = dict();
+            // 单字读音表也从同一份紧凑词表建好，避免首个 CAND 再做一次懒构建
+            let _ = char_index();
         });
 }
 
-fn info_map() -> &'static HashMap<String, WordInfo> {
-    INFO.get_or_init(|| {
-        let mut map: HashMap<String, WordInfo> = HashMap::new();
-        let Some(dir) = DICT_DIR.get() else {
-            return map;
+fn dict() -> &'static DictIndex {
+    DICT.get_or_init(build_dict)
+}
+
+/// 权重列解析：等价于 `str::from_utf8(..)?.trim().parse::<u32>().ok()`（权重都是 ASCII 数字），
+/// 手写跳过两端空白与逐位累加，避免每行一次通用解析器调用。
+#[inline]
+fn parse_weight(b: &[u8]) -> Option<u32> {
+    #[inline]
+    fn is_ws(c: u8) -> bool {
+        matches!(c, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c)
+    }
+    let mut i = 0usize;
+    while i < b.len() && is_ws(b[i]) {
+        i += 1;
+    }
+    let mut j = b.len();
+    while j > i && is_ws(b[j - 1]) {
+        j -= 1;
+    }
+    if i < j && b[i] == b'+' {
+        i += 1;
+    }
+    if i >= j {
+        return None;
+    }
+    let mut v: u32 = 0;
+    while i < j {
+        let c = b[i];
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add((c - b'0') as u32)?;
+        i += 1;
+    }
+    Some(v)
+}
+
+/// 一个并行解析分块的产物：词条、`词/读音` 共用的字节 arena、以及 (哈希<<32 | 局部下标)。
+struct Part {
+    arena: Vec<u8>,
+    entries: Vec<Entry>,
+    hashes: Vec<u64>,
+}
+
+/// 解析完整的行区间（以行边界开始/结束），行为与单线程版本一致：
+/// 每行 `词 \t 读音 \t ... \t 权重`（≥3 列；读音列取第一个与第二个 tab 之间，权重取最后一列）。
+fn parse_lines(buf: &[u8]) -> Part {
+    if buf.is_empty() {
+        return Part {
+            arena: Vec::new(),
+            entries: Vec::new(),
+            hashes: Vec::new(),
         };
-        for name in ["base.dict.yaml", "8105.dict.yaml"] {
-            let path = dir.join(name);
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            for line in text.lines() {
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                let mut parts = line.split('\t');
-                let Some(word) = parts.next() else { continue };
-                let rest: Vec<&str> = parts.collect();
-                if rest.len() < 2 {
-                    continue;
-                }
-                let Some(w) = rest.last().and_then(|s| s.trim().parse::<u32>().ok()) else {
-                    continue;
-                };
-                // 读音列：只接受纯小写 ASCII 字母/空格/撇号的拼音（多字词音节以空格分隔）
-                let py_raw = rest[0].trim();
-                let py_ok = !py_raw.is_empty()
-                    && py_raw
-                        .chars()
-                        .all(|c| c.is_ascii_lowercase() || c == ' ' || c == '\'');
-                let e = map.entry(word.to_string()).or_insert_with(|| WordInfo {
-                    freq: 0,
-                    pinyin: String::new(),
-                });
-                if w >= FREQ_MIN_WEIGHT && w > e.freq {
-                    e.freq = w;
-                }
-                if py_ok {
-                    let py: String = py_raw.chars().filter(|c| c.is_ascii_alphabetic()).collect();
-                    if !py.is_empty() && !e.pinyin.split(',').any(|x| x == py) {
-                        if !e.pinyin.is_empty() {
-                            e.pinyin.push(',');
-                        }
-                        e.pinyin.push_str(&py);
-                    }
-                }
+    }
+    let est_lines = buf.len() / 28 + 16;
+    let mut arena: Vec<u8> = Vec::with_capacity(buf.len() * 3 / 4 + 64);
+    let mut entries: Vec<Entry> = Vec::with_capacity(est_lines);
+    let mut hashes: Vec<u64> = Vec::with_capacity(est_lines);
+    let mut py_buf: Vec<u8> = Vec::with_capacity(64);
+    // 整块先过一次 UTF-8 校验（SIMD）：合法时按 ASCII 边界切出的词切片必然也合法
+    let buf_utf8 = std::str::from_utf8(buf).is_ok();
+    let mut p = 0usize;
+    while p < buf.len() {
+        let start = p;
+        while p < buf.len() && buf[p] != b'\n' {
+            p += 1;
+        }
+        let mut end = p;
+        if p < buf.len() {
+            p += 1;
+        }
+        while end > start && buf[end - 1] == b'\r' {
+            end -= 1;
+        }
+        let line = &buf[start..end];
+        if line.is_empty() || line[0] == b'#' {
+            continue;
+        }
+        // 第一个 tab 前是词；第一个与第二个 tab 之间是读音列（边扫边收集）
+        let mut i = 0usize;
+        while i < line.len() && line[i] != b'\t' {
+            i += 1;
+        }
+        if i >= line.len() {
+            continue;
+        }
+        let word_b = &line[..i];
+        py_buf.clear();
+        let mut py_ok = true;
+        let mut j = i + 1;
+        while j < line.len() && line[j] != b'\t' {
+            let c = line[j];
+            if c.is_ascii_lowercase() {
+                py_buf.push(c);
+            } else if c != b' ' && c != b'\'' {
+                py_ok = false;
+            }
+            j += 1;
+        }
+        if j >= line.len() {
+            continue;
+        }
+        // 权重列取最后一个 tab 之后（三列时就是第二个 tab 之后）
+        let mut last = j;
+        let mut k = j + 1;
+        while k < line.len() {
+            if line[k] == b'\t' {
+                last = k;
+            }
+            k += 1;
+        }
+        let Some(w) = parse_weight(&line[last + 1..]) else { continue };
+        let word: &str = if buf_utf8 {
+            // 安全：整块为合法 UTF-8，word_b 以 ASCII 的 tab/换行为边界
+            unsafe { std::str::from_utf8_unchecked(word_b) }
+        } else {
+            match std::str::from_utf8(word_b) {
+                Ok(s) => s,
+                Err(_) => continue,
+            }
+        };
+        if word.len() > u16::MAX as usize {
+            continue;
+        }
+        if py_buf.is_empty() || py_buf.len() > u16::MAX as usize {
+            py_ok = false;
+        }
+        let w_off = arena.len() as u32;
+        arena.extend_from_slice(word_b);
+        let (py_off, py_len) = if py_ok {
+            let off = arena.len() as u32;
+            arena.extend_from_slice(&py_buf);
+            (off, (arena.len() as u32 - off) as u16)
+        } else {
+            (0u32, 0u16)
+        };
+        let idx = entries.len() as u32;
+        entries.push(Entry {
+            w_off,
+            py_off,
+            freq: if w >= FREQ_MIN_WEIGHT { w } else { 0 },
+            w_len: word.len() as u16,
+            py_len,
+        });
+        hashes.push(((hash_word(word_b) as u64) << 32) | idx as u64);
+    }
+    Part {
+        arena,
+        entries,
+        hashes,
+    }
+}
+
+/// 把 [0, buf.len()) 按行边界切成至多 n 段（每段以完整行开始/结束）。
+fn line_ranges(buf: &[u8], n: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    if buf.is_empty() || n <= 1 {
+        if !buf.is_empty() {
+            out.push((0, buf.len()));
+        }
+        return out;
+    }
+    let mut start = 0usize;
+    for k in 1..n {
+        if start >= buf.len() {
+            break;
+        }
+        let mut p = buf.len() * k / n;
+        if p <= start {
+            continue;
+        }
+        while p < buf.len() && buf[p] != b'\n' {
+            p += 1;
+        }
+        if p < buf.len() {
+            p += 1; // 切在换行后，下一段从新行开始
+        }
+        if p > start && p < buf.len() {
+            out.push((start, p));
+            start = p;
+        }
+    }
+    if start < buf.len() {
+        out.push((start, buf.len()));
+    }
+    out
+}
+
+/// 按词哈希的高 24 位做稳定 LSD 基数排序（3 趟 8 位）：只要相同哈希（即相同词）
+/// 挨在一起即可判重，低 8 位不参与排序以省一趟；同词哈希相同必然同组。
+fn radix_sort_by_hash(v: &mut Vec<u64>) {
+    let n = v.len();
+    if n <= 1 {
+        return;
+    }
+    let mut tmp: Vec<u64> = vec![0u64; n];
+    for shift in [40u32, 48, 56] {
+        let mut counts = [0u32; 256];
+        for &x in v.iter() {
+            counts[((x >> shift) & 0xff) as usize] += 1;
+        }
+        let mut acc = 0u32;
+        for c in counts.iter_mut() {
+            let k = *c;
+            *c = acc;
+            acc += k;
+        }
+        for &x in v.iter() {
+            let b = ((x >> shift) & 0xff) as usize;
+            tmp[counts[b] as usize] = x;
+            counts[b] += 1;
+        }
+        std::mem::swap(v, &mut tmp);
+    }
+}
+
+fn build_dict() -> DictIndex {
+    let t_all = std::time::Instant::now();
+    let empty = || DictIndex {
+        arenas: Vec::new(),
+        entries: Vec::new(),
+        table: Vec::new(),
+        mask: 0,
+    };
+    let Some(dir) = DICT_DIR.get() else {
+        return empty();
+    };
+    let names = ["base.dict.yaml", "8105.dict.yaml"];
+    let mut raw: Vec<Vec<u8>> = Vec::with_capacity(names.len());
+    for name in names {
+        raw.push(std::fs::read(dir.join(name)).unwrap_or_default());
+    }
+    if raw.iter().all(|b| b.is_empty()) {
+        return empty();
+    }
+    let t_read = t_all.elapsed();
+
+    // 并行分块解析（按行边界切）：16.6 MB / 550k 行单核约 70ms，按核切块并行后
+    // 二十毫秒内完成；各块独立顺序写局部 arena/entries/hashes，合并后再统一排序建表。
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, 12);
+    let mut jobs: Vec<(usize, usize, usize)> = Vec::new(); // (file_idx, start, end)
+    for (fi, buf) in raw.iter().enumerate() {
+        let want = if fi == 0 { n_threads } else { 1 };
+        for (s, e) in line_ranges(buf, want) {
+            jobs.push((fi, s, e));
+        }
+    }
+    let parts: Vec<Part> = std::thread::scope(|sc| {
+        let mut handles = Vec::with_capacity(jobs.len());
+        for &(fi, s, e) in &jobs {
+            let slice = &raw[fi][s..e];
+            handles.push(sc.spawn(move || parse_lines(slice)));
+        }
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join().unwrap_or(Part {
+                    arena: Vec::new(),
+                    entries: Vec::new(),
+                    hashes: Vec::new(),
+                })
+            })
+            .collect()
+    });
+    drop(raw);
+    let t_join = t_all.elapsed();
+
+    // 合并：各分块 arena 零拷贝挂到 arenas（偏移高位记分块号），只拷 entries/hashes 并平移下标
+    let total_entries: usize = parts.iter().map(|p| p.entries.len()).sum();
+    let mut arenas: Vec<Vec<u8>> = Vec::with_capacity(parts.len() + 1);
+    let mut entries: Vec<Entry> = Vec::with_capacity(total_entries);
+    let mut hashes: Vec<u64> = Vec::with_capacity(total_entries);
+    for (pi, mut part) in parts.into_iter().enumerate() {
+        debug_assert!(pi < (1 << (32 - PART_SHIFT)) - 1);
+        debug_assert!(part.arena.len() <= OFF_MASK as usize);
+        let pbase = (pi as u32) << PART_SHIFT;
+        for e in part.entries.iter_mut() {
+            e.w_off = pbase | e.w_off;
+            if e.py_len != 0 {
+                e.py_off = pbase | e.py_off;
             }
         }
-        map
-    })
+        if !entries.is_empty() {
+            let e_off = entries.len() as u64;
+            for h in part.hashes.iter_mut() {
+                *h = (*h & 0xffff_ffff_0000_0000) | ((*h as u32) as u64 + e_off);
+            }
+        }
+        entries.extend_from_slice(&part.entries);
+        hashes.extend_from_slice(&part.hashes);
+        arenas.push(std::mem::take(&mut part.arena));
+    }
+    // 重复词合并时追加读音的 extra arena，固定为最后一个分块
+    let extra_idx = arenas.len() as u32;
+    arenas.push(Vec::new());
+    let t_parse = t_all.elapsed();
+
+    // 第二遍：按哈希高位前缀稳定排序（同词相邻），组内合并重复词并建开放寻址表
+    radix_sort_by_hash(&mut hashes);
+    let t_sort = t_all.elapsed();
+    let mut cap = 1024usize;
+    while cap < hashes.len() * 3 / 2 {
+        cap <<= 1;
+    }
+    let mut table: Vec<u32> = vec![0u32; cap];
+    let mask = cap - 1;
+    let mut uniq = 0usize;
+    let mut i = 0usize;
+    let n = hashes.len();
+    // 同词哈希相同，必落在同一 24 位前缀组内；不同前缀之间不会同词
+    const PREFIX_SHIFT: u32 = 40;
+    while i < n {
+        let prefix = hashes[i] >> PREFIX_SHIFT;
+        let mut j = i + 1;
+        while j < n && (hashes[j] >> PREFIX_SHIFT) == prefix {
+            j += 1;
+        }
+        for k in i..j {
+            let idx = (hashes[k] & 0xffff_ffff) as usize;
+            let rep: Option<usize> = if k > i {
+                let e = &entries[idx];
+                let wb = part_slice(&arenas, e.w_off, e.w_len as usize);
+                (i..k).find_map(|kk| {
+                    let pi = (hashes[kk] & 0xffff_ffff) as usize;
+                    let pe = &entries[pi];
+                    (pe.w_len == e.w_len
+                        && part_slice(&arenas, pe.w_off, pe.w_len as usize) == wb)
+                        .then_some(pi)
+                })
+            } else {
+                None
+            };
+            if let Some(pi) = rep {
+                // 重复词：权重取大；读音并入代表条目（无读音直接挂接，有则追加去重）
+                let e = entries[idx];
+                if e.freq > entries[pi].freq {
+                    entries[pi].freq = e.freq;
+                }
+                if e.py_len != 0 {
+                    let pe = entries[pi];
+                    if pe.py_len == 0 {
+                        entries[pi].py_off = e.py_off;
+                        entries[pi].py_len = e.py_len;
+                    } else {
+                        let combined: Option<Vec<u8>> = {
+                            let old = part_slice(&arenas, pe.py_off, pe.py_len as usize);
+                            let new_py = part_slice(&arenas, e.py_off, e.py_len as usize);
+                            if old.split(|&b| b == b',').any(|x| x == new_py) {
+                                None
+                            } else {
+                                let mut v = Vec::with_capacity(old.len() + 1 + new_py.len());
+                                v.extend_from_slice(old);
+                                v.push(b',');
+                                v.extend_from_slice(new_py);
+                                Some(v)
+                            }
+                        };
+                        if let Some(py) = combined {
+                            let off = arenas[extra_idx as usize].len() as u32;
+                            arenas[extra_idx as usize].extend_from_slice(&py);
+                            entries[pi].py_off = (extra_idx << PART_SHIFT) | off;
+                            entries[pi].py_len = py.len() as u16;
+                        }
+                    }
+                }
+                continue;
+            }
+            // 建表用完整 32 位哈希
+            let h = (hashes[k] >> 32) as u32;
+            let mut slot = slot_of(h, mask);
+            while table[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            table[slot] = idx as u32 + 1;
+            uniq += 1;
+        }
+        i = j;
+    }
+    let t_group = t_all.elapsed();
+    // 安全：各 arena 的词切片已通过 UTF-8 校验，读音与逗号分隔符为 ASCII，整体必为合法 UTF-8。
+    let arenas: Vec<String> = arenas
+        .into_iter()
+        .map(|v| unsafe { String::from_utf8_unchecked(v) })
+        .collect();
+    if std::env::var_os("ZIME_PROF").is_some() {
+        let total_ms = t_all.elapsed().as_secs_f64() * 1000.0;
+        let arena_len: usize = arenas.iter().map(|s| s.len()).sum();
+        crate::log(&format!(
+            "correct: dict built entries={} uniq={} arena={} table={} ms={:.1} read_ms={:.1} join_ms={:.1} merge_ms={:.1} sort_ms={:.1} group_ms={:.1}",
+            entries.len(),
+            uniq,
+            arena_len,
+            table.len(),
+            total_ms,
+            t_read.as_secs_f64() * 1000.0,
+            t_join.as_secs_f64() * 1000.0,
+            t_parse.as_secs_f64() * 1000.0,
+            t_sort.as_secs_f64() * 1000.0,
+            t_group.as_secs_f64() * 1000.0
+        ));
+    }
+    DictIndex {
+        arenas,
+        entries,
+        table,
+        mask,
+    }
 }
 
 /// 查一个候选词的频率权重（未知词 / 未加载完成时返回 0）。
 pub fn freq(word: &str) -> u32 {
-    info_map().get(word).map(|i| i.freq).unwrap_or(0)
+    dict().freq(word)
 }
 
 /// 该词是否已被主词典（base / 8105）收录。
 pub fn in_dict(word: &str) -> bool {
-    info_map().contains_key(word)
+    dict().find(word).is_some()
 }
 
 /// 汉字判定：CJK 统一表意文字所有区块（含扩展 A–I 与兼容表意文字）。
@@ -129,13 +581,21 @@ pub fn canonical_spelling(s: &str) -> String {
 /// 按读音（无声调拼音音节）查常用单字：按词典词频降序，最多返回 `limit` 个。
 /// 长句输入时用来给候选栏补充「每个音节对应的常用字」，解决长串拼音里翻不到某个字的问题。
 pub fn syllable_chars(syl: &str, limit: usize) -> Vec<String> {
+    syllable_chars_slice(syl, limit).to_vec()
+}
+
+/// 同上，但直接返回常驻表切片（零拷贝）；热路径遍历常用字时用它避免每次构造 Vec。
+pub fn syllable_chars_slice(syl: &str, limit: usize) -> &'static [String] {
     if limit == 0 {
-        return Vec::new();
+        return &[];
     }
-    char_index()
-        .get(canonical_syllable(syl))
-        .map(|v| v.iter().take(limit).cloned().collect())
-        .unwrap_or_default()
+    match char_index().get(canonical_syllable(syl)) {
+        Some(v) => {
+            let n = v.len().min(limit);
+            &v[..n]
+        }
+        None => &[],
+    }
 }
 
 /// 该单字是否读作该音节（按主词典单字读音表）。
@@ -157,29 +617,45 @@ static CHAR_INDEX: OnceLock<HashMap<String, Vec<String>>> = OnceLock::new();
 
 fn char_index() -> &'static HashMap<String, Vec<String>> {
     CHAR_INDEX.get_or_init(|| {
-        let mut tmp: HashMap<String, Vec<(u32, String)>> = HashMap::new();
-        for (w, info) in info_map() {
-            let mut cs = w.chars();
-            let Some(c) = cs.next() else { continue };
-            if cs.next().is_some() || !is_han_char(c) || info.pinyin.is_empty() {
+        let t_all = std::time::Instant::now();
+        let d = dict();
+        let mut tmp: HashMap<String, Vec<(u32, &str)>> = HashMap::new();
+        for e in &d.entries {
+            // 汉字单字 UTF-8 长度为 3（基本区等）或 4（扩展区）；直接跳过其余（纯拼音词）
+            if e.w_len != 3 && e.w_len != 4 {
                 continue;
             }
-            for p in info.pinyin.split(',') {
+            let w = d.word_of(e);
+            let mut cs = w.chars();
+            let Some(c) = cs.next() else { continue };
+            if cs.next().is_some() || !is_han_char(c) || e.py_len == 0 {
+                continue;
+            }
+            for p in d.pinyin_of(e).split(',') {
                 if !is_syllable(p) {
                     continue;
                 }
                 tmp.entry(canonical_syllable(p).to_string())
                     .or_default()
-                    .push((info.freq, w.clone()));
+                    .push((e.freq, w));
             }
         }
-        tmp.into_iter()
+        let out: HashMap<String, Vec<String>> = tmp
+            .into_iter()
             .map(|(k, mut v)| {
-                v.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                v.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
                 v.dedup_by(|a, b| a.1 == b.1);
-                (k, v.into_iter().map(|x| x.1).collect())
+                (k, v.into_iter().map(|x| x.1.to_string()).collect())
             })
-            .collect()
+            .collect();
+        if std::env::var_os("ZIME_PROF").is_some() {
+            crate::log(&format!(
+                "correct: char_index built syls={} ms={:.1}",
+                out.len(),
+                t_all.elapsed().as_secs_f64() * 1000.0
+            ));
+        }
+        out
     })
 }
 
@@ -187,9 +663,17 @@ fn char_index() -> &'static HashMap<String, Vec<String>> {
 /// 模糊音/邻键纠错候选），`None` 未知（词典查不到该词或该词读音不可用）。
 /// 只在全拼方案调用；拼写会先去掉撇号等非字母数字字符再与词典读音比较。
 pub fn pinyin_matches(word: &str, spelling: &str) -> Option<bool> {
-    let info = info_map().get(word)?;
-    if info.pinyin.is_empty() {
-        return None;
+    let pinyin = dict().pinyin(word)?;
+    // 热路径通常已经是纯小写字母数字的拼写：零分配直接比较；
+    // 只有含大写/分隔符（需要清洗）或 lue/nue 别名（需要按音节归一）时才构造规范形。
+    if !spelling.is_empty()
+        && spelling.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        if spelling.contains("lue") || spelling.contains("nue") {
+            let want = canonical_spelling(spelling);
+            return Some(pinyin.split(',').any(|p| p == want));
+        }
+        return Some(pinyin.split(',').any(|p| p == spelling));
     }
     let want: String = spelling
         .chars()
@@ -200,7 +684,7 @@ pub fn pinyin_matches(word: &str, spelling: &str) -> Option<bool> {
         return None;
     }
     let want = canonical_spelling(&want);
-    Some(info.pinyin.split(',').any(|p| p == want))
+    Some(pinyin.split(',').any(|p| p == want))
 }
 
 /// 模糊音折叠器：把词典读音与输入拼写按当前模糊规则归一到同一「规范形」再比较，
@@ -221,7 +705,14 @@ pub struct FuzzyFold {
 impl FuzzyFold {
     /// 从配置里的逗号分隔模糊音代码构造折叠器（空串 / 未知代码 → 恒等折叠）。
     pub fn from_csv(csv: &str) -> Self {
+        let csv = csv.trim();
+        if csv.is_empty() {
+            return Self::default();
+        }
         let codes: Vec<&str> = csv.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+        if codes.is_empty() {
+            return Self::default();
+        }
         let has = |xs: &[&str]| codes.iter().any(|c| xs.contains(c));
         FuzzyFold {
             zh_z: has(&["zh=z", "zh-z", "z-zh", "zcs"]),
@@ -293,11 +784,11 @@ impl FuzzyFold {
 
     /// 候选词读音是否与（已折叠的）拼写匹配：`Some(true)` 一致，`Some(false)` 不一致，`None` 未知。
     pub fn matches_folded(&self, word: &str, folded_want: &str) -> Option<bool> {
-        let info = info_map().get(word)?;
-        if info.pinyin.is_empty() || folded_want.is_empty() {
+        let pinyin = dict().pinyin(word)?;
+        if folded_want.is_empty() {
             return None;
         }
-        Some(info.pinyin.split(',').any(|p| self.fold_pinyin(p) == folded_want))
+        Some(pinyin.split(',').any(|p| self.fold_pinyin(p) == folded_want))
     }
 }
 

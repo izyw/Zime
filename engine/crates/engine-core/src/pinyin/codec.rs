@@ -89,11 +89,28 @@ pub fn decode(raw: &str, kind: CodecKind, max_paths: usize) -> Vec<SyllablePath>
     let n = chars.len() / 2;
     let mut options: Vec<(&[u16], u32)> = Vec::with_capacity(n);
     for k in 0..n {
-        let key = ((chars[2 * k].1 as u16) << 8) | chars[2 * k + 1].1 as u16;
-        match t.decode.get(&key) {
-            Some(list) => options.push((list.as_slice(), chars[2 * k + 1].0 + 1)),
-            None => return Vec::new(),
-        }
+        let first = chars[2 * k].1;
+        let second = chars[2 * k + 1].1;
+        let key = ((first as u16) << 8) | second as u16;
+        let list = match t.decode.get(&key) {
+            Some(list) => list,
+            None => {
+                // 兼容：j/q/x/y 后误按全拼敲 u（应为 ü 键）时，按方案换成各自的 ü 键再查一次
+                // （自然码/小鹤 v，微软 y）。如自然码 `igxu` → cheng + xu（「程序」）。
+                // 原码在表内时保持原义优先（lu/lv 等本就有独立键位，不参与替换）。
+                let alt = if matches!(first, b'j' | b'q' | b'x' | b'y') && second == b'u' {
+                    let u_key = if kind == CodecKind::DoublePinyinMs { b'y' } else { b'v' };
+                    t.decode.get(&(((first as u16) << 8) | u_key as u16))
+                } else {
+                    None
+                };
+                match alt {
+                    Some(list) => list,
+                    None => return Vec::new(),
+                }
+            }
+        };
+        options.push((list.as_slice(), chars[2 * k + 1].0 + 1));
     }
     fn go(
         options: &[(&[u16], u32)],
@@ -228,6 +245,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn decode_accepts_full_pinyin_u_for_umlaut_after_j_q_x_y() {
+        // 三套方案：j/q/x/y 后误按全拼 u 都按本方案 ü 键回退解出正确音节
+        for kind in [
+            CodecKind::DoublePinyinZiran,
+            CodecKind::DoublePinyinMs,
+            CodecKind::DoublePinyinXiaohe,
+        ] {
+            for (raw, want) in [("ju", "ju"), ("qu", "qu"), ("xu", "xu"), ("yu", "yu")] {
+                assert_eq!(seqs(&decode(raw, kind, 8)), vec![vec![want]], "kind={kind:?} raw={raw}");
+            }
+            // 多音节混合：自然码 ig = cheng，xu 回退为 xv → 程序
+            if kind == CodecKind::DoublePinyinZiran {
+                assert_eq!(seqs(&decode("igxu", kind, 8)), vec![vec!["cheng", "xu"]]);
+            }
+        }
+        // 原码在表内时不被替换：lu 仍是 lu（不是 lv），lv 仍是 lv
+        let z = CodecKind::DoublePinyinZiran;
+        assert_eq!(seqs(&decode("lu", z, 8)), vec![vec!["lu"]]);
+        assert_eq!(seqs(&decode("lv", z, 8)), vec![vec!["lv"]]);
+        // 不满足条件仍返回空
+        assert!(decode("bb", z, 8).is_empty());
     }
 
     #[test]

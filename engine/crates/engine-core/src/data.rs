@@ -33,10 +33,14 @@ pub const LEX_KEY_REC_LEN: usize = 8;
 pub const LEX_ENTRY_LEN: usize = 5;
 /// 词记录 6 字节：文本偏移 u32 | 字节长度 u8 | flags u8。
 pub const LEX_WORD_REC_LEN: usize = 6;
-/// 桶槽 4 字节：key_idx + 1（低 24 位，0 为空槽）| 8 位键哈希标签（高 8 位）。
-/// 标签用于在探测链上跳过绝大多数不匹配的键记录/键区读取。
+/// 桶槽 4 字节：key_idx + 1（低 21 位，0 为空槽）| 11 位键哈希标签（高 11 位）。
+/// 标签用于在探测链上跳过绝大多数不匹配的键记录/键区读取；11 位标签把标签误配率
+/// 从 8 位的 1/256 降到 1/2048，使桶数可从 1.6× 收紧到 1.33× 而键页触达不增。
 pub const LEX_BUCKET_SLOT_LEN: usize = 4;
-pub const LEX_BUCKET_IDX_MASK: u32 = 0x00FF_FFFF;
+pub const LEX_BUCKET_IDX_BITS: u32 = 21;
+pub const LEX_BUCKET_IDX_MASK: u32 = (1 << LEX_BUCKET_IDX_BITS) - 1;
+pub const LEX_BUCKET_TAG_SHIFT: u32 = LEX_BUCKET_IDX_BITS;
+pub const LEX_BUCKET_TAG_MASK: u32 = (1 << (32 - LEX_BUCKET_IDX_BITS)) - 1;
 pub const LEX_WORD_SINGLE_FLAG: u8 = 1;
 /// 紧凑键记录位域上限（编码端校验）。
 pub const LEX_KEY_MAX_ARENA_BYTES: usize = (1 << 25) * 2;
@@ -44,7 +48,7 @@ pub const LEX_KEY_MAX_ENTRIES: usize = 1 << 22;
 pub const LEX_KEY_MAX_ENTRY_LEN: usize = 0xFF;
 pub const LEX_KEY_MAX_LEN: usize = 0x3F;
 pub const LEX_WORD_MAX_TEXT_BYTES: usize = 0xFF;
-pub const LEX_MAX_KEYS_PER_SLOT: usize = (1 << 24) - 1;
+pub const LEX_MAX_KEYS_PER_SLOT: usize = (1 << LEX_BUCKET_IDX_BITS) - 1;
 /// 条目位域上限：word_id 22 位、分值 18 位（非负）。
 pub const LEX_MAX_WORDS: usize = 1 << 22;
 pub const LEX_MAX_ENTRY_SCORE: u32 = (1 << 18) - 1;
@@ -445,13 +449,13 @@ impl Lex {
         }
         let bc = self.bucket_count as usize;
         let mut slot = (h1 as usize) % bc;
-        let tag = (h1 >> 24) as u8;
+        let tag = (h1 >> LEX_BUCKET_TAG_SHIFT) & LEX_BUCKET_TAG_MASK;
         for _ in 0..bc {
             let v = self.bucket(slot);
             if v == 0 {
                 break;
             }
-            if (v >> 24) as u8 == tag {
+            if (v >> LEX_BUCKET_TAG_SHIFT) == tag {
                 let key_idx = ((v & LEX_BUCKET_IDX_MASK) - 1) as usize;
                 if key_idx < self.key_count as usize {
                     if let Some((koff, klen, eoff, elen)) = self.key_rec(key_idx) {
@@ -718,8 +722,6 @@ struct WorkspaceInner {
     data_version: DataVersion,
     /// v 面板符号分类（首次 `symbol_categories()` 时从 `symbols.bin` 懒解析）。
     symbol_cats: OnceLock<Vec<crate::types::SymbolCategory>>,
-    /// Emoji 附加表（首次 `emoji_value()` 时从 `emoji.bin` 懒构建；`emoji` 选项关闭时不触发）。
-    emoji_map: OnceLock<HashMap<String, String>>,
 }
 
 #[allow(unsafe_code)]
@@ -832,7 +834,6 @@ impl Workspace {
                     tool: manifest.tool,
                 },
                 symbol_cats: OnceLock::new(),
-                emoji_map: OnceLock::new(),
             }),
         })
     }
@@ -915,13 +916,9 @@ impl Workspace {
     }
 
     /// Emoji 附加变换：词在 `emoji.bin` 中有映射则返回「词 + 空格 + emoji」文本。
-    /// 仅在 `SessionOptions.emoji` 打开时才会被流水线调用（关闭时不构建索引）。
+    /// 零堆分配：直接在 mmap 字节上二分（`emoji.bin` v2 偏移表），不构建堆索引。
     pub(crate) fn emoji_value(&self, key: &str) -> Option<&str> {
-        let map = self.inner.emoji_map.get_or_init(|| match self.emoji_data() {
-            Some(data) => crate::symbols::parse_emoji_map(data).unwrap_or_default(),
-            None => HashMap::new(),
-        });
-        map.get(key).map(|s| s.as_str())
+        crate::symbols::lookup_emoji(self.emoji_data()?, key)
     }
 }
 

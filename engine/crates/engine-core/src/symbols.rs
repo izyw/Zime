@@ -6,8 +6,6 @@
 //!
 //! 本模块不做 IO；仅解析字节切片并做纯函数查询/分页。
 
-use std::collections::HashMap;
-
 use crate::data::Workspace;
 use crate::types::{SymbolCategory, SymbolItem};
 
@@ -15,8 +13,12 @@ use crate::types::{SymbolCategory, SymbolItem};
 pub const SYMBOLS_MAGIC: [u8; 4] = *b"ZSYM";
 pub const SYMBOLS_VERSION: u32 = 1;
 /// `emoji.bin` 魔数与版本（小端）。
+/// v2 布局：`ZEMJ` + u32 ver(2) + u32 条数 + 条数 × u32 记录偏移（相对文件起点，升序）
+/// + 记录区（每条：u16 长词、u16 长「词 + 空格 + emoji」附加文本）；键按 UTF-8 字节序升序。
 pub const EMOJI_MAGIC: [u8; 4] = *b"ZEMJ";
-pub const EMOJI_VERSION: u32 = 1;
+pub const EMOJI_VERSION: u32 = 2;
+/// `emoji.bin` 头部定长部分（magic + ver + count）。
+const EMOJI_HEADER_LEN: usize = 12;
 
 /// 文本是否含表情类（Emoji）字符：覆盖 emoji 主区、杂项/装饰符号区、星形补充与变体选择符 /
 /// 键帽 / ZWJ 组合符；不含箭头、几何图形等文本符号（与宿主 `symbols.rs` 判定一致）。
@@ -139,17 +141,50 @@ pub(crate) fn parse_categories(data: &[u8]) -> Option<Vec<SymbolCategory>> {
     Some(cats)
 }
 
-/// 解析 `emoji.bin` 为 词 →「词 + 空格 + emoji」映射（仅 `emoji` 选项打开时懒构建）。
-pub(crate) fn parse_emoji_map(data: &[u8]) -> Option<HashMap<String, String>> {
-    let mut pos = check_header(data, &EMOJI_MAGIC, EMOJI_VERSION)?;
-    let n = rd_u32(data, &mut pos)? as usize;
-    let mut map = HashMap::with_capacity(n.min(65536));
-    for _ in 0..n {
-        let key = rd_str(data, &mut pos)?.to_string();
-        let text = rd_str(data, &mut pos)?.to_string();
-        map.insert(key, text);
+/// 按偏移表随机读取第 `idx` 条 `emoji.bin` 记录，返回（词、附加文本）。
+fn emoji_record_at<'a>(data: &'a [u8], count: usize, idx: usize) -> Option<(&'a str, &'a str)> {
+    if idx >= count {
+        return None;
     }
-    Some(map)
+    let table_end = EMOJI_HEADER_LEN.checked_add(count.checked_mul(4)?)?;
+    let off_pos = EMOJI_HEADER_LEN.checked_add(idx.checked_mul(4)?)?;
+    let b = data.get(off_pos..off_pos.checked_add(4)?)?;
+    let off = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
+    if off < table_end || off >= data.len() {
+        return None;
+    }
+    let mut pos = off;
+    let key = rd_str(data, &mut pos)?;
+    let text = rd_str(data, &mut pos)?;
+    Some((key, text))
+}
+
+/// 在 `emoji.bin` 中按词查「词 + 空格 + emoji」附加文本（零堆分配：直接在 mmap 字节上二分）。
+/// 数据无效 / 版本不符 / 未命中均返回 None。
+pub(crate) fn lookup_emoji<'a>(data: &'a [u8], key: &str) -> Option<&'a str> {
+    if data.len() < EMOJI_HEADER_LEN || &data[0..4] != &EMOJI_MAGIC {
+        return None;
+    }
+    let ver = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+    if ver != EMOJI_VERSION {
+        return None;
+    }
+    let count = u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize;
+    let table_end = EMOJI_HEADER_LEN.checked_add(count.checked_mul(4)?)?;
+    if table_end > data.len() {
+        return None;
+    }
+    let (mut lo, mut hi) = (0usize, count);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let (k, t) = emoji_record_at(data, count, mid)?;
+        match k.cmp(key) {
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+            std::cmp::Ordering::Equal => return Some(t),
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -194,10 +229,18 @@ mod tests {
         out.extend_from_slice(&EMOJI_MAGIC);
         out.extend_from_slice(&EMOJI_VERSION.to_le_bytes());
         out.extend_from_slice(&2u32.to_le_bytes());
-        put_str(&mut out, "微笑");
-        put_str(&mut out, "微笑 😊");
-        put_str(&mut out, "你好");
-        put_str(&mut out, "你好 👋");
+        // 键按 UTF-8 字节序：「你好」<「微笑」；偏移表指向紧随其后的记录区
+        let (k1, t1) = ("你好", "你好 👋");
+        let (k2, t2) = ("微笑", "微笑 😊");
+        let base = 12 + 2 * 4;
+        let off1 = base;
+        let off2 = base + 2 + k1.len() + 2 + t1.len();
+        out.extend_from_slice(&(off1 as u32).to_le_bytes());
+        out.extend_from_slice(&(off2 as u32).to_le_bytes());
+        put_str(&mut out, k1);
+        put_str(&mut out, t1);
+        put_str(&mut out, k2);
+        put_str(&mut out, t2);
         out
     }
 
@@ -227,12 +270,25 @@ mod tests {
     }
 
     #[test]
-    fn emoji_map_and_detect() {
-        let map = parse_emoji_map(&sample_emoji()).expect("map");
-        assert_eq!(map.get("微笑").map(|s| s.as_str()), Some("微笑 😊"));
-        assert_eq!(map.get("你好").map(|s| s.as_str()), Some("你好 👋"));
-        assert_eq!(map.get("缺"), None);
-        assert!(parse_emoji_map(&sample_symbols()).is_none());
+    fn emoji_lookup_and_detect() {
+        let data = sample_emoji();
+        assert_eq!(lookup_emoji(&data, "你好"), Some("你好 👋"));
+        assert_eq!(lookup_emoji(&data, "微笑"), Some("微笑 😊"));
+        assert_eq!(lookup_emoji(&data, "缺"), None);
+        assert_eq!(lookup_emoji(&data, "你好吗"), None);
+        assert_eq!(lookup_emoji(&sample_symbols(), "微笑"), None);
+        // 版本不符 / 截断 / 偏移越界 / 条数越界：不 panic，返回 None
+        let mut old = data.clone();
+        old[4..8].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(lookup_emoji(&old, "微笑"), None);
+        assert_eq!(lookup_emoji(&data[..data.len() - 2], "微笑"), None);
+        let mut bad = data.clone();
+        bad[12..16].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(lookup_emoji(&bad, "你好"), None);
+        let mut huge = data.clone();
+        huge[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(lookup_emoji(&huge, "微笑"), None);
+        assert_eq!(lookup_emoji(&data[..4], "微笑"), None);
 
         // 与宿主 symbols.rs 一致的表情判定
         assert!(is_emoji_text("😊"));
