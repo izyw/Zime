@@ -2474,7 +2474,7 @@ fn rank_items(spelling: &str, items: &[String], orig: &[usize]) -> (Vec<String>,
     // 只读一次配置：双拼的拼写是键位码，先解码成规范音节再参与音节计数与拼音匹配
     // （未解码会按全拼切分键串，音节数失真，词/字层级错位）；全拼/模糊口径不变。
     let t = std::time::Instant::now();
-    let cfg = load_config();
+    let cfg = load_config_fast();
     let dp_paths = correct::dp_syllable_paths(&cfg.schema, spelling);
     let is_dp = !dp_paths.is_empty();
     let dp_want: Vec<String> = dp_paths.iter().map(|p| p.concat()).collect();
@@ -3631,8 +3631,8 @@ fn engine_candidates(spelling: &str) -> (Vec<String>, &'static str, usize, bool)
                     }
                 }
                 let t_lp = std::time::Instant::now();
-                let schema_now = load_config().schema.clone();
-                let st = long_pieces_for(&schema_now, &eff, &c.items, &shown_now).map(|(syls, pieces)| {
+                let cfg_now = load_config_fast();
+                let st = long_pieces_for(&cfg_now.schema, &eff, &c.items, &shown_now).map(|(syls, pieces)| {
                     // pieces 已按 exclude（即 shown_now）过滤且内部去重，直接追加；
                     // 原来逐项线性 contains 在长输入（上千补充字）下是 O(n²)。
                     shown_now.reserve(pieces.len());

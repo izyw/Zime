@@ -361,3 +361,44 @@
 - **候选池探针**（`probe_new_pool.py`，见 §14.3 表）：新端 a 327（47 页）、de 326（47）、e 360（52）、o 322（46）、ni 85（13）、wo 121（18）、yi 148（21）、shi 115（17）、hao 28（4）、ai 60（9），各拼写跨页 `dup=0`；多音节 nihao 59、shijie 165、tianqi 129、xuexiao 91；恢复常驻服务正常。
 - **双拼探针**（`probe_dp.py`，`dp_new.out`）：自然码 / 微软 / 小鹤 21 词首页全对，`RESTORE normal alive: True`。
 - **文档同步**：`api-v0.md §7.1`（前缀补全三口径与 `SHORT_ENGLISH_PREFIX_BASE`）、`§7.6`（`DIRECT_FULL_WORD=64`）、`§7.10`（候选池宽度与双拼排序口径）、§12 变更记录追加；`engine/README.md` 性能摘要；`CHANGELOG.md [未发布]` 第 13 条（#24 第二轮）；本报告 §14。数据格式未变（改动全在查询端与宿主，`E:/test/engine/data` sha256 `0663f4e4…26e0` 无需重建）。
+
+## 15. 第三轮性能优化：宿主每键开销与旧引擎全面对比（2026-12-29，不升版本号）
+
+按「全方位检测新引擎与最后一版旧引擎（librime 1.6.7 构建）的速度对比、找出可继续优化点并实施」执行。引擎侧本轮零改动（一次 `pipeline.rs` 哈希桶换 FxHash 的尝试经基准复测无收益且确认受机器时段漂移干扰，已回退未保留）；收益全部来自宿主热路径，改动只在 `crates/zime-server/src/{window.rs,main.rs,bar.rs}`。
+
+### 15.1 对比结果（`probe_rime_vs_native.py`、`prog_typing.py`，高性能电源）
+
+| 指标 | 旧 rime | 新引擎 | 对比 |
+|---|---:|---:|---|
+| HELLO（冷启动建连） | 156.3 ms | 95.8 ms | 1.63× 快 |
+| 首个 CAND 就绪 | 155.650 ms | 0.710 ms | 约 219× 快 |
+| 稳态 PSS | 447.6 MB | 51.3 MB | −88.5% |
+| CAND `ni` P50/P99 | 0.258/0.492 ms | 0.049/0.110 ms | 约 5.3× / 4.5× |
+| CAND `nihao` P50/P99 | 0.303/0.590 ms | 0.076/0.152 ms | 约 4.0× / 3.9× |
+| CAND `shijie` P50/P99 | 0.428/0.807 ms | 0.084/0.205 ms | 约 5.1× / 3.9× |
+| CAND `zhongguo` P50/P99 | 0.408/0.821 ms | 0.112/0.243 ms | 约 3.6× / 3.4× |
+| CAND 长串 `jintiantianqihenhao` P50/P99 | 0.586/1.088 ms | 0.246/0.439 ms | 约 2.4× / 2.5× |
+| FLIP P50/P99 | 0.179/1.053 ms | 0.047/0.095 ms | 约 3.8× / 11.1× |
+| PING P50/P99 | 0.022/0.046 ms | 0.014/0.028 ms | 约 1.6× / 1.6× |
+| batch 188 例均值 | 5.181 ms/req | 2.825 ms/req | 1.83× 快 |
+| 逐键（真实打字，2000 键）P50/P99 | 0.757/2.698 ms | 0.284/0.762 ms | 约 2.7× / 3.5× |
+| 每词首键 P50/P99 | 0.377/0.800 ms | 0.177/0.578 ms | 约 2.1× / 1.4× |
+| 每词末键 P50/P99 | 0.765/1.258 ms | 0.361/0.921 ms | 约 2.1× / 1.4× |
+| COMMIT P50/P99 | 2.205/6.093 ms | 0.721/2.143 ms | 约 3.1× / 2.8× |
+
+### 15.2 宿主逐键归因（`ZIME_PROF`，1200 键逐键输入）
+
+- 改前：CAND 总耗时 212–347 µs（两轮波动）；其中 `engine_candidates` 127–258 µs（含 `eng_query` 100–231 µs、`long_pieces` 13.4–13.5 µs、`page_items` 9.3 µs）；`win_show` 80.5–82.1 µs，拆解为 `win_lock` 0.71 µs + `win_caret` 0.05 µs + **`win_post` 77.57 µs** —— 瓶颈是 `PostMessageW(WM_APP_REFRESH)` 本身；`bar` 1.0–1.3 µs；1200 键平均 0.294 ms/step。
+- 四项实施与结果：
+  1. **`window.rs` 状态共享引用**：`State` 的 `spelling: Arc<str>`、`items: Arc<[String]>`、`layout: Arc<Layout>`；paint/measure 不再持锁克隆整页字符串与布局，`measure` 结果 `Arc::new`，内容未变（`Arc::ptr_eq`）直接复用布局。
+  2. **`window.rs` 刷新消息合并**：新增 `REFRESH_PENDING` 原子标志与 `post_refresh()`，窗口线程忙时 `WM_APP_REFRESH` 只保留一条待处理；投递失败或窗口句柄不可用时回滚标志；`show`/`update_items`/`refresh`/`hide` 四处统一走 `post_refresh()`。
+  3. **`main.rs` 热路径配置读取**：`rank_items` 与 `engine_candidates`（`long_pieces_for`）改用 `load_config_fast()`（50 ms stat 窗口缓存），不再每键重读配置并克隆 schema。
+  4. **`bar.rs` 输入通知快速路径**：`note_input` 在「状态栏已可见、未手动隐藏、前台非全屏、定时器状态正常」时只更新 `LAST_INPUT`，不再每键 `PostMessageW(WM_APP_INPUT)` 唤醒状态栏线程；新增 `HIDE_TIMER_ARMED`/`HIDE_SOON_ARMED` 跟踪自动隐藏与短延迟定时器（各 `SetTimer`/`KillTimer` 处维护），需窗口动作（不可见 / 手动隐藏 / 全屏 / 定时器待挂）时才走消息。
+- 改后同口径（两轮）：**CAND 总耗时 145.55/145.79 µs**（约 −31%～−58%，取改前均值 212→146 约 −31%）；`engine_candidates` 118.19/117.49 µs；`eng_query` 92.50/92.18 µs；**`win_show` 19.83/20.27 µs**（`win_post` 18.87/19.34 µs）；`page_items` 8.36/8.54 µs；`long_pieces` 13.45/13.03 µs；`bar` 1.25/1.60 µs；1200 键平均 0.293–0.294 ms/step。临时剖析埋点清理后复测：`prog_typing.py` 新引擎逐键 P50/P99 0.284/0.762 ms、COMMIT P50/P99 0.721/2.143 ms，常驻服务自动恢复。
+
+### 15.3 验证与收尾
+
+- **宿主测试**：`cargo test --release --offline --workspace` **217 passed / 0 failed**（engine-core 55、contract 23、zime-server 95、zime-settings 15、zime-voice 20、zime-reg 3、zime-setup 4、zime-bench 2，另 2 个空套件）；`zime-server` release 重建 0 警告。
+- **引擎零改动**：`engine/` 工作树无改动；`zime-engine` 独立仓无改动；`engine-bench --gate docs/engine/baseline/perf-v1.6.7.json --repeats 3` 退出码 0、预算判定通过（B1 P50/P99 0.0211/0.2578 ms、B2 Text 0.0314/0.3667 ms、B3 双拼短词 0.0083/0.1298 ms、`Session::new` 0.0131/0.0249 ms、open→首候选 P50/P99 0.3629/0.7041 ms）；`engine-cli batch` 1544 例 0 失败，连续两次输出逐字节一致（`SELF_DETERMINISTIC`）。
+- **文档**：本报告 §15；`CHANGELOG.md [未发布]` 第 14 条；`api-v0.md`、`design.md`、`engine/README.md` 不涉改（引擎 API/数据/算法未变）。
+- **收尾**：常驻安装版服务恢复（`HELLO` / `CAND nihao` 正常），电源保持高性能不还原；不升版本号（下一版仍 `1.6.8`）。

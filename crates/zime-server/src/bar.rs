@@ -367,6 +367,10 @@ static HIDE_FULLSCREEN: AtomicBool = AtomicBool::new(true);
 static HIDE_SECS: AtomicU64 = AtomicU64::new(HIDE_SECS_DEFAULT as u64);
 /// 最近一次输入活动（或手动显示状态栏）的时刻；自动隐藏从这一刻起算。
 static LAST_INPUT: Mutex<Option<Instant>> = Mutex::new(None);
+/// 自动隐藏定时器是否正挂在这个窗口上（仅窗口线程改；`note_input` 快速路径读取）。
+static HIDE_TIMER_ARMED: AtomicBool = AtomicBool::new(false);
+/// 「切走输入法短延迟收起」定时器是否正挂着（同上）。
+static HIDE_SOON_ARMED: AtomicBool = AtomicBool::new(false);
 /// 启动时的初始位置（None = 用默认位置：右下角、任务栏上方）。
 static START_POS: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 /// 点击回调：由 main 注入，内部改引擎 option / 配置并落盘，返回切换后的状态。
@@ -1034,6 +1038,7 @@ fn show_bar(h: HWND) {
 /// 前台是全屏应用（游戏 / 全屏视频）时暂不显示状态栏，避免压在画面上。
 unsafe fn touch_input(h: HWND) {
     let _ = KillTimer(Some(h), HIDE_SOON_TIMER);
+    HIDE_SOON_ARMED.store(false, Ordering::SeqCst);
     if let Ok(mut g) = LAST_INPUT.lock() {
         *g = Some(Instant::now());
     }
@@ -1054,6 +1059,7 @@ unsafe fn touch_input(h: HWND) {
 /// 关闭自动隐藏、被手动隐藏、或尚无输入记录时不挂；剩余时间取整到毫秒、最小 1ms。
 unsafe fn arm_hide_timer(h: HWND) {
     let _ = KillTimer(Some(h), HIDE_TIMER);
+    HIDE_TIMER_ARMED.store(false, Ordering::SeqCst);
     // 语音会话进行中保持显示（麦克风高亮），等会话结束再按等待时长计时
     if !AUTO_HIDE.load(Ordering::SeqCst)
         || USER_HIDDEN.load(Ordering::SeqCst)
@@ -1068,12 +1074,14 @@ unsafe fn arm_hide_timer(h: HWND) {
     let elapsed_ms = last.elapsed().as_millis().min(u64::MAX as u128) as u64;
     let remain = need_ms.saturating_sub(elapsed_ms).max(1).min(u32::MAX as u64) as u32;
     let _ = SetTimer(Some(h), HIDE_TIMER, remain, None);
+    HIDE_TIMER_ARMED.store(true, Ordering::SeqCst);
 }
 
 /// 窗口线程内：自动隐藏定时器到期。鼠标正悬停 / 按下 / 拖动状态栏时先不收起（0.8 秒后再看），
 /// 确实已超过等待时长才隐藏；期间有新输入会重挂计时，这里按最后输入时刻再确认一次。
 unsafe fn on_hide_timer(h: HWND) {
     let _ = KillTimer(Some(h), HIDE_TIMER);
+    HIDE_TIMER_ARMED.store(false, Ordering::SeqCst);
     if !AUTO_HIDE.load(Ordering::SeqCst)
         || USER_HIDDEN.load(Ordering::SeqCst)
         || VOICE_ON.load(Ordering::SeqCst)
@@ -1086,6 +1094,7 @@ unsafe fn on_hide_timer(h: HWND) {
     });
     if busy {
         let _ = SetTimer(Some(h), HIDE_TIMER, 800, None);
+        HIDE_TIMER_ARMED.store(true, Ordering::SeqCst);
         return;
     }
     let Some(last) = LAST_INPUT.lock().ok().and_then(|g| *g) else {
@@ -1217,6 +1226,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 tip_hide(h);
                 let _ = ShowWindow(h, SW_HIDE);
                 let _ = KillTimer(Some(h), HIDE_TIMER);
+                HIDE_TIMER_ARMED.store(false, Ordering::SeqCst);
             } else if AUTO_HIDE.load(Ordering::SeqCst)
                 && IsWindowVisible(h).as_bool()
                 && !USER_HIDDEN.load(Ordering::SeqCst)
@@ -1224,14 +1234,17 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 arm_hide_timer(h);
             } else {
                 let _ = KillTimer(Some(h), HIDE_TIMER);
+                HIDE_TIMER_ARMED.store(false, Ordering::SeqCst);
             }
             LRESULT(0)
         }
         // 切走输入法：短延迟后收起；期间若收到新的输入活动（touch_input）会撤销
         WM_APP_HIDE_SOON => {
             let _ = KillTimer(Some(h), HIDE_SOON_TIMER);
+            HIDE_SOON_ARMED.store(false, Ordering::SeqCst);
             if !USER_HIDDEN.load(Ordering::SeqCst) && IsWindowVisible(h).as_bool() {
                 let _ = SetTimer(Some(h), HIDE_SOON_TIMER, HIDE_SOON_MS, None);
+                HIDE_SOON_ARMED.store(true, Ordering::SeqCst);
             }
             LRESULT(0)
         }
@@ -1329,8 +1342,10 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 on_hide_timer(h);
             } else if wparam.0 == HIDE_SOON_TIMER {
                 let _ = KillTimer(Some(h), HIDE_SOON_TIMER);
+                HIDE_SOON_ARMED.store(false, Ordering::SeqCst);
                 // 延迟期间没有新输入活动 / 重新激活：确实切走了输入法，收起状态栏
                 let _ = KillTimer(Some(h), HIDE_TIMER);
+                HIDE_TIMER_ARMED.store(false, Ordering::SeqCst);
                 tip_hide(h);
                 let _ = ShowWindow(h, SW_HIDE);
             }
@@ -1488,12 +1503,28 @@ pub fn hide_soon() {
 }
 
 /// 记录一次输入活动：状态栏立即显示（手动热键隐藏的除外），并把自动隐藏计时重置为等待时长。
-/// 任意线程可调用；窗口操作投递到状态栏窗口线程执行。
+/// 任意线程可调用；需要窗口动作时投递到状态栏窗口线程执行。
+///
+/// 快速路径：状态栏已可见、未被手动隐藏、前台不是全屏应用，且自动隐藏/短延迟收起定时器
+/// 状态正常时，只需刷新最后输入时刻——自动隐藏定时器到期会按 LAST_INPUT 重新判断并续期，
+/// 不必每键唤醒状态栏线程重做 ShowWindow/SetWindowPos/raise_topmost。
 pub fn note_input() {
-    if let Some(h) = hwnd() {
-        unsafe {
-            let _ = PostMessageW(Some(h), WM_APP_INPUT, WPARAM(0), LPARAM(0));
+    let Some(h) = hwnd() else { return };
+    let needs_window_thread = unsafe {
+        !IsWindowVisible(h).as_bool()
+            || USER_HIDDEN.load(Ordering::SeqCst)
+            || foreground_is_fullscreen()
+            || HIDE_SOON_ARMED.load(Ordering::SeqCst)
+            || (AUTO_HIDE.load(Ordering::SeqCst) && !HIDE_TIMER_ARMED.load(Ordering::SeqCst))
+    };
+    if !needs_window_thread {
+        if let Ok(mut g) = LAST_INPUT.lock() {
+            *g = Some(Instant::now());
         }
+        return;
+    }
+    unsafe {
+        let _ = PostMessageW(Some(h), WM_APP_INPUT, WPARAM(0), LPARAM(0));
     }
 }
 
@@ -1530,6 +1561,7 @@ pub fn toggle_visible() -> bool {
             let _ = ShowWindow(h, SW_HIDE);
             USER_HIDDEN.store(true, Ordering::SeqCst);
             let _ = KillTimer(Some(h), HIDE_TIMER);
+            HIDE_TIMER_ARMED.store(false, Ordering::SeqCst);
             false
         } else {
             USER_HIDDEN.store(false, Ordering::SeqCst);

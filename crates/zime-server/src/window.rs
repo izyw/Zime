@@ -25,8 +25,8 @@
 #![allow(non_snake_case)]
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
@@ -200,6 +200,22 @@ impl T {
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 static HWND_VAL: AtomicIsize = AtomicIsize::new(0);
+/// 已投递但尚未被窗口线程处理的刷新消息（合并重复投递：窗口线程忙时只保留一条）。
+static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
+/// 请求窗口线程按 STATE 刷新一次；已有未处理的刷新消息时不再重复投递。
+fn post_refresh() {
+    if REFRESH_PENDING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let Some(h) = hwnd() else {
+        REFRESH_PENDING.store(false, Ordering::SeqCst);
+        return;
+    };
+    let ok = unsafe { PostMessageW(Some(h), WM_APP_REFRESH, WPARAM(0), LPARAM(0)) }.is_ok();
+    if !ok {
+        REFRESH_PENDING.store(false, Ordering::SeqCst);
+    }
+}
 /// 点击翻页指示时的回调（由 main 注入，内部访问引擎并刷新窗口）。
 static FLIP_HOOK: Mutex<Option<fn(bool) -> bool>> = Mutex::new(None);
 /// 查询候选项是否手动置顶（由 main 注入；参数：实际拼写、候选词）。用于绘制钉子与预留宽度。
@@ -281,8 +297,8 @@ struct Layout {
 struct State {
     visible: bool,
     /// 当前候选对应的实际拼写（纠错后），随候选一起传入
-    spelling: String,
-    items: Vec<String>,
+    spelling: Arc<str>,
+    items: Arc<[String]>,
     selected: usize,
     page: usize,
     is_last: bool,
@@ -292,7 +308,7 @@ struct State {
     /// 单行形态（紧凑 / 折行）下用它把首选项词条中心对齐到拼音串正下方。
     cx: Option<i32>,
     sink: isize,
-    layout: Layout,
+    layout: Arc<Layout>,
     hover: Hit,
     pressed: Hit,
     /// 窗口是否持有键盘焦点（焦点态：选中项外圈 2px 朱砂环）
@@ -2296,12 +2312,12 @@ fn refresh_window() {
     sync_dpi_at(ax, ay);
     if layout_stale(&st) {
         let tm = std::time::Instant::now();
-        let l = measure(&st);
+        let l = Arc::new(measure(&st));
         t_measure = tm.elapsed().as_secs_f64() * 1000.0;
         if let Ok(mut g) = STATE.lock() {
             if let Some(s) = g.as_mut() {
-                if s.items == st.items {
-                    s.layout = l.clone();
+                if Arc::ptr_eq(&s.items, &st.items) || s.items == st.items {
+                    s.layout = Arc::clone(&l);
                 }
             }
         }
@@ -2484,6 +2500,7 @@ fn set_focused(on: bool) {
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_APP_REFRESH => {
+            REFRESH_PENDING.store(false, Ordering::SeqCst);
             refresh_window();
             LRESULT(0)
         }
@@ -2515,7 +2532,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             sync_dpi(h);
             if let Ok(mut g) = STATE.lock() {
                 if let Some(s) = g.as_mut() {
-                    s.layout = Layout::default();
+                    s.layout = Arc::default();
                 }
             }
             // 系统已按建议矩形改过窗口位置/尺寸：清位置缓存强制 refresh_window 重新摆放
@@ -2580,7 +2597,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                     // 布局还没算过（刚 show，刷新消息尚未处理）：这里补算一次，命中才准
                     if layout_stale(s) {
                         let l = measure(s);
-                        s.layout = l;
+                        s.layout = Arc::new(l);
                     }
                     let hit = hit_test(s, x, y);
                     let mut changed = hit != s.hover;
@@ -2641,7 +2658,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             }
             let mut probe = st.clone();
             if layout_stale(&probe) {
-                probe.layout = measure(&probe);
+                probe.layout = Arc::new(measure(&probe));
             }
             let hit = hit_test(&probe, x, y);
             if hit != Hit::None {
@@ -2689,7 +2706,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             }
             let mut probe = st.clone();
             if layout_stale(&probe) {
-                probe.layout = measure(&probe);
+                probe.layout = Arc::new(measure(&probe));
             }
             match hit_test(&probe, x, y) {
                 // 1) 点翻页指示：直接让服务翻页（不经过探针）
@@ -2749,7 +2766,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             if st.visible && !st.items.is_empty() {
                 let mut probe = st.clone();
                 if layout_stale(&probe) {
-                    probe.layout = measure(&probe);
+                    probe.layout = Arc::new(measure(&probe));
                 }
                 if let Hit::Item(i) = hit_test(&probe, x, y) {
                     // 不持 STATE 锁调 hook（菜单会重入消息循环，操作后刷新候选）
@@ -2824,7 +2841,7 @@ pub fn items() -> Vec<String> {
     STATE
         .lock()
         .ok()
-        .and_then(|g| g.as_ref().map(|s| s.items.clone()))
+        .and_then(|g| g.as_ref().map(|s| s.items.to_vec()))
         .unwrap_or_default()
 }
 
@@ -2898,8 +2915,8 @@ pub fn show(
     if let Ok(mut g) = STATE.lock() {
         *g = Some(State {
             visible: true,
-            spelling,
-            items,
+            spelling: spelling.into(),
+            items: items.into(),
             selected: 0,
             page,
             is_last,
@@ -2907,7 +2924,7 @@ pub fn show(
             y,
             cx,
             sink,
-            layout: Layout::default(),
+            layout: Arc::default(),
             hover: Hit::None,
             pressed: Hit::None,
             focused: false,
@@ -2915,24 +2932,20 @@ pub fn show(
         });
     }
     CARET.with(|c| c.set(true));
-    if let Some(h) = hwnd() {
-        unsafe {
-            let _ = PostMessageW(Some(h), WM_APP_REFRESH, WPARAM(0), LPARAM(0));
-        }
-    }
+    post_refresh();
 }
 
 /// 更新候选内容与页信息（翻页/右键菜单刷新时用），保持当前位置与可见状态。
 pub fn update_items(spelling: String, items: Vec<String>, page: usize, is_last: bool) {
     let changed = if let Ok(mut g) = STATE.lock() {
         if let Some(s) = g.as_mut() {
-            let c = s.items != items || s.spelling != spelling;
+            let c = s.items.as_ref() != items.as_slice() || s.spelling.as_ref() != spelling.as_str();
             // 翻页（页号变了且窗口已在显示）：下一帧做一次内容淡入，给翻页一个可见反馈
             if s.visible && s.page != page {
                 s.fade_in = true;
             }
-            s.spelling = spelling;
-            s.items = items;
+            s.spelling = spelling.into();
+            s.items = items.into();
             s.selected = 0;
             s.visible = true;
             s.page = page;
@@ -2940,7 +2953,7 @@ pub fn update_items(spelling: String, items: Vec<String>, page: usize, is_last: 
             s.hover = Hit::None;
             s.pressed = Hit::None;
             // 页信息会改变分页指示/多按钮位置，一律重算布局
-            s.layout = Layout::default();
+            s.layout = Arc::default();
             c
         } else {
             false
@@ -2950,11 +2963,7 @@ pub fn update_items(spelling: String, items: Vec<String>, page: usize, is_last: 
     };
     let _ = changed;
     CARET.with(|c| c.set(true));
-    if let Some(h) = hwnd() {
-        unsafe {
-            let _ = PostMessageW(Some(h), WM_APP_REFRESH, WPARAM(0), LPARAM(0));
-        }
-    }
+    post_refresh();
 }
 
 /// 同步键盘选中项（探针 ←/→ 移动选中时通过 `SEL` 命令调用）：只改高亮，不重置布局。
@@ -2982,14 +2991,10 @@ pub fn set_selected(idx: usize) {
 pub fn refresh() {
     if let Ok(mut g) = STATE.lock() {
         if let Some(s) = g.as_mut() {
-            s.layout = Layout::default();
+            s.layout = Arc::default();
         }
     }
-    if let Some(h) = hwnd() {
-        unsafe {
-            let _ = PostMessageW(Some(h), WM_APP_REFRESH, WPARAM(0), LPARAM(0));
-        }
-    }
+    post_refresh();
 }
 
 /// 隐藏候选窗（提交 / 取消 / 失活时调用）。本来就没显示时不再发刷新消息。
@@ -3010,11 +3015,7 @@ pub fn hide() {
     if !was_visible {
         return;
     }
-    if let Some(h) = hwnd() {
-        unsafe {
-            let _ = PostMessageW(Some(h), WM_APP_REFRESH, WPARAM(0), LPARAM(0));
-        }
-    }
+    post_refresh();
 }
 
 #[cfg(test)]
@@ -3031,16 +3032,23 @@ mod tests {
     fn hit_test_partial_rects_still_hits_visible_and_rejects_stale_layout() {
         let mut st = State::default();
         st.visible = true;
-        st.items = (1..=9).map(|i| i.to_string()).collect();
-        st.layout.kind = Kind::Double;
-        st.layout.items_len = 9;
-        st.layout.rects = (0..7).map(|i| r(i * 50, 0, i * 50 + 48, 30)).collect();
+        st.items = (1..=9).map(|i| i.to_string()).collect::<Vec<_>>().into();
+        {
+            let l = Arc::make_mut(&mut st.layout);
+            l.kind = Kind::Double;
+            l.items_len = 9;
+            l.rects = (0..7).map(|i| r(i * 50, 0, i * 50 + 48, 30)).collect();
+        }
         assert_eq!(hit_test(&st, 10, 10), Hit::Item(0));
         assert_eq!(hit_test(&st, 305, 15), Hit::Item(6));
         // 没有热区的项不命中
         assert_eq!(hit_test(&st, 400, 10), Hit::None);
         // 布局与当前 items 数量不再对应（过期）时不命中
-        st.items.push("x".into());
+        st.items = {
+            let mut v = st.items.to_vec();
+            v.push("x".into());
+            v.into()
+        };
         assert_eq!(hit_test(&st, 10, 10), Hit::None);
     }
 
