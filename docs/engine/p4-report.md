@@ -779,3 +779,12 @@ Emoji 候选形态：旧版会把 emoji 混进首页候选槽（`a` 首页第 5 
 - 性能：`engine-bench --gate --repeats 3` 退出 0——B1 P50/P99 0.0224/0.2608 ms、B2 长串 P99 0.3976 / 退格 P99 0.4083 ms、B3 短 0.1366 / 长 0.1084 ms、翻页选中 0.0250 ms、选项 0.1433 ms、Session::new 0.0214 ms、首步 0.2986 ms、open→首候选 0.8447 ms；PSS **25.3983 MB**（超 25 预算但在 1.2× 容差 30 内）、1 万词 28.3983 MB（预算 35 内）。
 - 部署：`deploy_169_data.py` 停服务 0.10 s → `zime-server.exe`（sha256 `ad388c55935000a4b1cc13709680ab6a4e8301d40129c4d392ea9eed2d21a4b5`）与 0.1.3 数据（manifest `90a4d316…`、lex `1bbfaf83…`）→ `HELLO OK 5 zime-server-1.6.9`；真机探针 `rq` 6 格式、`sj` 6 格式、`rl` 5 项、`rl20261230` 3 项、`rl202603` 2 项、`weilai` top1 未来。
 - 其他：发现电源方案被改回「节能」，已切回「高性能」并常驻；旧 `%LOCALAPPDATA%\Zime\rime`（74 MB，旧 rime 用户目录）已移至 `E:/test/temp-archive/zime-legacy-rime-user-20261230`；WSL rustup 安装完成（cargo/rustc 1.101.0、gcc/ld 就绪，未重拷最新源码复测 Linux）。
+
+## 25. V2.0.0 打包发布（2026-12-30，宿主 2.0.0 / 引擎 0.1.3）
+
+- 用户指定大版本 `2.0.0`（自研引擎正式发布里程碑，越过「逢九进一」默认规则：1.6.9 按规则本为 1.7.1）。
+- 版本：根 `Cargo.toml` `[workspace.package] version = "2.0.0"`（展示 `V2.0`，patch 为 0 省略 `.0`）；`zime-reg` 单测 `current_version_is_consistent` 的原断言 `starts_with("1.")` 泛化为「三段数字、主版本非 0」；`tools/regress.py` 默认握手期望改为 `2.0`（服务握手用 `display_version()`）。
+- 测试：宿主 `cargo test --release --workspace` **246/0**；覆盖安装后 `tools/regress.py --no-ui` **387/387 PASS**。
+- 打包：`python tools/pack.py --engine-data E:/test/engine/data` → `dist/Zime-2.0-setup.exe`（78,811,956 B，SHA-256 `003b7542aab1e13aae30ec1c9a1d45ea08cf7f06d85b0c957d27e56d9ddec66b`；载荷原始 169.0 MB → 压缩 74.4 MB + 安装器 0.72 MB）；README 进载荷做自引用脱敏，回填终包大小/SHA 后重打逐字节一致（可复现）。
+- 安装：`Zime-2.0-setup.exe /S /UPDATE` 4.0 s 完成；`C:\Program Files\Zime` 写入 `zime-server.exe`（sha256 `f4b729e6…`）、`zime-settings.exe`（`c62d3066…`）、0.1.3 引擎数据（`manifest.bin` `90a4d316…`）；`HELLO 5` → `OK 5 zime-server-2.0`；探针 `rq` 6 格式、`sj` 6 格式、`rl` 5 项（含全角月历）正常。
+- 发布：GitHub Release `v2.0.0`（make_latest=true）上传 `Zime-2.0-setup.exe` 与 `manifest.txt`；`manifest.txt` 的 `version=2.0.0`、`file=Zime-2.0-setup.exe`、`size=`、`sha256=` 与安装包一致。

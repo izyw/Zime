@@ -825,6 +825,14 @@ mod version_tests {
         // 版本号单真源：测试只校验展示规则与当前 Cargo 版本一致，不再写死具体版本
         assert_eq!(display_version(), display_version_of(VERSION));
         assert_eq!(version_tag(), format!("V{}", display_version()));
-        assert!(VERSION.starts_with("1."));
+        // 2.0.0 起主版本号可大于 1：只校验三段数字格式与主版本非 0
+        let core = VERSION.split('-').next().unwrap_or("");
+        let parts: Vec<&str> = core.split('.').collect();
+        assert_eq!(parts.len(), 3, "版本号应为三段：{VERSION}");
+        assert!(
+            parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())),
+            "版本号各段应为数字：{VERSION}"
+        );
+        assert_ne!(parts[0], "0", "主版本号不应为 0：{VERSION}");
     }
 }
