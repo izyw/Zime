@@ -891,3 +891,11 @@ Emoji 候选形态：旧版会把 emoji 混进首页候选槽（`a` 首页第 5 
   - PC 宿主 `cargo test --release --workspace` **254/0**（新增 `long_extra_pages_respect_home_taken`）；
   - 交互会话 `tools/regress.py --no-ui` **387 项 / PASS 385 / FAIL 2**（只剩「真实按 Ctrl+Shift+F / Ctrl+Alt+E」按键注入两项；chromium 会话里模拟按键受限，协议/分页项全过）；
   - 真机管道实测：`geiwo` 首页 7 项 `给我 给 我 握 窝 卧 沃`，翻页 `喔 倭 涡 龌 蜗 渥 斡…`；`cnbcn` 与 `cnbcnv` 首候选均为 `传男不传女`；`jilingchong`、`fuwuqi`、`chuannanbuchuannv` 不变。
+
+## 32. V2.0.7 发布：简拼 v 容错 / 同码占位词词频排序 + 首页补字前移（2026-12-30，宿主 2.0.7 / 引擎 0.1.7）
+
+- 简拼 `cnbcn` / `cnbcnv` → 传男不传女（`abbrev_candidates` 去 `v` 兜底；`encode_abbrev` 对同码同分 `phrase_lib` 段按 `zh_wordfreq.tsv` 词频重排 + 1 分/档微差，`base` 真词不动；词频表增手工条目「传男不传女 200」，NOTICE 注明）；
+- 宿主：`LongState::home_taken` 首页候选不足一页时提前并入补充字（`PSlot::Long` 原槽位）；`long_extra_total`/`long_extra_page`/`long_flip`/`long_active`/`page_items` 按剩余补充字计页，`geiwo` 首页 7 项「给我 给 我 握 窝 卧 沃」；
+- 数据：manifest `511d6de1…`（919 B）、abbrev `cab025ab…`、lex `6067e0d5…`（81,884,166 B）不变；开发详情见 §31；
+- 验证：引擎 134/0（Linux）/137/0（Windows）；replay 退出 0（top1 91.98%（1399/1521）、top7 100%、会话 220/220、EXPECT_COMMIT 449/449）；宿主 254/0；`tools/regress.py --no-ui` 387 项（PASS 385 / FAIL 2（真实按键注入受远程会话环境限制，功能项全过））；`/S /UPDATE` 后 `OK 5 zime-server-2.0.7`；
+- 安装包 `Zime-2.0.7-setup.exe` 70601445 B / SHA-256 `f3743c0dd43d4acf437deced4514819fbc940d2d9ab17e7fcc45641501e92a10`；`--no-build` 重打逐字节一致。

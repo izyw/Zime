@@ -2,6 +2,23 @@
 
 格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `2.0.6`，对外显示 `V2.0.6`；默认末段 +1、逢 9 进位并让末段回到 1，如 1.6.9 → 1.7.1；大版本里程碑可按用户指定取整百，如 2.0.0）。
 
+## [V2.0.7] — 2026-12-30
+
+**简拼 v 容错 + 同码占位词词频排序；多音节首页补字前移（宿主 2.0.6 → 2.0.7，引擎 0.1.6 → 0.1.7，词库重建）**：用户反馈「传男不传女」这类组合在简拼下排错/打不出（`cnbcn` 首位「传女不传男」、`cnbcnv` 无候选；全拼正常）；`geiwo` 首页只有「给我 / 给」两项，翻第二页才有常用单字。
+
+- **引擎（0.1.7）**：
+  - 简拼含 `v`（ü 的常见补写）时去掉 `v` 再查一次（`cnbcnv` → `cnbcn`、`nv` → `n`）；
+  - `encode_abbrev`：同码同分且整段为占位词（`phrase_lib`）时按 `zh_wordfreq.tsv` 词频重排并加 1 分/档微差（`cnbcn` → 传男不传女 先于 传女不传男）；`base` / `zime_extra` 真实词权重不变；
+  - `assets/lm/zh_wordfreq.tsv` 增 1 条 Zime 手工补充词频「传男不传女 200」（`NOTICE.md` 注明）；重建数据：`manifest.bin` 919 B `511d6de1…`、`abbrev.bin` `cab025ab…`、`pinyin.full.lex` 81,884,166 B `6067e0d5…` 不变。
+- **宿主（2.0.7）**：
+  - `LongState::home_taken`：多音节补充字页在首页候选不足一页时把前几项提前并入首页（`PSlot::Long` 原槽位，上屏仍为「前缀整句 + 该字」）；`long_extra_total`；`long_extra_page` / `long_flip` / `long_active` 按剩余补充字计页；`page_items` 重绘首页时补回；
+  - 新增单测 `long_extra_pages_respect_home_taken`；本机 `user.tsv` 清掉误学「给握」1 条（备份 `.bak-fix2-20261230`）。
+- **验证**：
+  - 引擎 `cargo test --release --workspace` **134/0**（Linux）/ 137/0（Windows）；`engine-replay` 退出 0：top1 **91.98%（1399/1521）**、top7 100%、会话 220/220、`EXPECT_COMMIT` 449/449；
+  - 宿主 `cargo test --release --workspace` **254/0**；`tools/regress.py --no-ui` 387 项（PASS 385 / FAIL 2（真实按键注入受远程会话环境限制，功能项全过））；`/S /UPDATE` 后握手 `OK 5 zime-server-2.0.7`；
+  - 真机实测：`geiwo` 首页 7 项「给我 给 我 握 窝 卧 沃」（翻页「喔 倭 涡 龌 蜗 渥 斡…」）；`cnbcn` / `cnbcnv` 首候选「传男不传女」；
+  - 安装包 `Zime-2.0.7-setup.exe`（70601445 字节，SHA-256 `f3743c0dd43d4acf437deced4514819fbc940d2d9ab17e7fcc45641501e92a10`），`--no-build` 重打逐字节一致。
+
 ## [V2.0.6] — 2026-12-30
 
 **假词治理（宿主 2.0.5 → 2.0.6，引擎 0.1.5 → 0.1.6；词典重建）**：用户实测候选里出现大量「编造的、事实不存在的词」，甚至排在真词前面（`geiwo` → 给握、`zhendeci` → 真的此、`jilingchong` → 吉林冲/级林冲/吉林充/集林冲、`woxiwang` → 我西望）。从引擎、词典、用户学习层三处根治。
