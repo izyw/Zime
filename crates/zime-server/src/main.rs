@@ -3046,6 +3046,8 @@ struct LongState {
     cur_engine_page: usize,
     /// 引擎 首页是否就是尾页（引擎只有一页：补完字后没有引擎后续页可翻）
     engine_tail_on_first: bool,
+    /// 首页已提前展示的补充字数量（`pieces[0..home_taken]` 已并入首页）
+    home_taken: usize,
 }
 
 static LONG_STATE: Mutex<Option<LongState>> = Mutex::new(None);
@@ -3213,13 +3215,19 @@ fn long_pieces_for(
     out
 }
 
+/// 首页提前并入补充字（`home_taken`）之后，剩余补充字还占几页（0 = 没有补充页可翻）。
+fn long_extra_total(st: &LongState) -> usize {
+    let ps = st.page_size.max(1);
+    st.pieces.len().saturating_sub(st.home_taken).div_ceil(ps)
+}
+
 /// 补充候选的第 page 页（从 0 起）：每页 page_size 个常用字，来源记 PSlot::Long。
 /// 补充页排在首页之后（显示页号从 1 起）；返回（本页文本，本页来源，显示页号，是否整体尾页）。
 /// 补充末页只有在 引擎本身只有一页（首页即尾页）时才算整体尾页。
 fn long_extra_page(st: &LongState, page: usize) -> (Vec<String>, Vec<PSlot>, usize, bool) {
     let ps = st.page_size.max(1);
-    let total = st.pieces.len().div_ceil(ps).max(1);
-    let start = page * ps;
+    let total = long_extra_total(st);
+    let start = st.home_taken + page * ps;
     let end = (start + ps).min(st.pieces.len());
     let mut items = Vec::with_capacity(end.saturating_sub(start));
     let mut slots = Vec::with_capacity(end.saturating_sub(start));
@@ -3235,13 +3243,15 @@ fn long_extra_page(st: &LongState, page: usize) -> (Vec<String>, Vec<PSlot>, usi
     )
 }
 
-/// 当前拼写是否处在多音节补充模式（LONG_STATE 有效）。
+/// 当前拼写是否处在多音节补充模式且还有补充字页可翻（首页已并入的不算）。
 /// 溢出页 / 首页的 is_last 要据此把后面还有的补充页算进去（不能提前显示成最后一页）。
 fn long_active(spelling: &str) -> bool {
     LONG_STATE
         .lock()
         .ok()
-        .and_then(|g| g.as_ref().map(|st| st.spelling.as_ref() == spelling))
+        .and_then(|g| {
+            g.as_ref().filter(|st| st.spelling.as_ref() == spelling).map(|st| long_extra_total(st) > 0)
+        })
         .unwrap_or(false)
 }
 
@@ -3314,10 +3324,14 @@ fn long_flip(spelling: &str, forward: bool) -> Option<(Arc<Vec<String>>, Arc<Vec
         (
             st.extra_page,
             st.cur_engine_page,
-            st.pieces.len().div_ceil(st.page_size.max(1)).max(1),
+            long_extra_total(st),
             st.engine_tail_on_first,
         )
     };
+    if total == 0 {
+        // 补充字全部已在首页显示：不再有补充页，交给引擎翻页
+        return None;
+    }
     let set_state = |extra_page: Option<usize>, cur_engine_page: usize, engine_tail_on_first: bool| {
         if let Ok(mut g) = LONG_STATE.lock() {
             if let Some(st) = g.as_mut() {
@@ -3745,6 +3759,25 @@ fn page_items(spelling: &str, c: &native::Candidates) -> (Arc<Vec<String>>, bool
             }
         }
     }
+    // 翻回首页等重绘路径：把首页此前已并入的补充字补回（见 engine_candidates 的首页合并）
+    if c.page_no.max(0) == 0 {
+        if let Ok(g) = LONG_STATE.lock() {
+            if let Some(st) = g.as_ref() {
+                if st.spelling.as_ref() == spelling && st.home_taken > 0 {
+                    let page_len = c.page_size.max(1) as usize;
+                    for i in 0..st.home_taken {
+                        if items.len() >= page_len {
+                            break;
+                        }
+                        if let Some(p) = st.pieces.get(i) {
+                            items.push(p.word.to_string());
+                            slots.push(PSlot::Long(i));
+                        }
+                    }
+                }
+            }
+        }
+    }
     // 本页槽位表与文本表各用一份 Arc：写 LAST_PAGE/LAST_ITEMS 与返回/窗口共享，不再整页克隆
     if let Ok(mut g) = LAST_PAGE.lock() {
         *g = (sp.clone(), Arc::new(slots));
@@ -3836,7 +3869,7 @@ fn engine_candidates(spelling: &str) -> (Arc<Vec<String>>, &'static str, usize, 
         if !c.items.is_empty() {
             let page_no = c.page_no.max(0) as usize;
             let t_pi = std::time::Instant::now();
-            let (items, layout_has_sym) = page_items(&eff, &c);
+            let (mut items, layout_has_sym) = page_items(&eff, &c);
             prof_add(8, t_pi);
             // 多音节拼写（音节数 ≥ 2）：准备按音节补充的常用字候选。
             // 首页仍按原规则排列；翻页顺序为 首页 → 溢出页(若有) → 补充字页 → 引擎第 2 页起（见 long_flip）。
@@ -3858,7 +3891,7 @@ fn engine_candidates(spelling: &str) -> (Arc<Vec<String>>, &'static str, usize, 
                 }
                 let t_lp = std::time::Instant::now();
                 let cfg_now = load_config_fast();
-                let st = long_pieces_for(&cfg_now.schema, &eff, &c.items, &shown_now).map(|(syls, pieces)| {
+                let mut st = long_pieces_for(&cfg_now.schema, &eff, &c.items, &shown_now).map(|(syls, pieces)| {
                     // pieces 已按 exclude（即 shown_now）过滤且内部去重，直接追加；
                     // 原来逐项线性 contains 在长输入（上千补充字）下是 O(n²)。
                     shown_now.reserve(pieces.len());
@@ -3871,10 +3904,44 @@ fn engine_candidates(spelling: &str) -> (Arc<Vec<String>>, &'static str, usize, 
                         extra_page: None,
                         cur_engine_page: 0,
                         engine_tail_on_first: c.is_last_page,
+                        home_taken: 0,
                     }
                 });
                 prof_add(9, t_lp);
-                long_on = st.is_some();
+                // 首页候选不足一页时（如 geiwo 只有「给我」「给」两项），把补充字的前几项直接提上首页，
+                // 用 PSlot::Long 原槽位（上屏「前缀整句 + 该字」语义不变），免得多翻一页才见到常用字。
+                if let Some(s) = st.as_mut() {
+                    let page_len = c.page_size.max(1) as usize;
+                    let free = page_len.saturating_sub(items.len());
+                    let take = free.min(s.pieces.len());
+                    if take > 0 {
+                        let mut new_items: Vec<String> = items.as_ref().clone();
+                        let mut new_slots: Vec<PSlot> = LAST_PAGE
+                            .lock()
+                            .ok()
+                            .filter(|g| g.0.as_ref() == eff.as_ref())
+                            .map(|g| (*g.1).clone())
+                            .unwrap_or_default();
+                        for i in 0..take {
+                            new_items.push(s.pieces[i].word.to_string());
+                            new_slots.push(PSlot::Long(i));
+                        }
+                        s.home_taken = take;
+                        items = Arc::new(new_items);
+                        if let Ok(mut g) = LAST_ITEMS.lock() {
+                            if g.0.as_ref() == eff.as_ref() {
+                                g.1 = Arc::clone(&items);
+                            }
+                        }
+                        if let Ok(mut g) = LAST_PAGE.lock() {
+                            if g.0.as_ref() == eff.as_ref() {
+                                g.1 = Arc::new(new_slots);
+                            }
+                        }
+                    }
+                }
+                // 首页并入后是否还有补充页可翻（没有就不算 long_on，避免误标「还有下一页」）
+                long_on = st.as_ref().map_or(false, |s| long_extra_total(s) > 0);
                 if let Ok(mut g) = LONG_STATE.lock() {
                     *g = st;
                 }
@@ -9078,6 +9145,7 @@ mod tests {
             extra_page: None,
             cur_engine_page: 0,
             engine_tail_on_first: tail,
+            home_taken: 0,
         };
         let st = mk(18, false);
         let (i0, s0, p0, last0) = long_extra_page(&st, 0);
@@ -9111,6 +9179,31 @@ mod tests {
         let (i0, s0, p0, last0) = long_extra_page(&st, 0);
         assert_eq!((i0, p0, last0), (vec!["字0".into()], 1, false));
         assert!(matches!(s0[0], PSlot::Long(0)));
+    }
+
+    #[test]
+    fn long_extra_pages_respect_home_taken() {
+        // 首页已并入前 5 个补充字后：剩余从索引 5 起算，页数按剩余量算
+        let mut st = LongState {
+            spelling: SharedStr::from("zzlongtest"),
+            syls: LongSyllables::from_static_parts(&["zz", "long", "test"]),
+            pieces: (0..18)
+                .map(|i| LongPiece { syl: i / 6, word: format!("字{}", i).into() })
+                .collect(),
+            page_size: 7,
+            extra_page: None,
+            cur_engine_page: 0,
+            engine_tail_on_first: false,
+            home_taken: 5,
+        };
+        assert_eq!(long_extra_total(&st), 2);
+        let (i0, s0, p0, last0) = long_extra_page(&st, 0);
+        assert_eq!((i0[0].as_str(), i0.len(), p0, last0), ("字5", 7, 1, false));
+        assert!(matches!(s0[0], PSlot::Long(5)));
+        let (i1, _, p1, last1) = long_extra_page(&st, 1);
+        assert_eq!((i1.len(), p1, last1), (6, 2, false));
+        st.home_taken = 18;
+        assert_eq!(long_extra_total(&st), 0);
     }
 
     #[test]

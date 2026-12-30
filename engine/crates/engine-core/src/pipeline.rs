@@ -451,9 +451,19 @@ fn abbrev_candidates(
     let Some(data) = ws.abbrev_data() else {
         return Vec::new();
     };
-    let keys = crate::abbrev::expand_keys(raw);
+    let mut keys = crate::abbrev::expand_keys(raw);
     if keys.is_empty() {
         return Vec::new();
+    }
+    // `v` 常被用户用来补写 ü（如 cnbcnv 想打「传男不传女」的 nǚ）；简拼只取声母，
+    // 去掉 v 再查一次（cnbcnv → cnbcn；nv → n），不改变其它输入的行为。
+    if raw.as_bytes().contains(&b'v') {
+        let stripped: String = raw.chars().filter(|&c| c != 'v').collect();
+        for k in crate::abbrev::expand_keys(&stripped) {
+            if !keys.iter().any(|x| x == &k) {
+                keys.push(k);
+            }
+        }
     }
     let end = raw.len() as u32;
     let mut map: HashMap<String, ScoredCandidate> = HashMap::new();

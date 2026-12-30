@@ -14,7 +14,7 @@
 |---|---|---|---|
 | `assets/opencc/STCharacters.txt`、`assets/opencc/STPhrases.txt` | Open Chinese Convert (OpenCC) 简繁转换词表 | Apache-2.0 | 文件头保留 OpenCC 原始声明；`engine-compiler build` 用其生成 `traditional.bin` |
 | `assets/symbols/symbols.tsv` | 本项目整理 | GPL-3.0-only（随本仓库） | 49 组精确符号码表（与 Zime 宿主符号表同源） |
-| `assets/lm/zh_wordfreq.tsv` | 派生自 jieba `dict.txt`（MIT，`Copyright (c) 2013 Sun Junyi`，https://github.com/fxsjy/jieba） | 上游 MIT（全文见 `assets/lm/LICENSE-jieba.txt`）；随本仓库以 GPL-3.0-only 分发 | 中文 unigram 词频表（136,547 条：原表词频 ≥ 5、含中文、无空白，去重取最大）；`engine-compiler build` 读取，仅用于 `ext` / `tencent` 占位权重词条的同码词频校准 |
+| `assets/lm/zh_wordfreq.tsv` | 派生自 jieba `dict.txt`（MIT，`Copyright (c) 2013 Sun Junyi`，https://github.com/fxsjy/jieba） | 上游 MIT（全文见 `assets/lm/LICENSE-jieba.txt`）；随本仓库以 GPL-3.0-only 分发 | 中文 unigram 词频表（136,547 条：原表词频 ≥ 5、含中文、无空白，去重取最大；另含 1 条 Zime 手工补充词条「传男不传女」，2026-12-30 用户反馈加入，仅作同码占位词频排序）；`engine-compiler build` 读取，仅用于 `ext` / `tencent` 占位权重词条的同码词频校准 |
 
 > `engine-compiler build --source <词库源目录>` 还会读取词库源目录内的 `default.yaml`（标点）、`symbols_v.yaml`（v 面板分类）、`opencc/emoji.txt`（表情附加）、`en_dicts/*`（英文与混输表）；这些文件由使用者自备，其权利与许可随各自上游。
 

@@ -10,7 +10,7 @@
 //! 四套方案共享同一份词库文件 `pinyin.full.lex`（词典键是规范音节，与编码类型无关），
 //! 方案差异只在 manifest 里登记的 `codec`（0=全拼，1/2/3=自然码/微软/小鹤）。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -769,6 +769,8 @@ fn encode_abbrev(
     keys: &[KeyPlan],
     entries: &[(u32, i32)],
     words: &[(String, bool)],
+    freq: Option<&HashMap<String, u32>>,
+    phrase: Option<&HashSet<String>>,
 ) -> Result<Vec<u8>, String> {
     // 缩写码 → [(score, word_id, lex_key_idx)]
     let mut groups: BTreeMap<String, Vec<(i32, u32, u32)>> = BTreeMap::new();
@@ -806,14 +808,46 @@ fn encode_abbrev(
         list.sort_by(|a, b| {
             b.0.cmp(&a.0)
                 .then_with(|| {
-                    words[a.1 as usize]
-                        .0
-                        .as_bytes()
-                        .cmp(words[b.1 as usize].0.as_bytes())
+                    words[a.1 as usize].0.as_bytes().cmp(words[b.1 as usize].0.as_bytes())
                 })
                 .then_with(|| a.2.cmp(&b.2))
                 .then_with(|| a.1.cmp(&b.1))
         });
+        // 简拼同码同分时（如「传男不传女」「传女不传男」同为 ext 占位 100）按词频先后；
+        // 只对「同分运行段全是占位词（phrase_lib）且词频不同」的段做重排 + 极小分档（1 分/档），
+        // 不碰 base / zime_extra 等真实词权重（与 calibrate_phrase_lm 的口径一致）。
+        if let (Some(fq), Some(ph)) = (freq, phrase) {
+            let mut i = 0usize;
+            while i < list.len() {
+                let base = list[i].0;
+                let mut j = i + 1;
+                while j < list.len() && list[j].0 == base {
+                    j += 1;
+                }
+                if j - i > 1
+                    && (i..j).all(|k| ph.contains(words[list[k].1 as usize].0.as_str()))
+                {
+                    list[i..j].sort_by(|a, b| {
+                        let fa = fq.get(&words[a.1 as usize].0).copied().unwrap_or(0);
+                        let fb = fq.get(&words[b.1 as usize].0).copied().unwrap_or(0);
+                        fb.cmp(&fa).then_with(|| {
+                            words[a.1 as usize].0.as_bytes().cmp(words[b.1 as usize].0.as_bytes())
+                        })
+                    });
+                    let mut tier = 0i32;
+                    let mut prev_f = u32::MAX;
+                    for k in i..j {
+                        let f = fq.get(&words[list[k].1 as usize].0).copied().unwrap_or(0);
+                        if k > i && f != prev_f {
+                            tier += 1;
+                        }
+                        prev_f = f;
+                        list[k].0 = base - tier;
+                    }
+                }
+                i = j;
+            }
+        }
     }
     let key_off = ABBREV_HEAD_LEN;
     let entry_off = key_off + n_keys * ABBREV_KEY_REC_LEN;
@@ -869,7 +903,11 @@ fn encode_abbrev(
     Ok(buf)
 }
 
-fn encode_lex(collected: &Collected) -> Result<(Vec<u8>, Vec<u8>), String> {
+fn encode_lex(
+    collected: &Collected,
+    freq: Option<&HashMap<String, u32>>,
+    phrase: Option<&std::collections::HashSet<String>>,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
     let key_count = collected.by_key.len();
     if key_count > (u32::MAX as usize) - 1 {
         return Err("键数超出 u32".into());
@@ -1066,7 +1104,7 @@ fn encode_lex(collected: &Collected) -> Result<(Vec<u8>, Vec<u8>), String> {
     buf[key_arena_off..key_arena_off + key_arena.len()].copy_from_slice(&key_arena);
     buf[filter_off..filter_off + filter_len].copy_from_slice(&filter);
     // 简拼索引（tag=6）复用同一份词条与键规划，随词典产物一起产出
-    let abbrev = encode_abbrev(&keys, &entries, &words)?;
+    let abbrev = encode_abbrev(&keys, &entries, &words, freq, phrase)?;
     Ok((buf, abbrev))
 }
 
@@ -2158,24 +2196,45 @@ fn build_into(
     let mut collected = collect_dicts(dicts)?;
     // 占位权重词条（ext / tencent）的同码词频校准：读取引擎资产 `lm/zh_wordfreq.tsv`；
     // 资产缺失时跳过（保持旧行为），不报错；正常仓库与 --assets 均可解析到。
-    let lm_stats = if let Some(dir) = resolve_assets(assets) {
+    // 词频资产（`lm/zh_wordfreq.tsv`）解析一次，供占位词条校准与简拼同分重排共用；
+    // 资产缺失时跳过（保持旧行为），不报错。
+    let freq_map: HashMap<String, u32> = if let Some(dir) = resolve_assets(assets) {
         let p = dir.join("lm").join("zh_wordfreq.tsv");
         if p.is_file() {
             let text = fs::read_to_string(&p)
                 .map_err(|e| format!("读取 {} 失败：{e}", p.display()))?;
-            let freq = parse_wordfreq(&text)?;
-            calibrate_phrase_lm(&mut collected, &freq)
+            parse_wordfreq(&text)?
         } else {
             eprintln!("提示：未找到 {}，跳过占位词条词频校准", p.display());
-            LmStats::default()
+            HashMap::new()
         }
     } else {
         eprintln!("提示：未找到引擎资产目录，跳过占位词条词频校准");
+        HashMap::new()
+    };
+    let lm_stats = if freq_map.is_empty() {
         LmStats::default()
+    } else {
+        calibrate_phrase_lm(&mut collected, &freq_map)
     };
     let total_entries: u64 = collected.by_key.values().map(|m| m.len() as u64).sum();
     let key_count = collected.by_key.len() as u64;
-    let (lex_bytes, abbrev_bytes) = encode_lex(&collected)?;
+    let freq_opt = if freq_map.is_empty() {
+        None
+    } else {
+        Some(&freq_map)
+    };
+    let phrase_lib_set: std::collections::HashSet<String> = collected
+        .by_key
+        .values()
+        .flat_map(|m| m.iter().filter(|(_, e)| e.phrase_lib).map(|(t, _)| t.clone()))
+        .collect();
+    let phrase_opt = if phrase_lib_set.is_empty() {
+        None
+    } else {
+        Some(&phrase_lib_set)
+    };
+    let (lex_bytes, abbrev_bytes) = encode_lex(&collected, freq_opt, phrase_opt)?;
     let lex_hash = sha256(&lex_bytes);
 
     fs::create_dir_all(out).map_err(|e| format!("创建输出目录 {} 失败：{e}", out.display()))?;
@@ -4599,7 +4658,7 @@ recognizer:
             ("增".into(), true),
             ("这个".into(), false),
         ];
-        let bytes = encode_abbrev(&keys, &entries, &words).unwrap();
+        let bytes = encode_abbrev(&keys, &entries, &words, None, None).unwrap();
         assert_eq!(&bytes[0..4], engine_core::abbrev::ABBREV_MAGIC);
         let u32_at = |off: usize| {
             u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
@@ -4640,6 +4699,6 @@ recognizer:
             entry_start: 5,
             entry_len: 2,
         }];
-        assert!(encode_abbrev(&bad, &[(0, 1)], &words).is_err());
+        assert!(encode_abbrev(&bad, &[(0, 1)], &words, None, None).is_err());
     }
 }

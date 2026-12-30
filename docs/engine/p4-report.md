@@ -874,3 +874,20 @@ Emoji 候选形态：旧版会把 emoji 混进首页候选槽（`a` 首页第 5 
   - 实测：`geiwo` → 给我（无「给握」）；`zhendeci` → 真的（无「真的此」）；`jilingchong` → 机灵/激灵（无吉林冲等）；`woxiwang` → 我希望（无「我西望」）；`kaihsi` → 开始、`yihou` → 以后、`wenti` → 问题、`shouxuanxiang` → 首选项；
   - `tools/regress.py --no-ui` **387/387**（装前 2.0.5 服务、装后 2.0.6 服务各一次）；`accept.py --stage p3 --skip-real --with-zime` 退出 0（G1 13/13、G2 1/1、G3 1/1；G4 清单待用户确认）；
   - 打包/部署：`dist\Zime-2.0.6-setup.exe` 70,528,950 字节（载荷 69,767,074 字节，原始 147.7 MB → 压缩 66.5 MB），SHA-256 `dffb05293da30556c9d72be76cef0d9b34ba4e18d6511cddf069670ed5629d0a`；`--no-build` 重打逐字节一致；`/S /UPDATE` 静默覆盖安装后握手 `OK 5 zime-server-2.0.6`，安装目录 `engine\data\manifest.bin`（919 B `3f685da1…`）与 `pinyin.full.lex`（81,884,166 B `6067e0d5…`）与构建产物一致；组件：`zime-server.exe` 3,243,008 B `e71e225b…`、`zime-settings.exe` 13,306,368 B `c063d86b…`、`zime-ctl.exe` 430,080 B `a9082d5d…`、`zime_tsf_probe.dll`（x64）528,896 B `d985f781…`、`x86\zime_tsf_probe.dll` 437,760 B `d6e212b6…`。
+
+## 31. 简拼 v 容错 / 同码占位词词频排序 + 首页候选补足（2026-12-30，未升版本号、未出包）
+
+- 用户反馈：输入「传男不传女」这类组合时简拼 `cnbcn` 首位是「传女不传男」、`cnbcnv` 无结果（全拼 `chuannanbuchuannv` 正常）；`geiwo` 首页只有「给我 / 给」两项，翻第二页才有「我 握 窝 卧 沃 喔 倭」。
+- 引擎：
+  - `pipeline.rs::abbrev_candidates`：输入含 `v`（ü 的常见补写）时去掉 `v` 再查一次（`cnbcnv`→`cnbcn`、`nv`→`n`）；
+  - `engine-compiler::encode_abbrev`：`abbrev` 同码同分且整段都是占位词（`phrase_lib`）时按 `lm/zh_wordfreq.tsv` 词频重排并加 1 分/档微差；`base` / `zime_extra` 真实词不变（`dz` 等分页预期不受影响）；
+  - `assets/lm/zh_wordfreq.tsv` 增 1 条 Zime 手工补充「传男不传女 200」（`NOTICE.md` 已注明）；重编数据：`manifest.bin` 919 B `511d6de1…`、`abbrev.bin` `cab025ab…`，`pinyin.full.lex` 81,884,166 B `6067e0d5…` 不变。
+- 宿主（`crates/zime-server/src/main.rs`）：
+  - `LongState::home_taken`：多音节补充字页的 `pieces[0..home_taken]` 在首页候选不足一页时提前并入首页（沿用 `PSlot::Long` 原槽位，上屏「前缀整句 + 该字」语义不变）；
+  - 新增 `long_extra_total`；`long_extra_page` / `long_flip` / `long_active` 都按「剩余补充字」计页，全部并入时不再产生空补充页；`page_items` 重绘首页时补回已并入的补充字；
+  - 本机 `user.tsv` 清掉误学条目「给握」1 条（备份 `.bak-fix2-20261230`）。
+- 验证：
+  - 引擎 `cargo test --release --workspace` **134/0**（服务器 Linux；Windows 基线 137）；`engine-replay` 退出 0：top1 91.98%（1399/1521）、top7 100%、会话 220/220、`EXPECT_COMMIT` 449/449（与 2.0.6 一致）；
+  - PC 宿主 `cargo test --release --workspace` **254/0**（新增 `long_extra_pages_respect_home_taken`）；
+  - 交互会话 `tools/regress.py --no-ui` **387 项 / PASS 385 / FAIL 2**（只剩「真实按 Ctrl+Shift+F / Ctrl+Alt+E」按键注入两项；chromium 会话里模拟按键受限，协议/分页项全过）；
+  - 真机管道实测：`geiwo` 首页 7 项 `给我 给 我 握 窝 卧 沃`，翻页 `喔 倭 涡 龌 蜗 渥 斡…`；`cnbcn` 与 `cnbcnv` 首候选均为 `传男不传女`；`jilingchong`、`fuwuqi`、`chuannanbuchuannv` 不变。
