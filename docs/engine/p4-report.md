@@ -850,3 +850,27 @@ Emoji 候选形态：旧版会把 emoji 混进首页候选槽（`a` 首页第 5 
   - 宿主 `cargo test --release --workspace` **250/0**；`tools/regress.py --no-ui` **387/387**（装前装后各一次）；引擎未改（0.1.5，`manifest.bin` `5f7b66bd…` 不变）；
   - 安装包 `dist/Zime-2.0.4-setup.exe` 79,042,877 字节，SHA-256 `667a4da9f67772c23e0603cb7af4c88efe3a11659058d13ff5e3c259d492bfdd`；`--no-build` 重打逐字节一致；`/S /UPDATE` 后 64/32 位 `InprocServer32` 分别指向 `C:\Program Files\Zime\zime_tsf_probe.dll`（528,896 字节，`5de3fd10…`）与 `C:\Program Files\Zime\x86\zime_tsf_probe.dll`（`ThreadingModel=Apartment`），安装文件与载荷逐字节一致，服务正常启动（PID 38556）；
   - 删除 32 位 CLSID 后重跑安装器可写回；卸载后两个视图 CLSID 均无残留、安装目录成功移走；32 位 PowerShell 进程 `CoCreateInstance` 加载 x86 DLL 成功；32 位进程经 `TF_PROFILETYPE_INPUTPROCESSOR` 激活后加载已安装的 x86 DLL；服务日志有 32 位 WPS 进程（pid 30880）`IMEACTIVE on=1` 记录；真实 WPS 中按键上屏需重启 WPS 后复测。
+
+## 30. 假词治理：短输入拼接、占位短语与用户学习层（2026-12-30，引擎 0.1.6 / 宿主 2.0.6）
+
+**背景**：用户截图实测发现候选里大量「编造的、不存在的词」且排在真词之前（`geiwo` → 给握、`zhendeci` → 真的此、`jilingchong` → 吉林冲/级林冲/吉林充/集林冲、`woxiwang` → 我西望）。根因三层：① 引擎短输入主切分允许 ≤3 音节多边拼接成词并把次级切分纯单字整句直接发射（`nihxao` → 你哈哦/尼哈哦）；② 词典把占位短语库（ext/tencent）的代词开头 3 字口语碎片以统一占位先验编入（3,115 条），同键有真词时也未整体降占位；③ 宿主把历史误学的自造词（读音与拼写不符、或与真词同音）无条件置顶（`woxiwang` 的「我西望」压「我希望」）。
+
+- **引擎（0.1.6，`engine-core`）**：
+  - `rank.rs`：`ASSEMBLED_MAX_SYLLABLES = 3`；`is_fragment_word(text, base)` 仅过滤「代词开头（我/你/他/她/它/咱/俺/您）+ 3 个纯汉字 + `base < 31_133`（权重 < 2000）」；
+  - `pipeline.rs`：`short_main = k <= ASSEMBLED_MAX_SYLLABLES && k == ctx.min_syl`，`assembled_blocked = short_main && b.edges >= 2`（部分覆盖前缀与完整覆盖发射均跳过，词典整词 `edges==1` 与单字不受影响）；`secondary_pure_chars_blocked = k > ctx.min_syl && b.edges == k as u32`（纯单字整句跳过）；`is_fragment_word` 接入 `abbrev_candidates`、`emit_prefix_key`、`translate_path` 三处词典循环；
+- **词典（`engine-compiler`）**：
+  - `phrase_dropped_pronoun_phrase`：ext/tencent 占位库中代词开头纯汉字 3 字条目不编译（`skipped_pronoun_phrase = 3115`），≥4 字保留；base 真词（我爱你/你好吗/我明天）不受影响；
+  - `calibrate_phrase_lm`：同键存在 base 真词（`!phrase_lib`）即把占位短语整组降权（不再要求占位分高于真词最高分）；
+  - 正式数据重建（`E:\test\engine\data`，旧数据备份 `data-old-20261230`）：1,882,936 条目 / 1,746,593 键 / 1,867,506 词文本，`pinyin.full.lex` 81,884,166 B（78.09 MB），`manifest.bin` 919 B；词频校准：词频条目 136,547、改分同键组 17,409（降占位 18,795 条、重排 1,910 条）；
+- **宿主（2.0.6，`zime-server`）**：
+  - `correct::chars_match_spelling(word, spelling)`：词表未就绪放行；逐字汉字 + 纯字母拼写，按「字数 = 音节数」回溯匹配多音字/切分歧义；`learned_add` 写入前拒绝（`LEARNED skip 读音与拼写不符`）、`learned_list` 读取时过滤残留；
+  - `inject_words -> (Vec<PSlot>, Vec<PSlot>)`：`head` = 自定义短语 → 置顶 → 自定义词 →（仅当引擎候选没有「字数 = 音节数」完整汉字词时）自造词；`tail` = 引擎已有同音节完整词时的自造词（补候选尾部，不抢首页）；`page_items` 首页与 demo 兜底路径同步；
+  - 本机数据清理（`%LOCALAPPDATA%\Zime`，均留 `.bak-20261230`）：`learned_words.tsv` 83→56 行（删 27 条）、`user\user.tsv` 260→249 行（删 11 条）、`userfreq.tsv` 9,027→8,999 行（删 28 行）；
+- **语料/契约**：`gen_session_scripts.py` 的 s06/s07/s13/s14 期望改为真实单字分页（霓/匿/妮/溺/昵/睨/旎/怩/猊/𫐐/𫠜），`gen_c14_scripts.py` 13 条 body 同步（回环 13/13、干跑 53/53）；`query.tsv` 与 c8 会话脚本沿用上轮重录；
+- **验证**：
+  - 引擎 `cargo test --release --workspace` **137/0**；宿主 `cargo test --release --workspace` **253/0**（新增 `chars_match_spelling_checks_each_syllable`）；
+  - `engine-replay`（新引擎 + 新数据）退出 0：会话 220/220、`EXPECT_COMMIT` 449/449、`require` 违规 0、整体 top1 **91.98%（1399/1521）**、top7 100%、C1 93.96%（基线 92.15%）、C2 100%、C8 100%；
+  - `engine-fuzz` 100,000 步 ok（提交 6,507 步 / 44,238 字，panic 0、不变量 0、error 0）；`accept.py --stage p2` 退出 0（bench 12/13 预算内、PSS 26.932 MB 容差内、1 万词 29.975 MB）；
+  - 实测：`geiwo` → 给我（无「给握」）；`zhendeci` → 真的（无「真的此」）；`jilingchong` → 机灵/激灵（无吉林冲等）；`woxiwang` → 我希望（无「我西望」）；`kaihsi` → 开始、`yihou` → 以后、`wenti` → 问题、`shouxuanxiang` → 首选项；
+  - `tools/regress.py --no-ui` **387/387**（装前 2.0.5 服务、装后 2.0.6 服务各一次）；`accept.py --stage p3 --skip-real --with-zime` 退出 0（G1 13/13、G2 1/1、G3 1/1；G4 清单待用户确认）；
+  - 打包/部署：`dist\Zime-2.0.6-setup.exe` 70,528,950 字节（载荷 69,767,074 字节，原始 147.7 MB → 压缩 66.5 MB），SHA-256 `dffb05293da30556c9d72be76cef0d9b34ba4e18d6511cddf069670ed5629d0a`；`--no-build` 重打逐字节一致；`/S /UPDATE` 静默覆盖安装后握手 `OK 5 zime-server-2.0.6`，安装目录 `engine\data\manifest.bin`（919 B `3f685da1…`）与 `pinyin.full.lex`（81,884,166 B `6067e0d5…`）与构建产物一致；组件：`zime-server.exe` 3,243,008 B `e71e225b…`、`zime-settings.exe` 13,306,368 B `c063d86b…`、`zime-ctl.exe` 430,080 B `a9082d5d…`、`zime_tsf_probe.dll`（x64）528,896 B `d985f781…`、`x86\zime_tsf_probe.dll` 437,760 B `d6e212b6…`。

@@ -3,8 +3,8 @@
 # options: page=7;learn=0
 # user: clean
 T yinteng
-P +6
-S 2
+P +5
+S 5
 EXPECT_COMMIT 珢
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING

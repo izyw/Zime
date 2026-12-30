@@ -3,14 +3,14 @@
 # options: page=7;learn=0
 # user: clean
 T fuyuan
-P +14
-S 0
+P +13
+S 5
 EXPECT_COMMIT 洑
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING
 ASSERT_PREEDIT yuan
 P +5
-S 2
+S 0
 EXPECT_COMMIT 螈
 ASSERT_EFFECTS commit
 ASSERT_IDLE

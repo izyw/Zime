@@ -3,20 +3,20 @@
 # options: page=7;learn=0
 # user: clean
 T ququanqian
-P +9
-S 0
+P +7
+S 6
 EXPECT_COMMIT 坥
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING
 ASSERT_PREEDIT quanqian
-P +5
-S 4
+P +4
+S 1
 EXPECT_COMMIT 棬
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING
 ASSERT_PREEDIT qian
 P +6
-S 4
+S 1
 EXPECT_COMMIT 汧
 ASSERT_EFFECTS commit
 ASSERT_IDLE

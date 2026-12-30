@@ -3,8 +3,8 @@
 # options: page=7;learn=0
 # user: clean
 T lvyu
-P +3
-S 2
+P +2
+S 6
 EXPECT_COMMIT 稆
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING

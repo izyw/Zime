@@ -5,8 +5,8 @@
 T nihao
 ASSERT_PAGE 你好|拟好|你|尼|泥|逆|拟|腻|倪|霓
 P +3
-ASSERT_PAGE 呢|鿭|𨺙|𫐐|𫠜
-S 4
+ASSERT_PAGE 坭|铌|麑|薿|呢|鿭|𨺙|𫐐|𫠜
+S 8
 EXPECT_COMMIT 𫠜
 ASSERT_EFFECTS commit+persist
 ASSERT_COMPOSING

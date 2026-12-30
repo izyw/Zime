@@ -4,7 +4,9 @@
 T nihao
 ASSERT_PAGE 你好|拟好|你|尼|泥|逆|拟|腻|倪
 P +1
-ASSERT_PAGE 霓|匿|妮|溺|昵|尼好|睨|你号|旎
+ASSERT_PAGE 霓|匿|妮|溺|昵|睨|旎|怩|猊
 S 5
-EXPECT_COMMIT 尼好
+EXPECT_COMMIT 睨
+ASSERT_PREEDIT hao
+ESC
 ASSERT_IDLE

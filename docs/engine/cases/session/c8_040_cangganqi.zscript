@@ -3,14 +3,13 @@
 # options: page=7;learn=0
 # user: clean
 T cangganqi
-P +1
-S 5
+S 6
 EXPECT_COMMIT 鸧
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING
 ASSERT_PREEDIT ganqi
 P +4
-S 3
+S 1
 EXPECT_COMMIT 虷
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING

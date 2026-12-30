@@ -3,8 +3,8 @@
 # options: page=7;learn=0
 # user: clean
 T qingrao
-P +4
-S 2
+P +3
+S 6
 EXPECT_COMMIT 勍
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING

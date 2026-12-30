@@ -3,14 +3,14 @@
 # options: page=7;learn=0
 # user: clean
 T epichan
-P +5
-S 1
+P +4
+S 3
 EXPECT_COMMIT 轭
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING
 ASSERT_PREEDIT pichan
 P +5
-S 6
+S 2
 EXPECT_COMMIT 蜱
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING

@@ -4,7 +4,7 @@
 # user: clean
 T guige
 P +4
-S 5
+S 4
 EXPECT_COMMIT 邽
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING

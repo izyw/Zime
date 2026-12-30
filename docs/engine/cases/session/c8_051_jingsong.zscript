@@ -4,7 +4,7 @@
 # user: clean
 T jingsong
 P +6
-S 3
+S 1
 EXPECT_COMMIT 腈
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING

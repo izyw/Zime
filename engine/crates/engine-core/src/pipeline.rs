@@ -22,7 +22,7 @@ use crate::pinyin;
 use crate::pinyin::fuzzy::FuzzyTable;
 use crate::rank::{
     cmp_candidates, edge_score, exact_long_word_bonus, ENGLISH_EXACT_BASE, ENGLISH_PREFIX_BASE,
-    EXACT_LONG_WORD_MIN_SYLLABLES, EXACT_WORD_BONUS, EXTRA_SYLLABLE_PENALTY,
+    ASSEMBLED_MAX_SYLLABLES, EXACT_LONG_WORD_MIN_SYLLABLES, EXACT_WORD_BONUS, EXTRA_SYLLABLE_PENALTY,
     FUZZY_SYLLABLE_PENALTY, INCOMPLETE_PREFIX_PENALTY, INCOMPLETE_TAIL_PENALTY,
     INCOMPLETE_TAIL_PENALTY_HARD, MIXED_BASE_SCORE, PHRASE_BASE_SCORE, PIN_BOOST,
     PURE_CHAR_SENTENCE_PENALTY, SINGLE_LETTER_BOOST,
@@ -463,6 +463,9 @@ fn abbrev_candidates(
             if text.is_empty() {
                 continue;
             }
+            if crate::rank::is_fragment_word(text, hit.score) {
+                continue;
+            }
             let single = lex.word_is_single(hit.word_id);
             let ids = lex.key_ids(hit.lex_key_idx as usize);
             let mut score = edge_score(hit.score, single);
@@ -881,6 +884,9 @@ fn emit_prefix_key(
         }
         let text = lex.word_text(word_id);
         if text.is_empty() {
+            continue;
+        }
+        if crate::rank::is_fragment_word(text, base) {
             continue;
         }
         if let Some(u) = user {
@@ -1682,6 +1688,8 @@ struct BeamState {
     used_user: bool,
     /// 路径里已经用到的多字词边数量（0 表示纯单字串，仅作兜底整句）。
     word_edges: u32,
+    /// 路径的边总数（词边 + 单字边）：1 = 单个整词直接覆盖，≥2 = 字词拼接。
+    edges: u32,
 }
 
 #[inline]
@@ -1720,6 +1728,7 @@ fn add_beam(
     score: i64,
     used_user: bool,
     word_edges: u32,
+    edges: u32,
 ) {
     let edge_b = edge.as_bytes();
     let new_len = prefix_len as usize + edge_b.len();
@@ -1784,6 +1793,7 @@ fn add_beam(
             len: new_len as u32,
             used_user,
             word_edges,
+            edges,
         },
     );
     if list.len() > BEAM_WIDTH {
@@ -1979,7 +1989,12 @@ fn translate_path<'a>(
         len: 0,
         used_user: false,
         word_edges: 0,
+        edges: 0,
     });
+    // 短输入的主切分路径：多边拼接（字词拼出来的伪词）不发射，
+    // 见 `ASSEMBLED_MAX_SYLLABLES`；次级切分与 ≥4 音节长句不受限。
+    let short_main = k <= ASSEMBLED_MAX_SYLLABLES && k == ctx.min_syl;
+    let assembled_blocked = |b: &BeamState| -> bool { short_main && b.edges >= 2 };
     for i in 0..k {
         if beams[i].is_empty() {
             continue;
@@ -1989,6 +2004,11 @@ fn translate_path<'a>(
             let raw_end = path.byte_ends[i - 1];
             if ctx.aligned.contains(&raw_end) {
                 for b in beams[i].iter().take(PARTIAL_BEAM_EMIT) {
+                    // 短输入主切分的多边拼接前缀（我+西→「我西」、真+的+此前段）不是词，
+                    // 不发射；词典整词前缀（edges==1）与单字不受影响。
+                    if assembled_blocked(b) {
+                        continue;
+                    }
                     let btxt = std::str::from_utf8(beam_bytes(beam_arena, b)).unwrap_or("");
                     // 删除墓碑同样过滤“单字拼接”复现的同文本（如删“你好”后 你+好 不得复活）。
                     if let Some(u) = user {
@@ -2166,6 +2186,10 @@ fn translate_path<'a>(
                     let word_id = hit.word_id;
                     let text = schema.lex.word_text(word_id);
                     if text.is_empty() {
+                        continue;
+                    }
+                    // 代词开头 3 字低权重碎片（你哈哦/尼哈哦 等）不发射。
+                    if crate::rank::is_fragment_word(text, hit.base) {
                         continue;
                     }
                     let key_ids: &[u16] = hit.canonical.unwrap_or(span_ids);
@@ -2386,6 +2410,7 @@ fn translate_path<'a>(
                             st.score + e.score,
                             st.used_user || e.used_user,
                             st.word_edges + if e.is_single { 0 } else { 1 },
+                            st.edges + 1,
                         );
                     }
                 }
@@ -2398,9 +2423,19 @@ fn translate_path<'a>(
     // 完整覆盖输入的候选（整词/整句）：只在最小音节数切分上列出终点束的前若干条。
     // 非最小切分（如 `jintian` 的 jin+ti+an、`zhongguo` 的 zhong+gu+o）上的多边拼接
     // 几乎全是无意义拆词（进+提案、中古+哦）；其整词仍由上面的直接整词发射覆盖。
+    // 次级切分（音节数 > 最小音节数）上的「纯单字整句」（每条边都是单字，edges == k，
+    // 如 nihao 的 ni|ha|o →「你哈哦」、nihxao 的退化切分）不发射：没有任何词边支撑，
+    // 只是把最小切分已提供的单字兜底换一种拆分复述；主切分上的纯单字兜底（生僻词逐字
+    // 整句）与含词边的候选不受影响。
+    let secondary_pure_chars_blocked = |b: &BeamState| -> bool { k > ctx.min_syl && b.edges == k as u32 };
     if let Some(last) = beams.get(k) {
         let raw_end = path.byte_ends[k - 1];
         for b in last.iter().take(FULL_BEAM_EMIT) {
+            // 短输入主切分的多边拼接整句（给+握→「给握」、真的+此→「真的此」、
+            // 吉林+冲→「吉林冲」）不是词典整词，不发射；整词（edges==1）与单字不受影响。
+            if assembled_blocked(b) || secondary_pure_chars_blocked(b) {
+                continue;
+            }
             let btxt = std::str::from_utf8(beam_bytes(beam_arena, b)).unwrap_or("");
             // 删除墓碑同样过滤“单字拼接”复现的同文本（如删“你好”后 你+好 不得复活）。
             if let Some(u) = user {

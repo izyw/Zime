@@ -23,6 +23,20 @@ pub const CHAR_EDGE_PENALTY: i64 = 16 * Score::SCALE;
 /// 否则只作为更靠后的兜底候选。
 pub const PURE_CHAR_SENTENCE_PENALTY: i64 = 6 * Score::SCALE;
 
+/// 短输入（≤ 此音节数）「主切分多边拼接」候选（由 ≥2 条字/词边拼成、词典无此整词）不发射。
+/// 这类串（给+握→「给握」、真的+此→「真的此」、吉林+冲→「吉林冲」、我+西望→「我西望」、
+/// 呋+寒→「呋寒」）不是词典词条却以 `dict word` 身份发射，覆盖全音节不受 UNCOVERED 惩罚，
+/// 会压过真词（真的/吉林/希望），也是候选里“莫名其妙的词”的主要来源；
+/// 短输入只保留词典整词、前缀词与单字候选（生僻字逐字选经单字列表可达）。
+/// ≥4 音节的拼接整句（长句输入正路）与次级切分路径（如 qing+ni+an 的「请你按」，
+/// 已扣 EXTRA_SYLLABLE_PENALTY、排在真词之后）不受此限。
+///
+/// 词典侧的占位短语碎片（ext/tencent 的 2–3 字占位词）在 engine-compiler 编译期治理
+/// （代词开头 3 字占位条目不编译、同键有真实词即降权），运行时不再按权重猜碎片：
+/// base 的真实权重词条里低权重者多半是真词/专名（「考释 2」「宝安 11」「信安 119」
+/// 「何难 401」），运行时按权重过滤会误杀。跨键竞争由排序分自然决定。
+pub const ASSEMBLED_MAX_SYLLABLES: usize = 3;
+
 /// 部分提交候选（未覆盖整个输入）每剩余一个音节的下沉：保证完整覆盖输入的
 /// 候选优先于同分的半截候选，同时保留“选前缀词、余下继续组字”的能力。
 pub const UNCOVERED_SYLLABLE_PENALTY: i64 = 3 * Score::SCALE;
@@ -163,6 +177,33 @@ pub const PHRASE_BASE_SCORE: i64 = 40 * Score::SCALE;
 /// 取 26×SCALE：高于日期 24×SCALE、符号 18×SCALE 与英文精确 −6×SCALE，
 /// 低于自定义短语 40×SCALE 与置顶；触发词均不与合法拼音切分冲突（整串命中即唯一来源）。
 pub const TOOL_BASE_SCORE: i64 = 26 * Score::SCALE;
+
+/// 词典条目分 → 是否属于「代词开头三字碎片」（命中时不作为候选发射）。
+///
+/// base 里混有少量以代词开头、权重极低的 3 字口语切分碎片（`你哈哦 1`、`尼哈哦 1`、
+/// `你哈噢 1`、`我下午 1` 等），在输入 `nihao` 这类同音串时会作为三字词条出现在候选页
+/// 尾部，观感是「编出来的词」。只清「代词开头 + 3 字 + 权重 < 2000（base < 31133）」：
+/// 保留 我爱你(169455) / 你好吗(24275) / 我明天(19955) 等有语料权重的真实口语短句；
+/// 2 字条目一律不动（C3 的低权重真词如 长案111 / 信安119 / 何难401 / 考释2 / 宝安11 都在此列，
+/// 过滤 2 字会误伤真词，且代词开头 2 字如 我洗/我靠/你俩 属真实口语组合或实词）。
+/// 占位短语库（ext/tencent）的代词开头 3 字碎片已在编译期整体不编译，不依赖此函数。
+pub fn is_fragment_word(text: &str, base: i32) -> bool {
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !"我你他她它咱俺您".contains(first) {
+        return false;
+    }
+    let mut n = 1usize;
+    for c in chars {
+        if !('\u{4e00}'..='\u{9fff}').contains(&c) {
+            return false;
+        }
+        n += 1;
+    }
+    n == 3 && base < 31_133
+}
 
 #[inline]
 pub fn edge_score(entry_score: i32, single_char: bool) -> i64 {

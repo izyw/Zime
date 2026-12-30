@@ -3,14 +3,14 @@
 # options: page=7;learn=0
 # user: clean
 T jingqizhan
-P +7
-S 2
+P +6
+S 5
 EXPECT_COMMIT 刭
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING
 ASSERT_PREEDIT qizhan
-P +12
-S 1
+P +11
+S 6
 EXPECT_COMMIT 碶
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING

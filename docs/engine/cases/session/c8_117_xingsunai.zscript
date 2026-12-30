@@ -3,14 +3,14 @@
 # options: page=7;learn=0
 # user: clean
 T xingsunai
-P +5
-S 2
+P +3
+S 6
 EXPECT_COMMIT 骍
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING
 ASSERT_PREEDIT sunai
-P +5
-S 4
+P +4
+S 3
 EXPECT_COMMIT 甦
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING

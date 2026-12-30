@@ -36,11 +36,9 @@ SCRIPTS = [
     (
         "c14_01_partial_commit_then_enter",
         "page=3",
-        f"""T nihaoma
-ASSERT_PAGE 你好嘛|你好吗|你好马
-P +1
-ASSERT_PAGE 你好|你号码|拟好吗
-S 0
+        """T nihaoma
+ASSERT_PAGE 你好吗|你好|拟好
+S 1
 EXPECT_COMMIT 你好
 ASSERT_EFFECTS commit+persist
 ASSERT_COMPOSING
@@ -77,8 +75,7 @@ ASSERT_PAGE -
         "c14_03_partial_commit_esc",
         "page=3",
         """T nihaoma
-P +1
-S 0
+S 1
 EXPECT_COMMIT 你好
 ASSERT_EFFECTS commit+persist
 ASSERT_PREEDIT ma
@@ -92,14 +89,13 @@ ASSERT_EFFECTS none
         "c14_04_partial_commit_then_backspace",
         "page=3",
         """T nihaoma
-P +1
-S 0
+S 1
 EXPECT_COMMIT 你好
 ASSERT_PREEDIT ma
 B
 ASSERT_PREEDIT m
 ASSERT_CURSOR 1
-ASSERT_PAGE me|mu|my
+ASSERT_PAGE 吗|没|面
 ASSERT_COMPOSING
 B
 ASSERT_IDLE
@@ -114,8 +110,7 @@ ASSERT_EFFECTS none
         "c14_05_partial_commit_then_raw",
         "page=3",
         """T nihaoma
-P +1
-S 0
+S 1
 EXPECT_COMMIT 你好
 ASSERT_COMPOSING
 ASSERT_PREEDIT ma
@@ -130,10 +125,8 @@ ASSERT_PAGE -
         "c14_06_partial_commit_traditional",
         "page=3;traditional=1",
         """T nihaoma
-ASSERT_PAGE 你好嘛|你好嗎|你好馬
-P +1
-ASSERT_PAGE 你好|你號碼|擬好嗎
-S 0
+ASSERT_PAGE 你好嗎|你好|擬好
+S 1
 EXPECT_COMMIT 你好
 ASSERT_EFFECTS commit+persist
 ASSERT_PREEDIT ma
@@ -149,8 +142,7 @@ ASSERT_PAGE -
         "c14_07_partial_commit_learn_off",
         "page=3;learn=0",
         """T nihaoma
-P +1
-S 0
+S 1
 EXPECT_COMMIT 你好
 ASSERT_EFFECTS commit
 ASSERT_PREEDIT ma
@@ -164,8 +156,7 @@ ASSERT_PAGE -
         "c14_08_partial_commit_paging_remain",
         "page=3",
         """T nihaoma
-P +1
-S 0
+S 1
 EXPECT_COMMIT 你好
 ASSERT_PREEDIT ma
 ASSERT_PAGE 吗|马|妈
@@ -223,7 +214,7 @@ ASSERT_PAGE -
 ASSERT_PAGE 你|尼|泥
 B
 ASSERT_PREEDIT n
-ASSERT_PAGE NA|NG|no
+ASSERT_PAGE 那|年|女
 B
 ASSERT_IDLE
 ASSERT_PAGE -
@@ -292,7 +283,7 @@ ASSERT_PAGE 你|尼|泥
 B
 ASSERT_PREEDIT n
 ASSERT_CURSOR 1
-ASSERT_PAGE NA|NG|no
+ASSERT_PAGE 那|年|女
 B
 ASSERT_IDLE
 ASSERT_PAGE -
@@ -307,7 +298,7 @@ M -2 c
 T X
 ASSERT_PREEDIT nihxao
 ASSERT_CURSOR 4
-ASSERT_PAGE 你好|拟好|尼好
+ASSERT_PAGE 你好|拟好
 DEL
 ASSERT_PREEDIT nihxo
 ASSERT_CURSOR 4
@@ -513,7 +504,7 @@ ASSERT_PAGE 拟|腻|倪
 P +1
 ASSERT_PAGE 霓|匿|妮
 P +1
-ASSERT_PAGE 溺|昵|尼好
+ASSERT_PAGE 溺|昵|睨
 P +99
 ASSERT_PAGE 𫐐|𫠜
 P +1
@@ -585,8 +576,8 @@ ASSERT_PAGE -
         """T nihao
 ASSERT_PAGE 你好|拟好|你|尼|泥|逆|拟|腻|倪|霓
 P +3
-ASSERT_PAGE 呢|鿭|𨺙|𫐐|𫠜
-S 4
+ASSERT_PAGE 坭|铌|麑|薿|呢|鿭|𨺙|𫐐|𫠜
+S 8
 EXPECT_COMMIT 𫠜
 ASSERT_EFFECTS commit+persist
 ASSERT_COMPOSING
@@ -702,10 +693,12 @@ ASSERT_IDLE
         "page=5",
         """T nihao
 P +2
-ASSERT_PAGE 匿|妮|溺|昵|尼好
+ASSERT_PAGE 匿|妮|溺|昵|睨
 S 4
-EXPECT_COMMIT 尼好
+EXPECT_COMMIT 睨
 ASSERT_EFFECTS commit+persist
+ASSERT_PREEDIT hao
+ESC
 ASSERT_IDLE
 ASSERT_PAGE -
 """,

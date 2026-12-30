@@ -448,10 +448,38 @@ struct Collected {
     skipped_auto_missing: u64,
     skipped_empty: u64,
     skipped_long_text: u64,
+    /// 占位短语库里被丢弃的「代词开头 3 字」口语句碎片条数（见
+    /// [`phrase_dropped_pronoun_phrase`]）。
+    skipped_pronoun_phrase: u64,
     read_entries: u64,
 }
 
 const MAX_TEXT_BYTES: usize = u16::MAX as usize;
+
+/// 占位短语库（`ext` / `tencent`）里被丢弃的「代词开头纯汉字 3 字」条目（共 3115 条）。
+///
+/// 这两库的权重只是统一占位 100，3 字条目大量是口语句碎片（「你好嘛」「你亲爹」「你大爷」
+/// 「我西望」「他世界」），不是词典词条；若编译进词库，它们会以 100_000 先验与同键真实词
+/// 正面竞争（`nihaoma` 的「你好嘛」压过 base 真词「你好吗」），并把短输入首屏塞满编造的
+/// 三字短语。这类口语输入按「代词单字 + 常用词 / 逐字」即可上屏；base 里带真实权重的
+/// 真实惯用语（「我爱你」「我想你」「你放心」）不受影响。≥4 字的占位短语（长句组合用）保留。
+fn phrase_dropped_pronoun_phrase(text: &str) -> bool {
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !"我你他她它咱俺您".contains(first) {
+        return false;
+    }
+    let mut n = 1usize;
+    for c in chars {
+        if !('\u{4e00}'..='\u{9fff}').contains(&c) {
+            return false;
+        }
+        n += 1;
+    }
+    n == 3
+}
 
 /// 短语词库（`ext` / `tencent`）的权重只是“存在性”占位值（90–100，无词频区分）。
 /// 若直接取对数，整词短语的节点分会远低于“高频二字词 + 单字”的拆分路径，
@@ -507,6 +535,10 @@ fn collect_dicts(dicts: Vec<(RawDict, String)>) -> Result<Collected, String> {
             let text = text_raw.trim();
             if text.is_empty() {
                 out.skipped_empty += 1;
+                continue;
+            }
+            if phrase_lib && phrase_dropped_pronoun_phrase(text) {
+                out.skipped_pronoun_phrase += 1;
                 continue;
             }
             let weight = if phrase_lib {
@@ -646,20 +678,13 @@ fn calibrate_phrase_lm(collected: &mut Collected, freq: &HashMap<String, u32>) -
         let mut demoted = false;
         let mut reordered = false;
         if has_real {
-            // 同键真实词本身在词频表里有记录（f>0）时，认定占位词是“占位压真实”并降权；
+            // 只要同键组里有真实权重词（base / zime_extra 等），占位词一律降权到真实词之下：
+            // 占位权重 100 只是“存在性”占位，不代表它比真实词更常用；否则就会出现
+            // `nihaoma` 的占位「你好嘛」压过 base 真词「你好吗」这类“编出来的词排真词前”。
+            // （此前仅在真实词有 jieba 词频记录时降权，遗留了「你好吗」f=0 未降权的口子。）
             // 即使占位分本来低于真实最高分（如 fuwuqi：服务器 500960 高于占位 100000，
             // 但占位词 副武器 仍会靠整词加成挤进首屏），也整体下沉到真实词之下。
-            // 像「你好吗」这类 base 长尾口语（词频表未收录，f=0）保留占位短语（tencent 的
-            // 「你好嘛」）先手，符合会话脚本 `nihaoma → 你好嘛|你好吗|你好马` 的既有行为。
-            let real_has_freq = map
-                .iter()
-                .any(|(t, e)| !e.phrase_lib && freq.get(t).copied().unwrap_or(0) > 0);
-            if real_has_freq {
-                demoted = true;
-            } else {
-                // 有真实词竞争但不满足降权条件：整组保持原样（不动占位词，也不重排）。
-                continue;
-            }
+            demoted = true;
         } else {
             // 纯占位组：>=2 个占位词且词频不全相同才按词频重排。
             if placeholders.len() < 2 {
@@ -2095,6 +2120,7 @@ struct BuildReport {
     skipped_auto_missing: u64,
     skipped_empty: u64,
     skipped_long_text: u64,
+    skipped_pronoun_phrase: u64,
     lm: LmStats,
     schema_hash: [u8; 32],
     content_hash: [u8; 32],
@@ -2343,6 +2369,7 @@ fn build_into(
         skipped_auto_missing: collected.skipped_auto_missing,
         skipped_empty: collected.skipped_empty,
         skipped_long_text: collected.skipped_long_text,
+        skipped_pronoun_phrase: collected.skipped_pronoun_phrase,
         lm: lm_stats,
         schema_hash: lex_hash,
         content_hash,
@@ -2377,8 +2404,12 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
         rep.elapsed_ms
     );
     println!(
-        "跳过：无效/空音节 {}，自动注音缺字 {}，空文本 {}，超长 {}",
-        rep.skipped_bad_syllable, rep.skipped_auto_missing, rep.skipped_empty, rep.skipped_long_text
+        "跳过：无效/空音节 {}，自动注音缺字 {}，空文本 {}，超长 {}，占位代词短语 {}",
+        rep.skipped_bad_syllable,
+        rep.skipped_auto_missing,
+        rep.skipped_empty,
+        rep.skipped_long_text,
+        rep.skipped_pronoun_phrase
     );
     println!(
         "词频校准：词频条目 {}，改分同键组 {}（降占位 {} 条，重排 {} 条）",

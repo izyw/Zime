@@ -3,14 +3,14 @@
 # options: page=7;learn=0
 # user: clean
 T kuailvju
-P +3
-S 3
+P +2
+S 4
 EXPECT_COMMIT 郐
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING
 ASSERT_PREEDIT lvju
 P +3
-S 5
+S 3
 EXPECT_COMMIT 葎
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING

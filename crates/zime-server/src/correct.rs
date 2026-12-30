@@ -687,6 +687,54 @@ pub fn pinyin_matches(word: &str, spelling: &str) -> Option<bool> {
     Some(pinyin.split(',').any(|p| p == want))
 }
 
+/// 词的逐字读音能否对上拼写：拼写切成与字数相同的合法音节，且每个字都能读作对应音节
+/// （多音字任取其一；允许拼写有多种音节切分，任一逐字对得上即算匹配）。
+/// 用于自造词（词典查不到整词读音，如「今天天气很好」）的学习校验：拼写与读音对不上
+/// （如把「给握」记在 `ggeiwo` 下、「我西望」记在 `woxiwwang` 下）的词不应被收录或注入。
+/// 词表未就绪（加载失败/测试环境）时无法校验，返回 true 放行，不阻塞正常学习。
+pub fn chars_match_spelling(word: &str, spelling: &str) -> bool {
+    if !syllable_index_ready() {
+        return true;
+    }
+    let chars: Vec<char> = word.chars().collect();
+    if chars.is_empty() || !chars.iter().all(|&c| is_han_char(c)) {
+        return false;
+    }
+    let cleaned: String = spelling
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if cleaned.is_empty() || !cleaned.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    let b = cleaned.as_bytes();
+    // 逐字回溯：第 ci 个字配第 ci 个音节（切分歧义如 fangan = fang+an / fan+gan 全试）。
+    fn dfs(b: &[u8], i: usize, chars: &[char], ci: usize) -> bool {
+        if ci == chars.len() {
+            return i == b.len();
+        }
+        let left = b.len() - i;
+        let remain = chars.len() - ci;
+        if left < remain || left > remain * 6 {
+            return false;
+        }
+        let mut j = b.len().min(i + 6);
+        while j > i {
+            if let Ok(syl) = std::str::from_utf8(&b[i..j]) {
+                if is_syllable(syl) && syllable_has_char(syl, &chars[ci].to_string()) {
+                    if dfs(b, j, chars, ci + 1) {
+                        return true;
+                    }
+                }
+            }
+            j -= 1;
+        }
+        false
+    }
+    dfs(b, 0, &chars, 0)
+}
+
 /// 尾音补全前缀命中：候选词某个读音以当前拼写为真前缀（用户少打末尾一个字母，
 /// 如 `zhonggu`→`中国`、`jintia`→`今天`）。词典查不到读音返回 None。
 /// 用于让引擎的尾音补全词与精确匹配词同层，不被宿主当作模糊/邻键纠错降级。
@@ -1281,6 +1329,28 @@ mod tests {
         assert_eq!(split_syllables("zhuangtai"), Some(vec!["zhuang", "tai"]));
         assert_eq!(split_syllables("baoxiangongsi"), Some(vec!["bao", "xian", "gong", "si"]));
         assert_eq!(split_syllables("zzz"), None);
+    }
+
+    #[test]
+    fn chars_match_spelling_checks_each_syllable() {
+        // 词表未加载（纯规则单测环境）时放行；真实词典环境由 regress/运行时用例覆盖正反例。
+        if !syllable_index_ready() {
+            return;
+        }
+        // 逐字读音对得上：多字多音、多音字、切分歧义
+        assert!(chars_match_spelling("给你", "geini"));
+        assert!(chars_match_spelling("今天天气很好", "jintiantianqihenhao"));
+        assert!(chars_match_spelling("方案", "fangan"));
+        // 拼写与读音不一致 / 拆不成音节 / 字数与音节数不等
+        assert!(!chars_match_spelling("给握", "ggeiwo"));
+        assert!(!chars_match_spelling("我西望", "woxiwwang"));
+        assert!(!chars_match_spelling("问提", "wentri"));
+        assert!(!chars_match_spelling("你好", "nihaoa"));
+        assert!(!chars_match_spelling("你好", "nihao"));
+        assert!(!chars_match_spelling("", "nihao"));
+        assert!(!chars_match_spelling("给握", ""));
+        assert!(!chars_match_spelling("给握", "geiwo"));
+        assert!(!chars_match_spelling("あ", "a"));
     }
 
     #[test]

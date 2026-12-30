@@ -733,142 +733,6 @@ q-c6-0073	C6	pinyin.double.xiaohe	default	baiidu	!百度	top1	小鹤不纠错
 q-c6-0074	C6	pinyin.double.xiaohe	default	beijign	!北京	top1	小鹤不纠错
 q-c6-0075	C6	pinyin.full	traditional=1	shejih	設計	top1	纠错+简繁：设计 → 設計
 q-c6-0076	C6	pinyin.full	correction=1	shejih	设计	top1	显式开启纠错（与默认一致）
-q-c8-0001	C8	pinyin.full	default	fuhan	富含	top1	生僻词逐字选（seed=500734）：fu han → 呋嵅；首候选=整词或整句兜底
-q-c8-0002	C8	pinyin.full	default	guairongjing	怪容	top1	生僻词逐字选（seed=500734）：guai rong jing → 夬狨鼱；首候选=整词或整句兜底
-q-c8-0003	C8	pinyin.full	default	pingbengxie	平	top1	生僻词逐字选（seed=500734）：ping beng xie → 涄琫澥；首候选=整词或整句兜底
-q-c8-0004	C8	pinyin.full	default	zhikui	只	top1	生僻词逐字选（seed=500734）：zhi kui → 晊喹；首候选=整词或整句兜底
-q-c8-0005	C8	pinyin.full	default	tianqi	天气	top1	生僻词逐字选（seed=500734）：tian qi → 鿬碶；首候选=整词或整句兜底
-q-c8-0006	C8	pinyin.full	default	laogua	老鸹	top1	生僻词逐字选（seed=500734）：lao gua → 铑栝；首候选=整词或整句兜底
-q-c8-0007	C8	pinyin.full	default	xulu	许	top1	生僻词逐字选（seed=500734）：xu lu → 昫氇；首候选=整词或整句兜底
-q-c8-0008	C8	pinyin.full	default	tinggaiqiangchantongan	听该强产同安	top1	生僻词逐字选（seed=500734）：ting gai qiang chan tong an → 颋陔蜣觇曈埯；首候选=整词或整句兜底
-q-c8-0009	C8	pinyin.full	default	qiujianghuan	求江湖按	top1	生僻词逐字选（seed=500734）：qiu jiang huan → 訄茳鲩；首候选=整词或整句兜底
-q-c8-0010	C8	pinyin.full	default	hejiezuchan	和解祖产	top1	生僻词逐字选（seed=500734）：he jie zu chan → 翯檞菹刬；首候选=整词或整句兜底
-q-c8-0011	C8	pinyin.full	default	zhiqin	执勤	top1	生僻词逐字选（seed=500734）：zhi qin → 忮吣；首候选=整词或整句兜底
-q-c8-0012	C8	pinyin.full	default	ronggebiao	容个	top1	生僻词逐字选（seed=500734）：rong ge biao → 狨袼幖；首候选=整词或整句兜底
-q-c8-0013	C8	pinyin.full	default	jibo	鸡脖	top1	生僻词逐字选（seed=500734）：ji bo → 穄僰；首候选=整词或整句兜底
-q-c8-0014	C8	pinyin.full	default	yintang	饮汤	top1	生僻词逐字选（seed=500734）：yin tang → 禋溏；首候选=整词或整句兜底
-q-c8-0015	C8	pinyin.full	default	yitanbei	一贪杯	top1	生僻词逐字选（seed=500734）：yi tan bei → 宧菼棓；首候选=整词或整句兜底
-q-c8-0016	C8	pinyin.full	default	queguzao	却鼓噪	top1	生僻词逐字选（seed=500734）：que gu zao → 埆觚唣；首候选=整词或整句兜底
-q-c8-0017	C8	pinyin.full	default	duocaoxianchenglouzha	多曹县城楼	top1	生僻词逐字选（seed=500734）：duo cao xian cheng lou zha → 亸螬氙宬瘘挓；首候选=整词或整句兜底
-q-c8-0018	C8	pinyin.full	default	jijian	几件	top1	生僻词逐字选（seed=500734）：ji jian → 蕺鲣；首候选=整词或整句兜底
-q-c8-0019	C8	pinyin.full	default	nichihan	逆痴汉	top1	生僻词逐字选（seed=500734）：ni chi han → 铌漦蔊；首候选=整词或整句兜底
-q-c8-0020	C8	pinyin.full	default	quanpanjiedimo	全盘姐弟魔	top1	生僻词逐字选（seed=500734）：quan pan jie di mo → 佺襻劼鞮麿；首候选=整词或整句兜底
-q-c8-0021	C8	pinyin.full	default	fuyuan	复原	top1	生僻词逐字选（seed=500734）：fu yuan → 洑螈；首候选=整词或整句兜底
-q-c8-0022	C8	pinyin.full	default	beiyazhongganmijie	被压中感密接	top1	生僻词逐字选（seed=500734）：bei ya zhong gan mi jie → 琲揠螽旰洣疖；首候选=整词或整句兜底
-q-c8-0023	C8	pinyin.full	default	juyaoxianshenxuanmang	巨要先慎选忙	top1	生僻词逐字选（seed=500734）：ju yao xian shen xuan mang → 澽峣崄甡昡硭；首候选=整词或整句兜底
-q-c8-0024	C8	pinyin.full	default	yafubei	呀父辈	top1	生僻词逐字选（seed=500734）：ya fu bei → 蚜鄜鞁；首候选=整词或整句兜底
-q-c8-0025	C8	pinyin.full	default	chengheduozhi	成和多只	top1	生僻词逐字选（seed=500734）：cheng he duo zhi → 憕翯剟跱；首候选=整词或整句兜底
-q-c8-0026	C8	pinyin.full	default	qianzengpei	前增配	top1	生僻词逐字选（seed=500734）：qian zeng pei → 褰鄫衃；首候选=整词或整句兜底
-q-c8-0027	C8	pinyin.full	default	chundiedi	春爹地	top1	生僻词逐字选（seed=500734）：chun die di → 瑃垤杕；首候选=整词或整句兜底
-q-c8-0028	C8	pinyin.full	default	kuailvju	快旅居	top1	生僻词逐字选（seed=500734）：kuai lv ju → 郐葎醵；首候选=整词或整句兜底
-q-c8-0029	C8	pinyin.full	default	xiwei	细微	top1	生僻词逐字选（seed=500734）：xi wei → 釐涠；首候选=整词或整句兜底
-q-c8-0030	C8	pinyin.full	default	chituohehuan	吃拖合欢	top1	生僻词逐字选（seed=500734）：chi tuo he huan → 瘛萚翯鲩；首候选=整词或整句兜底
-q-c8-0031	C8	pinyin.full	default	gujushuang	故居双	top1	生僻词逐字选（seed=500734）：gu ju shuang → 堌蒟鹴；首候选=整词或整句兜底
-q-c8-0032	C8	pinyin.full	default	jiangjuehaikuaisa	将觉还快	top1	生僻词逐字选（seed=500734）：jiang jue hai kuai sa → 膙桷胲鲙靸；首候选=整词或整句兜底
-q-c8-0033	C8	pinyin.full	default	bifan	必反	top1	生僻词逐字选（seed=500734）：bi fan → 觱燔；首候选=整词或整句兜底
-q-c8-0034	C8	pinyin.full	default	souliguo	搜立国	top1	生僻词逐字选（seed=500734）：sou li guo → 廋跞腘；首候选=整词或整句兜底
-q-c8-0035	C8	pinyin.full	default	diaocheng	雕成	top1	生僻词逐字选（seed=500734）：diao cheng → 铞枨；首候选=整词或整句兜底
-q-c8-0036	C8	pinyin.full	default	zhihu	只会	top1	生僻词逐字选（seed=500734）：zhi hu → 埴鹱；首候选=整词或整句兜底（尾音补全高频词：只会）
-q-c8-0037	C8	pinyin.full	default	mengxiaojipaotian	梦消极跑天	top1	生僻词逐字选（seed=500734）：meng xiao ji pao tian → 瞢猇嵴脬瑱；首候选=整词或整句兜底
-q-c8-0038	C8	pinyin.full	default	mianguangdan	面广但	top1	生僻词逐字选（seed=500734）：mian guang dan → 愐珖憺；首候选=整词或整句兜底
-q-c8-0039	C8	pinyin.full	default	echan	饿	top1	生僻词逐字选（seed=500734）：e chan → 轭镡；首候选=整词或整句兜底
-q-c8-0040	C8	pinyin.full	default	cangganqi	藏干起	top1	生僻词逐字选（seed=500734）：cang gan qi → 鸧虷碶；首候选=整词或整句兜底
-q-c8-0041	C8	pinyin.full	default	bianmizhazao	便秘扎早	top1	生僻词逐字选（seed=500734）：bian mi zha zao → 抃嘧鲝唣；首候选=整词或整句兜底
-q-c8-0042	C8	pinyin.full	default	goulanglu	够	top1	生僻词逐字选（seed=500734）：gou lang lu → 觏莨稑；首候选=整词或整句兜底
-q-c8-0043	C8	pinyin.full	default	kuizi	盔子	top1	生僻词逐字选（seed=500734）：kui zi → 喹觜；首候选=整词或整句兜底
-q-c8-0044	C8	pinyin.full	default	fanghu	防护	top1	生僻词逐字选（seed=500734）：fang hu → 钫鄠；首候选=整词或整句兜底
-q-c8-0045	C8	pinyin.full	default	liangchuoliudun	两处哦流顿	top1	生僻词逐字选（seed=500734）：liang chuo liu dun → 悢逴飗蹾；首候选=整词或整句兜底
-q-c8-0046	C8	pinyin.full	default	juanjingsuweiquejian	卷竞速为却见	top1	生僻词逐字选（seed=500734）：juan jing su wei que jian → 朘汫蹜霨悫楗；首候选=整词或整句兜底
-q-c8-0047	C8	pinyin.full	default	zhousawangchanlei	周撒网产雷	top1	生僻词逐字选（seed=500734）：zhou sa wang chan lei → 婤潵辋骣罍；首候选=整词或整句兜底
-q-c8-0048	C8	pinyin.full	default	bikoutuliu	闭口图六	top1	生僻词逐字选（seed=500734）：bi kou tu liu → 秕眍稌珋；首候选=整词或整句兜底
-q-c8-0049	C8	pinyin.full	default	qingrao	轻饶	top1	生僻词逐字选（seed=500734）：qing rao → 勍桡；首候选=整词或整句兜底
-q-c8-0050	C8	pinyin.full	default	yannangqiaofen	眼	top1	生僻词逐字选（seed=500734）：yan nang qiao fen → 渰齉硚豮；首候选=整词或整句兜底
-q-c8-0051	C8	pinyin.full	default	jingsong	惊悚	top1	生僻词逐字选（seed=500734）：jing song → 腈凇；首候选=整词或整句兜底
-q-c8-0052	C8	pinyin.full	default	qianyanqianhuochui	前眼前或	top1	生僻词逐字选（seed=500734）：qian yan qian huo chui → 墘漹岍劐圌；首候选=整词或整句兜底
-q-c8-0053	C8	pinyin.full	default	gudiyunzhi	谷底运至	top1	生僻词逐字选（seed=500734）：gu di yun zhi → 蛄骶馧榰；首候选=整词或整句兜底
-q-c8-0054	C8	pinyin.full	default	danlvexieyihuan	胆略协议换	top1	生僻词逐字选（seed=500734）：dan lv e xie yi huan → 疍垏崿澥钇郇；首候选=整词或整句兜底；脚本用 ' 消歧：danlv'exieyihuan
-q-c8-0055	C8	pinyin.full	default	yinteng	因	top1	生僻词逐字选（seed=500734）：yin teng → 珢螣；首候选=整词或整句兜底
-q-c8-0056	C8	pinyin.full	default	zaojian	早间	top1	生僻词逐字选（seed=500734）：zao jian → 璪湔；首候选=整词或整句兜底
-q-c8-0057	C8	pinyin.full	default	qiuchanhuoshuoxi	秋蝉或说洗	top1	生僻词逐字选（seed=500734）：qiu chan huo shuo xi → 訄蒇攉蒴谿；首候选=整词或整句兜底
-q-c8-0058	C8	pinyin.full	default	nahai	那还	top1	生僻词逐字选（seed=500734）：na hai → 乸胲；首候选=整词或整句兜底
-q-c8-0059	C8	pinyin.full	default	dunkuikunliandanbin	顿亏困脸蛋	top1	生僻词逐字选（seed=500734）：dun kui kun lian dan bin → 楯蝰悃蠊萏豳；首候选=整词或整句兜底
-q-c8-0060	C8	pinyin.full	default	qibo	起搏	top1	生僻词逐字选（seed=500734）：qi bo → 蛴艴；首候选=整词或整句兜底
-q-c8-0061	C8	pinyin.full	default	yipanggeyin	一旁隔音	top1	生僻词逐字选（seed=500734）：yi pang ge yin → 扅鳑哿珢；首候选=整词或整句兜底
-q-c8-0062	C8	pinyin.full	default	supu	素朴	top1	生僻词逐字选（seed=500734）：su pu → 骕潽；首候选=整词或整句兜底
-q-c8-0063	C8	pinyin.full	default	wenxu	文学	top1	生僻词逐字选（seed=500734）：wen xu → 揾昫；首候选=整词或整句兜底（尾音补全高频词：文学）
-q-c8-0064	C8	pinyin.full	default	xiediaosi	些屌丝	top1	生僻词逐字选（seed=500734）：xie diao si → 渫汈亖；首候选=整词或整句兜底
-q-c8-0065	C8	pinyin.full	default	jiaolang	叫	top1	生僻词逐字选（seed=500734）：jiao lang → 皦埌；首候选=整词或整句兜底
-q-c8-0066	C8	pinyin.full	default	zuanxiang	祖安想	top1	生僻词逐字选（seed=500734）：zuan xiang → 躜葙；首候选=整词或整句兜底
-q-c8-0067	C8	pinyin.full	default	danta	但他	top1	生僻词逐字选（seed=500734）：dan ta → 憺铊；首候选=整词或整句兜底
-q-c8-0068	C8	pinyin.full	default	youjingqi	有惊奇	top1	生僻词逐字选（seed=500734）：you jing qi → 蚴肼碶；首候选=整词或整句兜底
-q-c8-0069	C8	pinyin.full	default	zonghui	总会	top1	生僻词逐字选（seed=500734）：zong hui → 腙蟪；首候选=整词或整句兜底
-q-c8-0070	C8	pinyin.full	default	gangyuan	港元	top1	生僻词逐字选（seed=500734）：gang yuan → 堽箢；首候选=整词或整句兜底
-q-c8-0071	C8	pinyin.full	default	yechong	也	top1	生僻词逐字选（seed=500734）：ye chong → 倻茺；首候选=整词或整句兜底
-q-c8-0072	C8	pinyin.full	default	lielengzhi	列冷	top1	生僻词逐字选（seed=500734）：lie leng zhi → 躐崚泜；首候选=整词或整句兜底
-q-c8-0073	C8	pinyin.full	default	wujinghujiaoxietun	吴京呼叫些	top1	生僻词逐字选（seed=500734）：wu jing hu jiao xie tun → 珸猄縠敫缬氽；首候选=整词或整句兜底
-q-c8-0074	C8	pinyin.full	default	bantang	半糖	top1	生僻词逐字选（seed=500734）：ban tang → 靽铴；首候选=整词或整句兜底
-q-c8-0075	C8	pinyin.full	default	yanzhushuyu	眼珠属于	top1	生僻词逐字选（seed=500734）：yan zhu shu yu → 嬿疰毹伛；首候选=整词或整句兜底
-q-c8-0076	C8	pinyin.full	default	cuochan	错	top1	生僻词逐字选（seed=500734）：cuo chan → 棤羼；首候选=整词或整句兜底
-q-c8-0077	C8	pinyin.full	default	manzha	满	top1	生僻词逐字选（seed=500734）：man zha → 螨鲊；首候选=整词或整句兜底
-q-c8-0078	C8	pinyin.full	default	xijiaoping	洗脚平	top1	生僻词逐字选（seed=500734）：xi jiao ping → 饻僬鲆；首候选=整词或整句兜底
-q-c8-0079	C8	pinyin.full	default	ququanqian	去圈钱	top1	生僻词逐字选（seed=500734）：qu quan qian → 坥棬汧；首候选=整词或整句兜底
-q-c8-0080	C8	pinyin.full	default	qianfanpi	前翻皮	top1	生僻词逐字选（seed=500734）：qian fan pi → 慊燔蚍；首候选=整词或整句兜底
-q-c8-0081	C8	pinyin.full	default	suiyinbeisuan	碎银悲酸	top1	生僻词逐字选（seed=500734）：sui yin bei su an → 璲歅椑觫揞；首候选=整词或整句兜底；脚本用 ' 消歧：suiyinbeisu'an
-q-c8-0082	C8	pinyin.full	default	xisiqixiaolie	细丝起小	top1	生僻词逐字选（seed=500734）：xi si qi xiao lie → 恓楒愭咲峛；首候选=整词或整句兜底
-q-c8-0083	C8	pinyin.full	default	lijuejiaoqi	里绝交起	top1	生僻词逐字选（seed=500734）：li jue jiao qi → 凓觖恔槭；首候选=整词或整句兜底
-q-c8-0084	C8	pinyin.full	default	lvyu	绿玉	top1	生僻词逐字选（seed=500734）：lv yu → 稆潏；首候选=整词或整句兜底
-q-c8-0085	C8	pinyin.full	default	maoleluoning	冒了洛宁	top1	生僻词逐字选（seed=500734）：mao le luo ning → 泖仂蓏甯；首候选=整词或整句兜底
-q-c8-0086	C8	pinyin.full	default	bihou	壁厚	top1	生僻词逐字选（seed=500734）：bi hou → 皕垕；首候选=整词或整句兜底
-q-c8-0087	C8	pinyin.full	default	chandeng	产	top1	生僻词逐字选（seed=500734）：chan deng → 镡璒；首候选=整词或整句兜底
-q-c8-0088	C8	pinyin.full	default	langkaosouliu	狼靠	top1	生僻词逐字选（seed=500734）：lang kao sou liu → 稂洘螋飗；首候选=整词或整句兜底
-q-c8-0089	C8	pinyin.full	default	ciwuyunbingzeng	此乌云并	top1	生僻词逐字选（seed=500734）：ci wu yun bing zeng → 佽洿馧昺矰；首候选=整词或整句兜底
-q-c8-0090	C8	pinyin.full	default	guige	规格	top1	生僻词逐字选（seed=500734）：gui ge → 邽镉；首候选=整词或整句兜底
-q-c8-0091	C8	pinyin.full	default	jingqizhan	惊奇站	top1	生僻词逐字选（seed=500734）：jing qi zhan → 刭碶飐；首候选=整词或整句兜底
-q-c8-0092	C8	pinyin.full	default	banqiupie	半球	top1	生僻词逐字选（seed=500734）：ban qiu pie → 柈鼽苤；首候选=整词或整句兜底
-q-c8-0093	C8	pinyin.full	default	zhique	只缺	top1	生僻词逐字选（seed=500734）：zhi que → 觯碏；首候选=整词或整句兜底
-q-c8-0094	C8	pinyin.full	default	jianmiji	见密集	top1	生僻词逐字选（seed=500734）：jian mi ji → 鞬蒾洎；首候选=整词或整句兜底
-q-c8-0095	C8	pinyin.full	default	tianjiesui	天界虽	top1	生僻词逐字选（seed=500734）：tian jie sui → 黇劼穟；首候选=整词或整句兜底
-q-c8-0096	C8	pinyin.full	default	xiawu	下午	top1	生僻词逐字选（seed=500734）：xia wu → 柙峿；首候选=整词或整句兜底
-q-c8-0097	C8	pinyin.full	default	piqiuchamei	皮球差没	top1	生僻词逐字选（seed=500734）：pi qiu cha mei → 嚭鹙侘脢；首候选=整词或整句兜底
-q-c8-0098	C8	pinyin.full	default	jianhunqi	见婚期	top1	生僻词逐字选（seed=500734）：jian hun qi → 湔惛埼；首候选=整词或整句兜底
-q-c8-0099	C8	pinyin.full	default	laoxuanmaan	老选马鞍	top1	生僻词逐字选（seed=500734）：lao xuan ma an → 栳愃祃垵；首候选=整词或整句兜底
-q-c8-0100	C8	pinyin.full	default	lianpeng	莲蓬	top1	生僻词逐字选（seed=500734）：lian peng → 鲢弸；首候选=整词或整句兜底
-q-c8-0101	C8	pinyin.full	default	miancuibiao	面	top1	生僻词逐字选（seed=500734）：mian cui biao → 愐毳脿；首候选=整词或整句兜底
-q-c8-0102	C8	pinyin.full	default	guozhiduo	果汁多	top1	生僻词逐字选（seed=500734）：guo zhi duo → 馘庤亸；首候选=整词或整句兜底
-q-c8-0103	C8	pinyin.full	default	biaoweitianxiaozhu	表未填小猪	top1	生僻词逐字选（seed=500734）：biao wei tian xiao zhu → 俵鳚黇滧橥；首候选=整词或整句兜底
-q-c8-0104	C8	pinyin.full	default	peikuinao	陪	top1	生僻词逐字选（seed=500734）：pei kui nao → 衃蝰峱；首候选=整词或整句兜底
-q-c8-0105	C8	pinyin.full	default	zhuyi	注意	top1	生僻词逐字选（seed=500734）：zhu yi → 蠋浥；首候选=整词或整句兜底
-q-c8-0106	C8	pinyin.full	default	layun	啦	top1	生僻词逐字选（seed=500734）：la yun → 蝲沄；首候选=整词或整句兜底
-q-c8-0107	C8	pinyin.full	default	ningjian	凝集按	top1	生僻词逐字选（seed=500734）：ning jian → 甯鹣；首候选=整词或整句兜底
-q-c8-0108	C8	pinyin.full	default	nijuchounao	你巨丑脑	top1	生僻词逐字选（seed=500734）：ni ju chou nao → 鿭娵侴硇；首候选=整词或整句兜底
-q-c8-0109	C8	pinyin.full	default	xiehuoxusu	些或许诉	top1	生僻词逐字选（seed=500734）：xie huo xu su → 渫漷珝嗉；首候选=整词或整句兜底
-q-c8-0110	C8	pinyin.full	default	loucouchan	楼	top1	生僻词逐字选（seed=500734）：lou cou chan → 溇腠辿；首候选=整词或整句兜底
-q-c8-0111	C8	pinyin.full	default	piaopeng	飘	top1	生僻词逐字选（seed=500734）：piao peng → 蔈弸；首候选=整词或整句兜底
-q-c8-0112	C8	pinyin.full	default	tumoucongxia	图谋从下	top1	生僻词逐字选（seed=500734）：tu mou cong xia → 腯蛑悰叚；首候选=整词或整句兜底
-q-c8-0113	C8	pinyin.full	default	epichan	恶癖产	top1	生僻词逐字选（seed=500734）：e pi chan → 轭蜱辿；首候选=整词或整句兜底
-q-c8-0114	C8	pinyin.full	default	jiaozongqin	叫宗亲	top1	生僻词逐字选（seed=500734）：jiao zong qin → 藠疭嵚；首候选=整词或整句兜底
-q-c8-0115	C8	pinyin.full	default	kanyanhouhun	看咽喉	top1	生僻词逐字选（seed=500734）：kan yan hou hun → 墈罨垕碈；首候选=整词或整句兜底
-q-c8-0116	C8	pinyin.full	default	yicheng	已成	top1	生僻词逐字选（seed=500734）：yi cheng → 洢枨；首候选=整词或整句兜底
-q-c8-0117	C8	pinyin.full	default	xingsunai	姓孙爱	top1	生僻词逐字选（seed=500734）：xing su nai → 骍甦迺；首候选=整词或整句兜底
-q-c8-0118	C8	pinyin.full	default	lingyunlu	凌云路	top1	生僻词逐字选（seed=500734）：ling yun lu → 舲馧簏；首候选=整词或整句兜底
-q-c8-0119	C8	pinyin.full	default	duiyibiling	对一比零	top1	生僻词逐字选（seed=500734）：dui yi bi ling → 祋勚皕坽；首候选=整词或整句兜底
-q-c8-0120	C8	pinyin.full	default	mangbeicheng	忙北城	top1	生僻词逐字选（seed=500734）：mang bei cheng → 硭鞴珹；首候选=整词或整句兜底
-q-c8-0121	C8	pinyin.full	default	yu	与	top1	同音单字（8105 该音 115 字）：首候选稳定
-q-c8-0122	C8	pinyin.full	default	ji	级	top1	同音单字（8105 该音 124 字）：首候选稳定
-q-c8-0123	C8	pinyin.full	default	xi	洗	top1	同音单字（8105 该音 103 字）：首候选稳定
-q-c8-0124	C8	pinyin.full	default	zhi	只	top1	同音单字（8105 该音 98 字）：首候选稳定
-q-c8-0125	C8	pinyin.full	default	fu	服	top1	同音单字（8105 该音 95 字）：首候选稳定
-q-c8-0126	C8	pinyin.full	default	li	里	top1	同音单字（8105 该音 84 字）：首候选稳定
-q-c8-0127	C8	pinyin.full	default	yan	眼	top1	同音单字（8105 该音 82 字）：首候选稳定
-q-c8-0128	C8	pinyin.full	default	wei	为	top1	同音单字（8105 该音 74 字）：首候选稳定
-q-c8-0129	C8	pinyin.full	default	bi	比	top1	同音单字（8105 该音 72 字）：首候选稳定
-q-c8-0130	C8	pinyin.full	default	ju	巨	top1	同音单字（8105 该音 68 字）：首候选稳定
-q-c8-0131	C8	pinyin.full	default	ni	你	top1	同音单字（8105 该音 24 字）：首候选稳定
-q-c8-0132	C8	pinyin.full	default	hao	好	top1	同音单字（8105 该音 24 字）：首候选稳定
-q-c8-0133	C8	pinyin.full	default	zhong	中	top1	同音单字（8105 该音 19 字）：首候选稳定
-q-c8-0134	C8	pinyin.full	default	guo	过	top1	同音单字（8105 该音 21 字）：首候选稳定
-q-c8-0135	C8	pinyin.full	default	ren	人	top1	同音单字（8105 该音 19 字）：首候选稳定
-q-c8-0136	C8	pinyin.full	default	min	民	top1	同音单字（8105 该音 19 字）：首候选稳定
 q-c7-0001	C7	pinyin.double.ziran	default	nihk	你好	top1	自然码 ni hao：常用词
 q-c7-0002	C7	pinyin.double.ziran	default	vsgo	中国	top1	自然码 zhong guo：常用词
 q-c7-0003	C7	pinyin.double.ziran	default	bzjy	北京	top1	自然码 bei jing：常用词
@@ -1548,3 +1412,139 @@ q-c16-0097	C16	pinyin.full	full_shape=1;ascii_punct=1	a	a	top1	ascii 优先：�
 q-c16-0098	C16	pinyin.full	full_shape=1;ascii_punct=1	<	<	top1	ascii 优先：< 不补全
 q-c16-0099	C16	pinyin.full	full_shape=1;ascii_punct=1	'	'	top1	ascii 优先：单引号不成对
 q-c16-0100	C16	pinyin.full	full_shape=1;ascii_punct=1	 			ascii 优先：空格直通半角（空白期望不计门槛）
+q-c8-0001	C8	pinyin.full	default	fuhan	富含	top1	生僻词逐字选（seed=500734）：fu han → 呋嵅；首候选=整词或整句兜底
+q-c8-0002	C8	pinyin.full	default	guairongjing	怪	top1	生僻词逐字选（seed=500734）：guai rong jing → 夬狨鼱；首候选=整词或整句兜底
+q-c8-0003	C8	pinyin.full	default	pingbengxie	平	top1	生僻词逐字选（seed=500734）：ping beng xie → 涄琫澥；首候选=整词或整句兜底
+q-c8-0004	C8	pinyin.full	default	zhikui	只	top1	生僻词逐字选（seed=500734）：zhi kui → 晊喹；首候选=整词或整句兜底
+q-c8-0005	C8	pinyin.full	default	tianqi	天气	top1	生僻词逐字选（seed=500734）：tian qi → 鿬碶；首候选=整词或整句兜底
+q-c8-0006	C8	pinyin.full	default	laogua	老鸹	top1	生僻词逐字选（seed=500734）：lao gua → 铑栝；首候选=整词或整句兜底
+q-c8-0007	C8	pinyin.full	default	xulu	许	top1	生僻词逐字选（seed=500734）：xu lu → 昫氇；首候选=整词或整句兜底
+q-c8-0008	C8	pinyin.full	default	tinggaiqiangchantongan	听该强产同安	top1	生僻词逐字选（seed=500734）：ting gai qiang chan tong an → 颋陔蜣觇曈埯；首候选=整词或整句兜底
+q-c8-0009	C8	pinyin.full	default	qiujianghuan	求江湖按	top1	生僻词逐字选（seed=500734）：qiu jiang huan → 訄茳鲩；首候选=整词或整句兜底
+q-c8-0010	C8	pinyin.full	default	hejiezuchan	和解祖产	top1	生僻词逐字选（seed=500734）：he jie zu chan → 翯檞菹刬；首候选=整词或整句兜底
+q-c8-0011	C8	pinyin.full	default	zhiqin	执勤	top1	生僻词逐字选（seed=500734）：zhi qin → 忮吣；首候选=整词或整句兜底
+q-c8-0012	C8	pinyin.full	default	ronggebiao	容	top1	生僻词逐字选（seed=500734）：rong ge biao → 狨袼幖；首候选=整词或整句兜底
+q-c8-0013	C8	pinyin.full	default	jibo	鸡脖	top1	生僻词逐字选（seed=500734）：ji bo → 穄僰；首候选=整词或整句兜底
+q-c8-0014	C8	pinyin.full	default	yintang	饮汤	top1	生僻词逐字选（seed=500734）：yin tang → 禋溏；首候选=整词或整句兜底
+q-c8-0015	C8	pinyin.full	default	yitanbei	一探	top1	生僻词逐字选（seed=500734）：yi tan bei → 宧菼棓；首候选=整词或整句兜底
+q-c8-0016	C8	pinyin.full	default	queguzao	却	top1	生僻词逐字选（seed=500734）：que gu zao → 埆觚唣；首候选=整词或整句兜底
+q-c8-0017	C8	pinyin.full	default	duocaoxianchenglouzha	多曹县城楼	top1	生僻词逐字选（seed=500734）：duo cao xian cheng lou zha → 亸螬氙宬瘘挓；首候选=整词或整句兜底
+q-c8-0018	C8	pinyin.full	default	jijian	几件	top1	生僻词逐字选（seed=500734）：ji jian → 蕺鲣；首候选=整词或整句兜底
+q-c8-0019	C8	pinyin.full	default	nichihan	逆痴汉	top1	生僻词逐字选（seed=500734）：ni chi han → 铌漦蔊；首候选=整词或整句兜底
+q-c8-0020	C8	pinyin.full	default	quanpanjiedimo	全盘姐弟魔	top1	生僻词逐字选（seed=500734）：quan pan jie di mo → 佺襻劼鞮麿；首候选=整词或整句兜底
+q-c8-0021	C8	pinyin.full	default	fuyuan	复原	top1	生僻词逐字选（seed=500734）：fu yuan → 洑螈；首候选=整词或整句兜底
+q-c8-0022	C8	pinyin.full	default	beiyazhongganmijie	被压中感密接	top1	生僻词逐字选（seed=500734）：bei ya zhong gan mi jie → 琲揠螽旰洣疖；首候选=整词或整句兜底
+q-c8-0023	C8	pinyin.full	default	juyaoxianshenxuanmang	巨要先慎选忙	top1	生僻词逐字选（seed=500734）：ju yao xian shen xuan mang → 澽峣崄甡昡硭；首候选=整词或整句兜底
+q-c8-0024	C8	pinyin.full	default	yafubei	压服	top1	生僻词逐字选（seed=500734）：ya fu bei → 蚜鄜鞁；首候选=整词或整句兜底
+q-c8-0025	C8	pinyin.full	default	chengheduozhi	成和多只	top1	生僻词逐字选（seed=500734）：cheng he duo zhi → 憕翯剟跱；首候选=整词或整句兜底
+q-c8-0026	C8	pinyin.full	default	qianzengpei	前	top1	生僻词逐字选（seed=500734）：qian zeng pei → 褰鄫衃；首候选=整词或整句兜底
+q-c8-0027	C8	pinyin.full	default	chundiedi	春	top1	生僻词逐字选（seed=500734）：chun die di → 瑃垤杕；首候选=整词或整句兜底
+q-c8-0028	C8	pinyin.full	default	kuailvju	酷爱旅居	top1	生僻词逐字选（seed=500734）：kuai lv ju → 郐葎醵；首候选=整词或整句兜底
+q-c8-0029	C8	pinyin.full	default	xiwei	细微	top1	生僻词逐字选（seed=500734）：xi wei → 釐涠；首候选=整词或整句兜底
+q-c8-0030	C8	pinyin.full	default	chituohehuan	吃拖合欢	top1	生僻词逐字选（seed=500734）：chi tuo he huan → 瘛萚翯鲩；首候选=整词或整句兜底
+q-c8-0031	C8	pinyin.full	default	gujushuang	故居	top1	生僻词逐字选（seed=500734）：gu ju shuang → 堌蒟鹴；首候选=整词或整句兜底
+q-c8-0032	C8	pinyin.full	default	jiangjuehaikuaisa	将觉还快	top1	生僻词逐字选（seed=500734）：jiang jue hai kuai sa → 膙桷胲鲙靸；首候选=整词或整句兜底
+q-c8-0033	C8	pinyin.full	default	bifan	必反	top1	生僻词逐字选（seed=500734）：bi fan → 觱燔；首候选=整词或整句兜底
+q-c8-0034	C8	pinyin.full	default	souliguo	搜	top1	生僻词逐字选（seed=500734）：sou li guo → 廋跞腘；首候选=整词或整句兜底
+q-c8-0035	C8	pinyin.full	default	diaocheng	雕成	top1	生僻词逐字选（seed=500734）：diao cheng → 铞枨；首候选=整词或整句兜底
+q-c8-0036	C8	pinyin.full	default	zhihu	只会	top1	生僻词逐字选（seed=500734）：zhi hu → 埴鹱；首候选=整词或整句兜底
+q-c8-0037	C8	pinyin.full	default	mengxiaojipaotian	梦消极跑天	top1	生僻词逐字选（seed=500734）：meng xiao ji pao tian → 瞢猇嵴脬瑱；首候选=整词或整句兜底
+q-c8-0038	C8	pinyin.full	default	mianguangdan	面广	top1	生僻词逐字选（seed=500734）：mian guang dan → 愐珖憺；首候选=整词或整句兜底
+q-c8-0039	C8	pinyin.full	default	echan	饿	top1	生僻词逐字选（seed=500734）：e chan → 轭镡；首候选=整词或整句兜底
+q-c8-0040	C8	pinyin.full	default	cangganqi	藏	top1	生僻词逐字选（seed=500734）：cang gan qi → 鸧虷碶；首候选=整词或整句兜底
+q-c8-0041	C8	pinyin.full	default	bianmizhazao	便秘扎早	top1	生僻词逐字选（seed=500734）：bian mi zha zao → 抃嘧鲝唣；首候选=整词或整句兜底
+q-c8-0042	C8	pinyin.full	default	goulanglu	够	top1	生僻词逐字选（seed=500734）：gou lang lu → 觏莨稑；首候选=整词或整句兜底
+q-c8-0043	C8	pinyin.full	default	kuizi	盔子	top1	生僻词逐字选（seed=500734）：kui zi → 喹觜；首候选=整词或整句兜底
+q-c8-0044	C8	pinyin.full	default	fanghu	防护	top1	生僻词逐字选（seed=500734）：fang hu → 钫鄠；首候选=整词或整句兜底
+q-c8-0045	C8	pinyin.full	default	liangchuoliudun	两处哦流顿	top1	生僻词逐字选（seed=500734）：liang chuo liu dun → 悢逴飗蹾；首候选=整词或整句兜底
+q-c8-0046	C8	pinyin.full	default	juanjingsuweiquejian	卷竞速为却见	top1	生僻词逐字选（seed=500734）：juan jing su wei que jian → 朘汫蹜霨悫楗；首候选=整词或整句兜底
+q-c8-0047	C8	pinyin.full	default	zhousawangchanlei	周撒网产雷	top1	生僻词逐字选（seed=500734）：zhou sa wang chan lei → 婤潵辋骣罍；首候选=整词或整句兜底
+q-c8-0048	C8	pinyin.full	default	bikoutuliu	闭口图六	top1	生僻词逐字选（seed=500734）：bi kou tu liu → 秕眍稌珋；首候选=整词或整句兜底
+q-c8-0049	C8	pinyin.full	default	qingrao	轻饶	top1	生僻词逐字选（seed=500734）：qing rao → 勍桡；首候选=整词或整句兜底
+q-c8-0050	C8	pinyin.full	default	yannangqiaofen	眼	top1	生僻词逐字选（seed=500734）：yan nang qiao fen → 渰齉硚豮；首候选=整词或整句兜底
+q-c8-0051	C8	pinyin.full	default	jingsong	惊悚	top1	生僻词逐字选（seed=500734）：jing song → 腈凇；首候选=整词或整句兜底
+q-c8-0052	C8	pinyin.full	default	qianyanqianhuochui	前眼前或	top1	生僻词逐字选（seed=500734）：qian yan qian huo chui → 墘漹岍劐圌；首候选=整词或整句兜底
+q-c8-0053	C8	pinyin.full	default	gudiyunzhi	谷底运至	top1	生僻词逐字选（seed=500734）：gu di yun zhi → 蛄骶馧榰；首候选=整词或整句兜底
+q-c8-0054	C8	pinyin.full	default	danlvexieyihuan	胆略协议换	top1	生僻词逐字选（seed=500734）：dan lv e xie yi huan → 疍垏崿澥钇郇；首候选=整词或整句兜底；脚本用 ' 消歧：danlv'exieyihuan
+q-c8-0055	C8	pinyin.full	default	yinteng	因	top1	生僻词逐字选（seed=500734）：yin teng → 珢螣；首候选=整词或整句兜底
+q-c8-0056	C8	pinyin.full	default	zaojian	早间	top1	生僻词逐字选（seed=500734）：zao jian → 璪湔；首候选=整词或整句兜底
+q-c8-0057	C8	pinyin.full	default	qiuchanhuoshuoxi	秋蝉或说洗	top1	生僻词逐字选（seed=500734）：qiu chan huo shuo xi → 訄蒇攉蒴谿；首候选=整词或整句兜底
+q-c8-0058	C8	pinyin.full	default	nahai	那还	top1	生僻词逐字选（seed=500734）：na hai → 乸胲；首候选=整词或整句兜底
+q-c8-0059	C8	pinyin.full	default	dunkuikunliandanbin	顿亏困脸蛋	top1	生僻词逐字选（seed=500734）：dun kui kun lian dan bin → 楯蝰悃蠊萏豳；首候选=整词或整句兜底
+q-c8-0060	C8	pinyin.full	default	qibo	起搏	top1	生僻词逐字选（seed=500734）：qi bo → 蛴艴；首候选=整词或整句兜底
+q-c8-0061	C8	pinyin.full	default	yipanggeyin	一旁隔音	top1	生僻词逐字选（seed=500734）：yi pang ge yin → 扅鳑哿珢；首候选=整词或整句兜底
+q-c8-0062	C8	pinyin.full	default	supu	素朴	top1	生僻词逐字选（seed=500734）：su pu → 骕潽；首候选=整词或整句兜底
+q-c8-0063	C8	pinyin.full	default	wenxu	文学	top1	生僻词逐字选（seed=500734）：wen xu → 揾昫；首候选=整词或整句兜底
+q-c8-0064	C8	pinyin.full	default	xiediaosi	些帝奥斯	top1	生僻词逐字选（seed=500734）：xie diao si → 渫汈亖；首候选=整词或整句兜底
+q-c8-0065	C8	pinyin.full	default	jiaolang	叫	top1	生僻词逐字选（seed=500734）：jiao lang → 皦埌；首候选=整词或整句兜底
+q-c8-0066	C8	pinyin.full	default	zuanxiang	祖安想	top1	生僻词逐字选（seed=500734）：zuan xiang → 躜葙；首候选=整词或整句兜底
+q-c8-0067	C8	pinyin.full	default	danta	但他	top1	生僻词逐字选（seed=500734）：dan ta → 憺铊；首候选=整词或整句兜底
+q-c8-0068	C8	pinyin.full	default	youjingqi	幽静	top1	生僻词逐字选（seed=500734）：you jing qi → 蚴肼碶；首候选=整词或整句兜底
+q-c8-0069	C8	pinyin.full	default	zonghui	总会	top1	生僻词逐字选（seed=500734）：zong hui → 腙蟪；首候选=整词或整句兜底
+q-c8-0070	C8	pinyin.full	default	gangyuan	港元	top1	生僻词逐字选（seed=500734）：gang yuan → 堽箢；首候选=整词或整句兜底
+q-c8-0071	C8	pinyin.full	default	yechong	也	top1	生僻词逐字选（seed=500734）：ye chong → 倻茺；首候选=整词或整句兜底
+q-c8-0072	C8	pinyin.full	default	lielengzhi	列	top1	生僻词逐字选（seed=500734）：lie leng zhi → 躐崚泜；首候选=整词或整句兜底
+q-c8-0073	C8	pinyin.full	default	wujinghujiaoxietun	吴京呼叫些	top1	生僻词逐字选（seed=500734）：wu jing hu jiao xie tun → 珸猄縠敫缬氽；首候选=整词或整句兜底
+q-c8-0074	C8	pinyin.full	default	bantang	半糖	top1	生僻词逐字选（seed=500734）：ban tang → 靽铴；首候选=整词或整句兜底
+q-c8-0075	C8	pinyin.full	default	yanzhushuyu	眼珠属于	top1	生僻词逐字选（seed=500734）：yan zhu shu yu → 嬿疰毹伛；首候选=整词或整句兜底
+q-c8-0076	C8	pinyin.full	default	cuochan	错	top1	生僻词逐字选（seed=500734）：cuo chan → 棤羼；首候选=整词或整句兜底
+q-c8-0077	C8	pinyin.full	default	manzha	满	top1	生僻词逐字选（seed=500734）：man zha → 螨鲊；首候选=整词或整句兜底
+q-c8-0078	C8	pinyin.full	default	xijiaoping	洗脚	top1	生僻词逐字选（seed=500734）：xi jiao ping → 饻僬鲆；首候选=整词或整句兜底
+q-c8-0079	C8	pinyin.full	default	ququanqian	区区按前	top1	生僻词逐字选（seed=500734）：qu quan qian → 坥棬汧；首候选=整词或整句兜底
+q-c8-0080	C8	pinyin.full	default	qianfanpi	遣返	top1	生僻词逐字选（seed=500734）：qian fan pi → 慊燔蚍；首候选=整词或整句兜底
+q-c8-0081	C8	pinyin.full	default	suiyinbeisuan	碎银悲酸	top1	生僻词逐字选（seed=500734）：sui yin bei su an → 璲歅椑觫揞；首候选=整词或整句兜底；脚本用 ' 消歧：suiyinbeisu'an
+q-c8-0082	C8	pinyin.full	default	xisiqixiaolie	细丝起小	top1	生僻词逐字选（seed=500734）：xi si qi xiao lie → 恓楒愭咲峛；首候选=整词或整句兜底
+q-c8-0083	C8	pinyin.full	default	lijuejiaoqi	里绝交起	top1	生僻词逐字选（seed=500734）：li jue jiao qi → 凓觖恔槭；首候选=整词或整句兜底
+q-c8-0084	C8	pinyin.full	default	lvyu	绿玉	top1	生僻词逐字选（seed=500734）：lv yu → 稆潏；首候选=整词或整句兜底
+q-c8-0085	C8	pinyin.full	default	maoleluoning	冒了洛宁	top1	生僻词逐字选（seed=500734）：mao le luo ning → 泖仂蓏甯；首候选=整词或整句兜底
+q-c8-0086	C8	pinyin.full	default	bihou	壁厚	top1	生僻词逐字选（seed=500734）：bi hou → 皕垕；首候选=整词或整句兜底
+q-c8-0087	C8	pinyin.full	default	chandeng	产	top1	生僻词逐字选（seed=500734）：chan deng → 镡璒；首候选=整词或整句兜底
+q-c8-0088	C8	pinyin.full	default	langkaosouliu	狼靠	top1	生僻词逐字选（seed=500734）：lang kao sou liu → 稂洘螋飗；首候选=整词或整句兜底
+q-c8-0089	C8	pinyin.full	default	ciwuyunbingzeng	此乌云并	top1	生僻词逐字选（seed=500734）：ci wu yun bing zeng → 佽洿馧昺矰；首候选=整词或整句兜底
+q-c8-0090	C8	pinyin.full	default	guige	规格	top1	生僻词逐字选（seed=500734）：gui ge → 邽镉；首候选=整词或整句兜底
+q-c8-0091	C8	pinyin.full	default	jingqizhan	惊奇	top1	生僻词逐字选（seed=500734）：jing qi zhan → 刭碶飐；首候选=整词或整句兜底
+q-c8-0092	C8	pinyin.full	default	banqiupie	半球	top1	生僻词逐字选（seed=500734）：ban qiu pie → 柈鼽苤；首候选=整词或整句兜底
+q-c8-0093	C8	pinyin.full	default	zhique	只缺	top1	生僻词逐字选（seed=500734）：zhi que → 觯碏；首候选=整词或整句兜底
+q-c8-0094	C8	pinyin.full	default	jianmiji	级按密集	top1	生僻词逐字选（seed=500734）：jian mi ji → 鞬蒾洎；首候选=整词或整句兜底
+q-c8-0095	C8	pinyin.full	default	tianjiesui	天界	top1	生僻词逐字选（seed=500734）：tian jie sui → 黇劼穟；首候选=整词或整句兜底
+q-c8-0096	C8	pinyin.full	default	xiawu	下午	top1	生僻词逐字选（seed=500734）：xia wu → 柙峿；首候选=整词或整句兜底
+q-c8-0097	C8	pinyin.full	default	piqiuchamei	皮球差没	top1	生僻词逐字选（seed=500734）：pi qiu cha mei → 嚭鹙侘脢；首候选=整词或整句兜底
+q-c8-0098	C8	pinyin.full	default	jianhunqi	级按婚期	top1	生僻词逐字选（seed=500734）：jian hun qi → 湔惛埼；首候选=整词或整句兜底
+q-c8-0099	C8	pinyin.full	default	laoxuanmaan	老选马鞍	top1	生僻词逐字选（seed=500734）：lao xuan ma an → 栳愃祃垵；首候选=整词或整句兜底
+q-c8-0100	C8	pinyin.full	default	lianpeng	莲蓬	top1	生僻词逐字选（seed=500734）：lian peng → 鲢弸；首候选=整词或整句兜底
+q-c8-0101	C8	pinyin.full	default	miancuibiao	面	top1	生僻词逐字选（seed=500734）：mian cui biao → 愐毳脿；首候选=整词或整句兜底
+q-c8-0102	C8	pinyin.full	default	guozhiduo	果汁多	top1	生僻词逐字选（seed=500734）：guo zhi duo → 馘庤亸；首候选=整词或整句兜底
+q-c8-0103	C8	pinyin.full	default	biaoweitianxiaozhu	表未填小猪	top1	生僻词逐字选（seed=500734）：biao wei tian xiao zhu → 俵鳚黇滧橥；首候选=整词或整句兜底
+q-c8-0104	C8	pinyin.full	default	peikuinao	陪	top1	生僻词逐字选（seed=500734）：pei kui nao → 衃蝰峱；首候选=整词或整句兜底
+q-c8-0105	C8	pinyin.full	default	zhuyi	注意	top1	生僻词逐字选（seed=500734）：zhu yi → 蠋浥；首候选=整词或整句兜底
+q-c8-0106	C8	pinyin.full	default	layun	啦	top1	生僻词逐字选（seed=500734）：la yun → 蝲沄；首候选=整词或整句兜底
+q-c8-0107	C8	pinyin.full	default	ningjian	凝集按	top1	生僻词逐字选（seed=500734）：ning jian → 甯鹣；首候选=整词或整句兜底
+q-c8-0108	C8	pinyin.full	default	nijuchounao	你巨丑脑	top1	生僻词逐字选（seed=500734）：ni ju chou nao → 鿭娵侴硇；首候选=整词或整句兜底
+q-c8-0109	C8	pinyin.full	default	xiehuoxusu	些或许诉	top1	生僻词逐字选（seed=500734）：xie huo xu su → 渫漷珝嗉；首候选=整词或整句兜底
+q-c8-0110	C8	pinyin.full	default	loucouchan	楼	top1	生僻词逐字选（seed=500734）：lou cou chan → 溇腠辿；首候选=整词或整句兜底
+q-c8-0111	C8	pinyin.full	default	piaopeng	飘	top1	生僻词逐字选（seed=500734）：piao peng → 蔈弸；首候选=整词或整句兜底
+q-c8-0112	C8	pinyin.full	default	tumoucongxia	图谋从下	top1	生僻词逐字选（seed=500734）：tu mou cong xia → 腯蛑悰叚；首候选=整词或整句兜底
+q-c8-0113	C8	pinyin.full	default	epichan	恶癖	top1	生僻词逐字选（seed=500734）：e pi chan → 轭蜱辿；首候选=整词或整句兜底
+q-c8-0114	C8	pinyin.full	default	jiaozongqin	教宗	top1	生僻词逐字选（seed=500734）：jiao zong qin → 藠疭嵚；首候选=整词或整句兜底
+q-c8-0115	C8	pinyin.full	default	kanyanhouhun	看咽喉	top1	生僻词逐字选（seed=500734）：kan yan hou hun → 墈罨垕碈；首候选=整词或整句兜底
+q-c8-0116	C8	pinyin.full	default	yicheng	已成	top1	生僻词逐字选（seed=500734）：yi cheng → 洢枨；首候选=整词或整句兜底
+q-c8-0117	C8	pinyin.full	default	xingsunai	姓孙	top1	生僻词逐字选（seed=500734）：xing su nai → 骍甦迺；首候选=整词或整句兜底
+q-c8-0118	C8	pinyin.full	default	lingyunlu	凌云路	top1	生僻词逐字选（seed=500734）：ling yun lu → 舲馧簏；首候选=整词或整句兜底
+q-c8-0119	C8	pinyin.full	default	duiyibiling	对一比零	top1	生僻词逐字选（seed=500734）：dui yi bi ling → 祋勚皕坽；首候选=整词或整句兜底
+q-c8-0120	C8	pinyin.full	default	mangbeicheng	忙	top1	生僻词逐字选（seed=500734）：mang bei cheng → 硭鞴珹；首候选=整词或整句兜底
+q-c8-0121	C8	pinyin.full	default	yu	与	top1	同音单字（8105 该音 115 字）：首候选稳定
+q-c8-0122	C8	pinyin.full	default	ji	级	top1	同音单字（8105 该音 124 字）：首候选稳定
+q-c8-0123	C8	pinyin.full	default	xi	洗	top1	同音单字（8105 该音 103 字）：首候选稳定
+q-c8-0124	C8	pinyin.full	default	zhi	只	top1	同音单字（8105 该音 98 字）：首候选稳定
+q-c8-0125	C8	pinyin.full	default	fu	服	top1	同音单字（8105 该音 95 字）：首候选稳定
+q-c8-0126	C8	pinyin.full	default	li	里	top1	同音单字（8105 该音 84 字）：首候选稳定
+q-c8-0127	C8	pinyin.full	default	yan	眼	top1	同音单字（8105 该音 82 字）：首候选稳定
+q-c8-0128	C8	pinyin.full	default	wei	为	top1	同音单字（8105 该音 74 字）：首候选稳定
+q-c8-0129	C8	pinyin.full	default	bi	比	top1	同音单字（8105 该音 72 字）：首候选稳定
+q-c8-0130	C8	pinyin.full	default	ju	巨	top1	同音单字（8105 该音 68 字）：首候选稳定
+q-c8-0131	C8	pinyin.full	default	ni	你	top1	同音单字（8105 该音 24 字）：首候选稳定
+q-c8-0132	C8	pinyin.full	default	hao	好	top1	同音单字（8105 该音 24 字）：首候选稳定
+q-c8-0133	C8	pinyin.full	default	zhong	中	top1	同音单字（8105 该音 19 字）：首候选稳定
+q-c8-0134	C8	pinyin.full	default	guo	过	top1	同音单字（8105 该音 21 字）：首候选稳定
+q-c8-0135	C8	pinyin.full	default	ren	人	top1	同音单字（8105 该音 19 字）：首候选稳定
+q-c8-0136	C8	pinyin.full	default	min	民	top1	同音单字（8105 该音 19 字）：首候选稳定

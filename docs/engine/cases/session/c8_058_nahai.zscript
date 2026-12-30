@@ -3,8 +3,8 @@
 # options: page=7;learn=0
 # user: clean
 T nahai
-P +2
-S 1
+P +1
+S 6
 EXPECT_COMMIT 乸
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING

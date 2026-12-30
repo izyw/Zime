@@ -3,8 +3,8 @@
 # options: page=7;learn=0
 # user: clean
 T bantang
-P +4
-S 0
+P +3
+S 5
 EXPECT_COMMIT 靽
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING

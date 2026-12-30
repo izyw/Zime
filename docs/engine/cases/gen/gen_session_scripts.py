@@ -136,13 +136,13 @@ ASSERT_PAGE 尼|泥|逆
 P +1
 ASSERT_PAGE 拟|腻|倪
 P +1
-ASSERT_PAGE 霓|尼好|你号
+ASSERT_PAGE 霓|匿|妮
 P +1
-ASSERT_PAGE 你哈哦|尼哈哦|你哈噢
+ASSERT_PAGE 溺|昵|睨
 P +1
-ASSERT_PAGE 尼哈噢
+ASSERT_PAGE 旎|怩|猊
 P +9
-ASSERT_PAGE 尼哈噢
+ASSERT_PAGE 𫐐|𫠜
 P -99
 ASSERT_PAGE 你好|拟好|你
 P -1
@@ -165,10 +165,10 @@ S 99
 ASSERT_EFFECTS none
 ASSERT_PAGE 尼|泥|逆
 P +99
-ASSERT_PAGE 尼哈噢
-S 1
+ASSERT_PAGE 𫐐|𫠜
+S 2
 ASSERT_EFFECTS none
-ASSERT_PAGE 尼哈噢
+ASSERT_PAGE 𫐐|𫠜
 ESC
 ASSERT_IDLE
 """
@@ -258,7 +258,7 @@ SCRIPTS["s13_page_size_7.zscript"] = """# id: s13-page-size-7
 T nihao
 ASSERT_PAGE 你好|拟好|你|尼|泥|逆|拟
 P +1
-ASSERT_PAGE 腻|倪|霓|尼好|你号|你哈哦|尼哈哦
+ASSERT_PAGE 腻|倪|霓|匿|妮|溺|昵
 S 1
 EXPECT_COMMIT 倪
 ASSERT_EFFECTS commit+persist
@@ -275,9 +275,11 @@ SCRIPTS["s14_page_size_9.zscript"] = """# id: s14-page-size-9
 T nihao
 ASSERT_PAGE 你好|拟好|你|尼|泥|逆|拟|腻|倪
 P +1
-ASSERT_PAGE 霓|尼好|你号|你哈哦|尼哈哦|你哈噢|尼哈噢
-S 1
-EXPECT_COMMIT 尼好
+ASSERT_PAGE 霓|匿|妮|溺|昵|睨|旎|怩|猊
+S 5
+EXPECT_COMMIT 睨
+ASSERT_PREEDIT hao
+ESC
 ASSERT_IDLE
 """
 

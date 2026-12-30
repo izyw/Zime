@@ -1327,15 +1327,38 @@ fn learned_file() -> std::path::PathBuf {
 fn learned_list() -> Arc<Vec<(String, String)>> {
     let mut g = LEARNED.lock().unwrap_or_else(|e| e.into_inner());
     if g.is_none() {
-        *g = Some(Arc::new(load_pairs(&learned_file())));
+        let all = load_pairs(&learned_file());
+        // 历史误选残留（拼写与词的逐字读音对不上，如 ggeiwo→给握、woxiwwang→我西望）
+        // 读时直接忽略，不注入首页；词表还没就绪时先不缓存，等就绪后再过滤。
+        let ready = correct::syllable_index_ready();
+        let kept: Vec<(String, String)> = if ready {
+            all.into_iter()
+                .filter(|(sp, w)| correct::chars_match_spelling(w, sp))
+                .collect()
+        } else {
+            all
+        };
+        let arc = Arc::new(kept);
+        if ready {
+            *g = Some(arc.clone());
+        }
+        return arc;
     }
     g.as_ref().cloned().unwrap_or_else(|| Arc::new(Vec::new()))
 }
 
 /// 把 `spelling → word` 记进自造词库（已存在则不动）；词典已收录的词不收。
+/// 拼写与词的逐字读音对不上（打错拼音后误选、误点候选）不收，避免伪词长期置顶。
 /// 返回是否新增了一条。
 fn learned_add(spelling: &str, word: &str) -> bool {
     if spelling.is_empty() || word.is_empty() || correct::in_dict(word) {
+        return false;
+    }
+    if !correct::chars_match_spelling(word, spelling) {
+        log(&format!(
+            "LEARNED skip 读音与拼写不符 {:?} -> {:?}",
+            spelling, word
+        ));
         return false;
     }
     let mut added = false;
@@ -2398,42 +2421,64 @@ pub(crate) fn menu_refresh() {
     window::update_items(sp, items, page, is_last);
 }
 
-/// 该拼写下应注入首页最前的人工词：置顶词在前、自定义词其次、自造词库最后；
+/// 该拼写下应注入的人工词，分两组返回：
+/// - `head`（插首页最前）：自定义短语 → 置顶词 → 自定义词（都是用户显式设置）；
+///   自造词库仅在「引擎候选里没有字数 = 音节数的完整汉字词」时也进 head——长句、生造词、
+///   边打边学的词组仍第一时间可见；
+/// - `tail`（补到候选尾部）：引擎已有同音节完整词时（如 woxiwang 的 我希望、danzi mu 的
+///   单字母），自造词库是自动学习，只作补充、不再压过真实词典词——一次同音误选（我西望）
+///   不该长期盖住正常候选。
 /// 已在候选里的不重复插入（排序时由 rank_items 的优先级位提到前面）。
-fn inject_words(spelling: &str, items: &[String]) -> Vec<PSlot> {
-    let mut out: Vec<PSlot> = Vec::new();
-    let add = |slot: PSlot, out: &mut Vec<PSlot>| {
+fn inject_words(spelling: &str, items: &[String]) -> (Vec<PSlot>, Vec<PSlot>) {
+    let mut head: Vec<PSlot> = Vec::new();
+    let mut tail: Vec<PSlot> = Vec::new();
+    let add = |slot: PSlot, head: &mut Vec<PSlot>, tail: &mut Vec<PSlot>, prefer_tail: bool| {
         let w = slot.inj_text();
         if !w.is_empty()
-            && !items.iter().any(|x| x == w)
-            && !out.iter().any(|s| s.inj_text() == w)
             && !items.is_empty()
+            && !items.iter().any(|x| x == w)
+            && !head.iter().any(|s| s.inj_text() == w)
+            && !tail.iter().any(|s| s.inj_text() == w)
             && !suppressed_has(spelling, w)
         {
-            out.push(slot);
+            if prefer_tail {
+                tail.push(slot);
+            } else {
+                head.push(slot);
+            }
         }
     };
     for (sp, w) in phrases_list().iter() {
         if !spelling.is_empty() && sp.eq_ignore_ascii_case(spelling) {
-            add(PSlot::Phrase { code: sp.clone(), title: phrase_title(w) }, &mut out);
+            add(
+                PSlot::Phrase { code: sp.clone(), title: phrase_title(w) },
+                &mut head,
+                &mut tail,
+                false,
+            );
         }
     }
     for (sp, w) in pinned_list().iter() {
         if pair_matches(sp, spelling) {
-            add(PSlot::Inj(w.clone()), &mut out);
+            add(PSlot::Inj(w.clone()), &mut head, &mut tail, false);
         }
     }
     for (sp, w) in custom_list().iter() {
         if pair_matches(sp, spelling) {
-            add(PSlot::Inj(w.clone()), &mut out);
+            add(PSlot::Inj(w.clone()), &mut head, &mut tail, false);
         }
     }
+    let syllables = correct::syllable_count_for_rank(spelling);
+    let has_full_word = syllables >= 2
+        && items
+            .iter()
+            .any(|x| is_han_word(x) && x.chars().count() == syllables);
     for (sp, w) in learned_list().iter() {
         if pair_matches(sp, spelling) {
-            add(PSlot::Inj(w.clone()), &mut out);
+            add(PSlot::Inj(w.clone()), &mut head, &mut tail, has_full_word);
         }
     }
-    out
+    (head, tail)
 }
 
 /// 候选排序缓存代号：任何影响 `rank_items` 结果的数据/配置变更都 `bump_rank_gen()`
@@ -3596,14 +3641,23 @@ fn page_items(spelling: &str, c: &native::Candidates) -> (Arc<Vec<String>>, bool
     let (mut items, mut slots, mut has_sym, extra) = arrange_slots(spelling, c);
     if c.page_no.max(0) == 0 {
         let t = std::time::Instant::now();
-        let inj = inject_words(spelling, &items);
+        let (inj_head, inj_tail) = inject_words(spelling, &items);
         prof_add(37, t);
-        if !inj.is_empty() {
+        if !inj_head.is_empty() {
             let pos = items.iter().take_while(|w| is_pinned_item(spelling, w)).count();
-            for (k, slot) in inj.into_iter().enumerate() {
+            for (k, slot) in inj_head.into_iter().enumerate() {
                 items.insert(pos + k, slot.inj_text().to_string());
                 slots.insert(pos + k, slot);
             }
+        }
+        // 自造词补尾（引擎已有同音完整词时）：不抢首页前排，超出本页的随溢出页顺延。
+        for slot in inj_tail {
+            let w = slot.inj_text().to_string();
+            if w.is_empty() || items.iter().any(|x| x == &w) {
+                continue;
+            }
+            items.push(w);
+            slots.push(slot);
         }
         // 注入词（置顶 / 自定义 / 自造词）同样占首页槽位：超出 page_size 的尾部项顺延到溢出页最前面。
         // 不能让首页多出一项——既与「每页 N 个」不符，也会让单行 N 格装不下。
@@ -3847,12 +3901,18 @@ fn engine_candidates(spelling: &str) -> (Arc<Vec<String>>, &'static str, usize, 
     let demo = candidates(&eff);
     let mut items = demo.clone();
     let mut slots: Vec<PSlot> = demo.iter().map(|w| PSlot::Inj(w.clone())).collect();
-    let inj = inject_words(&eff, &items);
-    if !inj.is_empty() {
-        for (k, slot) in inj.into_iter().enumerate() {
-            items.insert(k, slot.inj_text().to_string());
-            slots.insert(k, slot);
+    let (inj_head, inj_tail) = inject_words(&eff, &items);
+    for (k, slot) in inj_head.into_iter().enumerate() {
+        items.insert(k, slot.inj_text().to_string());
+        slots.insert(k, slot);
+    }
+    for slot in inj_tail {
+        let w = slot.inj_text().to_string();
+        if w.is_empty() || items.iter().any(|x| x == &w) {
+            continue;
         }
+        items.push(w);
+        slots.push(slot);
     }
     let items = Arc::new(items);
     if let Ok(mut g) = LAST_PAGE.lock() {

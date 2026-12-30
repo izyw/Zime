@@ -3,14 +3,14 @@
 # options: page=7;learn=0
 # user: clean
 T laogua
-P +4
-S 0
+P +3
+S 2
 EXPECT_COMMIT 铑
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING
 ASSERT_PREEDIT gua
-P +2
-S 0
+P +1
+S 3
 EXPECT_COMMIT 栝
 ASSERT_EFFECTS commit
 ASSERT_IDLE

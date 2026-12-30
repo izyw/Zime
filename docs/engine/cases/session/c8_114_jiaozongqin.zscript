@@ -3,14 +3,14 @@
 # options: page=7;learn=0
 # user: clean
 T jiaozongqin
-P +11
-S 4
+P +10
+S 6
 EXPECT_COMMIT 藠
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING
 ASSERT_PREEDIT zongqin
 P +2
-S 3
+S 0
 EXPECT_COMMIT 疭
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING

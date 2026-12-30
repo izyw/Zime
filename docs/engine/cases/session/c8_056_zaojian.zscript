@@ -3,14 +3,14 @@
 # options: page=7;learn=0
 # user: clean
 T zaojian
-P +4
-S 1
+P +3
+S 2
 EXPECT_COMMIT 璪
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING
 ASSERT_PREEDIT jian
-P +10
-S 0
+P +9
+S 5
 EXPECT_COMMIT 湔
 ASSERT_EFFECTS commit
 ASSERT_IDLE

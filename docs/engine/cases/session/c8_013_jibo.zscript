@@ -4,7 +4,7 @@
 # user: clean
 T jibo
 P +16
-S 6
+S 4
 EXPECT_COMMIT 穄
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING

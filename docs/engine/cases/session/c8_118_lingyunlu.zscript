@@ -3,14 +3,14 @@
 # options: page=7;learn=0
 # user: clean
 T lingyunlu
-P +5
-S 0
+P +4
+S 3
 EXPECT_COMMIT 舲
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING
 ASSERT_PREEDIT yunlu
 P +5
-S 3
+S 0
 EXPECT_COMMIT 馧
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING

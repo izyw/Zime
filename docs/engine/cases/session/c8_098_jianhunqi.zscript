@@ -3,14 +3,14 @@
 # options: page=7;learn=0
 # user: clean
 T jianhunqi
-P +11
-S 0
+P +10
+S 2
 EXPECT_COMMIT 湔
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING
 ASSERT_PREEDIT hunqi
-P +2
-S 1
+P +1
+S 5
 EXPECT_COMMIT 惛
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING

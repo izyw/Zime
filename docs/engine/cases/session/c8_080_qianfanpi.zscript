@@ -3,14 +3,14 @@
 # options: page=7;learn=0
 # user: clean
 T qianfanpi
-P +8
-S 2
+P +7
+S 5
 EXPECT_COMMIT 慊
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING
 ASSERT_PREEDIT fanpi
 P +3
-S 5
+S 2
 EXPECT_COMMIT 燔
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING

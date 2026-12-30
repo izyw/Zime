@@ -3,8 +3,7 @@
 # options: page=3;learn=0
 # user: clean
 T nihaoma
-P +1
-S 0
+S 1
 EXPECT_COMMIT 你好
 ASSERT_EFFECTS commit
 ASSERT_PREEDIT ma

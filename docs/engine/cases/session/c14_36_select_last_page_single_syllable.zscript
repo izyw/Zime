@@ -4,9 +4,11 @@
 # user: clean
 T nihao
 P +2
-ASSERT_PAGE 匿|妮|溺|昵|尼好
+ASSERT_PAGE 匿|妮|溺|昵|睨
 S 4
-EXPECT_COMMIT 尼好
+EXPECT_COMMIT 睨
 ASSERT_EFFECTS commit+persist
+ASSERT_PREEDIT hao
+ESC
 ASSERT_IDLE
 ASSERT_PAGE -

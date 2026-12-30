@@ -4,7 +4,7 @@
 # user: clean
 T kuizi
 P +4
-S 4
+S 1
 EXPECT_COMMIT 喹
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING

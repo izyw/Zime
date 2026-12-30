@@ -1,6 +1,35 @@
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `2.0.5`，对外显示 `V2.0.5`；默认末段 +1、逢 9 进位并让末段回到 1，如 1.6.9 → 1.7.1；大版本里程碑可按用户指定取整百，如 2.0.0）。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `2.0.6`，对外显示 `V2.0.6`；默认末段 +1、逢 9 进位并让末段回到 1，如 1.6.9 → 1.7.1；大版本里程碑可按用户指定取整百，如 2.0.0）。
+
+## [V2.0.6] — 2026-12-30
+
+**假词治理（宿主 2.0.5 → 2.0.6，引擎 0.1.5 → 0.1.6；词典重建）**：用户实测候选里出现大量「编造的、事实不存在的词」，甚至排在真词前面（`geiwo` → 给握、`zhendeci` → 真的此、`jilingchong` → 吉林冲/级林冲/吉林充/集林冲、`woxiwang` → 我西望）。从引擎、词典、用户学习层三处根治。
+
+- **引擎（`engine-core`，0.1.6）**：
+  - 短输入主切分的多边拼接不发射：`rank.rs::ASSEMBLED_MAX_SYLLABLES = 3`；`pipeline.rs` 对 `k == ctx.min_syl && k <= 3` 的主切分，凡切分边数 `edges >= 2` 的拼接（完整覆盖与部分覆盖前缀）一律跳过，词典整词（`edges == 1`）与单字候选不受影响——`gei+wo` 的「给握」、`zhen+de+ci` 的「真的此」这类编造词不再出现；≥4 音节长句拼接与次级切分路径不变；
+  - 次级切分纯单字整句不发射：`k > ctx.min_syl` 且 `edges == k`（每个音节都是一个单字）的整句候选跳过（修 `nihxao` 的 你哈哦/尼哈哦）；
+  - 词典碎片过滤 `rank.rs::is_fragment_word(text, base)`：代词开头（我/你/他/她/它/咱/俺/您）+ 3 个纯汉字 + `base < 31_133`（权重 < 2000），在 `abbrev_candidates`、`emit_prefix_key`、`translate_path` 三处词典循环生效；保留 我爱你（169455）/ 你好吗（24275）/ 我明天（19955）等有语料权重的真实口语，2 字一律不动（长案/信安/何难/考释等低权真词受保护）。
+- **词典（`engine-compiler`）**：
+  - `phrase_dropped_pronoun_phrase`：占位短语库（ext / tencent）中「代词开头纯汉字 3 字」条目不编译（`skipped_pronoun_phrase = 3115`），避免统一占位先验 100_000 压过同键真词（`nihaoma` 的「你好嘛」压「你好吗」）；≥4 字组合短语保留；
+  - `calibrate_phrase_lm`：同键只要存在 base 真实词（`!phrase_lib`）即把占位短语整组降权（不再要求占位分高于真实词最高分）；本轮校准：词频条目 136,547，改分同键组 17,409（降占位 18,795 条、重排 1,910 条）；
+  - 正式数据重建（`E:\test\engine\data`，旧数据备份 `data-old-20261230`）：1,882,936 条目 / 1,746,593 键 / 1,867,506 词文本，`pinyin.full.lex` 81,884,166 字节（78.09 MB），音节表 414。
+- **用户学习层（宿主 `zime-server`）**：
+  - `correct::chars_match_spelling(word, spelling)`：词表未就绪时放行；否则要求单词逐字为汉字、拼写为纯字母，按「字数 = 音节数」回溯匹配（多音字与切分歧义任一可行即算匹配）；
+  - `learned_add` 写入前拒绝读音与拼写不符的自造词（日志 `LEARNED skip 读音与拼写不符`）；`learned_list` 读取时过滤残留的不符条目；
+  - `inject_words` 改为返回 `(head, tail)`：引擎候选里已有「字数 = 音节数」的完整汉字词时，自造词库只追加到候选尾部，不再抢首页；没有完整词时仍前插；`page_items` 首页与 demo 兜底路径同步；
+  - 清理本机历史误学数据（`%LOCALAPPDATA%\Zime`，均留 `.bak-20261230` 备份）：`learned_words.tsv` 83 → 56 行（删 27 条，如 `woxiwwang 我西望`、`ggeiwo 给握`、`wentri 问提`）、`user\user.tsv` 260 → 249 行（删 11 条）、`userfreq.tsv` 9,027 → 8,999 行（删 28 行）。
+- **语料同步**：`gen_session_scripts.py` 的 s06 / s07 / s13 / s14 期望改为真实单字分页（不再出现 尼好/你号/你哈哦/尼哈哦）；`gen_c14_scripts.py` 13 条 body 反向同步（回环 13/13，干跑 53/53 通过）；`gen_c14_scripts.py` 干跑 `dry run 全过`。
+- **验证**：
+  - 引擎 `cargo test --release --workspace` **137/0**；宿主 `cargo test --release --workspace` **253/0**（新增 `chars_match_spelling_checks_each_syllable`）；
+  - `engine-replay`（新引擎 + 新数据）退出 0：会话 **220/220**、`EXPECT_COMMIT` **449/449**、`require` 违规 **0**、整体 top1 **91.98%（1399/1521）**、top7 100%、C1 93.96%（基线 92.15%）、C2 100%、C8 100%；
+  - `engine-fuzz` 100,000 步 ok（提交 6,507 步 / 44,238 字，panic 0、不变量 0、error 0）；
+  - `accept.py --stage p2`（`E:\test\engine\accept-p2-2.0.6`）退出 0：build、data、tests.engine 137/0、tests.zime 253/0、privacy、fuzz、replay、migrate 全绿；bench 12/13 预算内、PSS 26.932 MB（1.2× 容差内）、1 万词 29.975 MB；
+  - 实测（引擎 + 正式数据）：`geiwo` → 给我 / 给（无「给握」）；`zhendeci` → 真的 / 震得 / 针的 / 贞德 / 朕的（无「真的此」）；`jilingchong` → 机灵 / 激灵（无「吉林冲/级林冲/吉林充/集林冲」）；`woxiwang` → 我希望（无「我西望」）；真实 `user.tsv` 下 `kaihsi` → 开始、`yihou` → 以后、`wenti` → 问题、`shouxuanxiang` → 首选项；
+  - `tools/regress.py --no-ui` **387/387**（装前 2.0.5 服务、装后 2.0.6 服务各一次）；`accept.py --stage p3 --skip-real --with-zime` 退出 0（G1 13/13、G2 1/1、G3 1/1；G4 清单待用户确认）；
+  - 安装包 `Zime-2.0.6-setup.exe`（70,528,950 字节，SHA-256 `dffb05293da30556c9d72be76cef0d9b34ba4e18d6511cddf069670ed5629d0a`）载荷 69,767,074 字节（原始 147.7 MB → 压缩 66.5 MB），`--no-build` 重打逐字节一致；
+  - `/S /UPDATE` 静默安装后握手 `OK 5 zime-server-2.0.6`，安装目录 `engine\data` 与构建产物一致（`manifest.bin` 919 B `3f685da1…`、`pinyin.full.lex` 81,884,166 B `6067e0d5…`）；
+  - 组件大小/哈希：`zime-server.exe` 3,243,008 `e71e225ba665cf5157d96bb18f773a874b42c5b9d20501144c04866134773f70`；`zime-settings.exe` 13,306,368 `c063d86b21a7d698fca25589f59567f6c1e49c18b9bcd0edf7cea7e4e0580fa0`；`zime-ctl.exe` 430,080 `a9082d5db75af0d29358a5e4009c9081f2cfb106c6c969aeb57a6f506cdb0b5e`；`zime_tsf_probe.dll`（x64）528,896 `d985f78196c01bb650982ae0702b4d269f7072c7aa2f2ffe8f2471b5c49a1c17`；`x86\zime_tsf_probe.dll` 437,760 `d6e212b6ce58a869835fb8dea0ea96e1e3f73a6b574328ef1acae824919b8cf9`。
 
 ## [V2.0.5] — 2026-12-30
 

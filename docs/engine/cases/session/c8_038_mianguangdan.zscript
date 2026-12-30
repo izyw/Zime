@@ -3,14 +3,14 @@
 # options: page=7;learn=0
 # user: clean
 T mianguangdan
-P +5
-S 4
+P +4
+S 0
 EXPECT_COMMIT 愐
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING
 ASSERT_PREEDIT guangdan
-P +2
-S 2
+P +1
+S 3
 EXPECT_COMMIT 珖
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING
