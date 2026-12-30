@@ -268,7 +268,7 @@ q-c5-0058	C5	pinyin.full	default	hangfa	!方法	top1	f-h 关：不得命中（q-
 q-c5-0059	C5	pinyin.full	default	hangbian	!方便	top1	f-h 关：不得命中（q-c1-0064）
 q-c5-0060	C5	pinyin.full	default	kaiha	!开发	top1	f-h 关：不得命中（q-c1-0070）
 q-c5-0061	C5	pinyin.full	fuzzy=an-ang	guanzhou	广州	top1	an-ang 开：guang→guan（q-c1-0006）
-q-c5-0062	C5	pinyin.full	fuzzy=an-ang	difan	地方	top1	an-ang 开：fang→fan（q-c1-0020）
+q-c5-0062	C5	pinyin.full	fuzzy=an-ang	nangjing	南京	top1	an-ang 开：nang→nan（q-c1-0249）
 q-c5-0063	C5	pinyin.full	fuzzy=an-ang	wanluo	网络	top1	an-ang 开：wang→wan（q-c1-0034）
 q-c5-0064	C5	pinyin.full	fuzzy=an-ang	ruanjiang	软件	top1	an-ang 开：jian→jiang（q-c1-0035）
 q-c5-0065	C5	pinyin.full	fuzzy=an-ang	jianpang	键盘	top1	an-ang 开：pan→pang（q-c1-0040）
@@ -276,7 +276,7 @@ q-c5-0066	C5	pinyin.full	fuzzy=an-ang	wendan	文档	top1	an-ang 开：dang→dan
 q-c5-0067	C5	pinyin.full	fuzzy=an-ang	angquan	安全	top1	an-ang 开：an→ang（q-c1-0057）
 q-c5-0068	C5	pinyin.full	fuzzy=an-ang	qianda	强大	top1	an-ang 开：qiang→qian（q-c1-0063）
 q-c5-0069	C5	pinyin.full	default	guanzhou	!广州	top1	an-ang 关：不得命中（q-c1-0006）
-q-c5-0070	C5	pinyin.full	default	difan	!地方	top1	an-ang 关：不得命中（q-c1-0020）
+q-c5-0070	C5	pinyin.full	default	nangjing	!南京	top1	an-ang 关：不得命中（q-c1-0249）
 q-c5-0071	C5	pinyin.full	default	wanluo	!网络	top1	an-ang 关：不得命中（q-c1-0034）
 q-c5-0072	C5	pinyin.full	default	ruanjiang	!软件	top1	an-ang 关：不得命中（q-c1-0035）
 q-c5-0073	C5	pinyin.full	fuzzy=en-eng	shengzhen	深圳	top1	en-eng 开：shen→sheng（q-c1-0007）
@@ -293,7 +293,7 @@ q-c5-0083	C5	pinyin.full	default	tameng	!他们	top1	en-eng 关：不得命中�
 q-c5-0084	C5	pinyin.full	default	shengme	!什么	top1	en-eng 关：不得命中（q-c1-0012）
 q-c5-0085	C5	pinyin.full	fuzzy=in-ing	xinneng	性能	top1	in-ing 开：xing→xin（q-c1-0053）
 q-c5-0086	C5	pinyin.full	fuzzy=in-ing	yuanying	原因	top1	in-ing 开：yin→ying（q-c1-0108）
-q-c5-0087	C5	pinyin.full	fuzzy=in-ing	huanjin	环境	top1	in-ing 开：jing→jin（q-c1-0110）
+q-c5-0087	C5	pinyin.full	fuzzy=in-ing	xingnian	新年	top1	in-ing 开：xing→xin（新年）
 q-c5-0088	C5	pinyin.full	fuzzy=in-ing	pinguo	苹果	top1	in-ing 开：ping→pin（q-c1-0145）
 q-c5-0089	C5	pinyin.full	fuzzy=in-ing	guoqin	国庆	top1	in-ing 开：qing→qin（q-c1-0161）
 q-c5-0090	C5	pinyin.full	fuzzy=in-ing	gengxing	更新	top1	in-ing 开：xin→xing（q-c1-0173）
@@ -301,7 +301,7 @@ q-c5-0091	C5	pinyin.full	fuzzy=in-ing	renmingbi	人民币	top1	in-ing 开：min�
 q-c5-0092	C5	pinyin.full	fuzzy=in-ing	xingniankuaile	新年快乐	top1	in-ing 开：xin→xing（q-c1-0187）
 q-c5-0093	C5	pinyin.full	default	xinneng	!性能	top1	in-ing 关：不得命中（q-c1-0053）
 q-c5-0094	C5	pinyin.full	default	yuanying	!原因	top1	in-ing 关：不得命中（q-c1-0108）
-q-c5-0095	C5	pinyin.full	default	huanjin	!环境	top1	in-ing 关：不得命中（q-c1-0110）
+q-c5-0095	C5	pinyin.full	default	xingnian	!新年	top1	in-ing 关：不得命中（新年）
 q-c5-0096	C5	pinyin.full	default	pinguo	!苹果	top1	in-ing 关：不得命中（q-c1-0145）
 q-c12-0001	C12	pinyin.full	now=2026-12-28T13:45	rq	2026-12-28	top1	固定时间 2026-12-28T13:45：%Y-%m-%d
 q-c12-0002	C12	pinyin.full	now=2026-12-28T13:45	sj	13:45	top1	固定时间：%H:%M
@@ -476,7 +476,7 @@ q-c9-0016	C9	pinyin.full	default	imac	iMac	top1	英文精确：iMac
 q-c9-0017	C9	pinyin.full	default	npm	Node Package Manager	top1	英文精确多文本：npm 同权文本序 Node Package Manager 居首
 q-c9-0018	C9	pinyin.full	default	vue	Vue	top1	英文精确：Vue
 q-c9-0019	C9	pinyin.full	default	swift	swift	top1	英文精确：swift
-q-c9-0020	C9	pinyin.full	default	go	Go	top1	英文精确：en_ext 的 Go 与 en.dict 的 go 同权，Go 文本序在前
+q-c9-0020	C9	pinyin.full	default	os	OS	top1	英文精确大小写：OS 与 os 同键，大写文本序在前（go 改属声母前缀常用汉字候选）
 q-c9-0021	C9	pinyin.full	default	iphone	iPhone 18 Pro	top7	英文精确多文本第 2：权重 3
 q-c9-0022	C9	pinyin.full	default	iphone	iPhone Duo	top7	英文精确多文本第 4：权重 1
 q-c9-0023	C9	pinyin.full	default	ok	OKX	top7	前缀补全：短键 OKX(3) 先于 okay(4)
@@ -631,7 +631,7 @@ q-c4-0028	C4	pinyin.full	default	awsl	安慰失恋	top1	四字母唯一命中
 q-c4-0029	C4	pinyin.full	default	rq	日期	top1	无时间上下文：rq 简拼兜底普通词（非日期规则）
 q-c4-0030	C4	pinyin.full	default	gz	Gzip	top1	英文前缀优先于简拼
 q-c4-0031	C4	pinyin.full	default	gz	!广州	top1	负向：英文拦截时广州不进 top1
-q-c4-0032	C4	pinyin.full	default	sh	she	top1	英文前缀优先于简拼（sh 不落简拼）
+q-c4-0032	C4	pinyin.full	default	sh	是	top1	声母前缀出常用汉字（不落简拼）：sh 首页为词典常用单字
 q-c4-0033	C4	pinyin.full	default	ok	OK	top1	英文精确不变
 q-c4-0034	C4	pinyin.full	default	si	④	top1	符号精确不变
 q-c4-0035	C4	pinyin.full	default	zhongguo	中国	top1	全拼切分不变
@@ -768,7 +768,7 @@ q-c8-0032	C8	pinyin.full	default	jiangjuehaikuaisa	将觉还快	top1	生僻词�
 q-c8-0033	C8	pinyin.full	default	bifan	必反	top1	生僻词逐字选（seed=500734）：bi fan → 觱燔；首候选=整词或整句兜底
 q-c8-0034	C8	pinyin.full	default	souliguo	搜立国	top1	生僻词逐字选（seed=500734）：sou li guo → 廋跞腘；首候选=整词或整句兜底
 q-c8-0035	C8	pinyin.full	default	diaocheng	雕成	top1	生僻词逐字选（seed=500734）：diao cheng → 铞枨；首候选=整词或整句兜底
-q-c8-0036	C8	pinyin.full	default	zhihu	直呼	top1	生僻词逐字选（seed=500734）：zhi hu → 埴鹱；首候选=整词或整句兜底
+q-c8-0036	C8	pinyin.full	default	zhihu	只会	top1	生僻词逐字选（seed=500734）：zhi hu → 埴鹱；首候选=整词或整句兜底（尾音补全高频词：只会）
 q-c8-0037	C8	pinyin.full	default	mengxiaojipaotian	梦消极跑天	top1	生僻词逐字选（seed=500734）：meng xiao ji pao tian → 瞢猇嵴脬瑱；首候选=整词或整句兜底
 q-c8-0038	C8	pinyin.full	default	mianguangdan	面广但	top1	生僻词逐字选（seed=500734）：mian guang dan → 愐珖憺；首候选=整词或整句兜底
 q-c8-0039	C8	pinyin.full	default	echan	饿	top1	生僻词逐字选（seed=500734）：e chan → 轭镡；首候选=整词或整句兜底
@@ -795,7 +795,7 @@ q-c8-0059	C8	pinyin.full	default	dunkuikunliandanbin	顿亏困脸蛋	top1	生僻
 q-c8-0060	C8	pinyin.full	default	qibo	起搏	top1	生僻词逐字选（seed=500734）：qi bo → 蛴艴；首候选=整词或整句兜底
 q-c8-0061	C8	pinyin.full	default	yipanggeyin	一旁隔音	top1	生僻词逐字选（seed=500734）：yi pang ge yin → 扅鳑哿珢；首候选=整词或整句兜底
 q-c8-0062	C8	pinyin.full	default	supu	素朴	top1	生僻词逐字选（seed=500734）：su pu → 骕潽；首候选=整词或整句兜底
-q-c8-0063	C8	pinyin.full	default	wenxu	温煦	top1	生僻词逐字选（seed=500734）：wen xu → 揾昫；首候选=整词或整句兜底
+q-c8-0063	C8	pinyin.full	default	wenxu	文学	top1	生僻词逐字选（seed=500734）：wen xu → 揾昫；首候选=整词或整句兜底（尾音补全高频词：文学）
 q-c8-0064	C8	pinyin.full	default	xiediaosi	些屌丝	top1	生僻词逐字选（seed=500734）：xie diao si → 渫汈亖；首候选=整词或整句兜底
 q-c8-0065	C8	pinyin.full	default	jiaolang	叫	top1	生僻词逐字选（seed=500734）：jiao lang → 皦埌；首候选=整词或整句兜底
 q-c8-0066	C8	pinyin.full	default	zuanxiang	祖安想	top1	生僻词逐字选（seed=500734）：zuan xiang → 躜葙；首候选=整词或整句兜底

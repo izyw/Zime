@@ -1593,11 +1593,20 @@ fn abbrev_candidates_rules() {
     assert_eq!(out.page[0].source, CandidateSource::EnglishLexicon);
     assert!(!texts(&out).contains(&"广州"));
     s.reset();
+    // 声母前缀（zh/ch/sh 等能接的音节真前缀）按未完成音节给常用汉字，中文单字排在前面；
+    // 完整音节输入（如 `go`）仍保留英文精确词与英文前缀在后续流中。
     let out = feed(&mut s, "sh");
     assert_eq!(
         out.page[0].source,
-        CandidateSource::EnglishLexicon,
-        "sh 应走英文前缀：{:?}",
+        CandidateSource::Dictionary,
+        "sh 应给常用汉字单字：{:?}",
+        texts(&out)
+    );
+    assert_eq!(out.page[0].kind, CandidateKind::SingleChar);
+    assert_eq!(out.page[0].span, Span::new(0, 2));
+    assert!(
+        out.page.iter().all(|c| c.source == CandidateSource::Dictionary),
+        "sh 首页应全为汉字单字：{:?}",
         texts(&out)
     );
     s.reset();

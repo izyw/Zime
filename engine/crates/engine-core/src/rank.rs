@@ -38,9 +38,19 @@ pub const EXACT_WORD_BONUS: i64 = 7 * Score::SCALE / 2;
 /// 长词与“若干高频短词拼接”的同音拆词竞争时，基础加成不足以抵消拆词的词频累积，
 /// 用更强加成保证整词优先——例如“全力以赴”压过“权利+衣服”、“拼音输入法”压过
 /// “拼音输入+发”。只作用于 ≥4 音节整词，不影响短词与模糊音的相对关系。
-pub const EXACT_LONG_WORD_BONUS: i64 = 13 * Score::SCALE / 2;
+/// 按音节数分档：4 音节 5.0（过高会让低权重词典收录短语如「位于安徽」压过 3 音节高频词
+/// 「委员会」），5 音节 7.0（压过 3 词拼接如「跨越是发展」），≥6 音节 6.5
+/// （过高会让词典收录句如「她是我的朋友」压过「他是我的朋友」这类单字拼句）。
+pub fn exact_long_word_bonus(syllables: usize) -> i64 {
+    match syllables {
+        0..=3 => 0,
+        4 => 5 * Score::SCALE,
+        5 => 7 * Score::SCALE,
+        _ => 13 * Score::SCALE / 2,
+    }
+}
 
-/// 启用 [`EXACT_LONG_WORD_BONUS`] 的最小音节数。
+/// 启用长词精确加成（[`exact_long_word_bonus`]）的最小音节数。
 pub const EXACT_LONG_WORD_MIN_SYLLABLES: usize = 4;
 
 /// 多音节切分惩罚：切分音节数超过最小音节数（如 `tian` 被拆成 `ti+an`）时，
@@ -64,9 +74,10 @@ pub const DATE_BASE_SCORE: i64 = 24 * Score::SCALE;
 pub const SYMBOL_BASE_SCORE: i64 = 18 * Score::SCALE;
 
 /// 英文词精确命中的基准分（同 key 多文本按序递减 1）。
-/// 取 −6×SCALE：低于中文常见词（约 5–7×SCALE）与单字兜底边（多在 −8..−2×SCALE），
-/// 保证有拼音候选时中文优先（`women`→我们、`he`→和）；无拼音切分时（`ok`/`github`）
-/// 英文候选是唯一来源，自然成流首位。
+/// 取 −6×SCALE：低于中文常见词（约 5–7×SCALE），保证有拼音候选时中文优先
+/// （`women`→我们、`he`→和）；无拼音切分时（`ok`/`github`）英文候选是唯一来源，
+/// 自然成流首位；同时仍高于不完整前缀里的低频单字（`ok` 的 哦/噢 约 −7.9×SCALE），
+/// 保持 `ok`→OK。
 pub const ENGLISH_EXACT_BASE: i64 = -6 * Score::SCALE;
 
 /// 英文前缀补全（无拼音切分路径时启用）的基准分，逐条递减 1；低于精确词。
@@ -96,6 +107,35 @@ pub const INCOMPLETE_PREFIX_PENALTY: i64 = 1 * Score::SCALE;
 /// 等强补全词（老师会 0.51）则完整键凭词条分略胜，`buzhengc`→不正常（0.54）也能压过
 /// `不正`（−0.09）。尾串完全补不出词时才改用 `INCOMPLETE_TAIL_PENALTY_HARD`。
 pub const INCOMPLETE_TAIL_PENALTY: i64 = 0;
+
+/// 三音节尾串补全词（`beijingsh`→北京市、`fuwuq`→服务器）的强词优先加成：
+/// 仅当补全词条目分达到 [`TAIL_COMPLETE_STRONG_MIN_SCORE`]（权重约 ≥20 万，真正的高频词，
+/// 区别于「老师会」「设计后」这类固定 10 万分的弱短语）时加 1×SCALE，
+/// 让用户多打的尾字母补成的高频整词压过忽略尾字母的较短完整词（北京市 > 北京、服务器 > 服务），
+/// 同时不破坏 `laoshih`→老师、`shejih`→设计、`buzhengc`→不正常 的既有契约。
+pub const TAIL_COMPLETE_STRONG_BONUS: i64 = 1 * Score::SCALE;
+
+/// 三音节尾串补全词获得 [`TAIL_COMPLETE_STRONG_BONUS`] 的最小条目分（约对应权重 20 万）。
+pub const TAIL_COMPLETE_STRONG_MIN_SCORE: i32 = 50_000;
+
+/// 尾音补全候选（完整切分后的尾串补全，如 `shangha`→上海、`jintia`→今天）的**短词**
+/// （2–3 音节）词典条目最低分：条目分是 `ln(权重)×SCALE`，此门槛约对应权重 20 万，
+/// 过滤 `wo+meng`→我盟（权重 2155）、`fu+hang`→复航（权重 3333）以及「老关/老光」这类
+/// 低频 2–3 字词，避免它们插进完整输入（`women`、`fuhan`、`laogua`）的页面挤掉原有候选；
+/// 常用短词（上海 502185→53740、北京 1119506→57316、电话 502776→53770 等）高于此门槛。
+/// ≥4 音节长词的尾音补全不设此门槛（长词补全词典条目本就稀少，`进一步加强 197585→49910`
+/// 这类 5 字高频词分也低于 50000），保留在 `emit_prefix_key` 中按音节数豁免。
+pub const TAIL_COMPLETE_MIN_BASE: i32 = 50_000;
+
+/// 尾音补全候选进入前列的名额上限（2 条）：补全词分数高于完整精确整词时（`zhihu` 的
+/// 只会/智慧、`youxi` 的 有些/优秀），只允许最强的 2 条保持原分，其余统一下沉
+/// [`TAIL_COMPLETE_OVERFLOW_PENALTY`]，让完整切分下的精确同音词（`youxi` 的有戏/右膝/有喜）
+/// 仍能留在 top7（C3 同音异义可发现），同时不牺牲高频整词补全（`shangha`→上海、
+/// `zhonggu`→中国、`dianhu`→电话、`jintia`→今天）成为首候选。
+pub const TAIL_COMPLETE_FRONT_LIMIT: usize = 2;
+
+/// 超出 [`TAIL_COMPLETE_FRONT_LIMIT`] 的尾音补全候选下沉量（3×SCALE）。
+pub const TAIL_COMPLETE_OVERFLOW_PENALTY: i64 = 3 * Score::SCALE;
 
 /// 尾串补全键 `S+[c]` 全部无命中时（如 `ok`：`o` 可完整切分但 `k*` 补不出任何词），
 /// 完整部分键 `S` 的候选额外下沉 6×SCALE（连同统一 1×SCALE 共 7×SCALE）：

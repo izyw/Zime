@@ -397,7 +397,7 @@ pub fn is_emoji_text(s: &str) -> bool;   // 0x1F000..=0x1FAFF、0x2600..=0x27BF�
 
 ### 7.7 不完整拼音前缀（P3 真机修复）
 
-- **触发**：仅全拼（`CodecKind::Full`）且 `paths.is_empty()`（原串无法完整切分为合法音节）时启用；双拼三方案不启用（键位非拼音）。`pinyin::incomplete_splits(raw, 2, 8)` 把 `raw` 解释为「至少一个完整音节 S + 末尾一个未完成真前缀尾串」（如 `buz` → `bu`+`z`、`buzhengch` → `bu+zheng`+`ch`；尾串须为某个规范音节的真前缀、不得跨越 `'`；完整部分按 `segment` 取最多 `PREFIX_MAX_PATHS = 2` 条路径，按完整部分长度降序、至多 `PREFIX_MAX_SPLITS = 8` 条解释）。
+- **触发**：仅全拼（`CodecKind::Full`）且 `paths.is_empty()`（原串无法完整切分为合法音节）时启用；双拼三方案不启用（键位非拼音）。`pinyin::incomplete_splits(raw, 8, 8)` 把 `raw` 解释为「至少一个完整音节 S + 末尾一个未完成真前缀尾串」（如 `buz` → `bu`+`z`、`buzhengch` → `bu+zheng`+`ch`；尾串须为某个规范音节的真前缀、不得跨越 `'`；完整部分按 `segment` 取最多 `PREFIX_MAX_PATHS = 8` 条路径，按完整部分长度降序、至多 `PREFIX_MAX_SPLITS = 8` 条解释；路径数 8 才能同时覆盖 `guojiaoweih` 的 `guo+jiao+wei` 与 `guo+ji+ao+wei` 等长串强歧义，解释总数仍限 8 以控制长输入开销）。
 - **候选生成**（`pipeline.rs::incomplete_prefix_candidates`）：
   - 对每条解释的尾串 `tail`，`pinyin::syllables_with_prefix(tail)` 给出所有可补成的规范音节 `c`，以「补全键」`S+[c]` 直查词典，取最多 `PREFIX_NEXT_LIMIT = 6` 条（经用户层：已学加成、置顶 `PIN_BOOST`、墓碑过滤，至多 `PREFIX_USER_LIMIT = 8` 条）；
   - 对完整部分键 `S` 直查词典，取最多 `PREFIX_COMPLETE_LIMIT = 32` 条；
@@ -428,6 +428,23 @@ pub fn is_emoji_text(s: &str) -> bool;   // 0x1F000..=0x1FAFF、0x2600..=0x27BF�
   - 多音节完整覆盖输入（`j == k`）整词直出 `DIRECT_FULL_WORD = 64`（原走 `DIRECT_PREFIX = 8`）；单音节 `DIRECT_SINGLE_SYLLABLE = 160` 与部分前缀 `DIRECT_PREFIX = 8` 不变。
   - 实测（隔离服务协议全池，页大小 7）：新端 a 327 / de 326 / e 360 / o 322 / ai 60（旧端 322/322/322/322）、ni 85 / wo 121 / yi 148 / shi 115 / hao 28，各拼写跨页无重复；`query.tsv` 1544 例对比仅 126 行变化（首候选 0 变化，首 7 仅 `run` 两条为单音节英文前缀追加）。契约 `contract.rs::short_input_pool_width_rules`。
 - **双拼排序（宿主适配层，非引擎 API）**：`crates/zime-server/src/correct.rs` 新增 `double_pinyin_kind`、`dp_syllable_paths`（用 `pinyin::codec::decode` 解最多 8 条音节路径，仅接受字母 / `'` / `;`）与纯函数 `pinyin_matches_spellings` / `pinyin_matches_any`；`main.rs::rank_items` 对双拼按解码路径判 `word_tier`、`exact_check` 与模糊折叠多路径匹配；`long_pieces_for` / `long_syllables` 使长句补充字页按双拼解码音节归字（自然码/微软 `nihk`、小鹤 `nihc` → `ni + hao`）。单测 `correct::tests::{double_pinyin_decode_paths, double_pinyin_pinyin_match_variants}`、`main::tests::long_pieces_double_pinyin_decodes_keycodes`。
+
+### 7.11 短输入与尾音补全（UX 优化，引擎 0.1.4）
+
+针对 1–5 字母短串与「词拼音少打最后一个字母」的常用场景补全候选流（仅全拼 `CodecKind::Full`；双拼键位不启用）：
+
+- **短串 / 未完成音节常用字**（`pipeline.rs::partial_syllable_candidates`）：整串无法完整切分且为纯小写字母（`len ≥ 2`，如 `sh`/`zh`/`ch`/`zhon`/`gon`/`be`/`me`/`co`）时，`pinyin::syllables_with_prefix(raw)` 给出所有以其为前缀的规范音节，每个音节调用 `emit_prefix_key` 取最多 `PARTIAL_SYLLABLE_LIMIT = 6` 条词典条目，统一减 `INCOMPLETE_PREFIX_PENALTY`（`1×SCALE`）并加 `PARTIAL_SYLLABLE_BOOST`（`8×SCALE`）；单字母输入仍走 `single_letter_candidates`（§7.10 / 单字母契约）。效果：`sh` → 是/说/上/时/神/深/手/生…，`zh`/`ch` 等同理，中文常用字排在英文前缀与简拼词之前；`ni'ha` 因含 `'` 不触发。
+- **尾音补全候选**（`pipeline.rs::tail_completion_candidates`）：整串可完整切分但末尾音节少打一个字母（`shangha`→上海、`jintia`→今天、`gongzu`→工作、`dianna`→电脑、`meiyo`→没有、`beijin`→北京、`zhonggu`→中国、`dianhu`→电话）时，按最小音节数切分决定的前缀边界 `aligned`（降序）枚举尾串：
+  - 尾串必须是纯小写 ASCII（自动排除 `'` 强制分隔后的补全，如 `ni'ha` 不补成「你好」）；
+  - 尾串是某个规范音节真前缀（`syllables_with_prefix` 非空，长度 `< MAX_SYLLABLE_LEN`）；
+  - 前缀部分用 `segment(&raw[..be], PREFIX_MAX_PATHS)` 取歧义路径，至多 `PREFIX_MAX_SPLITS = 8` 条；对每个补全音节 `next` 组成键 `S+[next]`，直查词典（经用户层，至多 `PREFIX_NEXT_LIMIT = 6` 条/键）；
+  - 条目最低分 `TAIL_COMPLETE_MIN_BASE = 50_000`（约权重 20 万）**只过滤 2–3 音节短词**（过滤 `我盟`/`复航`/`老光` 这类弱词插队），**≥4 音节长词豁免**（`进一步加强` 197585→49910 等 5 字高频词保留）；用户层与置顶不受限；
+  - 打分：`ExactBonus::LongOnly` 只对 ≥4 音节长词给 `exact_long_word_bonus`（4 音节 `+5×SCALE`、5 音节 `+7×SCALE`、≥6 音节 `+6.5×SCALE`）以及 3 音节且条目分 ≥ `TAIL_COMPLETE_STRONG_MIN_SCORE`（50_000）给 `TAIL_COMPLETE_STRONG_BONUS`（`1×SCALE`），2 音节短补全词不再额外加成、与完整切分同键词按词频自然排序（`shangha`→上海 > 伤害 > 上）；
+  - 名额限制：每次补全候选集中 2–3 音节短补全词按分数排序，分数最高的 `TAIL_COMPLETE_FRONT_LIMIT = 2` 条保持原分，其余短补全词下沉 `TAIL_COMPLETE_OVERFLOW_PENALTY`（`3×SCALE`），保证完整切分的同音异义短词（`youxi` 的有戏/右膝/由西/有喜）仍留在 top7（C3 同音异义可发现），同时高频整词补全（`shangha`→上海、`zhonggu`→中国、`dianhu`→电话）仍是首候选。
+- **长词精确加成按音节分档**（`rank.rs::exact_long_word_bonus`）：≥4 音节整词精确命中不再统一 `6.5×SCALE`，改为 4 音节 `5×SCALE`、5 音节 `7×SCALE`、≥6 音节 `6.5×SCALE`；`translate_path` 中长词精确加成不再要求 `k == min_syl`（长词本身读音匹配即给，短词仍限最小音节数切分），避免 `guojiaoweihui` 的长词路径因存在更少音节切分而丢掉加成。
+- **实测**：`t13_trunc`（每长度取权重前 250 词、输入去掉最后一个字母）：2 字 top1 209/250（top3 239）、3 字 239/250（top3 248）、4 字 250/250、5 字 248/250（top3 249）；`t13_full` 全拼 2–5 字各 250 词：2 字 250/250、3 字 249/250、4/5 字 250/250；`t14` 494 个 1–5 字母前缀探针空页 0、无中文 0（首项非中文均为既有精确符号/英文，如 `si`→④、`me`→me）；`sh` → 是/说/上/时/神/深/手/生，`zhihu` → 只会/智慧/直呼/知乎，`wenxu` → 文学/温煦/文选/问/闻讯，`jijian` → 几件/极简/纪检/基建/即将；性能：`PREFIX_MAX_SPLITS` 保持 8（曾试 24 导致 B2 退格 P99 超预算，回 8 后 `edit_page_select.backspace_long_p99_ms` 0.4472 ms ≤ 0.6 限值）。
+- **宿主排序适配（`zime-server`，不在本 API）**：`main.rs::rank_items` 对尾音补全候选（读音以拼写为真前缀，`zhonggu`→中国、`jintia`→今天、`zhihu`→只会、`dianhu`→电话）与精确匹配同层（`exact=1`）且不叠旧 `userfreq.tsv` 频次，避免引擎按新 UX 排出的顶位补全词被宿主当成模糊/邻键纠错压到「中古」「警惕啊」之后；`correct.rs` 新增 `syllable_count_for_rank`（允许末尾未完成音节，`jintia` 计 2 而非 `jin+ti+a` 3，供 `word_tier` 判断）、`pinyin_has_prefix_match`、`FuzzyFold::has_prefix_match_folded` 与 2 项纯单测；真机探针 `shangha`→上海、`jintia`→今天、`dianhu`→电话、`zhonggu`→中国、`zhihu`→只会、`youxi`→游戏、`guojiaoweih`→国际奥委会。
+- **契约与语料**：`contract.rs::{abbrev_candidates_rules, english_and_mixed_input_rules}` 断言更新（`sh` 首页为词典单字；`Beijing` 仍在 `beijing` 首页）；`query.tsv` 8 行按新流更新（`sh`→是、`nangjing`/`xingnian` 模糊音开关对比、`os`→OS、`zhihu`→只会、`wenxu`→文学）；`gen_c4_cases.py`/`gen_c9_cases.py`/`gen_c14_scripts.py` 与 8 条 C8 会话脚本、`c14_16_backspace_recompute_page.zscript` 同步。
 
 ## 8. 错误与不变量
 
@@ -484,8 +501,8 @@ engine-bench --data <dir> [--schema …] [--warmup N] --iters N --out <json/md> 
 
 ## 10. 版本与兼容
 
-- 引擎独立版本号（与 Zime 宿主版本号互相独立）：当前 **0.1.3**，由 `engine/Cargo.toml` 的 `[workspace.package] version` 维护，四个 crate 以 `version.workspace = true` 继承，`engine-cli --version` / `engine-compiler --version` / `engine-oracle --version` 打印的 `CARGO_PKG_VERSION` 即该值（`engine-bench` 的 JSON `meta.tool_version` 同步）。
-- 版本沿革：`0.0.1` 为 P0–P2 开发期占位；`0.1.0`（2026-12-29）为首个对外独立发布版本——P1–P4 完成（契约、四方案、词典 v2、工具链）、接入 Zime 宿主并替换旧引擎、开源拆仓（`izyw/zime-engine`）、词池宽度与排序优化及多轮性能优化落地；`0.1.2`（2026-12-30）：内置小工具（农历/计算器/大写金额/UUID/Unicode 码位）、单字母常用汉字候选、用户层时间衰减/负反馈/弱记录与 TSV 列扩展、旧 `userfreq.tsv` 单字降权、编译期占位权重词条同码词频校准（jieba 词频资产）、许可改 GPL-3.0-only、版本规则改「末位 +1、逢九进一」；**`0.1.3`（2026-12-30，当前）**：日历（`rl`/`rlYYYYMM`/`rlYYYYMMDD`，全角等宽月历网格）、日期 `rq` 与时间 `sj` 各 6 种格式候选、`calendar` 新模块与契约同步；同日随 Zime 宿主 **`2.0.0`** 正式发布——Zime 首个搭载自研引擎的正式大版本（宿主 1.6.9 → 2.0.0，用户指定大版本里程碑）。
+- 引擎独立版本号（与 Zime 宿主版本号互相独立）：当前 **0.1.4**，由 `engine/Cargo.toml` 的 `[workspace.package] version` 维护，四个 crate 以 `version.workspace = true` 继承，`engine-cli --version` / `engine-compiler --version` / `engine-oracle --version` 打印的 `CARGO_PKG_VERSION` 即该值（`engine-bench` 的 JSON `meta.tool_version` 同步）。
+- 版本沿革：`0.0.1` 为 P0–P2 开发期占位；`0.1.0`（2026-12-29）为首个对外独立发布版本——P1–P4 完成（契约、四方案、词典 v2、工具链）、接入 Zime 宿主并替换旧引擎、开源拆仓（`izyw/zime-engine`）、词池宽度与排序优化及多轮性能优化落地；`0.1.2`（2026-12-30）：内置小工具（农历/计算器/大写金额/UUID/Unicode 码位）、单字母常用汉字候选、用户层时间衰减/负反馈/弱记录与 TSV 列扩展、旧 `userfreq.tsv` 单字降权、编译期占位权重词条同码词频校准（jieba 词频资产）、许可改 GPL-3.0-only、版本规则改「末位 +1、逢九进一」；`0.1.3`（2026-12-30）：日历（`rl`/`rlYYYYMM`/`rlYYYYMMDD`，全角等宽月历网格）、日期 `rq` 与时间 `sj` 各 6 种格式候选、`calendar` 新模块与契约同步；同日随 Zime 宿主 **`2.0.0`** 正式发布——Zime 首个搭载自研引擎的正式大版本（宿主 1.6.9 → 2.0.0，用户指定大版本里程碑）；**`0.1.4`（2026-12-30，当前）**：短输入与尾音补全 UX（§7.11）——未完成音节常用字（`partial_syllable_candidates`）、整词尾音补全（`tail_completion_candidates`，2–3 音节短词最低分门槛 + 长词豁免 + 前 2 名额）、长词精确加成按音节分档、`PREFIX_MAX_PATHS=8`，随 Zime 宿主 **`2.0.1`**。
 - 递增规则（2026-12-30 定稿）：**每次升级只升最后一位（末位 +1，逢九进一）**——`0.1.2 → 0.1.3 → … → 0.1.9 → 0.2.0 → … → 0.9.9 → 1.0.0`。版本号不按语义区分 minor/patch；契约/公开 API 的破坏性变更仍须在 §12 变更记录中显式标明。引擎版本不随 Zime 宿主出包自动递增，单独维护。
 - 数据格式有独立 `format` 版本号与哈希；引擎只读同主版本数据；不兼容时 `OpenError::UnsupportedFormat`，不静默降级。
 - 方案数据（schema）是数据不是脚本：字段固定、强校验、不支持任意表达式。
@@ -570,3 +587,7 @@ engine-bench --data <dir> [--schema …] [--warmup N] --iters N --out <json/md> 
   - **宿主**：多行候选（含 `\n`）量宽与逐行绘制改纯 GDI（`window.rs::text_width_gdi`/`draw_gdi_line`）修正 DirectWrite 全角数字按半角宽排版导致的月历列错位；`native.rs::is_emoji_attachment_tail` 收紧（纯 ASCII 数字/标点串不再当表情尾巴拆分），修复 `sj` 重复候选；
   - **契约/语料**：`contract.rs` 日期/工具相关断言同步（`starts_with("2026年12月\n日　一　二　三　四　五　六\n")`），`c13_06_phrase_context.zscript` 同步；`query.tsv` 1544 条、会话 220 条总数不变；
   - **验证**：`engine-replay` 退出 0（整体 top1 **92.04%（1400/1521）**、top7 100%、C1 **94.72%（251/265）**、C2 100%、C12 13/18（72.22%）、其余类别与上轮持平或更好、会话 220/220、`EXPECT_COMMIT` 449/449、`require` 违规 0、同批 203 例 94.58%）；`engine-bench --gate --repeats 3` 退出 0（B1 P50/P99 0.0224/0.2608 ms、PSS 25.3983 MB 在 1.2× 容差内、1 万词 28.3983 MB）；`engine-compiler verify` 退出 0（`manifest.bin` sha 随编译器版本写入变化，其余 7 文件逐字节不变）；引擎 workspace 测试 **136/0**、宿主 **246/0**、`tools/regress.py --no-ui` **387/387**；C1 剩余 14 条 miss 均为 `require=top7` 设计内（词典先验/近音并列），非排序缺陷。
+- 2026-12-30 短输入与尾音补全 UX（引擎 **0.1.4** / 宿主 **2.0.1**，已出包 `Zime-2.0.1-setup.exe` 78,819,994 字节 / SHA-256 `b7eaf344…`，静默覆盖安装后 `tools/regress.py --no-ui` 387/387）：
+  - 新增 `pipeline.rs::partial_syllable_candidates`（未完成音节前缀的常用字候选：`PARTIAL_SYLLABLE_LIMIT=6`/`PARTIAL_SYLLABLE_BOOST=8×SCALE`）、`tail_completion_candidates`（完整切分后末尾少打一字母的整词补全：`aligned` 边界降序、纯小写尾串、`TAIL_COMPLETE_MIN_BASE=50_000` 仅限 2–3 音节短词、`TAIL_COMPLETE_STRONG_BONUS=1×SCALE`/`TAIL_COMPLETE_STRONG_MIN_SCORE=50_000`、`TAIL_COMPLETE_FRONT_LIMIT=2`/`TAIL_COMPLETE_OVERFLOW_PENALTY=3×SCALE`、`ExactBonus::{None, LongOnly}`）；`rank.rs` 新增 `exact_long_word_bonus`（4/5/≥6 音节 = 5/7/6.5×SCALE）、`ENGLISH_EXACT_BASE` 保持 `-6×SCALE`；`emit_prefix_key` 增 `span_end`/`exact`/`boost`/`min_base`（长词豁免门槛）；`PREFIX_MAX_PATHS` 2→8、`PREFIX_MAX_SPLITS` 保持 8（24 会超 B2 退格预算），`translate_path` 长词精确加成放宽 `k==min_syl`；
+  - `engine-cli` 新增 `--user <user.tsv>`（交互与 batch）导入用户层快照；`contract.rs` 断言更新、`query.tsv` 8 行、8 条 C8 会话脚本与 `c14_16` 同步、生成器 `gen_c4/c9/c14` 同步；
+  - 验证：引擎 `cargo test --release --workspace` **136/0**、宿主 **248/0**、`tools/regress.py --no-ui` **387/387**；`engine-replay` 退出 0（会话 220/220、`EXPECT_COMMIT` 449/449、`require` 违规 0、整体 top1 91.91%（1398/1521）、top7 100%、C1 93.96%、C2 100%、C3 top7 100%、C8 100%、C9 82%、同批 203 例 94.58%）；`engine-bench --gate --repeats 3` 通过（B1 P50/P99 0.0247/0.2703 ms、B2 Text/退格 P99 0.4101/0.4472 ms、B3 短/长 0.1354/0.1066 ms、PSS 26.65 MB 容差内、1 万词 29.63 MB）；UX 评估 `t13_trunc` 2/3/4/5 字 top1 209/239/250/248（top3 239/248/250/249）、`t13_full` 2/3/4/5 字 250/249/250/250、`t14` 494 前缀空页 0/无中文 0。

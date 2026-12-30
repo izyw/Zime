@@ -2506,7 +2506,7 @@ fn rank_items(spelling: &str, items: &[String], orig: &[usize]) -> (Vec<String>,
     let syllables = dp_paths
         .first()
         .map(|p| p.len())
-        .unwrap_or_else(|| correct::syllable_count(spelling));
+        .unwrap_or_else(|| correct::syllable_count_for_rank(spelling));
     let fuzzy = correct::FuzzyFold::from_csv(&cfg.fuzzy);
     let folded_want = fuzzy.fold_spelling(spelling);
     let dp_folded: Vec<String> = if is_dp && !fuzzy.is_inert() {
@@ -2548,6 +2548,19 @@ fn rank_items(spelling: &str, items: &[String], orig: &[usize]) -> (Vec<String>,
     let ascii_input = ascii_word_input(spelling);
     let ascii_key = spelling.to_ascii_lowercase();
     let exact_check = cfg.schema == "rime_ice" || is_dp;
+    // 尾音补全前缀命中（全拼单音节不启用）：`zhonggu`→中国、`jintia`→今天 这类少打末字母的
+    // 候选读音以拼写为真前缀，与精确匹配同层；否则引擎按新 UX 排出的补全词会被当成
+    // 模糊/邻键纠错（exact=0）压到「中古」「警惕啊」之后。
+    let pinyin_prefix = |w: &str| -> Option<bool> {
+        if is_dp || !exact_check {
+            return None;
+        }
+        if fuzzy.is_inert() {
+            correct::pinyin_has_prefix_match(w, spelling)
+        } else {
+            fuzzy.has_prefix_match_folded(w, &folded_want)
+        }
+    };
     // 引擎原始首位（ordered_engine 之前的第 0 项）：orig 里值为 0 的那个位置。
     let raw_first = orig
         .iter()
@@ -2609,11 +2622,14 @@ fn rank_items(spelling: &str, items: &[String], orig: &[usize]) -> (Vec<String>,
                 .iter()
                 .any(|e| e.word == *w && (e.spelling.is_empty() || e.spelling == spelling));
             let pm = if exact_check { pinyin_match(w) } else { None };
+            let prefix = matches!(pm, Some(false))
+                && multi_syllable
+                && matches!(pinyin_prefix(w), Some(true));
             let exact = match pm {
-                Some(false) => 0,
+                Some(false) if !prefix => 0,
                 _ => 1,
             };
-            let fw = if exact_check && matches!(pm, Some(false)) {
+            let fw = if exact_check && (prefix || matches!(pm, Some(false))) {
                 0
             } else {
                 freq.get(w).copied().unwrap_or(0)

@@ -1,6 +1,23 @@
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `2.0.0`，对外显示 `V2.0`；默认末段 +1、逢 9 进位并让末段回到 1，如 1.6.9 → 1.7.1；大版本里程碑可按用户指定取整百，如 2.0.0）。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `2.0.1`，对外显示 `V2.0.1`；默认末段 +1、逢 9 进位并让末段回到 1，如 1.6.9 → 1.7.1；大版本里程碑可按用户指定取整百，如 2.0.0）。
+
+## [V2.0.1] — 2026-12-30
+
+**输入体验优化（UX）**：1–5 字母短输入与「词拼音少打最后一个字母」场景的候选流优化（引擎 0.1.3 → 0.1.4）。详细规则见 `docs/engine/api-v0.md §7.11`。
+
+- **短串 / 未完成音节常用字**：全拼下 `sh`/`zh`/`ch`/`zhon`/`gon`/`be`/`me`/`co` 等非完整切分但为音节前缀的输入，新增 `partial_syllable_candidates`：按所有可能音节给常用单字（每个音节取权重前 6 条、加 `PARTIAL_SYLLABLE_BOOST = 8×SCALE`），中文常用字排在英文前缀与简拼词之前。实测 `sh` → 是/说/上/时/神/深/手/生。
+- **尾音补全候选**：整串可完整切分但末尾音节少打一个字母时新增 `tail_completion_candidates`（`shangha`→上海、`jintia`→今天、`dianhu`→电话、`zhonggu`→中国、`meiyo`→没有、`guojiaoweih`→国际奥委会）：
+  - 只在最小音节切分边界补全，尾串须纯小写（`'` 强制分隔后不补全，`ni'ha` 不出「你好」）；
+  - `PREFIX_MAX_PATHS` 2 → 8（长串歧义路径全取），`PREFIX_MAX_SPLITS` 保持 8（曾试 24 使长输入退格 P99 超预算）；
+  - 2–3 音节短补全词设条目分门槛 `TAIL_COMPLETE_MIN_BASE = 50_000`（过滤「我盟」「复航」「老光」等弱词插队），≥4 音节长词豁免（保留「进一步加强」等 5 字高频词）；3 音节强补全词加 `1×SCALE`；
+  - 短补全词仅前 2 条保持原分、其余下沉 `3×SCALE`，保证同音异义短词仍可发现（`youxi` top7 含 有戏/右膝/由西/有喜）。
+- **宿主排序适配**：`rank_items` 对尾音补全候选（读音以拼写为真前缀，如 `zhonggu`→中国、`jintia`→今天、`zhihu`→只会、`dianhu`→电话）与精确匹配同层，不再当作模糊/邻键纠错降级；`correct::syllable_count_for_rank` 允许末尾未完成音节（`jintia` 计 2 音节而非 `jin+ti+a` 3 音节），`correct::{pinyin_has_prefix_match, FuzzyFold::has_prefix_match_folded}` 识别补全候选；补全候选不叠加旧 `userfreq.tsv` 排序，保持引擎顺序；真机探针 `shangha`→上海、`jintia`→今天、`dianhu`→电话、`zhonggu`→中国、`zhihu`→只会、`youxi`→游戏均与引擎首位一致，`correct.rs` 新增 2 项单测（宿主 248/0）。
+- **长词精确加成按音节分档**：4 / 5 / ≥6 音节整词精确命中分别 `+5 / +7 / +6.5×SCALE`（原统一 `+6.5×SCALE`）；长词不再因存在更少音节切分而丢掉精确加成。
+- **实测**：`t13_trunc`（2–5 字高频词各 250 个、输入少打末字母）top1 分别 **209 / 239 / 250 / 248**（top3 239 / 248 / 250 / 249）；`t13_full` 2–5 字 250 / 249 / 250 / 250；`t14` 494 个 1–5 字母前缀空页 0、无中文 0；`sh`→是、`shangha`→上海、`jintia`→今天、`dianhu`→电话、`zhihu`→只会、`wenxu`→文学、`jijian`→几件。
+- **测试与门禁**：引擎 `cargo test --release --workspace` **136/0**；宿主 **248/0**；`tools/regress.py --no-ui` **387/387**；`engine-replay` 退出 0（会话 220/220、`EXPECT_COMMIT` 449/449、`require` 违规 0、整体 top1 **91.91%（1398/1521）**、top7 100%、C1 **93.96%**、C2 **100%**、C8 100%、C9 82%、同批 203 例 94.58%）；`engine-bench --gate --repeats 3` 通过（B1 P50/P99 0.0247/0.2703 ms、B2 Text/退格 P99 0.4101/0.4472 ms、B3 短/长 0.1354/0.1066 ms）。
+安装包 `Zime-2.0.1-setup.exe`（78,819,994 字节，SHA-256 `b7eaf3441348cc23f323c224075c78c1c172f7d39640b3cb68ddac037bb7d8f9`）。
+
 
 ## [V2.0.0] — 2026-12-30
 

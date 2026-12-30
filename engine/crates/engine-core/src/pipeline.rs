@@ -12,7 +12,7 @@
 //! - 模糊命中（每条词边最多替换 1 个音节，见 `pinyin::fuzzy`）每替换一个音节扣
 //!   `FUZZY_SYLLABLE_PENALTY`，且不享受整词精确命中加成；
 //! - 整词精确命中（词典边恰覆盖整串且 `hit.cost == 0`）：2–3 音节加 `EXACT_WORD_BONUS`，
-//!   ≥4 音节长词加 `EXACT_LONG_WORD_BONUS`（`EXACT_LONG_WORD_MIN_SYLLABLES`）。
+//!   ≥4 音节长词按音节数加 `exact_long_word_bonus`（`EXACT_LONG_WORD_MIN_SYLLABLES`）。
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -21,10 +21,11 @@ use crate::data::{Lex, Lookup, Schema, Workspace};
 use crate::pinyin;
 use crate::pinyin::fuzzy::FuzzyTable;
 use crate::rank::{
-    cmp_candidates, edge_score, ENGLISH_EXACT_BASE, ENGLISH_PREFIX_BASE, EXACT_LONG_WORD_BONUS,
+    cmp_candidates, edge_score, exact_long_word_bonus, ENGLISH_EXACT_BASE, ENGLISH_PREFIX_BASE,
     EXACT_LONG_WORD_MIN_SYLLABLES, EXACT_WORD_BONUS, EXTRA_SYLLABLE_PENALTY, FUZZY_SYLLABLE_PENALTY,
     INCOMPLETE_PREFIX_PENALTY, INCOMPLETE_TAIL_PENALTY, INCOMPLETE_TAIL_PENALTY_HARD, MIXED_BASE_SCORE,
     PHRASE_BASE_SCORE, PIN_BOOST, PURE_CHAR_SENTENCE_PENALTY, SINGLE_LETTER_BOOST,
+    TAIL_COMPLETE_FRONT_LIMIT, TAIL_COMPLETE_MIN_BASE, TAIL_COMPLETE_OVERFLOW_PENALTY,
     UNCOVERED_SYLLABLE_PENALTY,
 };
 use crate::types::{
@@ -77,8 +78,15 @@ const PREFIX_NEXT_LIMIT: usize = 6;
 const PREFIX_USER_LIMIT: usize = 8;
 /// 不完整拼音前缀：最多枚举的切分解释数（含歧义路径；控制长输入开销）。
 const PREFIX_MAX_SPLITS: usize = 8;
-/// 不完整拼音前缀：完整部分每条歧义边界取的最多路径数（如 `xianz` → `xian` 与 `xi+an`）。
-const PREFIX_MAX_PATHS: usize = 2;
+/// 不完整拼音前缀：完整部分每条歧义边界取的最多路径数（如 `guojiaoweih` 需同时取到
+/// `guo+jiao+wei` 与 `guo+ji+ao+wei` 才能补出「国际奥委会」；取满 8 条与全拼切分上限一致）。
+const PREFIX_MAX_PATHS: usize = 8;
+/// 末尾未完成全部字母（`zh`/`ch`/`sh`/`zhon`/`sho` 等）但尚未构成完整音节时，
+/// 每补全音节取出的常用单字上限（按权重降序）。
+const PARTIAL_SYLLABLE_LIMIT: usize = 6;
+/// 末尾未完成音节候选的加成：与单字母常用字（`SINGLE_LETTER_BOOST`）同一量级，
+/// 让 `zh`/`ch`/`sh` 等声母开头给出常用汉字并排在英文前缀/简拼词之前。
+const PARTIAL_SYLLABLE_BOOST: i64 = 8 * Score::SCALE;
 /// 会话级跨度边表缓存条目上限：超过时整体清空，避免长会话内存无界增长。
 const SPAN_CACHE_MAX: usize = 2048;
 
@@ -566,6 +574,10 @@ fn incomplete_prefix_candidates(
                 INCOMPLETE_PREFIX_PENALTY,
                 PREFIX_NEXT_LIMIT,
                 end,
+                end,
+                ExactBonus::LongOnly,
+                0,
+                0,
                 user,
             );
         }
@@ -585,13 +597,170 @@ fn incomplete_prefix_candidates(
         if !seen.insert(ids.clone()) {
             continue;
         }
-        emit_prefix_key(&mut out, lex, ids, complete_penalty, PREFIX_COMPLETE_LIMIT, end, user);
+        emit_prefix_key(
+            &mut out,
+            lex,
+            ids,
+            complete_penalty,
+            PREFIX_COMPLETE_LIMIT,
+            end,
+            end,
+            ExactBonus::None,
+            0,
+            0,
+            user,
+        );
     }
     out.extend(next_cands);
     out
 }
 
+/// 整串已能完整切分、但末尾音节「少打了一个字母」时的补全候选（仅全拼）：
+/// 如 `shangha` 完整切分是 `shang+ha`，补全最后音节可得到 `shang+hai`→上海；
+/// `jintia`→今天、`gongzu`→工作、`dianna`→电脑、`meiyo`→没有、`beijin`→北京、
+/// `zhonggu`→中国、`guojiaoweih` 属无完整切分路径分支。
+/// 只在最小音节切分的边界上补全（`aligned`），避免把完整音节拆开（`shang` 不得解释为
+/// `shan+g`→山谷）；补全键按整词精确命中计分（含长词精确加成），与完整切分候选同流竞争。
+/// 直接按 `aligned` 边界枚举尾串（只用 `segment` 取前缀歧义路径），不调用全量
+/// `incomplete_splits`，避免长输入退格重建时的多余扫描（B2 退格 P99 预算）。
+fn tail_completion_candidates(
+    schema: &Schema,
+    raw: &str,
+    aligned: &[u32],
+    user: Option<&UserOverlay>,
+) -> Vec<ScoredCandidate> {
+    let lex = &schema.lex;
+    let end = raw.len() as u32;
+    let bytes = raw.as_bytes();
+    let mut seen: HashSet<Vec<u16>> = HashSet::new();
+    let mut out: Vec<ScoredCandidate> = Vec::new();
+    let mut splits_done = 0usize;
+    // 按前缀长度降序（与 incomplete_splits 的优先级一致）：先长前缀后短前缀。
+    for &be in aligned.iter().rev() {
+        if splits_done >= PREFIX_MAX_SPLITS {
+            break;
+        }
+        if be >= end {
+            continue;
+        }
+        // 尾串须为真前缀：纯小写字母（自动排除尾串前/内含 `'` 强制分隔的 `ni'ha`、`shang'ha`）。
+        let tail = &bytes[be as usize..];
+        if !tail.iter().all(|b| b.is_ascii_lowercase()) {
+            continue;
+        }
+        let next_ids = pinyin::syllables_with_prefix(tail);
+        if next_ids.is_empty() {
+            continue;
+        }
+        for path in pinyin::segment(&raw[..be as usize], PREFIX_MAX_PATHS) {
+            if splits_done >= PREFIX_MAX_SPLITS {
+                break;
+            }
+            if path.byte_ends.last().copied() != Some(be) {
+                continue;
+            }
+            let ids = &path.ids;
+            if ids.is_empty() || ids.len() >= MAX_WORD_SYLLABLES {
+                continue;
+            }
+            splits_done += 1;
+            for &next in &next_ids {
+                let mut key = Vec::with_capacity(ids.len() + 1);
+                key.extend_from_slice(ids);
+                key.push(next);
+                let span_end = key.len() as u32;
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+                emit_prefix_key(
+                    &mut out,
+                    lex,
+                    &key,
+                    0,
+                    PREFIX_NEXT_LIMIT,
+                    span_end,
+                    end,
+                    ExactBonus::LongOnly,
+                    0,
+                    TAIL_COMPLETE_MIN_BASE,
+                    user,
+                );
+            }
+        }
+    }
+    if out.len() > TAIL_COMPLETE_FRONT_LIMIT {
+        // 仅短补全词（<4 音节）争夺前列名额；≥4 音节长词保留长词精确加成不降档。
+        let mut short: Vec<usize> = out
+            .iter()
+            .enumerate()
+            .filter(|(_, sc)| (sc.cand.span.end as usize) < EXACT_LONG_WORD_MIN_SYLLABLES)
+            .map(|(i, _)| i)
+            .collect();
+        if short.len() > TAIL_COMPLETE_FRONT_LIMIT {
+            short.sort_by(|&a, &b| out[b].cand.score.0.cmp(&out[a].cand.score.0));
+            for &i in short.iter().skip(TAIL_COMPLETE_FRONT_LIMIT) {
+                out[i].cand.score.0 -= TAIL_COMPLETE_OVERFLOW_PENALTY;
+            }
+        }
+    }
+    out
+}
+
+/// 末尾字母尚未构成完整音节（`zh`/`ch`/`sh`/`zhon`/`gon`/`be`/`me`/`co`/`do` 等）时，
+/// 枚举所有以该串为前缀的音节并给出它们的常用单字（带 `PARTIAL_SYLLABLE_BOOST`）：
+/// 让声母/半截音节输入先出中文常用字与英文前缀/简拼词竞争，而不是只出英文补全或空页。
+fn partial_syllable_candidates(
+    schema: &Schema,
+    raw: &str,
+    user: Option<&UserOverlay>,
+) -> Vec<ScoredCandidate> {
+    if raw.len() < 2 || !raw.bytes().all(|b| b.is_ascii_lowercase()) {
+        return Vec::new();
+    }
+    let ids = pinyin::syllables_with_prefix(raw.as_bytes());
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let lex = &schema.lex;
+    let end = raw.len() as u32;
+    let mut out: Vec<ScoredCandidate> =
+        Vec::with_capacity(ids.len() * PARTIAL_SYLLABLE_LIMIT);
+    for sid in ids {
+        let key = [sid];
+        emit_prefix_key(
+            &mut out,
+            lex,
+            &key,
+            INCOMPLETE_PREFIX_PENALTY,
+            PARTIAL_SYLLABLE_LIMIT,
+            end,
+            end,
+            ExactBonus::None,
+            PARTIAL_SYLLABLE_BOOST,
+            0,
+            user,
+        );
+    }
+    out
+}
+
+/// 补全键的精确命中加成档位。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExactBonus {
+    /// 不加成（忽略尾串的完整部分键、未完成音节的单字）
+    None,
+    /// 仅 ≥4 音节长词加成 + 三音节强补全词加成（无完整切分的尾串补全 `shejih` 的
+    /// `she+ji+hou` 若给短词加成会反超真正完整的 `she+ji`；完整切分后的尾音补全
+    /// `shangha`→上海/`dianhu`→电话 与完整整词同分竞争，靠词频自然排序）
+    LongOnly,
+}
+
 /// 产出一个拼音键 `key_ids` 对应的不完整前缀候选（词典条目 + 用户已学 + 置顶，过滤删除墓碑）。
+///
+/// `span_end` 是候选 `span.end`（按全拼语义为音节数；整串无切分路径时为原始字节长）；
+/// `exact` 控制整词精确加成的档位（2–3 音节短词 `EXACT_WORD_BONUS`、≥4 音节长词
+/// `exact_long_word_bonus`）；`boost` 为额外统一加成；`min_base` 为词典条目最低分
+/// （低于它的 2–3 音节短词不产出，≥4 音节长词不受限；用户层与置顶不受限）。
 #[allow(clippy::too_many_arguments)]
 fn emit_prefix_key(
     out: &mut Vec<ScoredCandidate>,
@@ -599,7 +768,11 @@ fn emit_prefix_key(
     key_ids: &[u16],
     penalty: i64,
     limit: usize,
+    span_end: u32,
     raw_end: u32,
+    exact: ExactBonus,
+    boost: i64,
+    min_base: i32,
     user: Option<&UserOverlay>,
 ) {
     let user_recs: Vec<UserRecord> = match user {
@@ -609,6 +782,18 @@ fn emit_prefix_key(
     let pins: Vec<String> = match user {
         Some(u) => u.pins_for(key_ids),
         None => Vec::new(),
+    };
+    let exact_bonus = |single: bool, base: i32| -> i64 {
+        if single || key_ids.len() < 2 || exact == ExactBonus::None {
+            return 0;
+        }
+        if key_ids.len() >= EXACT_LONG_WORD_MIN_SYLLABLES {
+            exact_long_word_bonus(key_ids.len())
+        } else if key_ids.len() >= 3 && base >= crate::rank::TAIL_COMPLETE_STRONG_MIN_SCORE {
+            crate::rank::TAIL_COMPLETE_STRONG_BONUS
+        } else {
+            0
+        }
     };
     let mut push = |text: &str, single: bool, used_user: bool, score: i64| {
         out.push(ScoredCandidate {
@@ -625,7 +810,7 @@ fn emit_prefix_key(
                 } else {
                     CandidateKind::Word
                 },
-                span: Span::new(0, raw_end),
+                span: Span::new(0, span_end),
                 score: Score(score),
             },
             raw_end,
@@ -641,6 +826,9 @@ fn emit_prefix_key(
         let Some((word_id, base)) = lookup.get(i as u32) else {
             continue;
         };
+        if base < min_base && key_ids.len() < EXACT_LONG_WORD_MIN_SYLLABLES {
+            continue;
+        }
         let text = lex.word_text(word_id);
         if text.is_empty() {
             continue;
@@ -651,7 +839,7 @@ fn emit_prefix_key(
             }
         }
         let single = lex.word_is_single(word_id);
-        let mut score = edge_score(base, single) - penalty;
+        let mut score = edge_score(base, single) - penalty + exact_bonus(single, base) + boost;
         let mut used_user = false;
         if let Some(rec) = user_recs.iter().find(|r| r.text == text) {
             score += rec.score_bonus();
@@ -674,7 +862,9 @@ fn emit_prefix_key(
             continue;
         }
         let single = crate::rank::is_one_char(&rec.text);
-        let mut score = edge_score(rec.score_base() as i32, single) - penalty;
+        let mut score = edge_score(rec.score_base() as i32, single) - penalty
+            + exact_bonus(single, rec.score_base() as i32)
+            + boost;
         if let Some(u) = user {
             if u.is_pinned(key_ids, &rec.text) {
                 score += PIN_BOOST;
@@ -689,7 +879,9 @@ fn emit_prefix_key(
             continue;
         }
         let single = crate::rank::is_one_char(&ptext);
-        let score = edge_score(user_base_score(1) as i32, single) + PIN_BOOST - penalty;
+        let score = edge_score(user_base_score(1) as i32, single) + PIN_BOOST - penalty
+            + exact_bonus(single, user_base_score(1) as i32)
+            + boost;
         emitted.push(ptext.clone());
         push(ptext, single, true, score);
     }
@@ -1036,7 +1228,16 @@ pub(crate) fn generate(
         // 与日期/符号/英文/简拼/短语统一归并排序（避免只出英文前缀补全或空页）。
         let prefix_cands: Vec<ScoredCandidate> = if schema.info.codec == CodecKind::Full {
             crate::prof::timed(crate::prof::STAGE_TRANSLATE, || {
-                incomplete_prefix_candidates(schema, raw, user.filter(|u| !u.is_empty()))
+                let mut list =
+                    incomplete_prefix_candidates(schema, raw, user.filter(|u| !u.is_empty()));
+                // 整串只是某个音节的未完成前缀（`zh`/`ch`/`sh`/`zhon`/`gon`/`be`/`me`/`co` 等）：
+                // 补出其可能音节的常用单字，排在英文前缀与简拼词之前。
+                list.extend(partial_syllable_candidates(
+                    schema,
+                    raw,
+                    user.filter(|u| !u.is_empty()),
+                ));
+                list
             })
         } else {
             Vec::new()
@@ -1292,6 +1493,15 @@ pub(crate) fn generate(
                 &mut scratch.edges_buf,
                 &mut scratch.edge_texts,
             );
+        }
+        // 完整切分成功但末尾音节少打字母的补全候选（`shangha`→上海、`jintia`→今天、
+        // `gongzu`→工作、`dianna`→电脑、`meiyo`→没有、`beijin`→北京、`zhonggu`→中国 等）：
+        // 与完整切分候选同表竞争（整词精确分），补全词覆盖整串输入。
+        if schema.info.codec == CodecKind::Full {
+            let tail_cands = tail_completion_candidates(schema, raw, &scratch.aligned, user);
+            for sc in tail_cands {
+                add_scored(&mut scratch.map, sc);
+            }
         }
         // 日期候选与词典候选叠加（双拼键位下触发词也可能解码成音节，由分数决出前后）。
         for (i, text) in date_cands.iter().enumerate() {
@@ -1609,6 +1819,7 @@ fn emit_candidate(
     covered: usize,
     word_edges: u32,
     min_syl: usize,
+    exact_word: bool,
     canonical: Option<&[u16]>,
 ) {
     let mut score = base_score;
@@ -1619,7 +1830,7 @@ fn emit_candidate(
     } else {
         score -= UNCOVERED_SYLLABLE_PENALTY * (path_syl - covered) as i64;
     }
-    if min_syl >= 2 && path_syl > min_syl {
+    if !exact_word && min_syl >= 2 && path_syl > min_syl {
         score -= EXTRA_SYLLABLE_PENALTY * (path_syl - min_syl) as i64;
     }
     let kind = if single {
@@ -1734,6 +1945,7 @@ fn translate_path<'a>(
                         i,
                         b.word_edges,
                         ctx.min_syl,
+                        false,
                         None,
                     );
                 }
@@ -1908,12 +2120,20 @@ fn translate_path<'a>(
                     }
                     let mut es = edge_score(score as i32, single)
                         - FUZZY_SYLLABLE_PENALTY * hit.cost as i64;
-                    // 整词精确命中：词典词恰好覆盖整个输入（最小音节数切分）时加成；
-                    // 模糊命中不给“精确”加成。≥4 音节长词用更强加成（压过同音拆词拼接），
-                    // 2–3 音节短词维持基础加成（不扰乱短词/模糊词/页序关系）。
-                    if i == 0 && j == k && k == ctx.min_syl && k >= 2 && !single && hit.cost == 0 {
+                    // 整词精确命中：词典词恰好覆盖整个输入时加成；模糊命中不给“精确”加成。
+                    // ≥4 音节长词始终给强加成（压过同音拆词拼接；即使同一字母串还有更少音节的
+                    // 切分，如 guojiaoweihui 的 guo+jiao+wei+hui 与 guo+ji+ao+wei+hui，长词本身
+                    // 就是完整读音匹配，不能因短切分存在而丢掉加成）；2–3 音节短词维持基础加成
+                    // 且仅限最小音节数切分（不扰乱单音节输入的同音整词/拆词关系，如 tian 的提案）。
+                    if i == 0
+                        && j == k
+                        && k >= 2
+                        && !single
+                        && hit.cost == 0
+                        && (k == ctx.min_syl || k >= EXACT_LONG_WORD_MIN_SYLLABLES)
+                    {
                         es += if k >= EXACT_LONG_WORD_MIN_SYLLABLES {
-                            EXACT_LONG_WORD_BONUS
+                            exact_long_word_bonus(k)
                         } else {
                             EXACT_WORD_BONUS
                         };
@@ -1938,6 +2158,7 @@ fn translate_path<'a>(
                             j,
                             if single { 0 } else { 1 },
                             ctx.min_syl,
+                            is_full && hit.cost == 0,
                             hit.canonical,
                         );
                         direct_emitted += 1;
@@ -1981,6 +2202,7 @@ fn translate_path<'a>(
                             j,
                             if single { 0 } else { 1 },
                             ctx.min_syl,
+                            false,
                             user_canonical(&hits, uh),
                         );
                         direct_emitted += 1;
@@ -2017,6 +2239,7 @@ fn translate_path<'a>(
                             j,
                             if single { 0 } else { 1 },
                             ctx.min_syl,
+                            false,
                             None,
                         );
                         direct_emitted += 1;
@@ -2131,6 +2354,7 @@ fn translate_path<'a>(
                 k,
                 b.word_edges,
                 ctx.min_syl,
+                false,
                 None,
             );
         }

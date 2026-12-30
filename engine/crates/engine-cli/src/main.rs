@@ -1,8 +1,8 @@
 //! 参考宿主：交互打字与批量回放（api-v0 §9）。
 //!
 //! ```
-//! engine-cli --data <dir> [--schema pinyin.full] [--options ...]       # 交互
-//! engine-cli batch --data <dir> --cases <query.tsv|query.jsonl|script.zscript> --out <out.jsonl> [--max-page 8]
+//! engine-cli --data <dir> [--schema pinyin.full] [--options ...] [--user <user.tsv>]   # 交互
+//! engine-cli batch --data <dir> --cases <query.tsv|query.jsonl|script.zscript> --out <out.jsonl> [--max-page 8] [--user <user.tsv>]
 //! ```
 
 use std::fs::File;
@@ -15,7 +15,7 @@ use engine_core::types::{
     Candidate, CandidateKind, CandidateSource, Effect, Event, ExternalContext, FuzzyMask,
     MoveUnit, OptionChange, PunctContext, SchemaId, SessionOptions, StepOutput,
 };
-use engine_core::{Session, UserClear, Workspace};
+use engine_core::{Session, UserClear, UserOverlay, Workspace};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -44,8 +44,9 @@ fn main() -> ExitCode {
 fn print_usage() {
     println!(
         "engine-cli {}\n\
-         交互：engine-cli --data <dir> [--schema pinyin.full] [--options key=val;...]\n\
-         批处理：engine-cli batch --data <dir> --cases <query.tsv|query.jsonl|script.zscript|脚本目录> --out <jsonl> [--max-page 8]\n\
+         交互：engine-cli --data <dir> [--schema pinyin.full] [--options key=val;...] [--user <user.tsv>]\n\
+         批处理：engine-cli batch --data <dir> --cases <query.tsv|query.jsonl|script.zscript|脚本目录> --out <jsonl> [--max-page 8] [--user <user.tsv>]\n\
+         （--user 载入用户层快照 user.tsv：已学词/置顶/删除/短语与宿主一致参与候选生成）\n\
          （.jsonl 每行一个查询对象；.zscript 或脚本目录按会话脚本回放并逐条断言）\n\
          交互指令：t <文本> 输入；b 退格；d 删除后一项；s <i> 选第 i 项；p <±n> 翻页；\n\
                     c 提交；esc 取消；raw 原样提交；opt key=val;... 选项热更新；q 退出。",
@@ -58,6 +59,20 @@ fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
         .position(|a| a == name)
         .and_then(|i| args.get(i + 1))
         .map(|s| s.as_str())
+}
+
+/// 可选 `--user <user.tsv>`：导入用户层快照（kind=word/pin/erase/phrase），
+/// 让 CLI 复现宿主带入用户层后的候选流；未传时等同空用户层。
+fn load_user_arg(args: &[String]) -> Result<Option<UserOverlay>, String> {
+    let Some(path) = flag(args, "--user") else {
+        return Ok(None);
+    };
+    let text = std::fs::read_to_string(path).map_err(|e| format!("读取用户层 {path} 失败：{e}"))?;
+    let overlay = UserOverlay::new();
+    overlay
+        .import_tsv(&text)
+        .map_err(|e| format!("导入用户层 {path} 失败：{e}"))?;
+    Ok(Some(overlay))
 }
 
 // ---------------------------------------------------------------------------
@@ -272,7 +287,8 @@ fn cmd_interactive(args: &[String]) -> Result<(), String> {
         None => (SessionOptions::default(), ExternalContext::default()),
     };
     let ws = Workspace::open(Path::new(data)).map_err(|e| format!("打开数据失败：{e}"))?;
-    let mut session = Session::new(&ws, SchemaId::new(schema), opts, None)
+    let user = load_user_arg(args)?;
+    let mut session = Session::new(&ws, SchemaId::new(schema), opts, user)
         .map_err(|e| format!("创建会话失败：{e}"))?;
     session.set_context(ctx);
     println!("{}（输入 help 查看指令）", session.schema_id());
@@ -823,6 +839,7 @@ fn cmd_batch(args: &[String]) -> Result<(), String> {
         _ => parse_cases(case_path)?,
     };
     let out_file = File::create(out_path).map_err(|e| format!("创建 {out_path} 失败：{e}"))?;
+    let user = load_user_arg(args)?;
     let mut w = BufWriter::new(out_file);
     let mut ok = 0usize;
     let mut errs = 0usize;
@@ -885,7 +902,7 @@ fn cmd_batch(args: &[String]) -> Result<(), String> {
             }
         };
         let schema_id = SchemaId::new(&q.schema);
-        let mut session = match Session::new(&ws, schema_id, opts, None) {
+        let mut session = match Session::new(&ws, schema_id, opts, user.clone()) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("{}：创建会话失败 {}", q.id, e);
@@ -919,7 +936,7 @@ fn cmd_batch(args: &[String]) -> Result<(), String> {
         }
         // 选择结果：重放输入后 Select 0（独立会话，不影响上面的流快照）
         let select_result = (|| -> Option<String> {
-            let mut s2 = Session::new(&ws, SchemaId::new(&q.schema), opts, None).ok()?;
+            let mut s2 = Session::new(&ws, SchemaId::new(&q.schema), opts, user.clone()).ok()?;
             s2.set_context(ctx);
             let mut last2 = feed_text(&mut s2, &q.input);
             let sel = last2.page.first()?;

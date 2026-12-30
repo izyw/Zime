@@ -687,6 +687,47 @@ pub fn pinyin_matches(word: &str, spelling: &str) -> Option<bool> {
     Some(pinyin.split(',').any(|p| p == want))
 }
 
+/// 尾音补全前缀命中：候选词某个读音以当前拼写为真前缀（用户少打末尾一个字母，
+/// 如 `zhonggu`→`中国`、`jintia`→`今天`）。词典查不到读音返回 None。
+/// 用于让引擎的尾音补全词与精确匹配词同层，不被宿主当作模糊/邻键纠错降级。
+pub fn pinyin_has_prefix_match(word: &str, spelling: &str) -> Option<bool> {
+    let pinyin = dict().pinyin(word)?;
+    Some(pinyin_list_has_prefix(&pinyin, spelling))
+}
+
+/// 纯判定：逗号分隔的多读音串中是否存在一个以拼写为真前缀的读音。
+fn pinyin_list_has_prefix(pinyin: &str, spelling: &str) -> bool {
+    let want: String = if !spelling.is_empty()
+        && spelling
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        if spelling.contains("lue") || spelling.contains("nue") {
+            canonical_spelling(spelling)
+        } else {
+            spelling.to_string()
+        }
+    } else {
+        let cleaned: String = spelling
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if cleaned.is_empty() {
+            return false;
+        }
+        canonical_spelling(&cleaned)
+    };
+    pinyin.split(',').any(|p| {
+        let py = if p.contains("lue") || p.contains("nue") {
+            canonical_spelling(p)
+        } else {
+            p.to_string()
+        };
+        py.len() > want.len() && py.starts_with(&want)
+    })
+}
+
 /// 宿主方案 id 对应的双拼编码类型（全拼 / 未知返回 None）。
 pub fn double_pinyin_kind(schema: &str) -> Option<engine_core::CodecKind> {
     use engine_core::CodecKind;
@@ -882,6 +923,18 @@ impl FuzzyFold {
         }
         Some(pinyin.split(',').any(|p| self.fold_pinyin(p) == folded_want))
     }
+
+    /// 尾音补全在模糊音口径下命中：折叠后读音以折叠后拼写为真前缀。
+    pub fn has_prefix_match_folded(&self, word: &str, folded_want: &str) -> Option<bool> {
+        let pinyin = dict().pinyin(word)?;
+        if folded_want.is_empty() {
+            return None;
+        }
+        Some(pinyin.split(',').any(|p| {
+            let f = self.fold_pinyin(p);
+            f.len() > folded_want.len() && f.starts_with(folded_want)
+        }))
+    }
 }
 
 /// 纯判定：给定候选词读音串（逗号分隔多读音）与输入拼写，是否属于模糊音命中
@@ -1034,6 +1087,47 @@ fn is_syllable(s: &str) -> bool {
     SYLLABLES.binary_search(&s).is_ok()
 }
 
+/// 是否为某个规范音节的（真或完整）前缀，供未完成末尾音节兜底判断。
+fn is_syllable_prefix(s: &str) -> bool {
+    if s.is_empty() || s.len() > 6 {
+        return false;
+    }
+    let idx = SYLLABLES.partition_point(|x| *x < s);
+    SYLLABLES.get(idx).map_or(false, |x| x.starts_with(s))
+}
+
+/// 排序用音节数：允许末尾音节是某个规范音节的真前缀（少打了最后一个字母，
+/// 如 `jintia` 本意「今天」= jin+tian，若要求完整音节会按 jin+ti+a 误算成 3 音节，
+/// 把补全词压到超长组合短语之后）；其余部分仍按完整音节最少切分。
+pub fn syllable_count_for_rank(s: &str) -> usize {
+    let b = s.as_bytes();
+    let n = b.len();
+    if n > 0 && b.iter().all(|c| c.is_ascii_lowercase()) {
+        let mut dp = vec![usize::MAX; n + 1];
+        dp[0] = 0;
+        for i in 0..n {
+            if dp[i] == usize::MAX {
+                continue;
+            }
+            let max = (i + 6).min(n);
+            for j in (i + 1..=max).rev() {
+                let Ok(slice) = std::str::from_utf8(&b[i..j]) else {
+                    continue;
+                };
+                if is_syllable(slice) || (j == n && is_syllable_prefix(slice)) {
+                    if dp[i] + 1 < dp[j] {
+                        dp[j] = dp[i] + 1;
+                    }
+                }
+            }
+        }
+        if dp[n] != usize::MAX {
+            return dp[n];
+        }
+    }
+    syllable_count(s)
+}
+
 /// 把拼写切成合法音节，返回最少音节个数（DP，按音节表可完全切分时）。
 /// 音节边界有歧义时取最少音节数的切分：如 `baoxiangongsi` 是 bao+xian+gong+si（4 音），
 /// 不能按最长匹配切成 bao+xiang+o+n+g+si（× 多出 2 个音）；`xian` 仍算 1 个音。
@@ -1089,6 +1183,30 @@ mod tests {
         for w in SYLLABLES.windows(2) {
             assert!(w[0] < w[1], "音节表未排序: {} >= {}", w[0], w[1]);
         }
+    }
+
+    #[test]
+    fn syllable_count_for_rank_allows_partial_tail() {
+        assert_eq!(syllable_count_for_rank("jintia"), 2);
+        assert_eq!(syllable_count_for_rank("meiyo"), 2);
+        assert_eq!(syllable_count_for_rank("pengyo"), 2);
+        assert_eq!(syllable_count_for_rank("zhonggu"), 2);
+        assert_eq!(syllable_count_for_rank("dianhu"), 2);
+        assert_eq!(syllable_count_for_rank("xian"), 1);
+        assert_eq!(syllable_count_for_rank("anniu"), 2);
+        assert_eq!(syllable_count_for_rank("baoxiangongsi"), 4);
+    }
+
+    #[test]
+    fn pinyin_list_prefix_match_is_strictly_longer() {
+        assert!(pinyin_list_has_prefix("zhongguo,zhonggu", "zhonggu"));
+        assert!(!pinyin_list_has_prefix("zhonggu", "zhonggu"));
+        assert!(pinyin_list_has_prefix("zhihui", "zhihu"));
+        assert!(pinyin_list_has_prefix("jintian", "jintia"));
+        assert!(pinyin_list_has_prefix("dianhua", "dianhu"));
+        assert!(pinyin_list_has_prefix("nihao", "niha"));
+        assert!(!pinyin_list_has_prefix("moshi", "mushi"));
+        assert!(!pinyin_list_has_prefix("zhongguo", ""));
     }
 
     #[test]

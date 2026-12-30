@@ -57,7 +57,7 @@ ROWS = [
     (FULL, "npm", "Node Package Manager", "top1", "英文精确多文本：npm 同权文本序 Node Package Manager 居首"),
     (FULL, "vue", "Vue", "top1", "英文精确：Vue"),
     (FULL, "swift", "swift", "top1", "英文精确：swift"),
-    (FULL, "go", "Go", "top1", "英文精确：en_ext 的 Go 与 en.dict 的 go 同权，Go 文本序在前"),
+    (FULL, "os", "OS", "top1", "英文精确大小写：OS/os 同键，大写文本序在前（go 改属声母前缀常用汉字候选）"),
     # ---- B. 全拼 · 多文本权重序与前缀补全（top7） ----
     (FULL, "iphone", "iPhone 18 Pro", "top7", "英文精确多文本第 2：权重 3"),
     (FULL, "iphone", "iPhone Duo", "top7", "英文精确多文本第 4：权重 1"),

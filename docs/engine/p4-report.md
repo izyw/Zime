@@ -788,3 +788,13 @@ Emoji 候选形态：旧版会把 emoji 混进首页候选槽（`a` 首页第 5 
 - 打包：`python tools/pack.py --engine-data E:/test/engine/data` → `dist/Zime-2.0-setup.exe`（78,811,956 B，SHA-256 `003b7542aab1e13aae30ec1c9a1d45ea08cf7f06d85b0c957d27e56d9ddec66b`；载荷原始 169.0 MB → 压缩 74.4 MB + 安装器 0.72 MB）；README 进载荷做自引用脱敏，回填终包大小/SHA 后重打逐字节一致（可复现）。
 - 安装：`Zime-2.0-setup.exe /S /UPDATE` 4.0 s 完成；`C:\Program Files\Zime` 写入 `zime-server.exe`（sha256 `f4b729e6…`）、`zime-settings.exe`（`c62d3066…`）、0.1.3 引擎数据（`manifest.bin` `90a4d316…`）；`HELLO 5` → `OK 5 zime-server-2.0`；探针 `rq` 6 格式、`sj` 6 格式、`rl` 5 项（含全角月历）正常。
 - 发布：GitHub Release `v2.0.0`（make_latest=true）上传 `Zime-2.0-setup.exe` 与 `manifest.txt`；`manifest.txt` 的 `version=2.0.0`、`file=Zime-2.0-setup.exe`、`size=`、`sha256=` 与安装包一致。
+## 26. 短输入与尾音补全 UX（2026-12-30，引擎 0.1.4 / 宿主 2.0.1）
+
+- **目标**：1–5 字母短输入与「词拼音少打最后一个字母」场景（含 2–5 字词，如 `zhonggu`→中国、`zhongguode`→中国的）候选要直接可用。
+- **引擎**：
+  - `pipeline.rs::partial_syllable_candidates`：整串不能完整切分但为纯小写音节前缀（`sh`/`zh`/`ch`/`zhon`/`gon`/`be`/`me`/`co`）时，按所有以其为前缀的规范音节给常用字（每音节 `PARTIAL_SYLLABLE_LIMIT=6`，`PARTIAL_SYLLABLE_BOOST=8×SCALE`）。
+  - `pipeline.rs::tail_completion_candidates`：整串可完整切分但末音节少打一个字母时，按最小音节切分的对齐边界 `aligned`（降序、最多 `PREFIX_MAX_SPLITS=8`）枚举纯小写尾串，补全音节组键直查词典；`TAIL_COMPLETE_MIN_BASE=50_000` 仅过滤 2–3 音节短词（长词豁免）、`TAIL_COMPLETE_FRONT_LIMIT=2`/`TAIL_COMPLETE_OVERFLOW_PENALTY=3×SCALE` 保护同音异义短词、3 音节强补全 `TAIL_COMPLETE_STRONG_BONUS=1×SCALE`；`ExactBonus::{None, LongOnly}`，长词精确加成 4/5/≥6 音节 = 5/7/6.5×SCALE；`PREFIX_MAX_PATHS=8`；`ENGLISH_EXACT_BASE` 保持 `-6×SCALE`。
+  - `translate_path` 长词精确加成不再要求 `k == min_syl`；`query.tsv` 8 行、C8 8 条会话脚本与 `c14_16` 同步；`engine-cli` 新增 `--user <user.tsv>`。
+- **宿主排序**（`crates/zime-server`）：`rank_items` 对尾音补全候选（读音以拼写为真前缀）与精确匹配同层且不叠旧 `userfreq.tsv` 排序；`correct::syllable_count_for_rank` 允许末尾未完成音节（`jintia` 计 2 而非 `jin+ti+a` 3），避免补全词被 `word_tier` 压到超长组合短语之后；`correct::{pinyin_has_prefix_match, FuzzyFold::has_prefix_match_folded}` 与 2 项纯单测。
+- **实测**：`t13_trunc` 2/3/4/5 字 top1 **209/239/250/248**（top3 239/248/250/249）；`t13_full` 2/3/4/5 字 250/249/250/250；`t14` 494 前缀空页 0、无中文 0；真机探针 `shangha`→上海、`jintia`→今天、`dianhu`→电话、`zhonggu`→中国、`zhihu`→只会、`youxi`→游戏、`guojiaoweih`→国际奥委会、`sh`→是/说/上/时…、`ni'ha`→你/尼/泥…。
+- **验证**：引擎 `cargo test --release --workspace` **136/0**；宿主 **248/0**；`engine-replay` 退出 0（整体 top1 91.91%、top7 100%、C1 93.96%、C2 100%、会话 220/220、`EXPECT_COMMIT` 449/449、`require` 违规 0、同批 203 例 94.58%）；`engine-bench --gate --repeats 3` 退出 0（B1 P50/P99 0.0247/0.2703 ms、B2 Text/退格 P99 0.4101/0.4472 ms、B3 短/长 0.1354/0.1066 ms、PSS 26.65 MB 容差内）；`tools/regress.py --no-ui` 387/387；安装包 `Zime-2.0.1-setup.exe`（78,819,994 B，SHA-256 `b7eaf3441348cc23f323c224075c78c1c172f7d39640b3cb68ddac037bb7d8f9`）静默覆盖安装后 `zime-server.exe` sha `8ab0e00c…`、握手 `zime-server-2.0.1`。
