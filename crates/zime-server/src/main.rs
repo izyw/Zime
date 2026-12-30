@@ -2580,7 +2580,10 @@ fn rank_items(spelling: &str, items: &[String], orig: &[usize]) -> (Vec<String>,
     // 恰好一字一音的完整词其次（shurufa → 输入法、anniu → 按钮），
     // 再次是字数不等于音节的词（不足音节的按牛 / 超长的组合短语），单字最低（按）。
     // 选词次数只在同层级内生效。
-    let word_tier = |w: &str| -> u8 {
+    // `prefix` 为真表示该候选读音是输入拼写的真前缀（尾音补全，如 `fuwuq` 的 服务、
+    // `kexuefazhangua` 的 科学发展）：与精确整词同层，由引擎原顺序决定相对先后，
+    // 避免按字数与音节数机械分层把引擎排前的补全词压到后面。
+    let word_tier = |w: &str, prefix: bool| -> u8 {
         if eng_first && is_ascii_word(w) {
             let norm: String = w
                 .chars()
@@ -2593,7 +2596,7 @@ fn rank_items(spelling: &str, items: &[String], orig: &[usize]) -> (Vec<String>,
         }
         if multi_syllable && is_han_word(w) {
             let n = w.chars().count();
-            if n == syllables {
+            if n == syllables || prefix {
                 2
             } else if n >= 2 {
                 1
@@ -2634,7 +2637,7 @@ fn rank_items(spelling: &str, items: &[String], orig: &[usize]) -> (Vec<String>,
             } else {
                 freq.get(w).copied().unwrap_or(0)
             };
-            (keep as u8, p, c, l, word_tier(w), exact, fw)
+            (keep as u8, p, c, l, word_tier(w, prefix), exact, fw)
         })
         .collect();
     prof_add(41, t);

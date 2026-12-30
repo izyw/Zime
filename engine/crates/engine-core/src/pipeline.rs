@@ -22,9 +22,10 @@ use crate::pinyin;
 use crate::pinyin::fuzzy::FuzzyTable;
 use crate::rank::{
     cmp_candidates, edge_score, exact_long_word_bonus, ENGLISH_EXACT_BASE, ENGLISH_PREFIX_BASE,
-    EXACT_LONG_WORD_MIN_SYLLABLES, EXACT_WORD_BONUS, EXTRA_SYLLABLE_PENALTY, FUZZY_SYLLABLE_PENALTY,
-    INCOMPLETE_PREFIX_PENALTY, INCOMPLETE_TAIL_PENALTY, INCOMPLETE_TAIL_PENALTY_HARD, MIXED_BASE_SCORE,
-    PHRASE_BASE_SCORE, PIN_BOOST, PURE_CHAR_SENTENCE_PENALTY, SINGLE_LETTER_BOOST,
+    EXACT_LONG_WORD_MIN_SYLLABLES, EXACT_WORD_BONUS, EXTRA_SYLLABLE_PENALTY,
+    FUZZY_SYLLABLE_PENALTY, INCOMPLETE_PREFIX_PENALTY, INCOMPLETE_TAIL_PENALTY,
+    INCOMPLETE_TAIL_PENALTY_HARD, MIXED_BASE_SCORE, PHRASE_BASE_SCORE, PIN_BOOST,
+    PURE_CHAR_SENTENCE_PENALTY, SINGLE_LETTER_BOOST,
     TAIL_COMPLETE_FRONT_LIMIT, TAIL_COMPLETE_MIN_BASE, TAIL_COMPLETE_OVERFLOW_PENALTY,
     UNCOVERED_SYLLABLE_PENALTY,
 };
@@ -172,13 +173,20 @@ struct UserHit {
     variant: u16,
 }
 
-/// 生成 `span` 的模糊变体：每个位置最多替换 1 个音节（`cost = 1`），不含原样。
-fn fuzzy_variants(span_ids: &[u16], table: &FuzzyTable) -> Vec<Vec<u16>> {
-    let mut out = Vec::new();
-    if span_ids.len() > MAX_WORD_SYLLABLES {
+/// 每个跨度生成的模糊变体上限（防长词 + 全组模糊时组合爆炸）。
+const MAX_FUZZY_VARIANTS: usize = 96;
+/// 允许两处音节同时模糊替换的最大跨度音节数（长词只做单音节替换，控制变体数）。
+const MAX_FUZZY_DOUBLE_SYLLABLES: usize = 6;
+
+/// 生成 `span` 的模糊变体（含替换音节成本）：先单音节替换（`cost = 1`），
+/// 短跨度再补双音节替换（`cost = 2`），不含原样。每个位置至少替换一个音节。
+fn fuzzy_variants(span_ids: &[u16], table: &FuzzyTable) -> Vec<(Vec<u16>, u8)> {
+    let mut out: Vec<(Vec<u16>, u8)> = Vec::new();
+    let k = span_ids.len();
+    if k > MAX_WORD_SYLLABLES {
         return out;
     }
-    for pos in 0..span_ids.len() {
+    for pos in 0..k {
         let class = table.class(span_ids[pos]);
         if class.len() <= 1 {
             continue;
@@ -189,17 +197,51 @@ fn fuzzy_variants(span_ids: &[u16], table: &FuzzyTable) -> Vec<Vec<u16>> {
             }
             let mut v = span_ids.to_vec();
             v[pos] = alt;
-            out.push(v);
+            out.push((v, 1));
+            if out.len() >= MAX_FUZZY_VARIANTS {
+                return out;
+            }
+        }
+    }
+    if k >= 2 && k <= MAX_FUZZY_DOUBLE_SYLLABLES {
+        for p1 in 0..k {
+            let c1 = table.class(span_ids[p1]);
+            if c1.len() <= 1 {
+                continue;
+            }
+            for p2 in (p1 + 1)..k {
+                let c2 = table.class(span_ids[p2]);
+                if c2.len() <= 1 {
+                    continue;
+                }
+                for &a1 in c1 {
+                    if a1 == span_ids[p1] {
+                        continue;
+                    }
+                    for &a2 in c2 {
+                        if a2 == span_ids[p2] {
+                            continue;
+                        }
+                        let mut v = span_ids.to_vec();
+                        v[p1] = a1;
+                        v[p2] = a2;
+                        out.push((v, 2));
+                        if out.len() >= MAX_FUZZY_VARIANTS {
+                            return out;
+                        }
+                    }
+                }
+            }
         }
     }
     out
 }
 
-/// 合并精确查询与模糊变体查询的结果，按“基础分 − 模糊惩罚”降序取前 `want` 条。
+/// 合并精确查询与模糊变体查询的结果，按“基础分 − 模糊惩罚×成本”降序取前 `want` 条。
 fn build_fuzzy_hits(
     lex: &Lex,
     span_ids: &[u16],
-    variants: Vec<Vec<u16>>,
+    variants: Vec<(Vec<u16>, u8)>,
     want: usize,
 ) -> FuzzyHits {
     let mut hits: Vec<FuzzyHit> = Vec::with_capacity(want.saturating_mul(1 + variants.len()).min(256));
@@ -217,9 +259,9 @@ fn build_fuzzy_hits(
         }
     };
     collect(lex.lookup_exact(span_ids), 0, NO_VARIANT, &mut hits);
-    for (vi, v) in variants.iter().enumerate() {
-        // 变体下标受 u16 限制：每码变体数 ≤ 12 * 7，远小于 u16::MAX
-        collect(lex.lookup_exact(v), 1, vi as u16, &mut hits);
+    for (vi, (v, cost)) in variants.iter().enumerate() {
+        // 变体下标受 u16 限制：每码变体数 ≤ MAX_FUZZY_VARIANTS，远小于 u16::MAX
+        collect(lex.lookup_exact(v), *cost, vi as u16, &mut hits);
     }
     hits.sort_by(|a, b| {
         let ea = a.base as i64 - FUZZY_SYLLABLE_PENALTY * a.cost as i64;
@@ -229,6 +271,7 @@ fn build_fuzzy_hits(
             .then_with(|| a.word_id.cmp(&b.word_id))
     });
     hits.truncate(want);
+    let variants = variants.into_iter().map(|(v, _)| v).collect();
     FuzzyHits { hits, variants }
 }
 
@@ -577,7 +620,7 @@ fn incomplete_prefix_candidates(
                 end,
                 ExactBonus::LongOnly,
                 0,
-                0,
+                INCOMPLETE_NEXT_MIN_BASE,
                 user,
             );
         }
@@ -755,6 +798,13 @@ enum ExactBonus {
     LongOnly,
 }
 
+/// 不完整前缀尾串补全键 `S+[c]` 的最低词条基础分：只取权重约 ≥ 1.7 万的词典词
+/// （如 `guojiaoweih`→国际奥委会 41866、`fuwuq`→服务器 53743），过滤占位短语库里
+/// 的 3 字长尾（服务全/服务券/设计后 等 base ≈ 39386）。
+/// 补全场景会把未输入完的键当候选，故单独用更高的最低基础分门槛，
+/// 挡住占位短语与低频词。
+const INCOMPLETE_NEXT_MIN_BASE: i32 = 40_000;
+
 /// 产出一个拼音键 `key_ids` 对应的不完整前缀候选（词典条目 + 用户已学 + 置顶，过滤删除墓碑）。
 ///
 /// `span_end` 是候选 `span.end`（按全拼语义为音节数；整串无切分路径时为原始字节长）；
@@ -893,6 +943,9 @@ fn emit_prefix_key(
 ///   流水线取整串覆盖候选的首候选分，取最高且 ≥ `CORRECTION_MIN_SCORE` 的一个；
 /// - 输出保留纠正后拼写生成的候选流（`span = (0, raw.len())`、`raw_end = raw.len()`），
 ///   规范音节 id 按纠正后拼写取（学习记纠正后的读音），预编辑回显原串（`preedit_path = None`）。
+/// 纠错提前结束阈值：某个候选纠正拼写的首候选分达到该值即视为已找到常见词。
+const CORRECTION_GOOD_SCORE: i64 = 20_000;
+
 fn correction_candidates(
     ws: &Workspace,
     schema: &Schema,
@@ -945,9 +998,16 @@ fn correction_candidates(
         if top < crate::correction::CORRECTION_MIN_SCORE {
             continue;
         }
-        if best.as_ref().map_or(true, |(b, _)| top > *b) {
-            best = Some((top, alt));
+        // 远键误替换略降权，键盘相邻错键优先（见 correction::typo_penalty）。
+        let adj_top = top - crate::correction::typo_penalty(raw, &alt);
+        if best.as_ref().map_or(true, |(b, _)| adj_top > *b) {
+            best = Some((adj_top, alt));
             std::mem::swap(&mut best_cands, &mut sub_out);
+            // 候选纠正拼写已给出高分常用词（约 2 万 = 权重 ≥ 数十万的常见词）：
+            // 后续备选不再可能明显更优，提前结束探测，控制纠错延迟。
+            if adj_top >= CORRECTION_GOOD_SCORE {
+                break;
+            }
         }
     }
     let Some((_, alt)) = best else {
@@ -1204,7 +1264,11 @@ pub(crate) fn generate(
         Vec::new()
     };
     let paths = crate::prof::timed(crate::prof::STAGE_SEGMENT, || {
-        pinyin::codec::segment_for(schema.info.codec, raw, SYLLABLE_PATHS)
+        if schema.info.codec == CodecKind::Full && fuzzy.enabled() {
+            pinyin::segment_fuzzy(raw, SYLLABLE_PATHS, fuzzy.mask())
+        } else {
+            pinyin::codec::segment_for(schema.info.codec, raw, SYLLABLE_PATHS)
+        }
     });
     // 英文/混输候选（整串精确；前缀补全在无拼音切分或全拼单音节完整输入时启用）。
     // 全拼单音节（a/de/e/o/ni/wo/yi/shi/ma/he/ai …）既是中文单字读音，也常是英文词前缀：
@@ -2038,14 +2102,14 @@ fn translate_path<'a>(
                         None => Vec::new(),
                     };
                     if let Some(u) = user {
-                        for (vi, v) in variants.iter().enumerate() {
+                        for (vi, (v, c)) in variants.iter().enumerate() {
                             for rec in u.lookup(v) {
                                 if user_records.iter().any(|x| x.rec.text == rec.text) {
                                     continue;
                                 }
                                 user_records.push(UserHit {
                                     rec,
-                                    cost: 1,
+                                    cost: *c,
                                     variant: vi as u16,
                                 });
                             }
@@ -2120,7 +2184,8 @@ fn translate_path<'a>(
                     }
                     let mut es = edge_score(score as i32, single)
                         - FUZZY_SYLLABLE_PENALTY * hit.cost as i64;
-                    // 整词精确命中：词典词恰好覆盖整个输入时加成；模糊命中不给“精确”加成。
+                    // 整词精确命中：词典词恰好覆盖整个输入时加成；模糊命中（hit.cost != 0）
+                    // 不给整词加成，只按上方的模糊音节惩罚扣分。
                     // ≥4 音节长词始终给强加成（压过同音拆词拼接；即使同一字母串还有更少音节的
                     // 切分，如 guojiaoweihui 的 guo+jiao+wei+hui 与 guo+ji+ao+wei+hui，长词本身
                     // 就是完整读音匹配，不能因短切分存在而丢掉加成）；2–3 音节短词维持基础加成
@@ -2330,7 +2395,9 @@ fn translate_path<'a>(
         states.clear();
         beams[i] = states;
     }
-    // 完整覆盖输入的候选（整词/整句）：DP 结束后列出终点束的前若干条
+    // 完整覆盖输入的候选（整词/整句）：只在最小音节数切分上列出终点束的前若干条。
+    // 非最小切分（如 `jintian` 的 jin+ti+an、`zhongguo` 的 zhong+gu+o）上的多边拼接
+    // 几乎全是无意义拆词（进+提案、中古+哦）；其整词仍由上面的直接整词发射覆盖。
     if let Some(last) = beams.get(k) {
         let raw_end = path.byte_ends[k - 1];
         for b in last.iter().take(FULL_BEAM_EMIT) {

@@ -58,10 +58,11 @@ pub const EXACT_LONG_WORD_MIN_SYLLABLES: usize = 4;
 /// 单音节输入（最小音节数为 1）不做此惩罚，保留“西安(xi+an) 压过 先(xian)”这类整词优先。
 pub const EXTRA_SYLLABLE_PENALTY: i64 = 3 * Score::SCALE;
 
-/// 模糊命中惩罚：每模糊替换一个音节扣 2 分（× SCALE）。
-/// 精确命中不扣；同词的精确候选必高于模糊候选；高频模糊词仍可压过低频精确词
-/// （例如 `fuzzy=zh-z` 时 `zongguo` 的“中国”应优先于低频精确词“总过”）。
-pub const FUZZY_SYLLABLE_PENALTY: i64 = 2 * Score::SCALE;
+/// 模糊命中惩罚：每模糊替换一个音节扣 1 分（× SCALE，双音节替换为 2 分）。
+/// 精确命中不扣；同词的精确候选必高于同权重的模糊候选；模糊命中不给整词精确加成，
+/// 但单音节轻惩罚让常用模糊词（`siji`+`sh-s` 的「实际」、`lihao`+`n-l` 的「你好」）
+/// 仍能与其他候选一起进入首屏。
+pub const FUZZY_SYLLABLE_PENALTY: i64 = 1 * Score::SCALE;
 
 /// 日期/时间触发词的基准分（每条格式递减 1，保持输出顺序）。
 /// 取 24×SCALE（高于用户词基础分 20×SCALE 与词典最高分），保证日期候选稳定靠前。
@@ -74,11 +75,12 @@ pub const DATE_BASE_SCORE: i64 = 24 * Score::SCALE;
 pub const SYMBOL_BASE_SCORE: i64 = 18 * Score::SCALE;
 
 /// 英文词精确命中的基准分（同 key 多文本按序递减 1）。
-/// 取 −6×SCALE：低于中文常见词（约 5–7×SCALE），保证有拼音候选时中文优先
-/// （`women`→我们、`he`→和）；无拼音切分时（`ok`/`github`）英文候选是唯一来源，
-/// 自然成流首位；同时仍高于不完整前缀里的低频单字（`ok` 的 哦/噢 约 −7.9×SCALE），
-/// 保持 `ok`→OK。
-pub const ENGLISH_EXACT_BASE: i64 = -6 * Score::SCALE;
+/// 取 −5×SCALE：低于中文常见词与常用单字（约 5–7×SCALE），保证有拼音候选时中文优先
+/// （`women`→我们、`beijing`→北京）；同时不沉到常用单字之下太远，让英文精确候选
+/// 在分页首屏仍可见（`beijing`→Beijing 排在约第 9 位）。无拼音切分时（`ok`/`github`）
+/// 英文候选是唯一来源，自然成流首位；仍高于不完整前缀里的低频单字（`ok` 的 哦/噢
+/// 约 −7.9×SCALE），保持 `ok`→OK。
+pub const ENGLISH_EXACT_BASE: i64 = -5 * Score::SCALE;
 
 /// 英文前缀补全（无拼音切分路径时启用）的基准分，逐条递减 1；低于精确词。
 pub const ENGLISH_PREFIX_BASE: i64 = -10 * Score::SCALE;

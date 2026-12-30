@@ -176,6 +176,28 @@ fn same_path(nodes: &[SegNode], a: u32, b: u32) -> bool {
 /// - `'` 强制分隔音节，不进入音节文本。
 /// - 含非字母/非 `'` 字符、或无法完整切分时返回空。
 pub fn segment(raw: &str, max_paths: usize) -> Vec<SyllablePath> {
+    segment_inner(raw, max_paths, None)
+}
+
+/// 全拼切分（启用模糊音）：非规范音节串若能在模糊掩码下映射回规范音节
+/// （`zuang`+`zh-z`→`zhuang`、`suang`+`sh-s`→`shuang`），也作为单音节切分候选；
+/// 精确规范切分仍优先（同音节数按 id 序稳定排序）。双拼不走本函数。
+pub fn segment_fuzzy(
+    raw: &str,
+    max_paths: usize,
+    mask: crate::types::FuzzyMask,
+) -> Vec<SyllablePath> {
+    if mask.bits() == 0 {
+        return segment(raw, max_paths);
+    }
+    segment_inner(raw, max_paths, Some(mask))
+}
+
+fn segment_inner(
+    raw: &str,
+    max_paths: usize,
+    fuzzy: Option<crate::types::FuzzyMask>,
+) -> Vec<SyllablePath> {
     if max_paths == 0 || raw.is_empty() || !is_valid_input(raw) {
         return Vec::new();
     }
@@ -230,7 +252,9 @@ pub fn segment(raw: &str, max_paths: usize) -> Vec<SyllablePath> {
             let Ok(tok) = std::str::from_utf8(&letters[i..end]) else {
                 continue;
             };
-            let Some(id) = syllable_id(tok) else {
+            let Some(id) = syllable_id(tok)
+                .or_else(|| fuzzy.and_then(|m| fuzzy::fuzzy_token_id(tok, m)))
+            else {
                 continue;
             };
             let be = byte_pos[end - 1] + 1;
@@ -432,6 +456,23 @@ mod tests {
         assert!(p.iter().any(|q| q.ids.len() == 3));
         assert!(segment("zzzz", 8).is_empty());
         assert!(segment("ni hao", 8).is_empty());
+    }
+
+    #[test]
+    fn segment_fuzzy_maps_noncanonical_syllables() {
+        // zuang 不是规范音节：精确切分只有 zu+ang；启用 zh-z 后出现单音节 zhuang
+        let exact = segment("zuang", 8);
+        assert_eq!(exact[0].len(), 2);
+        use crate::types::FuzzyMask;
+        let zh = FuzzyMask::from_bits(FuzzyMask::ZH_Z);
+        let sh = FuzzyMask::from_bits(FuzzyMask::SH_S);
+        let ch = FuzzyMask::from_bits(FuzzyMask::CH_C);
+        let mapped = segment_fuzzy("zuang", 8, zh);
+        assert_eq!(seq_ids(&mapped[0]), vec!["zhuang"]);
+        assert_eq!(seq_ids(&segment_fuzzy("suang", 8, sh)[0]), vec!["shuang"]);
+        assert_eq!(seq_ids(&segment_fuzzy("cuai", 8, ch)[0]), vec!["chuai"]);
+        // 未开启对应模糊组时不映射
+        assert_eq!(segment_fuzzy("zuang", 8, sh)[0].len(), 2);
     }
 
     #[test]

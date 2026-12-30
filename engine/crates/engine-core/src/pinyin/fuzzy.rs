@@ -149,6 +149,34 @@ const GROUPS: [u16; 8] = [
     FuzzyMask::IN_ING,
 ];
 
+/// 非规范音节串在模糊掩码下能否映射回一个规范音节 id（如 `zuang` 在 `zh-z` 下 → `zhuang`、
+/// `len` 在 `n-l` 下 → `nen`）。仅在 `syllable_id(tok)` 失败时调用，避免改写规范音节。
+/// 按 `GROUPS` 定序取首个命中，结果确定。
+pub(crate) fn fuzzy_token_id(tok: &str, mask: FuzzyMask) -> Option<u16> {
+    if tok.is_empty() || mask.bits() == 0 {
+        return None;
+    }
+    let b = tok.as_bytes();
+    if b.len() > 6 {
+        return None;
+    }
+    for &bit in &GROUPS {
+        if !mask.contains(bit) {
+            continue;
+        }
+        let Some((out, n)) = partner_bytes(tok, bit) else {
+            continue;
+        };
+        let Ok(partner) = std::str::from_utf8(&out[..n]) else {
+            continue;
+        };
+        if let Some(id) = syllable_id(partner) {
+            return Some(id);
+        }
+    }
+    None
+}
+
 /// 某模糊掩码下的音节等价类表（在 `Session::new` / 模糊选项变化时构建一次）。
 #[derive(Clone, Debug)]
 pub struct FuzzyTable {

@@ -511,6 +511,13 @@ impl Session {
             }
         }
         buf.push_str(&self.raw[pos..]);
+        // 工具组串（数字/表达式符号）必须整串仍处于工具输入态：若后续字母把
+        // 工具触发结构打断（如 `r3` 后再接字母），不得留下带数字的非法 raw。
+        if buf.bytes().any(crate::tools::is_tool_input_byte)
+            && !crate::tools::tool_input_active(&buf)
+        {
+            return self.output(vec![Effect::Beep]);
+        }
         if buf.len() > MAX_RAW_CHARS {
             return self.output(vec![Effect::Beep]);
         }

@@ -1,6 +1,29 @@
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `2.0.1`，对外显示 `V2.0.1`；默认末段 +1、逢 9 进位并让末段回到 1，如 1.6.9 → 1.7.1；大版本里程碑可按用户指定取整百，如 2.0.0）。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `2.0.2`，对外显示 `V2.0.2`；默认末段 +1、逢 9 进位并让末段回到 1，如 1.6.9 → 1.7.1；大版本里程碑可按用户指定取整百，如 2.0.0）。
+
+## [V2.0.2] — 2026-12-30
+
+**词库质量与输入纠错修复（引擎 0.1.4 → 0.1.5）**：针对反馈「词库里出现很多不常用、甚至不是词的候选；模糊音和纠错有问题，想打的字词打不出来」的三项修复。
+
+- **占位短语降权（编译器 `calibrate_phrase_lm`）**：
+  - 降权判定由「占位分高于同键真实词最高分」改为「同键存在真实词典词、且该真实词在词频表有记录（`f > 0`）」即整组下沉：此前如 `fuwuqi` 的 tencent 占位词「副武器」(权重 100) 低于「服务器」(500960) 不触发降权，却仍靠整词加成挤进首屏；
+  - 新增 `PHRASE_DEMOTE_GAP = 16×4096`：降权后 `max_real − 16×SCALE − 1 − tier`（基础分饱和到 0，只余整词加成），占位词不再参与首屏竞争（`fuwuqi` 的 `副武器` 16437 → −30720 掉出首屏）；未冲突的占位短语（只在长句里拼接使用）保持原权重；
+  - 重建数据：1,886,290 条目 / 1,749,469 键 / 1,870,619 词文本，`pinyin.full.lex` 82,002,235 字节，`manifest.bin` 919 字节；词频校准 136,547 词条、改分同键组 3594（降占位 3188、重排 1910）；`engine-compiler verify` 通过（两次重建逐字节一致）；新数据已随包部署；
+  - 已评估并回退两种「整词存在即抑制拼句」方案（`whole_word && edge_count≥2`、`whole_word && tail_word_single`）：均导致 `qingnian` 的 `请你按`、`tashiwodepengyou` 的 `他是我的朋友`、`nihaoma` 会话分页等 C2/C3/C7 必需项回归；未设整词加成门槛（已撤销的 `EXACT_WORD_MIN_BASE` 曾令 8 条 C3/C8 必保同音词掉出 top7）。`fuwuqi` 的 `服务起/服务气` 属 DP 束拼接，`种过/点化/快了` 等为 base 词库既有低权重实词且受 C3/C8 语料保护（如 `zhongguo` top7 须含 `种过`、`youxi` top7 须含 `有喜/右膝`），保持可见但分数远低于首候选。
+- **模糊音增强**：
+  - `pinyin::segment_fuzzy` + `pinyin::fuzzy::fuzzy_token_id`：全拼开启模糊音时，非规范音节串可按掩码映射回规范音节（`zuang` + zh-z → `zhuang`、`suang` + sh-s → `shuang`、`cuai` + ch-c → `chuai`），精确规范切分仍优先；双拼不走此路径；
+  - `fuzzy_variants`：单音节替换 `cost=1`，另在 2–6 音节短跨度补双音节同时替换 `cost=2`，每跨度上限 `MAX_FUZZY_VARIANTS=96`；`build_fuzzy_hits` 按 `base − cost × FUZZY_SYLLABLE_PENALTY` 排序；
+  - `FUZZY_SYLLABLE_PENALTY` 由 `2×SCALE` 降为 `1×SCALE`（双音节为 2×），模糊命中（`hit.cost != 0`）不给整词精确加成；常用单音节模糊词不再被压到首屏之外（`siji`+sh-s → 实际、`lihao`+n-l → 你好）。
+- **纠错增强**：
+  - 新增「移动一个字母」（`jiasngu` → `jiangsu`）、「补一个漏打字母」（字母表 `iunghaeov`：`beijng` → `beijing`、`zhonguo` → `zhongguo`、`zhogguo` → `zhongguo`）、「改一个错字母」（`nohao` → `nihao`、`nihap` → `nihao`），这三类仅对 5–10 字母启用；`MAX_ALTERNATIVES` 16 → 64；长度 > 16 的非法串不再纠错；枚举顺序：相邻对调 → 删字母 → 移动 → 补字母 → 改字母；
+  - `typo_penalty`：同长单字符替换且新旧字母在键盘上不相邻时扣 `1×SCALE`，邻键错键不扣（`nihap` 优先纠正为 `nihao` 而非 `nihai`）；`CORRECTION_GOOD_SCORE = 20_000`：某纠正拼写首候选分（扣罚后）达到该值即提前结束备选探测，控制延迟；
+  - `INCOMPLETE_NEXT_MIN_BASE = 40_000`：不完整前缀尾串补全键 `S+[c]` 的最低词条基础分（挡住占位短语与低频词，保留 `guojiaoweih` → 国际奥委会、`fuwuq` → 服务器）；
+  - `ENGLISH_EXACT_BASE` 由 `−6×SCALE` 改为 `−5×SCALE`：英文精确候选在首屏仍可见（`beijing` → Beijing 约第 9 位）；
+  - 会话工具输入校验：`Session::on_text` 要求含数字/表达式字节的整串 raw 仍处于工具输入态（如 `r3` 后再接字母则 Beep），不留非法 raw；fuzz 不变量允许合法工具态字符，模糊时音节上界用 `segment_fuzzy`。
+- **宿主 2.0.2 排序适配**：`zime-server::rank_items` 的 `word_tier` 对尾音补全候选（读音为输入真前缀，`fuwuq` → 服务器、`kexuefazhangua` → 科学发展）视为 tier 2 与精确整词同层，不再被字数/音节数机械分层压后。
+- **测试与门禁**：引擎 `cargo test --release --workspace` **137/0**（14 个测试程序）；宿主 **249/0**（16 个测试程序）；`engine-replay` 退出 0（整体 top1 **91.91%（1398/1521）**、top7 100%、C1 **93.96%**、C2 100%、会话 220/220、`EXPECT_COMMIT` 449/449、`require` 违规 0）；`engine-fuzz` 100,000 步 `ok`（panic 0、不变量 0、error 0）；`engine-bench --gate --repeats 3` 通过（PSS 26.4–26.6 MB 在 1.2× 容差内、1 万词 29.2–29.8 MB）；`tools/regress.py --no-ui` **387/387**；`engine/scripts/accept.py --stage p3 --skip-real --with-zime` 退出 0（G1 13/13、G2/G3/G4 各 1/1，`zime.sim`、`zime-bench` 0 FAIL、`zime.regress` 387/387、`zime.rare_words` 120 词/378 字 PASS）。
+安装包 `Zime-2.0.2-setup.exe`（78,819,327 字节，SHA-256 `6da73896f636472cb66c34b7c9592eae1ae1a652b63ddded1f8e71194b7ba109`）。
 
 ## [V2.0.1] — 2026-12-30
 

@@ -112,6 +112,13 @@ fn check_invariants(
     let codec = codec_of_schema(schema);
     let raw_char_ok =
         |b: u8| b.is_ascii_alphabetic() || b == b'\'' || (codec == CodecKind::DoublePinyinMs && b == b';');
+    // 工具组串（`r123`/`cc1+2`/`u4f60`/`nl2026` 等）合法地包含数字与表达式符号，
+    // 但仅当整串仍处于工具输入态时允许这些字符出现在 raw 中。
+    let raw_ok = |raw: &str| {
+        let tool = engine_core::tools::tool_input_active(raw);
+        raw.bytes()
+            .all(|b| raw_char_ok(b) || (tool && engine_core::tools::is_tool_input_byte(b)))
+    };
     let fail = |msg: String, report: &mut FuzzReport| {
         if report.invariant_failures.len() < 32 {
             report.invariant_failures.push(format!("step {} [{kind}] {context}: {msg}", report.steps));
@@ -127,7 +134,7 @@ fn check_invariants(
     }
     // 不变量 1：preedit.raw 合法、cursor ≤ chars(raw)
     if let Some(pre) = &out.preedit {
-        if !pre.raw.bytes().all(raw_char_ok) {
+        if !raw_ok(&pre.raw) {
             fail(format!("preedit.raw 含非法字符：{:?}", pre.raw), report);
         }
         if pre.cursor as usize > pre.raw.chars().count() {
@@ -178,10 +185,14 @@ fn check_invariants(
         .preedit
         .as_ref()
         .and_then(|pre| {
-            pinyin::codec::segment_for(codec, &pre.raw, 8)
-                .iter()
-                .map(|p| p.ids.len() as u32)
-                .max()
+            // 全拼开启模糊时切分口径含非规范音节映射（`no`+n-l→`lo`），
+            // 规范音节数须与流水线一致，否则会把模糊切分候选误判为整串字节 span。
+            let paths = if codec == CodecKind::Full && session.options().fuzzy.bits() != 0 {
+                pinyin::segment_fuzzy(&pre.raw, 8, session.options().fuzzy)
+            } else {
+                pinyin::codec::segment_for(codec, &pre.raw, 8)
+            };
+            paths.iter().map(|p| p.ids.len() as u32).max()
         })
         .unwrap_or(0);
     let raw = out.preedit.as_ref().map(|p| p.raw.as_str()).unwrap_or("");

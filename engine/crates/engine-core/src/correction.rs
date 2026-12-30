@@ -3,9 +3,10 @@
 //! 只对「原拼写本身不是合法拼音」的明确手误做纠正，且仅在无拼音切分的全拼分支
 //! 兜底启用（不压过简拼/英文/日期/符号等正常候选，也不作用于双拼键位）：
 //! 1. 纯规则去冗：消掉相邻重复字母后成为合法拼音（`baiidu` → `baidu`）直接采纳；
-//! 2. 换位/删字母候选：枚举相邻字母对调与删一个多余字母得到的合法拼音
-//!    （`shejih` → `sheji`、`zhuangtail` → `zhuangtai`、`beijign` → `beijing`），
-//!    由流水线逐个探测纠正后拼写的首候选分，取最高且达到 `CORRECTION_MIN_SCORE` 的一个。
+//! 2. 单步编辑候选：枚举相邻字母对调、删一个多余字母、补一个漏打字母、改一个错字母
+//!    得到的合法拼音（`shejih` → `sheji`、`beijign` → `beijing`、`beijng` → `beijing`、
+//!    `zhonguo` → `zhongguo`、`nohao` → `nihao`），由流水线逐个探测纠正后拼写的首候选分，
+//!    取最高且达到 `CORRECTION_MIN_SCORE` 的一个。
 //!
 //! 原拼写本身能切成合法拼音（`jiucuo`、`caijian`、`badiu`、`faan`、`benneng` 等）时
 //! 一律不纠错，避免把正确词「纠」成别的词。
@@ -18,7 +19,9 @@ use crate::types::Score;
 /// 单字兜底为负分、低频词多在 3×SCALE 以下；取 4×SCALE 只放行「纠正后确为常见词」的情况。
 pub(crate) const CORRECTION_MIN_SCORE: i64 = 4 * Score::SCALE;
 /// 每个拼写最多探测的候选纠正拼写数。
-pub(crate) const MAX_ALTERNATIVES: usize = 16;
+pub(crate) const MAX_ALTERNATIVES: usize = 64;
+/// 补打字母的候选字母表（按拼音里最常漏打的字母优先：i/u/n/g/h/a/e/o/v）。
+const INSERT_LETTERS: &[u8] = b"iunghaeov";
 
 /// 整串是否为合法拼音（全部小写 ASCII 字母，可按音节表完全切分）。
 #[cfg(test)]
@@ -89,9 +92,12 @@ pub(crate) fn dedupe_typo(raw: &str) -> Option<String> {
     }
 }
 
-/// 枚举非法拼写的候选纠正拼写（相邻字母对调 + 长度 ≥5 时删一个多余字母），
+/// 枚举非法拼写的候选纠正拼写（相邻字母对调 → 删多余字母 → 补漏打字母 → 改错字母），
 /// 只保留与原串不同且是合法拼音者，去重后按生成顺序最多 `MAX_ALTERNATIVES` 个。
-/// 候选在复用缓冲里校验，仅合法者才分配 `String`（非法输入下每步少几十次分配）。
+/// 补/改字母覆盖缺字（`beijng`→`beijing`、`zhonguo`→`zhongguo`）与错字
+/// （`nohao`→`nihao`）两类手误；漏打/改错字母只在长度 5–10 时启用，避免把打字中途
+/// 的前缀纠正掉（`nhao`/`ihao` 应保持空页），也避免长串枚举大量合法备选拖慢刷新。
+/// 候选在复用缓冲里校验，仅合法者才分配 `String`。
 pub(crate) fn typo_alternatives(raw: &str) -> Vec<String> {
     let b = raw.as_bytes();
     if b.len() < 4 || !b.iter().all(|c| c.is_ascii_lowercase()) {
@@ -101,6 +107,11 @@ pub(crate) fn typo_alternatives(raw: &str) -> Vec<String> {
         return Vec::new();
     }
     let n = b.len();
+    // 超长非法串不做纠错：长串多为连续输入中的未完整切分前缀或随机串，
+    // 逐候选重跑流水线开销大且纠正结果不可信（测试覆盖的最长手误为 15 键）。
+    if n > 16 {
+        return Vec::new();
+    }
     let mut out: Vec<String> = Vec::new();
     let push = |v: &[u8], out: &mut Vec<String>| {
         if v == b || v.is_empty() {
@@ -137,11 +148,115 @@ pub(crate) fn typo_alternatives(raw: &str) -> Vec<String> {
             buf.extend_from_slice(&b[i + 1..]);
             push(&buf, &mut out);
             if out.len() >= MAX_ALTERNATIVES {
-                break;
+                return out;
             }
         }
     }
+    // 移动一个字母（删一位后原位插到别处，两步编辑）：覆盖连续字母错序
+    // （`jiasngu` → `jiangsu`）；仅在单步结果不多时补充，避免候选爆炸。
+    if (5..=10).contains(&n) && out.len() < 16 {
+        let mut buf: Vec<u8> = Vec::with_capacity(n);
+        let mut base: Vec<u8> = Vec::with_capacity(n - 1);
+        for i in 0..n {
+            let moved = b[i];
+            base.clear();
+            base.extend_from_slice(&b[..i]);
+            base.extend_from_slice(&b[i + 1..]);
+            for j in 0..=base.len() {
+                buf.clear();
+                buf.extend_from_slice(&base[..j]);
+                buf.push(moved);
+                buf.extend_from_slice(&base[j..]);
+                push(&buf, &mut out);
+                if out.len() >= MAX_ALTERNATIVES {
+                    return out;
+                }
+            }
+        }
+    }
+    // 补一个漏打字母（如 beijng → beijing、zhonguo → zhongguo、zongguo → zhongguo）；
+    // 长度至少 4 才启用（`nih` 这类打字中途前缀不纠）
+    if (5..=10).contains(&n) {
+        let mut buf: Vec<u8> = Vec::with_capacity(n + 1);
+        for i in 0..=n {
+            for &c in INSERT_LETTERS {
+                buf.clear();
+                buf.extend_from_slice(&b[..i]);
+                buf.push(c);
+                buf.extend_from_slice(&b[i..]);
+                push(&buf, &mut out);
+                if out.len() >= MAX_ALTERNATIVES {
+                    return out;
+                }
+            }
+        }
+    }
+    // 改一个错字母（如 nohao → nihao、nihap → nihao）；仅在仍有余量时补充
+    if (5..=10).contains(&n) {
+        let mut buf: Vec<u8> = b.to_vec();
+        for i in 0..n {
+            let orig = buf[i];
+            for c in b'a'..=b'z' {
+                if c == orig {
+                    continue;
+                }
+                buf[i] = c;
+                push(&buf, &mut out);
+                if out.len() >= MAX_ALTERNATIVES {
+                    buf[i] = orig;
+                    return out;
+                }
+            }
+            buf[i] = orig;
+        }
+    }
     out
+}
+
+/// 字母在 QWERTY 键盘上的坐标（行、列；列按错位排布，相邻键水平差 1）。
+fn key_pos(c: u8) -> Option<(i8, i8)> {
+    const ROWS: [&[u8]; 3] = [b"qwertyuiop", b"asdfghjkl", b"zxcvbnm"];
+    for (r, row) in ROWS.iter().enumerate() {
+        if let Some(p) = row.iter().position(|&x| x == c) {
+            let x = p as i8;
+            return Some((r as i8, x));
+        }
+    }
+    None
+}
+
+fn keys_adjacent(a: u8, b: u8) -> bool {
+    let (Some((ra, xa)), Some((rb, xb))) = (key_pos(a), key_pos(b)) else {
+        return false;
+    };
+    let dr = (ra - rb).abs();
+    let dx = (xa - xb).abs();
+    (dr == 0 && dx == 1) || (dr == 1 && dx <= 1)
+}
+
+/// 纠正拼写相对原串的手误代价（用于多个合法纠正拼写之间择优）：
+/// 单字符替换且新旧字母在键盘上不相邻时扣 1×SCALE，键盘相邻错键（`p`→`o`）不扣。
+/// 这样 `nihap` 的合法纠正 `nihao`（相邻键 o）优先于 `nihai`（远键 i），
+/// 即使前者首候选词频略低。
+pub(crate) fn typo_penalty(raw: &str, alt: &str) -> i64 {
+    let a = raw.as_bytes();
+    let b = alt.as_bytes();
+    if a.len() != b.len() || a.len() != raw.len() {
+        return 0;
+    }
+    let mut diff: Option<(u8, u8)> = None;
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            if diff.is_some() {
+                return 0;
+            }
+            diff = Some((a[i], b[i]));
+        }
+    }
+    match diff {
+        Some((from, to)) if !keys_adjacent(from, to) => Score::SCALE,
+        _ => 0,
+    }
 }
 
 #[cfg(test)]
@@ -182,6 +297,18 @@ mod tests {
         assert!(typo_alternatives("shejih").contains(&"sheji".to_string()));
         assert!(typo_alternatives("zhuangtail").contains(&"zhuangtai".to_string()));
         assert!(typo_alternatives("beijign").contains(&"beijing".to_string()));
+        // 缺字：补一个漏打字母
+        assert!(typo_alternatives("beijng").contains(&"beijing".to_string()));
+        assert!(typo_alternatives("zhonguo").contains(&"zhongguo".to_string()));
+        assert!(typo_alternatives("zhogguo").contains(&"zhongguo".to_string()));
+        // 错字：改一个字母
+        assert!(typo_alternatives("nohao").contains(&"nihao".to_string()));
+        assert!(typo_alternatives("nihap").contains(&"nihao".to_string()));
+        // 两步移动一个字母：单步无解时的兜底
+        assert!(typo_alternatives("jiasngu").contains(&"jiangsu".to_string()));
+        // 键盘邻键替换不降权，远键替换降 1×SCALE
+        assert_eq!(typo_penalty("nihap", "nihao"), 0);
+        assert_eq!(typo_penalty("nihap", "nihai"), Score::SCALE);
         // 合法拼音不生成候选（不把正确词改坏）
         assert!(typo_alternatives("baidu").is_empty());
         assert!(typo_alternatives("badiu").is_empty());

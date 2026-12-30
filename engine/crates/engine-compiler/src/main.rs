@@ -465,6 +465,12 @@ const PHRASE_LIBS: &[&str] = &["ext", "tencent"];
 /// 档差 1 个定点单位（1/4096 分），只决定同键候选的先后，不改变词条在跨键路径上的量级，
 /// 也保证同键上百个同音词时分数不会下溢。
 const PHRASE_LM_TIER_STEP: i32 = 1;
+/// 占位短语被真实词条压过时的整体下沉量（定点分，1.0 = 4096，与引擎 Score::SCALE 一致）。
+/// 16.0 分：降权后基础分归零（`max_real - gap ≤ 0`），即占位词不再参与首屏词条竞争——
+/// 即便叠加整词精确加成也只落在低频单字附近（如 fuwuqi 的 tencent 占位词 副武器
+/// 让位给 服务器/服务 与常用单字）；未冲突的占位短语（只在长句里拼接使用、同键无
+/// 真实低频词）不受影响，仍可按原权重参与整句组合。
+const PHRASE_DEMOTE_GAP: i32 = 16 * 4096;
 
 impl Collected {
     fn insert(&mut self, ids: Vec<u16>, text: &str, score: i32, phrase_lib: bool) {
@@ -640,19 +646,15 @@ fn calibrate_phrase_lm(collected: &mut Collected, freq: &HashMap<String, u32>) -
         let mut demoted = false;
         let mut reordered = false;
         if has_real {
-            let max_real = map
-                .values()
-                .filter(|e| !e.phrase_lib)
-                .map(|e| e.score)
-                .max()
-                .unwrap_or(prior_score);
-            // 只有同键真实词本身在词频表里有记录（f>0）时，才认定占位词是“压错”并降权。
+            // 同键真实词本身在词频表里有记录（f>0）时，认定占位词是“占位压真实”并降权；
+            // 即使占位分本来低于真实最高分（如 fuwuqi：服务器 500960 高于占位 100000，
+            // 但占位词 副武器 仍会靠整词加成挤进首屏），也整体下沉到真实词之下。
             // 像「你好吗」这类 base 长尾口语（词频表未收录，f=0）保留占位短语（tencent 的
             // 「你好嘛」）先手，符合会话脚本 `nihaoma → 你好嘛|你好吗|你好马` 的既有行为。
             let real_has_freq = map
                 .iter()
                 .any(|(t, e)| !e.phrase_lib && freq.get(t).copied().unwrap_or(0) > 0);
-            if prior_score > max_real && real_has_freq {
+            if real_has_freq {
                 demoted = true;
             } else {
                 // 有真实词竞争但不满足降权条件：整组保持原样（不动占位词，也不重排）。
@@ -677,7 +679,11 @@ fn calibrate_phrase_lm(collected: &mut Collected, freq: &HashMap<String, u32>) -
         for (rank, (text, _)) in placeholders.iter().enumerate() {
             let tier = rank as i32 * PHRASE_LM_TIER_STEP;
             let new_score = if demoted {
-                max_real.unwrap_or(prior_score) - PHRASE_LM_TIER_STEP - tier
+                max_real
+                    .unwrap_or(prior_score)
+                    .saturating_sub(PHRASE_DEMOTE_GAP)
+                    - PHRASE_LM_TIER_STEP
+                    - tier
             } else {
                 prior_score - tier
             }
