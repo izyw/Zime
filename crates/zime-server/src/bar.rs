@@ -174,6 +174,8 @@ pub enum Cmd {
     Moved(i32, i32),
     About,
     Settings,
+    /// 有新的 Zime 版本可用（后台检查发现后菜单顶部提示，点击打开设置）
+    Update,
     /// 切换主题模式（auto / light / dark），main 负责落盘并通知两扇窗重绘
     Theme(&'static str),
 }
@@ -726,6 +728,25 @@ unsafe fn paint(h: HWND, dc: HDC) {
         );
     }
     draw_logo_box(&g, &l.logo, t.accent);
+    if UPDATE_NEW.load(Ordering::SeqCst) {
+        // 新版本提示：图标右上角白环 + 朱砂小圆点（与图标同色系，靠白环分隔辨识）
+        let size = sc(T::LOGO) as f32;
+        let cx = (l.logo.left + l.logo.right) as f32 / 2.0;
+        let cy = (l.logo.top + l.logo.bottom) as f32 / 2.0;
+        let (px, py) = (cx + size * 0.5 - 1.0, cy - size * 0.5 + 1.0);
+        let rd = (size * 0.2).max(3.0);
+        let ring = 1.5;
+        g.round_rect(
+            px - rd - ring,
+            py - rd - ring,
+            px + rd + ring,
+            py + rd + ring,
+            rd + ring,
+            Some(argb(t.surface)),
+            None,
+        );
+        g.round_rect(px - rd, py - rd, px + rd, py + rd, rd, Some(argb(t.accent)), None);
+    }
     let fpx = sc(T::FONT);
     let von = VOICE_ON.load(Ordering::SeqCst);
     for (i, (b, r)) in l.btns.iter().enumerate() {
@@ -1600,9 +1621,25 @@ pub fn set_voice(on: bool) {
     note_input();
 }
 
+/// 是否有新版本可用（后台检查发现后置位）：状态栏图标右上角画红点，右键菜单顶部提示。
+static UPDATE_NEW: AtomicBool = AtomicBool::new(false);
+
+/// 新版本提示开关（服务端后台检查发现新版本时打开；关掉自动检查时清除）。
+pub fn set_update_notice(on: bool) {
+    if UPDATE_NEW.swap(on, Ordering::SeqCst) == on {
+        return;
+    }
+    if let Some(h) = hwnd() {
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_APP_REFRESH, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 /// 右键菜单项 ID（与 MSDN 建议一致：从 1 开始）。
 const ID_SETTINGS: usize = 1;
 const ID_ABOUT: usize = 2;
+const ID_UPDATE: usize = 3;
 const ID_ASCII: usize = 11;
 const ID_FULL: usize = 12;
 const ID_PUNCT: usize = 13;
@@ -1632,6 +1669,10 @@ unsafe fn popup_menu(h: HWND, lparam: LPARAM) {
     let (vertical, page) = VIEW.lock().map(|g| *g).unwrap_or((false, 7));
     let flag = |on: bool| MF_STRING | if on { MF_CHECKED } else { MF_UNCHECKED };
 
+    if UPDATE_NEW.load(Ordering::SeqCst) {
+        let _ = AppendMenuW(m, MF_STRING, ID_UPDATE, w!("发现新版本 · 点击查看更新…"));
+        let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+    }
     let _ = AppendMenuW(m, flag(!st.ascii), ID_ASCII, w!("中文输入"));
     let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(m, flag(st.full), ID_FULL, w!("全角字符"));
@@ -1699,6 +1740,7 @@ unsafe fn popup_menu(h: HWND, lparam: LPARAM) {
         ID_THEME_DARK => Some(Cmd::Theme("dark")),
         ID_ABOUT => Some(Cmd::About),
         ID_SETTINGS => Some(Cmd::Settings),
+        ID_UPDATE => Some(Cmd::Update),
         _ if id > ID_PAGE => Some(Cmd::Page((id - ID_PAGE) as u32)),
         _ => None,
     };

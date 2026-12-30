@@ -122,52 +122,7 @@ fn stop_server() -> Result<(), String> {
 
 /// 找出现在仍加载着探针 DLL 的进程（旧 DLL 的宿主，需重开才会用新版）。
 fn loaded_process_names() -> Vec<String> {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, Process32FirstW, Process32NextW,
-        MODULEENTRY32W, PROCESSENTRY32W, TH32CS_SNAPMODULE, TH32CS_SNAPPROCESS,
-    };
-    let mut out = Vec::new();
-    unsafe {
-        let snap = match CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
-            Ok(h) => h,
-            Err(_) => return out,
-        };
-        let mut pe = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        let mut ok = Process32FirstW(snap, &mut pe).is_ok();
-        while ok {
-            let pid = pe.th32ProcessID;
-            if pid != 0 && pid != std::process::id() {
-                if let Ok(msnap) = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid) {
-                    let mut me = MODULEENTRY32W {
-                        dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32,
-                        ..Default::default()
-                    };
-                    let mut mok = Module32FirstW(msnap, &mut me).is_ok();
-                    while mok {
-                        let name = String::from_utf16_lossy(
-                            &me.szModule[..me.szModule.iter().position(|&c| c == 0).unwrap_or(me.szModule.len())],
-                        );
-                        if name.eq_ignore_ascii_case("zime_tsf_probe.dll") {
-                            let pname = String::from_utf16_lossy(
-                                &pe.szExeFile[..pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len())],
-                            );
-                            out.push(format!("{}(pid {})", pname, pid));
-                            break;
-                        }
-                        mok = Module32NextW(msnap, &mut me).is_ok();
-                    }
-                    let _ = CloseHandle(msnap);
-                }
-            }
-            ok = Process32NextW(snap, &mut pe).is_ok();
-        }
-        let _ = CloseHandle(snap);
-    }
-    out
+    zime_reg::probe_loaded_processes(std::process::id())
 }
 
 
@@ -319,16 +274,26 @@ fn selftest() -> Result<(), String> {
 }
 
 fn status() {
-    let dst = dev_dll_path();
+    let dev = dev_dll_path();
+    let reg = registered_dll_path();
+    // 实际生效的是注册表里那份（系统加载的）；未注册时才回退到开发构建路径
+    let eff = reg.as_ref().map(PathBuf::from).unwrap_or_else(|| dev.clone());
     println!(
         "DLL 位置：{}（{}）",
-        dst.display(),
-        if dst.is_file() { "存在" } else { "不存在" }
+        eff.display(),
+        if eff.is_file() { "存在" } else { "不存在" }
     );
+    if reg.is_some() && eff != dev {
+        println!(
+            "开发构建：{}（{}）",
+            dev.display(),
+            if dev.is_file() { "存在" } else { "不存在" }
+        );
+    }
     println!(
         "注册状态：{}（{}）",
         if is_registered() { "已注册" } else { "未注册" },
-        match registered_dll_path() {
+        match reg {
             Some(p) => p,
             None => "HKLM Software\\Classes\\CLSID 无记录".to_string(),
         }
@@ -338,7 +303,12 @@ fn status() {
         None => println!("32 位注册：未登记（32 位程序不会加载 Zime）"),
     }
     println!("Profile：{} / zh-CN", PROFILE_DESC);
-    let srv = dev_server_path();
+    // 探针 DLL 拉起的是「DLL 同目录」的 zime-server.exe，所以按实际生效的 DLL 推服务路径
+    // （安装版 → 安装目录那份；未注册时回退 dev 目录）
+    let srv = eff
+        .parent()
+        .map(|p| p.join("zime-server.exe"))
+        .unwrap_or_else(dev_server_path);
     println!(
         "服务：{}（{}），管道{}",
         srv.display(),

@@ -1,6 +1,39 @@
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `2.0.4`，对外显示 `V2.0.4`；默认末段 +1、逢 9 进位并让末段回到 1，如 1.6.9 → 1.7.1；大版本里程碑可按用户指定取整百，如 2.0.0）。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `2.0.5`，对外显示 `V2.0.5`；默认末段 +1、逢 9 进位并让末段回到 1，如 1.6.9 → 1.7.1；大版本里程碑可按用户指定取整百，如 2.0.0）。
+
+## [V2.0.5] — 2026-12-30
+
+**体验细节 8 项（宿主 2.0.4 → 2.0.5，引擎 0.1.5 不变）**：后台自动检查更新、安装包瘦身、开机自启开关、安装器占用提示、候选窗预热与连打不跳、状态/诊断可读性、配置迁移核实。
+
+- **后台自动检查更新（`update_auto`，默认开）**：
+  - 设置「更新」页新增「启动后自动检查更新」开关；服务启动 25 秒后首查、之后每 6 小时一次（线程 `zime-update-check`），只拉公开更新清单（GitHub Releases `manifest.txt`）与 `zime_reg::VERSION` 比较，不自动下载安装、不传任何本机信息；
+  - 有新版本时仅在状态栏图标点一个红点：右键菜单打开设置「更新」页；设置页可手动关闭，关闭后清理红点；`SET update_auto <0|1>` 落盘并即时生效；新增单测 `parse_updatecheck_reads_flag_and_latest`；
+  - 配置导入（`CFGIMPORT`）后 `update_auto` 立即生效：开 → 立刻重查一次，关 → 清掉红点。
+- **安装包瘦身（主包 79,042,877 → 70,568,120 字节，约 −8.47 MB）**：
+  - 语音运行库 `sherpa-onnx-c-api.dll`、`onnxruntime.dll`、`onnxruntime_providers_shared.dll` 与 `silero_vad.onnx` 移出主包，改由语音包随模型分发到 `models\<id>\runtime\`；
+  - `crates/zime-server/src/voice.rs`：`lib_dir()` 依次取 `ZIME_VOICE_LIB` → 程序目录（含完整运行库时）→ 模型 `runtime\` → 旧布局 → 程序目录；`vad_model_file()` 同步支持模型 `runtime\`；新增单测 `lib_dir_falls_back_to_installed_pack_runtime`；
+  - `tools/make_voice_pack.py` 增 `--runtime-dir` / `--vad`，运行库写入 zip 的 `<id>/runtime/…` 并记入 `manifest.txt`（file / size / sha256）；`tools/pack.py` 不再拷贝运行库与 VAD；
+  - 升级安装时 `crates/zime-setup/src/main.rs` 新增 `remove_legacy_voice_runtime`：清掉旧版留在安装目录的 4 个运行库，避免继续被「程序目录优先」规则加载；
+  - 新语音包 `Zime-voicepack-streaming-2026-12-30.zip`（141,060,352 字节，SHA-256 `1e1724583a3c787ee4414838f1dd3570fcb3d30e2fda131f3861d1ea25d13ed6`，解包 191,905,179 字节）发布在 Release `voicepack-2026-12-30`，客户端默认下载地址与分档指向新包。
+- **设置「常用」页新增「开机自启」开关**：
+  - 开/关即时写/删当前用户启动项 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Zime`（`"C:\Program Files\Zime\zime-server.exe" --autostart`），成功才落盘；
+  - 失败时状态栏显示原因并保留原设置（服务端回 `ERR autostart <hex 详情>`，设置端解析为「写入系统启动项失败（…），已保留原设置」）；卡片支持恢复默认。
+- **更新后占用提示**：安装器结束检测仍加载旧版探针 DLL 的宿主进程（WPS / 浏览器等），逐个列出并提示关闭重开，新版本才会生效。
+- **候选窗细节**：
+  - 首帧预热 `warmup_first_frame`：启动时按光标所在屏 DPI 预建候选窗离屏缓冲，并在窗口 DC 上测量正文/选中/序号/拼音/空态等字体样本串，减少首次弹出的字体与缓冲延迟；
+  - 连打时若上一帧出现动效尚未播完，先收掉旧动效再按新内容刷新，避免旧动效帧套新几何回跳；`clamp_candidate_pos` 单测新增负坐标上方副屏与超宽窗口断言。
+- **`zime-ctl status` 可读性**：首行显示注册表实际生效的 DLL 路径（未注册才回退开发构建），开发构建另列副行；「服务」行按生效 DLL 同目录推服务路径。
+- **诊断包增强**：`export_diag` 新增 `overview.txt` 一页概览——版本 / 注册状态 / 安装目录 / x64 与 x86 DLL 存在性 / 服务状态（管道可连 + PING）/ 开机自启项 / 仍加载探针 DLL 的宿主进程 / `server.log` 与 `probe.log` 各最后 20 行；关于页说明文案同步。
+- **配置导入导出核实补强**：复核 `CFGEXPORT` / `CFGIMPORT` 既有链路（脱敏、白名单、`.bak` 回滚、保留本机 `voice_key`、导入后即时应用外观/状态栏/热键/自启/自动更新），补单测并实测换机迁移链路。
+- **验证**：
+  - 宿主 `cargo test --release --workspace` **252/0**；`tools/regress.py --no-ui` **387/387**（装前装后各一次）；
+  - `Zime-2.0.5-setup.exe`（70,568,120 字节，SHA-256 `81159076ac8223b10753f5dc0f00dd5eb97af28d1dab88cacc6052b8c4993d7c`）载荷 69,806,244 字节（原始 147.8 MB → 压缩 66.6 MB）；
+  - `/S /UPDATE` 静默安装后服务为安装版 `C:\Program Files\Zime\zime-server.exe`（PID 14916），旧版 4 个运行库已被安装器清理；`zime-ctl status` 首行为 `C:\Program Files\Zime\zime_tsf_probe.dll`，注册状态 64/32 位均为安装目录，服务行指向安装目录；
+  - 管道实测：`SET autostart 0/1` 同步删/写 Run 项、`SET update_auto 0/1` 落盘生效、非 1 值按 0 处理；`CFGEXPORT` → 改备份 `autostart=0`、`update_auto=0` → `CFGIMPORT` 后 `CONF` 为 0 且 Run 项删除，导入原始备份恢复为 1；
+  - 设置页实测（`ZIME_SETTINGS_TAB`）：更新页「启动后自动检查更新」开关显示并默认开；通用页「开机自启」卡片点击关闭 → 「设置已保存并生效」→ `CONF autostart=0` 且 Run 项删除；再点开 → 恢复为 1；关于页导出诊断包生成 `Zime-diag-20261230-112702.zip`，其 `overview.txt` 含上述全部字段；
+  - 语音：`VPACKIMPORT` 导入 `Zime-voicepack-streaming-2026-12-30.zip` 成功（2.0 s），`models\x-asr-…\runtime\` 落盘 4 个文件、`VPACKLIST` ok=1；`zime-voice-cli decode --lib <模型>\runtime` 识别测试音频输出「今天天气不错，我们出去走走」（sherpa 2.0.4）；
+  - 组件大小/哈希：`zime-server.exe` 3,232,768 `8eca1515b63cbd5b332cd2fc37aeeed2a168bd847b3b7dd4f45ed1cbae14ea46`；`zime-settings.exe` 13,306,368 `786296474f33529b9445a439eddbc1489e418142b2e6acd5960dead6b5566aa7`；`zime-ctl.exe` 430,080 `325626cd77a6bae51aeb362975a7df6821064ce653337400429c513fc8a10576`；`zime_tsf_probe.dll`（x64）528,896 `d1d88ac3ed7ee32e6ac4f8aeaf5661e3b5bce76347cd141d10b670252ea9f5fb`；`x86\zime_tsf_probe.dll` 437,760 `34ee6dd5d84e8a7bca7e76d50120302f971764325ee67f5e705ac668b5ab1a27`。
 
 ## [V2.0.4] — 2026-12-30
 

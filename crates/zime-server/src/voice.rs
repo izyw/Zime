@@ -192,14 +192,57 @@ fn refine_enabled() -> bool {
     std::env::var("ZIME_VOICE_OFFLINE_MODEL_DIR").is_ok() || !config_selection("voice_refine").is_empty()
 }
 
-fn lib_dir() -> std::path::PathBuf {
-    if let Ok(d) = std::env::var("ZIME_VOICE_LIB") {
-        return std::path::PathBuf::from(d);
-    }
+fn exe_dir() -> std::path::PathBuf {
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+/// 目录里是否具备完整的语音运行库（sherpa c-api 与 onnxruntime 同时存在）。
+fn has_runtime(dir: &std::path::Path) -> bool {
+    dir.join("sherpa-onnx-c-api.dll").is_file() && dir.join("onnxruntime.dll").is_file()
+}
+
+/// 语音运行库目录：`ZIME_VOICE_LIB` 指定 > exe 同目录（开发态 / 旧版安装）>
+/// 已安装语音包自带（`models/<id>/runtime`，其次旧布局 `models/<id>`）。
+/// 2.0.5 起运行库随语音包分发、不再打进主安装包；exe 同目录有库时优先沿用，兼容开发态与旧安装。
+fn lib_dir() -> std::path::PathBuf {
+    if let Ok(d) = std::env::var("ZIME_VOICE_LIB") {
+        return std::path::PathBuf::from(d);
+    }
+    let exe = exe_dir();
+    if has_runtime(&exe) {
+        return exe;
+    }
+    if let Some(d) = model_runtime_dir() {
+        return d;
+    }
+    exe
+}
+
+/// 已装语音包里的运行库目录：当前选用的流式模型优先，其余模型按清单完整度、目录名倒序找。
+fn model_runtime_dir() -> Option<std::path::PathBuf> {
+    let cur = model_dir();
+    let cur_rt = cur.join("runtime");
+    if has_runtime(&cur_rt) {
+        return Some(cur_rt);
+    }
+    if has_runtime(&cur) {
+        return Some(cur);
+    }
+    let mut models = pack::list_models();
+    models.sort_by(|a, b| b.ok().cmp(&a.ok()).then_with(|| b.id.cmp(&a.id)));
+    for m in models {
+        let rt = m.dir.join("runtime");
+        if has_runtime(&rt) {
+            return Some(rt);
+        }
+        if has_runtime(&m.dir) {
+            return Some(m.dir);
+        }
+    }
+    None
 }
 
 fn capture_source() -> Source {
@@ -209,13 +252,22 @@ fn capture_source() -> Source {
     }
 }
 
-/// silero-vad 模型文件：`ZIME_VAD_DIR` 目录或 zime-server.exe 同目录（安装包随附）；都没有则不启用。
+/// silero-vad 模型文件：`ZIME_VAD_DIR` 目录 > 运行库目录（exe 同目录或语音包 runtime/）>
+/// 各已装语音包目录（runtime/ 与包根）；都没有则不启用 VAD（语音主链路不受影响）。
 fn vad_model_file() -> Option<std::path::PathBuf> {
     let mut cands: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(d) = std::env::var("ZIME_VAD_DIR") {
         cands.push(std::path::PathBuf::from(d).join("silero_vad.onnx"));
     }
-    cands.push(lib_dir().join("silero_vad.onnx"));
+    let lib = lib_dir();
+    cands.push(lib.join("silero_vad.onnx"));
+    if let Some(rt) = lib.parent() {
+        cands.push(rt.join("silero_vad.onnx"));
+    }
+    for m in pack::list_models() {
+        cands.push(m.dir.join("runtime").join("silero_vad.onnx"));
+        cands.push(m.dir.join("silero_vad.onnx"));
+    }
     cands.into_iter().find(|p| p.is_file())
 }
 
@@ -1109,5 +1161,31 @@ mod tests {
         assert!(!last_active_is_idle(Some(Duration::from_secs(1)), 3));
         assert!(last_active_is_idle(Some(Duration::from_secs(3)), 3));
         assert!(last_active_is_idle(Some(Duration::from_secs(10)), 3));
+    }
+
+    #[test]
+    fn lib_dir_falls_back_to_installed_pack_runtime() {
+        // 运行库随语音包分发：exe 同目录没有库时，从 models/<id>/runtime 找到可用的运行库目录
+        let base = std::env::temp_dir().join(format!("zime_voice_lib_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let models = base.join("models");
+        let model = models.join("pack-a");
+        let rt = model.join("runtime");
+        std::fs::create_dir_all(&rt).unwrap();
+        std::fs::write(rt.join("sherpa-onnx-c-api.dll"), b"x").unwrap();
+        std::fs::write(rt.join("onnxruntime.dll"), b"x").unwrap();
+        std::fs::write(rt.join("silero_vad.onnx"), b"x").unwrap();
+        std::env::set_var("ZIME_VOICE_MODELS_DIR", &models);
+        std::env::remove_var("ZIME_VOICE_LIB");
+        std::env::remove_var("ZIME_VOICE_MODEL_DIR");
+        // 若测试进程 exe 同目录恰好带着运行库（开发机手动摆放），exe 目录优先，跳过断言
+        if !super::has_runtime(&super::exe_dir()) {
+            assert_eq!(super::lib_dir(), rt);
+            assert_eq!(super::vad_model_file(), Some(rt.join("silero_vad.onnx")));
+            // 运行库不全（缺 onnxruntime）不算可用：回退到 exe 目录
+            std::fs::remove_file(rt.join("onnxruntime.dll")).unwrap();
+            assert_eq!(super::lib_dir(), super::exe_dir());
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

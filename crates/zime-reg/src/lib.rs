@@ -919,6 +919,57 @@ pub fn sanitize_config_text(text: &str) -> String {
     out
 }
 
+/// 列出当前加载着 TSF 探针 DLL（`zime_tsf_probe.dll`）的进程，格式 `"wps.exe(pid 2428)"`。
+///
+/// 覆盖安装不会踢掉已打开程序里的旧 DLL：这些宿主需要关闭重开才会用上新版。
+/// `exclude_pid` 传当前进程号可排除自己（传 0 不排除）。设置界面诊断包也用它列宿主。
+pub fn probe_loaded_processes(exclude_pid: u32) -> Vec<String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, Process32FirstW, Process32NextW,
+        MODULEENTRY32W, PROCESSENTRY32W, TH32CS_SNAPMODULE, TH32CS_SNAPPROCESS,
+    };
+    let mut out = Vec::new();
+    unsafe {
+        let snap = match CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+            Ok(h) => h,
+            Err(_) => return out,
+        };
+        let mut pe = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut ok = Process32FirstW(snap, &mut pe).is_ok();
+        while ok {
+            let pid = pe.th32ProcessID;
+            if pid != 0 && pid != exclude_pid {
+                if let Ok(msnap) = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid) {
+                    let mut me = MODULEENTRY32W {
+                        dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32,
+                        ..Default::default()
+                    };
+                    let mut mok = Module32FirstW(msnap, &mut me).is_ok();
+                    while mok {
+                        let n = me.szModule.iter().position(|&c| c == 0).unwrap_or(me.szModule.len());
+                        let name = String::from_utf16_lossy(&me.szModule[..n]);
+                        if name.eq_ignore_ascii_case("zime_tsf_probe.dll") {
+                            let pn = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
+                            let pname = String::from_utf16_lossy(&pe.szExeFile[..pn]);
+                            out.push(format!("{}(pid {})", pname, pid));
+                            break;
+                        }
+                        mok = Module32NextW(msnap, &mut me).is_ok();
+                    }
+                    let _ = CloseHandle(msnap);
+                }
+            }
+            ok = Process32NextW(snap, &mut pe).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    out
+}
+
 #[cfg(test)]
 mod version_tests {
     use super::*;

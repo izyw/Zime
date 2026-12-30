@@ -654,6 +654,25 @@ fn remove_legacy_engine(dir: &Path) -> usize {
     n
 }
 
+/// 清理旧版本随主包分发的语音运行库：2.0.5 起它们改由语音包随模型分发到
+/// `models\<id>\runtime\`，不再进主包。升级安装只覆盖同名文件、不会删除旧文件；
+/// 留在安装目录既占约 8.6 MB，又会被程序的「exe 同目录优先」规则继续加载。
+fn remove_legacy_voice_runtime(dir: &Path) -> usize {
+    let mut n = 0usize;
+    for name in [
+        "onnxruntime.dll",
+        "onnxruntime_providers_shared.dll",
+        "sherpa-onnx-c-api.dll",
+        "silero_vad.onnx",
+    ] {
+        let p = dir.join(name);
+        if p.is_file() && fs::remove_file(&p).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
 fn install(a: &[String], silent: bool) -> i32 {
     // 在线更新模式：`/S /UPDATE` —— 静默覆盖安装，装完把新版后台服务直接拉起来（不必等下一次按键）
     let update_mode = has(a, "/UPDATE") || has(a, "--update");
@@ -763,6 +782,10 @@ fn install(a: &[String], silent: bool) -> i32 {
     let legacy_n = remove_legacy_engine(&dir);
     if legacy_n > 0 {
         println!("      已清理旧版引擎残留 {} 项", legacy_n);
+    }
+    let legacy_rt = remove_legacy_voice_runtime(&dir);
+    if legacy_rt > 0 {
+        println!("      已清理旧版语音运行库 {} 项（已改由语音包分发）", legacy_rt);
     }
 
     println!("[2/6] 解压文件到 {} ……", dir.display());
@@ -899,6 +922,14 @@ fn install(a: &[String], silent: bool) -> i32 {
 
     println!();
     println!("安装完成。");
+    let busy = busy_host_note();
+    if !busy.is_empty() {
+        println!();
+        println!("提示：以下程序仍在使用旧版输入法组件，请关闭后重新打开，才会用上本次安装的新版：");
+        for b in &busy {
+            println!("  - {}", b);
+        }
+    }
     println!();
     println!("怎么用：");
     println!("  1) 打开任意可输入文字的程序（记事本、浏览器都行）");
@@ -959,6 +990,11 @@ fn spawn_server(dir: &Path) -> bool {
 }
 
 /// 视窗安装流程（后台线程执行）：通过 `ev(状态文案, 总进度 0..1)` 报告进度。
+/// 仍加载着旧版 TSF DLL 的宿主进程（需关闭重开才用上新版）；排除安装器自身。
+pub(crate) fn busy_host_note() -> Vec<String> {
+    zime_reg::probe_loaded_processes(std::process::id())
+}
+
 pub(crate) fn gui_install_flow(
     dir: &Path,
     a: &[String],
@@ -1046,7 +1082,12 @@ pub(crate) fn gui_install_flow(
             ));
         }
     }
-    Ok(if update_mode { "更新完成".to_string() } else { "安装完成".to_string() })
+    let busy = busy_host_note();
+    let mut msg = if update_mode { "更新完成".to_string() } else { "安装完成".to_string() };
+    if !busy.is_empty() {
+        msg.push_str(&format!("；请关闭后重新打开这些程序以启用新版：{}", busy.join("、")));
+    }
+    Ok(msg)
 }
 
 /// 预热引擎（视窗版）：起服务把引擎与词库加载好，期间每 300ms 报告一次进度，随后停服务。

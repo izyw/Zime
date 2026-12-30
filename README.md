@@ -2,15 +2,15 @@
 
 **纯 Rust 编写的 Windows 中文输入法 · 本地离线语音 · 开源（GPL-3.0-or-later）**
 
-[![Version](https://img.shields.io/badge/version-V2.0.4-2C6BEA)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-V2.0.5-2C6BEA)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-2C6BEA)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6)](https://github.com/izyw/zime/releases/latest)
 [![Rust](https://img.shields.io/badge/language-Rust-orange)](https://www.rust-lang.org/)
 
 Zime 面向 Windows 10/11（64 位系统，同时支持 32 位与 64 位程序）的简体中文输入：自研纯 Rust 拼音引擎（词库基于雾凇拼音），支持全拼与三套双拼、模糊音、符号与 Emoji 候选、可定制的候选窗与状态栏，并内置纯本地的离线语音输入。程序由「进程内 TSF 轻量外壳 + 常驻后台服务 + 独立设置界面」协作运行，配置、词库与语音数据全部留在本机。
 
-- **当前版本**：`V2.0.4`（[更新日志](CHANGELOG.md)）
-- **下载安装包**：[GitHub Releases · 最新版](https://github.com/izyw/zime/releases/latest)（`Zime-2.0.4-setup.exe`，79042877 字节）
+- **当前版本**：`V2.0.5`（[更新日志](CHANGELOG.md)）
+- **下载安装包**：[GitHub Releases · 最新版](https://github.com/izyw/zime/releases/latest)（`Zime-2.0.5-setup.exe`，70568120 字节）
 - **问题反馈**：[GitHub Issues](https://github.com/izyw/zime/issues)
 - **官网主页**：[izyw.github.io/zime-site](https://izyw.github.io/zime-site/)（产品特性、实机截图与下载）
 
@@ -95,7 +95,7 @@ Zime 是一款 **Windows 中文输入法**（基于 Text Services Framework 文�
 - **默认模型**：X-ASR 480ms 流式模型（中英混说、自动标点、int8 量化），100 条基准整句字错率（CER）0.64%，松手到定稿平均 33.8 ms；一个语音包同时覆盖中文、英文与中英混说。
 - **语言层整理**：消除中英之间多余空格、规范化品牌 / 缩写大小写（`github → GitHub`、`ppt → PPT`），并支持用户同音替换词典（`lexicon.tsv`）。
 - **安静场景优化**：Silero VAD 在松手送精修 / 云端前裁掉首尾长静音（首 / 尾静音各自 ≥1.2 秒才裁，短静音原样保留），流式草稿不受影响。
-- **语音包按需安装**：识别模型不随安装包分发。设置「语音」页点「下载语音包…」（约 131.7 MB，131,685,241 字节）自动下载并校验；也可下载 zip 后「从本地文件安装…」。逐文件核对大小与 SHA-256，坏包一律拒绝且不留残留。
+- **语音包按需安装**：识别模型不随安装包分发。设置「语音」页点「下载语音包…」（约 141.1 MB，141,060,352 字节；含 sherpa-onnx / ONNX Runtime 运行库与 Silero VAD）自动下载并校验；也可下载 zip 后「从本地文件安装…」。逐文件核对大小与 SHA-256，坏包一律拒绝且不留残留。
 - **资源可控**：服务启动后后台预热模型并默认常驻（闲置 24 小时后释放），首次点麦克风可直接说话；需要重新加载时先开始采集，约 4 秒加载期内说的话不会丢。
 - **可选云端识别**：可配置 OpenAI 兼容语音转写接口（自备接口地址、模型名与 API Key，Key 用 Windows DPAPI 加密保存且不回显）。必须手动勾选「同意发送音频到云端」才会发出请求；失败或返回为空自动回退本地结果。
 
@@ -106,7 +106,7 @@ Zime 是一款 **Windows 中文输入法**（基于 Text Services Framework 文�
 - **数据留在本机**：配置、词库、语音模型与日志均保存在 `%LOCALAPPDATA%\Zime`；无账号、无遥测、无广告、无云端同步。
 - **公开的更新通道**：在线更新与语音包默认来自本仓库的 GitHub Releases（公开仓库，无需账号）；`config.ini` 的 `update_url` / `vpack_url` 可改为自建镜像。
 - **可靠的下载**：语音包先对 GitHub 直链与 8 个加速镜像并行测速、从最快的源开始下载，单源 15 秒无新数据或下载/校验失败自动换下一个源，全部失败给出汇总原因；下载先直连，失败自动回退系统代理；经代理中途断流时按已下载字节用 `Range` 续传；完成后按清单校验大小与 SHA-256。卡住的旧任务超过 30 秒无进展会被新的下载请求自动接管，重试不会卡在 `ERR busy`。
-- **安静地安装与更新**：单文件安装器含语音运行库与 VAD 模型；自动注册 TSF 输入法、创建快捷方式、开启开机自启；在线更新以管理员权限静默覆盖安装并自动拉起新版服务，无需手动卸载旧版。
+- **安静地安装与更新**：单文件安装器含输入法程序与引擎数据；自 V2.0.5 起语音运行库与 VAD 随语音包分发（装到 `models\<id>\runtime\`），主包瘦身约 8.5 MB；自动注册 TSF 输入法、创建快捷方式、开启开机自启；在线更新以管理员权限静默覆盖安装并自动拉起新版服务，无需手动卸载旧版。
 - **可诊断、易清理**：崩溃记录写入 `%LOCALAPPDATA%\Zime\crashes`；设置「关于」页一键导出诊断包（配置已脱敏，不含语音密钥）；卸载时撤销输入法注册、自启项与快捷方式，保留用户配置与词库。
 
 ### 界面一览
@@ -142,23 +142,23 @@ Zime 是一款 **Windows 中文输入法**（基于 Text Services Framework 文�
 正式安装包**只从本仓库的 GitHub Releases 获取**。普通用户无需下载源码，也不需要运行仓库里的任何 `.cmd` 脚本：`dev.cmd` 等仅用于开发者本地编译和部署，不是安装入口。
 
 1. 打开 [GitHub Releases · 最新版](https://github.com/izyw/zime/releases/latest)。
-2. 在最新正式版（当前 `v2.0.4`）的 **Assets** 中下载 `Zime-2.0.4-setup.exe`。
-   直链：<https://github.com/izyw/zime/releases/latest/download/Zime-2.0.4-setup.exe>
+2. 在最新正式版（当前 `v2.0.5`）的 **Assets** 中下载 `Zime-2.0.5-setup.exe`。
+   直链：<https://github.com/izyw/zime/releases/latest/download/Zime-2.0.5-setup.exe>
 3. 可选：核对文件大小与 SHA-256：
-   - 大小：`79042877` 字节
-   - SHA-256：`667a4da9f67772c23e0603cb7af4c88efe3a11659058d13ff5e3c259d492bfdd`
-   - PowerShell 校验：`Get-FileHash .\Zime-2.0.4-setup.exe -Algorithm SHA256`
+   - 大小：`70568120` 字节
+   - SHA-256：`81159076ac8223b10753f5dc0f00dd5eb97af28d1dab88cacc6052b8c4993d7c`
+   - PowerShell 校验：`Get-FileHash .\Zime-2.0.5-setup.exe -Algorithm SHA256`
 
 > 请仅使用 `V1.2.7` 及之后的安装包。自 V1.2.7 起，源码与安装包已移除历史遗留的内嵌第三方网盘凭据，在线更新与语音包全部通过公开的 GitHub Releases 分发；更早的安装包不再分发。
 
 ### 安装步骤
 
-1. 双击 `Zime-2.0.4-setup.exe`，在 UAC 提示中点击「是」。
+1. 双击 `Zime-2.0.5-setup.exe`，在 UAC 提示中点击「是」。
 2. 出现视窗安装界面：默认安装到 `C:\Program Files\Zime`，可直接点「安装」，也可在输入框里改成其它带盘符的路径（或点「浏览…」选择文件夹）。
 3. 等待进度条完成：程序注册 TSF 输入法、创建开始菜单与桌面快捷方式、开启开机自启、预热词库并启动后台服务；完成后点「完成」打开设置界面。
 4. 打开任意 64 位可打字应用（记事本、浏览器等），按 `Win+空格` 切换到「Zime 输入法」。若输入法列表中尚未出现，注销或重启一次。
 
-静默参数：`Zime-2.0.4-setup.exe /S` 为静默安装（控制台 / 脚本用，不显示窗口）；`/S /UPDATE` 供在线更新静默覆盖安装使用（完成后自动启动新版后台服务）。
+静默参数：`Zime-2.0.5-setup.exe /S` 为静默安装（控制台 / 脚本用，不显示窗口）；`/S /UPDATE` 供在线更新静默覆盖安装使用（完成后自动启动新版后台服务）。
 
 ### 基本使用
 
@@ -188,7 +188,7 @@ Zime 是一款 **Windows 中文输入法**（基于 Text Services Framework 文�
 
 ### 语音输入
 
-1. **安装语音包**：打开「设置 → 语音」，点「下载（…）」自动测速选择最快的下载源（GitHub 直链与 8 个加速镜像并行测速，单源停滞或失败自动换源），界面显示已下载大小与速度；并校验安装（X-ASR 480ms 流式模型，`Zime-voicepack-streaming-2026-06-05.zip`）；也可从 [Release `voicepack-2026-06-05`](https://github.com/izyw/zime/releases/tag/voicepack-2026-06-05) 手动下载 zip，再用「从本地文件安装…」。
+1. **安装语音包**：打开「设置 → 语音」，点「下载（…）」自动测速选择最快的下载源（GitHub 直链与 8 个加速镜像并行测速，单源停滞或失败自动换源），界面显示已下载大小与速度；并校验安装（X-ASR 480ms 流式模型，`Zime-voicepack-streaming-2026-12-30.zip`，含运行库与 VAD）；也可从 [Release `voicepack-2026-12-30`](https://github.com/izyw/zime/releases/tag/voicepack-2026-12-30) 手动下载 zip，再用「从本地文件安装…」。
 2. **开启语音热键**：打开「设置 → 快捷键」，开启「语音输入」并确认键位（默认 `Ctrl+Alt+V`，默认关闭），按习惯选择按住说话或切换模式。
 3. **说话上屏**：将光标置于输入框，按住热键说话（或点状态栏右侧麦克风按钮开始 / 结束）。草稿随说随改，同时显示在语音胶囊上方的预览气泡里；松手自动整理并上屏；`Esc` 取消本次语音。
 4. **自定义词典**：在「设置 → 语音」点「打开用户词典」，编辑 `%LOCALAPPDATA%\Zime\voice\lexicon.tsv`（每行 `识别结果<Tab>期望结果`），保存后对下一次识别生效。
@@ -296,7 +296,7 @@ flowchart LR
 
 - **采集与识别**：会话启动后经 WASAPI 采集音频并送入 sherpa-onnx 流式识别器，识别结果逐帧更新草稿；草稿借 TSF 预编辑实时显示在当前输入框，不插入真实文本，取消时不留下内容。
 - **定稿与整理**：松手后先补齐约 0.6 秒尾静音，避免句尾字被截断；再经语言层（中英空格、专有名词大小写、用户词典同音替换）得到最终文本并提交。若用户手动安装过标记为「精修」的历史模型（如 SenseVoice-Small），松手音频会先经整句精修；当前默认不再提供该类语音包下载。
-- **VAD 裁剪**：`silero_vad.onnx` 随安装包放在程序目录；松手送精修 / 云端前，首尾静音各自达到 1.2 秒的段落会被裁掉（前留 0.6 秒、后留 1.0 秒），短静音与流式草稿逐帧识别不受影响。
+- **VAD 裁剪**：`silero_vad.onnx` 随语音包放在模型目录 `models\<id>\runtime\`（自 V2.0.5 起不再随安装包分发）；松手送精修 / 云端前，首尾静音各自达到 1.2 秒的段落会被裁掉（前留 0.6 秒、后留 1.0 秒），短静音与流式草稿逐帧识别不受影响。
 - **语音包安装与校验**：语音包是带 `manifest.txt` 的 zip（含 `id`、`kind`、`name`、`version`、`license` 与每个模型文件的字节数和 SHA-256）。服务下载或读取本地 zip 后解包到临时目录、按清单逐文件校验，全部通过才原子换位到 `%LOCALAPPDATA%\Zime\voice\models\<id>`；缺清单、路径穿越、文件缺失或校验失败一律拒绝并清理临时目录。
 - **资源管理**：服务启动后后台预热并默认常驻（闲置 24 小时后释放内存），下次说话自动重载（加载期间先采集、不丢音）；云端 API Key 用 Windows DPAPI（当前用户范围）加密存储，界面与日志均不回显明文。
 
@@ -317,8 +317,8 @@ flowchart TD
 
 - **版本发现**：更新清单默认地址为 `https://github.com/izyw/zime/releases/latest/download/manifest.txt`（可用 `config.ini` 的 `update_url=` 覆盖；仅 `github.com/izyw/zime/releases/...` 地址会自动追加镜像，自定义地址只请求它本身）。检查时与安装包下载复用同一套候选源（直链 + 8 个加速镜像 + kkgithub 域名镜像，共 10 个）：并发请求，每源 4 秒超时、总等待上限 9 秒，取最先返回且能解析为合法清单的源，单源被墙、限流、超时或返回错误页面都会被跳过；不再单点依赖 github.com。正式版 Release 同时上传 `manifest.txt` 与安装包，`latest` 始终指向最新正式版；清单中的 `file=` 相对清单地址解析。
 - **下载与续传**：使用 WinHTTP 下载到 `%LOCALAPPDATA%\Zime\update\`。优先直连；直连失败或有非 200 响应时回退系统代理重试；连接中途正常结束但字节未读满时，按已落盘字节发 `Range: bytes=<offset>-` 续传（206 追加、200 从头覆盖、416 丢弃残片重试），连续无进展才判定失败并保留半成品。语音包下载使用同一套逻辑。
-- **校验与安装**：下载完成后按清单核对大小与 SHA-256，一致才允许安装；安装阶段再次校验 SHA-256，然后以管理员权限运行 `setup.exe /S /UPDATE`，安装器覆盖程序与运行库后直接拉起新版 `zime-server.exe`，并清理上一次卸载 / 安装遗留的临时文件。
-- **语音包发布**：语音包作为单独 Release（`voicepack-2026-06-05`）的附件 `Zime-voicepack-streaming-2026-06-05.zip` 发布，客户端内置默认下载地址指向它；语音包 Release 不占用 `latest`，不影响更新清单解析。
+- **校验与安装**：下载完成后按清单核对大小与 SHA-256，一致才允许安装；安装阶段再次校验 SHA-256，然后以管理员权限运行 `setup.exe /S /UPDATE`，安装器覆盖程序文件后直接拉起新版 `zime-server.exe`（自 V2.0.5 起运行库与 VAD 不再进主包，旧版遗留的 4 个运行库由安装器清理），并清理上一次卸载 / 安装遗留的临时文件。
+- **语音包发布**：语音包作为单独 Release（`voicepack-2026-12-30`）的附件 `Zime-voicepack-streaming-2026-12-30.zip` 发布（141,060,352 字节，含 `<id>/runtime/` 运行库与 VAD），客户端内置默认下载地址指向它；语音包 Release 不占用 `latest`，不影响更新清单解析。
 
 ### 配置与数据目录
 
@@ -331,7 +331,7 @@ flowchart TD
 | `%LOCALAPPDATA%\Zime\voice\lexicon.tsv` | 语音语言层用户词典（同音替换表） |
 | `%LOCALAPPDATA%\Zime\logs`、`crashes` | 运行日志、崩溃记录 |
 | `%LOCALAPPDATA%\Zime\update` | 在线更新下载缓存 |
-| `C:\Program Files\Zime`（默认安装目录） | 程序、自研引擎数据（`engine\data`）与宿主词频表（`engine\host`）、语音运行库、VAD 模型、卸载器 |
+| `C:\Program Files\Zime`（默认安装目录） | 程序、自研引擎数据（`engine\data`）与宿主词频表（`engine\host`）、卸载器（语音运行库与 VAD 自 V2.0.5 起在语音包模型目录 `runtime\`） |
 
 ---
 
@@ -350,8 +350,8 @@ flowchart TD
 | 候选窗与状态栏 | Win32 + GDI 自绘，DWM 合成（Win11），DirectWrite / Direct2D 彩色 Emoji | 素笺 SuJian 视觉体系（纸白 / 暖墨 + 朱砂 `#C2462C` / `#EC6A4C`），素笺默认配色 + 逐项自定义颜色，候选窗不透明度与投影开关，候选窗单行紧凑 / 单行折行 / 双行 / 展开面板四形态（默认单行紧凑，首选项居中于拼音串正下方）与悬停 / 按下 / 选中 / 焦点四态，状态栏左侧朱砂 Z 输入法图标（左 / 右键弹菜单）与默认态深墨 / 非默认态朱砂配色，Per-Monitor V2 高 DPI（按落点屏幕缩放），减少动画 / 高对比无障碍，多屏工作区钳制与鼠标交互 |
 | 设置界面 | iced 0.14 + `zip` 2.x | 独立 GUI 进程（Windows GUI 子系统，不弹控制台）；草稿式编辑与管道命令；内嵌多尺寸应用图标 |
 | 音频采集 | WASAPI（Windows 音频会话 API） | 采集麦克风 / 回环音频，重采样为识别模型输入 |
-| 离线语音识别 | sherpa-onnx v2.0.4 C API + X-ASR 480ms 流式 Zipformer 模型 | `sherpa-onnx-c-api.dll`、`onnxruntime.dll`、`onnxruntime_providers_shared.dll` 随安装包分发；模型以语音包按需安装；流式草稿 + 松手定稿 |
-| 语音活动检测 | Silero VAD（`silero_vad.onnx`） | 随安装包分发，用于松手后裁首尾长静音；可通过环境变量 `ZIME_VOICE_VAD=0` 关闭 |
+| 离线语音识别 | sherpa-onnx v2.0.4 C API + X-ASR 480ms 流式 Zipformer 模型 | `sherpa-onnx-c-api.dll`、`onnxruntime.dll`、`onnxruntime_providers_shared.dll` 随语音包分发（装到 `models\<id>\runtime\`）；模型以语音包按需安装；流式草稿 + 松手定稿 |
+| 语音活动检测 | Silero VAD（`silero_vad.onnx`） | 随语音包分发（`models\<id>\runtime\`），用于松手后裁首尾长静音；可通过环境变量 `ZIME_VOICE_VAD=0` 关闭 |
 | 语言后处理 | 规则表 + 用户词典 `lexicon.tsv` | 中英空格、专有名词大小写、同音替换 |
 | 云端识别（可选） | OpenAI 兼容 `/audio/transcriptions` + WinHTTP + DPAPI | 默认关闭；需勾选同意才发送；API Key 经 Windows DPAPI 加密保存 |
 | 网络下载 | WinHTTP（直连优先，失败回退系统代理）+ Range 续传 | 处理 206 / 200 / 416，按 `Content-Length` 与 `Range` 判断完整性；清单大小与 SHA-256 双重校验 |
@@ -370,7 +370,7 @@ flowchart TD
 - **源码结构**：`crates/` 按职责拆分——`zime-tsf-probe`（TSF 外壳）、`zime-server`（后台服务与候选窗 / 状态栏）、`zime-voice`（语音与语音包）、`zime-settings`（设置界面）、`zime-reg`（输入法注册公共库）、`zime-setup`（安装器 / 卸载器），以及 `zime-ctl`、`zime-sim`、`zime-bench` 等开发、自动化与性能工具。
 - **环境要求**：Windows 10/11 x64、Rust（MSVC 工具链）；`.cargo/config.toml` 默认开启静态 CRT。仓库不包含第三方二进制构建输入（`.gitignore` 已排除 `vendor/` 与 `dist/`），自行构建前需按 `engine/` 文档准备或编译引擎数据（`engine/data`）与宿主词表（`engine/host`），按 `tools/pack.py --engine-data <目录>` 打包，并准备 sherpa-onnx 运行库与语音模型（见 `tools/make_voice_pack.py`）。
 - **常用命令**：`cargo test` 运行单元测试；`python tools/regress.py` 运行集成回归套件（需要后台服务在运行）；`python tools/pack.py` 生成 `dist/Zime-<版本>-setup.exe`。
-- **版本号管理**：产品版本号唯一来源是根 `Cargo.toml` 的 `[workspace.package] version`（当前 `2.0.4`，对外显示 `V2.0.4`），各 crate 通过 `version.workspace = true` 继承。默认末段 +1、末段到 9 才向前进位并让末段回到 1（`1.6.9 → 1.7.1`，不出现 `1.4.10`）；大版本里程碑可按用户指定取整百（如 `2.0.0`，自研引擎正式版）。每次发版同步更新 `CHANGELOG.md`，并在 GitHub 创建对应 tag 的 Release，上传安装包与 `manifest.txt`。
+- **版本号管理**：产品版本号唯一来源是根 `Cargo.toml` 的 `[workspace.package] version`（当前 `2.0.5`，对外显示 `V2.0.5`），各 crate 通过 `version.workspace = true` 继承。默认末段 +1、末段到 9 才向前进位并让末段回到 1（`1.6.9 → 1.7.1`，不出现 `1.4.10`）；大版本里程碑可按用户指定取整百（如 `2.0.0`，自研引擎正式版）。每次发版同步更新 `CHANGELOG.md`，并在 GitHub 创建对应 tag 的 Release，上传安装包与 `manifest.txt`。
 - **问题反馈**：欢迎通过 [GitHub Issues](https://github.com/izyw/zime/issues) 反馈问题或提交改进建议；反馈时请附上版本号、复现步骤，以及设置「关于」页导出的诊断包（如适用）。
 
 ---
@@ -403,7 +403,7 @@ Zime 的实现离不开以下开源项目、词库与模型。感谢所有作者
 | [雾凇拼音 rime-ice](https://github.com/iDvel/rime-ice) | 全拼词库与输入方案源数据（编译为自研引擎二进制数据；引擎实现为 Zime 自研） | GPL-3.0 |
 | [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) v2.0.4 | 离线语音识别运行时与 C API | Apache-2.0 |
 | [ONNX Runtime](https://github.com/microsoft/onnxruntime) | sherpa-onnx 使用的神经网络推理引擎（`onnxruntime.dll`） | MIT |
-| X-ASR 480ms 流式 Zipformer 模型（中英混说、带标点、int8，`Zime-voicepack-streaming-2026-06-05.zip`） | 默认离线语音识别模型 | Apache-2.0 |
+| X-ASR 480ms 流式 Zipformer 模型（中英混说、带标点、int8，`Zime-voicepack-streaming-2026-12-30.zip`） | 默认离线语音识别模型 | Apache-2.0 |
 | [SenseVoice-Small](https://github.com/FunAudioLLM/SenseVoice) | 历史「整句精修」兼容路径使用的识别模型（当前不作为默认下载档位） | MIT |
 | [Silero VAD](https://github.com/snakers4/silero-vad)（`silero_vad.onnx`） | 语音活动检测与首尾长静音裁剪 | MIT |
 | Cargo.lock 中列出的其余 Rust 依赖 crate | 构建与运行依赖 | 各自许可证（MIT / Apache-2.0 / BSD 等） |

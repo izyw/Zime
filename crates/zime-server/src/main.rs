@@ -173,6 +173,9 @@ struct Config {
     update_url: String,
     /// 输入法管理器：切换到某款输入法的全局热键，`spec=key;spec=key`（见 im.rs）
     im_hot: String,
+    /// 启动后自动在后台检查新版本（默认开）：只在状态栏图标上点一个红点，不自动下载；
+    /// 检查只读取更新清单，不上传任何本机信息；可在设置里关闭。
+    update_auto: bool,
 }
 
 impl Default for Config {
@@ -225,6 +228,7 @@ impl Default for Config {
             voice_refine: String::new(),
             update_url: String::new(),
             im_hot: String::new(),
+            update_auto: true,
         }
     }
 }
@@ -403,6 +407,8 @@ fn load_config_exact() -> Arc<Config> {
                 c.update_url = v.trim().to_string();
             } else if let Some(v) = line.strip_prefix("im_hot=") {
                 c.im_hot = v.trim().to_string();
+            } else if let Some(v) = line.strip_prefix("update_auto=") {
+                c.update_auto = truthy(v);
             }
         }
     }
@@ -547,7 +553,7 @@ fn save_config(c: &Config) -> std::io::Result<()> {
     atomic_write(
         &p,
         format!(
-            "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nbar_auto_hide={}\nbar_hide_secs={}\nbar_show={}\nbar_hide_fullscreen={}\nfuzzy={}\n{}theme={}\ncand_opacity={}\ncand_shadow={}\nfontsize={}\nfontweight={}\nfont_cn={}\nfont_py={}\ncand_bg={}\ncand_text={}\ncand_hl={}\ncand_style={}\nsingle_py={}\nsel_fill={}\nsym_mid={}\npunct_map={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\nim_hot={}\n",
+            "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nbar_auto_hide={}\nbar_hide_secs={}\nbar_show={}\nbar_hide_fullscreen={}\nfuzzy={}\n{}theme={}\ncand_opacity={}\ncand_shadow={}\nfontsize={}\nfontweight={}\nfont_cn={}\nfont_py={}\ncand_bg={}\ncand_text={}\ncand_hl={}\ncand_style={}\nsingle_py={}\nsel_fill={}\nsym_mid={}\npunct_map={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\nim_hot={}\nupdate_auto={}\n",
             c.schema,
             c.emoji as u8,
             0u8, // ascii 是会话态，不落盘（始终写 0）
@@ -593,7 +599,8 @@ fn save_config(c: &Config) -> std::io::Result<()> {
             c.voice_stream,
             c.voice_refine,
             c.update_url,
-            c.im_hot
+            c.im_hot,
+            c.update_auto as u8
         )
         .as_bytes(),
     )?;
@@ -2367,6 +2374,12 @@ fn cfg_import(path: &str) -> Option<usize> {
     });
     let _ = apply_hotkeys(&c);
     let _ = apply_autostart(c.autostart);
+    // 后台自动检查更新开关：导入后立即生效（关掉时清掉状态栏红点，打开时马上重查一次）
+    if c.update_auto {
+        kick_update_check();
+    } else {
+        bar::set_update_notice(false);
+    }
     window::apply_theme();
     bar::apply_theme();
     let n = cfg_text.lines().filter(|l| !l.trim().is_empty()).count();
@@ -4211,7 +4224,7 @@ fn bar_cmd(c: bar::Cmd) -> Option<bar::Status> {
             about_box();
             None
         }
-        bar::Cmd::Settings => {
+        bar::Cmd::Update | bar::Cmd::Settings => {
             open_settings();
             None
         }
@@ -5551,11 +5564,11 @@ fn dash_or_hex(s: &str) -> Option<String> {
 /// 语音包下载默认地址（编译期）：GitHub Releases 上的 X-ASR 语音包（公开仓库，无需凭据）。
 /// 可在 config.ini 用 `vpack_url` 覆盖（例如自建镜像）。
 const DEFAULT_VPACK_URL: &str =
-    "https://github.com/izyw/zime/releases/download/voicepack-2026-06-05/Zime-voicepack-streaming-2026-06-05.zip";
+    "https://github.com/izyw/zime/releases/download/voicepack-2026-12-30/Zime-voicepack-streaming-2026-12-30.zip";
 
 /// 语音包所在发布目录（文件名固定）。
 const VPACK_DIR_URL: &str =
-    "https://github.com/izyw/zime/releases/download/voicepack-2026-06-05/";
+    "https://github.com/izyw/zime/releases/download/voicepack-2026-12-30/";
 
 /// 一档可下载的离线语音包（设置页「语音」卡片的数据源）。
 struct VPackTier {
@@ -5568,16 +5581,17 @@ struct VPackTier {
     bytes: u64,
 }
 
-/// 单档：X-ASR 480ms 流式（2026-06-05），取代原轻量/均衡/整句精修三档。
-/// 自带标点与 ITN、中英混说强；100 条同基准 CER 0.64%（补尾静音后），松手定稿约 34ms。
+/// 单档：X-ASR 480ms 流式（模型 2026-06-05；2.0.5 起包内附带语音运行库与 VAD 模型
+/// `runtime/`，不再随主安装包分发）。自带标点与 ITN、中英混说强；
+/// 100 条同基准 CER 0.64%（补尾静音后），松手定稿约 34ms。
 const VPACK_TIERS: [VPackTier; 1] = [VPackTier {
     key: "xasr",
-    file: "Zime-voicepack-streaming-2026-06-05.zip",
+    file: "Zime-voicepack-streaming-2026-12-30.zip",
     id: "x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05",
     kind: "streaming",
     name: "X-ASR 流式高精模型",
     desc: "480ms 边说边出字 · 中英混说带标点 · 单档取代均衡与整句精修",
-    bytes: 131_685_241,
+    bytes: 141_060_352,
 }];
 
 /// 某档语音包的下载地址（主档沿用 `vpack_url` 配置覆盖，其余指向同目录固定文件名）。
@@ -6137,6 +6151,82 @@ static UPDATE: Mutex<UpdateState> = Mutex::new(UpdateState {
     gen: 0,
     progress_ms: 0,
 });
+
+/// 后台自动检查更新的唤醒通道：设置里重新打开自动检查时立刻查一次，不必等下一轮。
+static UPDATE_WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+/// 本轮服务生命周期里是否已发现新版本（只用于日志去重）。
+static UPDATE_FOUND: AtomicBool = AtomicBool::new(false);
+
+/// 唤醒后台检查线程立刻查一次。
+fn kick_update_check() {
+    if let Ok(mut g) = UPDATE_WAKE.0.lock() {
+        *g = true;
+        UPDATE_WAKE.1.notify_all();
+    }
+}
+
+/// 解析 `OK updatecheck <0|1> latest=<ver> ...` → (是否有新版本, 最新版本号)。
+fn parse_updatecheck(line: &str) -> Option<(bool, String)> {
+    let rest = line.trim().strip_prefix("OK updatecheck ")?;
+    let mut it = rest.split_whitespace();
+    let avail = match it.next()? {
+        "1" => true,
+        "0" => false,
+        _ => return None,
+    };
+    let mut latest = String::new();
+    for tok in it {
+        if let Some(v) = tok.strip_prefix("latest=") {
+            latest = v.to_string();
+        }
+    }
+    Some((avail, latest))
+}
+
+/// 后台自动检查更新：启动 25 秒后查一次，之后每 6 小时查一次。
+/// 只拉取更新清单（不上传本机任何信息），发现新版本只在状态栏图标上点一个红点，不自动下载。
+fn spawn_update_watcher() {
+    let _ = std::thread::Builder::new()
+        .name("zime-update-check".into())
+        .spawn(|| {
+            let mut first = true;
+            loop {
+                let wait = if first {
+                    std::time::Duration::from_secs(25)
+                } else {
+                    std::time::Duration::from_secs(6 * 3600)
+                };
+                first = false;
+                if let Ok(g) = UPDATE_WAKE.0.lock() {
+                    let (mut g, _) = UPDATE_WAKE
+                        .1
+                        .wait_timeout(g, wait)
+                        .unwrap_or_else(|e| e.into_inner());
+                    let _ = std::mem::replace(&mut *g, false);
+                }
+                if !load_config().update_auto {
+                    continue;
+                }
+                let line = update_check_line();
+                match parse_updatecheck(&line) {
+                    Some((true, latest)) => {
+                        if !UPDATE_FOUND.swap(true, Ordering::SeqCst) {
+                            log(&format!("UPDATE available latest={}", latest));
+                        }
+                        bar::set_update_notice(true);
+                    }
+                    Some((false, _)) => {
+                        if UPDATE_FOUND.swap(false, Ordering::SeqCst) {
+                            bar::set_update_notice(false);
+                        }
+                    }
+                    None => {
+                        log(&format!("UPDATE auto check failed: {}", line.trim()));
+                    }
+                }
+            }
+        });
+}
 
 /// `UPDATECHECK`：拉取更新清单，与当前版本 `zime_reg::VERSION` 比较。
 /// → `OK updatecheck <0|1 有无新版本> latest=<ver> size=<n> sha256=<hex> notes=<hex>` / `ERR updatecheck <hex原因>`
@@ -7319,7 +7409,7 @@ fn handle_line(line: &str) -> (String, bool) {
             }
             (
                 format!(
-                    "CONF schema={} emoji={} layout={} page={} fuzzy={} theme={} cand_opacity={} cand_shadow={} fontsize={} fontweight={} font_cn={} font_py={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} punct_map={} bar_auto_hide={} bar_hide_secs={} bar_show={} bar_hide_fullscreen={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={}{} update_url={}\n",
+                    "CONF schema={} emoji={} layout={} page={} fuzzy={} theme={} cand_opacity={} cand_shadow={} fontsize={} fontweight={} font_cn={} font_py={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} punct_map={} bar_auto_hide={} bar_hide_secs={} bar_show={} bar_hide_fullscreen={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={}{} update_url={} update_auto={}\n",
                     c.schema,
                     c.emoji as u8,
                     if c.vertical { "vertical" } else { "horizontal" },
@@ -7354,7 +7444,8 @@ fn handle_line(line: &str) -> (String, bool) {
                     c.learn as u8,
                     hex_or_dash(&c.syncdir),
                     hots,
-                    hex_or_dash(&c.update_url)
+                    hex_or_dash(&c.update_url),
+                    c.update_auto as u8
                 ),
                 false,
             )
@@ -7491,9 +7582,24 @@ fn handle_line(line: &str) -> (String, bool) {
                         }
                         Err(e) => {
                             log(&format!("SET autostart={} failed: {}", on as u8, e));
-                            ("ERR autostart failed\n".to_string(), false)
+                            (format!("ERR autostart {}\n", hex_or_dash(&e)), false)
                         }
                     }
+                }
+                // SET update_auto <0|1>：启动后后台检查新版本（仅状态栏红点提示）→ 落盘；
+                // 关闭时清掉红点，打开时立刻安排一次检查
+                "update_auto" => {
+                    let on = truthy(val);
+                    let mut c = load_config();
+                    c.update_auto = on;
+                    let _ = save_config(&c);
+                    if on {
+                        kick_update_check();
+                    } else {
+                        bar::set_update_notice(false);
+                    }
+                    log(&format!("SET update_auto={}", on as u8));
+                    (format!("OK update_auto {}\n", on as u8), false)
                 }
                 // SET voice_provider <none|openai>：云端识别供应商（默认 none，不联网）
                 "voice_provider" => {
@@ -8529,6 +8635,7 @@ fn main() {
     init_engine();
     voice::spawn_idle_watcher();
     voice::spawn_warmup();
+    spawn_update_watcher();
     // 多实例并发：每个工作线程保留一个命名管道实例，可同时服务多个客户端。
     // 引擎访问由 ENGINE 互斥串行化（引擎 非线程安全），窗口状态自带锁。
     for i in 0..WORKERS {
@@ -8567,6 +8674,22 @@ mod tests {
         }
         assert!(hex_decode("zz").is_none());
         assert!(hex_decode("abc").is_none());
+    }
+
+    #[test]
+    fn parse_updatecheck_reads_flag_and_latest() {
+        let ok = format!(
+            "OK updatecheck 1 latest=2.0.5 size=79042877 sha256=abcd notes={}",
+            hex_encode("x")
+        );
+        assert_eq!(parse_updatecheck(&ok), Some((true, "2.0.5".to_string())));
+        assert_eq!(
+            parse_updatecheck("OK updatecheck 0 latest=2.0.4 size=0 sha256=- notes=-"),
+            Some((false, "2.0.4".to_string()))
+        );
+        assert!(parse_updatecheck("ERR updatecheck 6162").is_none());
+        assert!(parse_updatecheck("OK other").is_none());
+        assert!(parse_updatecheck("").is_none());
     }
 
     #[test]

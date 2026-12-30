@@ -828,6 +828,10 @@ struct Draft {
     syncdir: String,
     /// 输入法管理器：切换到某款输入法的全局热键（输入法标识, 键位）
     im_hot: Vec<(String, String)>,
+    /// 开机自启（写入当前用户启动项，默认开）
+    autostart: bool,
+    /// 启动后自动在后台检查更新（只拉清单、仅状态栏红点提示，默认开）
+    update_auto: bool,
 }
 
 /// 「输入法」标签页：系统已安装的一款输入法（来自服务端 IMLIST）。
@@ -1111,6 +1115,7 @@ enum CardKind {
     Shortcuts,
     CloudVoice,
     DictLearn,
+    Startup,
 }
 
 impl CardKind {
@@ -1125,6 +1130,7 @@ impl CardKind {
             CardKind::Shortcuts => "全局快捷键",
             CardKind::CloudVoice => "云端识别",
             CardKind::DictLearn => "词库概况",
+            CardKind::Startup => "开机自启",
         }
     }
 }
@@ -1295,6 +1301,10 @@ enum Message {
     CfgIoDone(String),
     /// 状态栏全屏避让开关
     BarHideFullscreen(bool),
+    /// 开机自启开关（走草稿，点「应用」生效）
+    Autostart(bool),
+    /// 启动后自动在后台检查更新（走草稿，点「应用」生效）
+    UpdateAuto(bool),
     /// 关窗 / 取消：确认保存并关闭 / 不保存直接关闭 / 返回
     CloseRequested,
     CloseConfirmSave,
@@ -1391,6 +1401,8 @@ impl Draft {
             learn: c.flag("learn", true),
             syncdir: c.get("syncdir", "").trim().to_string(),
             im_hot: parse_im_hot_list(&c.get("im_hot", "")),
+            autostart: c.flag("autostart", true),
+            update_auto: c.flag("update_auto", true),
         }
     }
 
@@ -1434,6 +1446,8 @@ impl Draft {
             learn: true,
             syncdir: String::new(),
             im_hot: Vec::new(),
+            autostart: true,
+            update_auto: true,
         }
     }
 }
@@ -1717,6 +1731,9 @@ impl App {
                 self.draft.learn = d.learn;
                 self.draft.syncdir = d.syncdir;
             }
+            CardKind::Startup => {
+                self.draft.autostart = d.autostart;
+            }
         }
         self.note = format!(
             "「{}」已恢复为默认（点「应用」或「确定」生效）。",
@@ -1917,6 +1934,14 @@ impl App {
         }
         if d.im_hot != s.im_hot {
             changes.push(("im_hot".into(), hex_or_dash(&im_hot_list_str(&d.im_hot))));
+        }
+        // 开机自启（写系统启动项，服务端失败会回 ERR autostart <hex 原因>）
+        if d.autostart != s.autostart {
+            changes.push(("autostart".into(), (d.autostart as u8).to_string()));
+        }
+        // 后台自动检查更新（只拉清单，仅状态栏红点提示）
+        if d.update_auto != s.update_auto {
+            changes.push(("update_auto".into(), (d.update_auto as u8).to_string()));
         }
         // 系统的输入法顺序 / 默认输入法 / 删除：直接写注册表（不在 config.ini 的 SET 体系里）
         // 先按已生效清单找出草稿里被移除的输入法，逐个从系统列表删掉；全部成功后才继续排顺序与默认。
@@ -2258,6 +2283,8 @@ impl App {
             }
             Message::BarAutoHide(on) => self.draft.bar_auto_hide = on,
             Message::BarHideFullscreen(on) => self.draft.bar_hide_fullscreen = on,
+            Message::Autostart(on) => self.draft.autostart = on,
+            Message::UpdateAuto(on) => self.draft.update_auto = on,
             Message::BarHideSecs(v) => {
                 // 只收数字（最多 4 位，覆盖 1–3600）；空串允许（应用时再校验范围）
                 if v.len() <= 4 && v.chars().all(|c| c.is_ascii_digit()) {
@@ -3678,6 +3705,7 @@ impl App {
                 items.push(self.view_schema(u));
                 items.push(self.view_fuzzy(u));
                 items.push(self.view_symbols(u));
+                items.push(self.view_startup(u));
                 items.push(self.view_config_io(u));
             }
             Tab::Appearance => {
@@ -4670,6 +4698,23 @@ impl App {
                 .size(12)
                 .color(u.muted),
         );
+        let auto_row = row![
+            column![
+                text("启动后自动检查更新").size(14).color(u.txt),
+                text("后台每 6 小时读取一次更新清单，有新版本时只在状态栏图标上点一个红点，不会自动下载或安装；右键状态栏菜单即可查看。检查只读公开清单，不上传任何本机信息；关闭后仍可在此手动检查。")
+                    .size(12)
+                    .color(u.muted),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            toggler(self.draft.update_auto)
+                .size(22.0)
+                .on_toggle(Message::UpdateAuto)
+                .style(toggler_style),
+        ]
+        .spacing(12)
+        .align_y(iced::Alignment::Center);
+        col = col.push(auto_row);
         let latest_txt = if up.checked {
             if up.available {
                 format!("V{}（可更新）", up.latest)
@@ -4884,11 +4929,40 @@ impl App {
         let col = column![
             section_title("诊断", u),
             btns,
-            text("诊断包（zip）含脱敏后的当前配置（不含语音密钥）、服务/探针日志尾部、崩溃记录与系统信息，排查问题时发给开发者即可。")
+            text("诊断包（zip）含脱敏后的当前配置（不含语音密钥）、一页式概览（注册态 / 服务态 / 仍加载旧版组件的宿主进程 / 最近日志摘要）、服务与探针日志尾部、崩溃记录与系统信息，排查问题时发给开发者即可。")
                 .size(12)
                 .color(u.muted),
         ]
         .spacing(8);
+        card(col.into(), u)
+    }
+
+    /// 开机自启：写入当前用户启动项（HKCU Run）的开关；关闭后仍可手动运行或打开设置时拉起服务。
+    fn view_startup(&self, u: Ui) -> Element<'_, Message> {
+        let head = row![
+            column![
+                text("登录后自动启动 Zime 服务").size(14).color(u.txt),
+                text("登录 Windows 后自动在后台启动 Zime 服务，不用手动打开；关闭后仍可在打开设置界面或重新运行程序时启动。")
+                    .size(12)
+                    .color(u.muted),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            toggler(self.draft.autostart)
+                .size(22.0)
+                .on_toggle(Message::Autostart)
+                .style(toggler_style),
+        ]
+        .spacing(12)
+        .align_y(iced::Alignment::Center);
+        let col = column![
+            card_head("开机自启", u, CardKind::Startup),
+            head,
+            text("写入当前用户的启动项；若被安全软件拦截或系统策略禁用，应用时会在这里显示失败原因，原设置保持不变。")
+                .size(12)
+                .color(u.muted),
+        ]
+        .spacing(10);
         card(col.into(), u)
     }
 
@@ -6105,6 +6179,7 @@ fn label_of(key: &str) -> &'static str {
         "punct" => "英文标点",
         "trad" => "繁体中文",
         "autostart" => "开机自启",
+        "update_auto" => "启动后自动检查更新",
         "voice_provider" => "云端识别供应商",
         "voice_base_url" => "接口地址",
         "voice_model" => "模型名",
@@ -6166,6 +6241,13 @@ fn describe_err(key: &str, resp: &str) -> String {
         format!("{}：取值无效（可选 none / openai）", label_of(key))
     } else if resp.starts_with("ERR voice_key") {
         format!("{}：加密保存失败", label_of(key))
+    } else if let Some(hex) = resp.strip_prefix("ERR autostart") {
+        let detail = unhex_or_empty(hex.trim());
+        if detail.is_empty() {
+            format!("{}：写入系统启动项失败，已保留原设置", label_of(key))
+        } else {
+            format!("{}：写入系统启动项失败（{}），已保留原设置", label_of(key), detail)
+        }
     } else if let Some(hex) = resp.strip_prefix("ERR learn") {
         let detail = unhex_or_empty(hex.trim());
         if detail.is_empty() {
@@ -8626,8 +8708,94 @@ fn read_tail(path: &Path, max: usize) -> Option<Vec<u8>> {
     Some(data[start..].to_vec())
 }
 
+/// 读日志尾部并只保留最后 `max_lines` 行（诊断概览摘要用；截断在行中间时丢弃半行）。
+fn tail_lines(path: &Path, max_bytes: usize, max_lines: usize) -> Option<String> {
+    let data = std::fs::read(path).ok()?;
+    let start = data.len().saturating_sub(max_bytes);
+    let mut s = String::from_utf8_lossy(&data[start..]).into_owned();
+    if start > 0 && data[start - 1] != b'\n' {
+        if let Some(p) = s.find('\n') {
+            s = s[p + 1..].to_string();
+        } else {
+            s.clear();
+        }
+    }
+    let lines: Vec<&str> = s.lines().collect();
+    let from = lines.len().saturating_sub(max_lines);
+    let mut out = lines[from..].join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    Some(out)
+}
+
+/// 一页式诊断概览：注册态（x64 / x86 DLL）、服务态（管道与 PING）、开机自启项、
+/// 仍加载探针 DLL 的宿主进程、最近日志摘要（server.log / probe.log 各最后 20 行）。
+fn diag_overview(stamp: &str, logs: &Path) -> String {
+    let mut s = String::new();
+    s.push_str(&format!("Zime 诊断概览（生成时间 UTC: {}）\n", stamp));
+    s.push_str(&format!("版本: {} ({})\n", zime_reg::version_tag(), zime_reg::VERSION));
+    s.push_str(&format!(
+        "注册状态: {}\n",
+        if zime_reg::is_registered() { "已注册" } else { "未注册" }
+    ));
+    s.push_str(&format!(
+        "安装目录: {}\n",
+        zime_reg::installed_dir()
+            .map(|d| d.display().to_string())
+            .unwrap_or_else(|| "(未知)".to_string())
+    ));
+    for (label, p) in [
+        ("x64 DLL", zime_reg::registered_dll_path()),
+        ("x86 DLL", zime_reg::registered_dll_path_x86()),
+    ] {
+        match p {
+            Some(p) => {
+                let exists = Path::new(&p).is_file();
+                s.push_str(&format!(
+                    "  {}: {}（{}）\n",
+                    label,
+                    p,
+                    if exists { "存在" } else { "不存在" }
+                ));
+            }
+            None => s.push_str(&format!("  {}: (无注册记录)\n", label)),
+        }
+    }
+    let svc = if quick_ping() {
+        "运行中（管道可连接，PING 正常）"
+    } else if zime_reg::server_running() {
+        "运行中（管道可连接，但 PING 无响应）"
+    } else {
+        "未运行（管道不可连接）"
+    };
+    s.push_str(&format!("服务状态: {}\n", svc));
+    s.push_str(&format!(
+        "开机自启: {}\n",
+        zime_reg::autostart_command().unwrap_or_else(|| "(未设置)".to_string())
+    ));
+    let hosts = zime_reg::probe_loaded_processes(0);
+    if hosts.is_empty() {
+        s.push_str("仍加载探针 DLL 的宿主进程: (无)\n");
+    } else {
+        s.push_str(&format!("仍加载探针 DLL 的宿主进程: {}\n", hosts.len()));
+        for h in &hosts {
+            s.push_str(&format!("  - {}\n", h));
+        }
+    }
+    for name in ["server.log", "probe.log"] {
+        s.push_str(&format!("\n=== {} 最后 20 行 ===\n", name));
+        match tail_lines(&logs.join(name), 8 * 1024, 20) {
+            Some(t) if !t.is_empty() => s.push_str(&t),
+            _ => s.push_str("(无日志)\n"),
+        }
+    }
+    s
+}
+
 /// 导出诊断包 zip 到 %LOCALAPPDATA%\Zime\diag\Zime-diag-<stamp>.zip：
-/// config.ini + logs/server.log、logs/probe.log 尾部 64KB + crashes/*.txt（最多 10 份）+ sysinfo.txt。
+/// config.ini（脱敏）+ overview.txt（注册/服务/宿主/日志摘要一页概览）
+/// + logs/server.log、logs/probe.log 尾部 64KB + crashes/*.txt（最多 10 份）+ sysinfo.txt。
 fn export_diag() -> Result<PathBuf, String> {
     use std::io::Write as _;
 
@@ -8689,6 +8857,7 @@ fn export_diag() -> Result<PathBuf, String> {
         base.display()
     );
     add(&mut zw, "sysinfo.txt", sys.as_bytes())?;
+    add(&mut zw, "overview.txt", diag_overview(&stamp, &logs).as_bytes())?;
     zw.finish().map_err(|e| format!("写入压缩包失败: {}", e))?;
     Ok(out)
 }
@@ -8732,12 +8901,12 @@ fn update_notes_pending() -> bool {
 
 /// 本次更新的要点（「常用」页更新说明卡片列出）。
 const UPDATE_HIGHLIGHTS: [&str; 6] = [
-    "关闭窗口或点「取消」时，如有未保存的改动会先询问：保存并关闭 / 不保存 / 返回，不再静默丢弃。",
-    "「常用」页状态栏新增「全屏应用时暂不显示」开关：玩全屏游戏、看全屏视频或演示时不再浮在画面上（默认开，可用热键呼出）。",
-    "设置窗口会记住上次的大小与位置，下次打开保持原位。",
-    "「词库」页自定义短语支持逐条查看、编辑、删除，并可直接插入换行，不用再删了重加。",
-    "各设置卡片标题右侧新增「恢复默认」，可只重置这一张卡片的设置，不影响其他设置。",
-    "升级后首次打开会显示这份更新说明；在「更新」页仍可检查新版本。",
+    "「更新」页新增「启动后自动检查更新」开关（默认开）：后台每 6 小时只读公开更新清单，有新版本只在状态栏图标上点一个红点，不会自动下载或安装，也不上传任何本机信息。",
+    "安装包瘦身：语音运行库改随语音包分发，主安装包体积减少约 8.6 MB；语音模型与运行库都在「语音」页一次装好。",
+    "「常用」页新增「开机自启」开关；写入系统启动项失败时会直接显示失败原因，原设置保持不变。",
+    "更新完成时若还有程序（如 WPS、浏览器）占用旧版输入法组件，会提示关闭后重新打开，才会用上本次的新版。",
+    "「关于」页导出的诊断包新增一页式概览：注册状态、服务状态、仍加载旧版组件的宿主进程与最近日志摘要。",
+    "候选窗启动时预热首帧（缓冲与字体），降低首次弹出延迟；连续输入时不再被出现动效回跳打断。",
 ];
 
 fn config_path() -> PathBuf {
@@ -9219,6 +9388,20 @@ mod tests {
         assert!(s.contains("page=7"));
         assert!(s.contains("voice_key=\n"));
         assert!(!s.contains("sk-diag-secret"));
+        // 一页式概览：注册态 / 服务态 / 宿主段齐全，且摘要只取日志尾部若干行
+        let logs = dir.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("server.log"), "line-1\nline-2\nserver tail marker\n").unwrap();
+        let zip_path = export_diag().expect("诊断包应生成成功");
+        let f = std::fs::File::open(&zip_path).unwrap();
+        let mut z = zip::ZipArchive::new(f).unwrap();
+        let mut ov = String::new();
+        z.by_name("overview.txt").unwrap().read_to_string(&mut ov).unwrap();
+        assert!(ov.contains("注册状态: "), "{}", ov);
+        assert!(ov.contains("服务状态: "), "{}", ov);
+        assert!(ov.contains("仍加载探针 DLL 的宿主进程"), "{}", ov);
+        assert!(ov.contains("server.log 最后 20 行"), "{}", ov);
+        assert!(ov.contains("server tail marker"), "{}", ov);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

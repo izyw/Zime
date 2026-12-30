@@ -153,24 +153,10 @@ def collect(stage: pathlib.Path, profile: str, engine_data: pathlib.Path):
     sanitized = sanitize_readme(readme.read_text(encoding="utf-8"))
     (stage / "README.md").write_text(sanitized, encoding="utf-8", newline="\n")
 
-    # 语音运行库（zime-voice 运行时从 exe 同目录动态加载）与 silero-vad 模型。
-    # 离线语音模型本身不随包分发，由用户在 设置 → 语音 导入语音包。
-    sherpa = ROOT / "target" / "voice_dl" / "sherpa" / "sherpa-onnx-v2.0.4-win-x64-shared-MD-Release-no-tts"
-    for sub, name in (
-        ("lib/sherpa-onnx-c-api.dll", "sherpa-onnx-c-api.dll"),
-        ("lib/onnxruntime.dll", "onnxruntime.dll"),
-        ("lib/onnxruntime_providers_shared.dll", "onnxruntime_providers_shared.dll"),
-    ):
-        src = sherpa / sub
-        if not src.is_file():
-            sys.exit(f"缺少语音运行库：{src}")
-        shutil.copy2(src, stage / name)
-    vad = ROOT / "target" / "voice_dl" / "silero_vad.onnx"
-    if not vad.is_file():
-        sys.exit(f"缺少 VAD 模型：{vad}")
-    shutil.copy2(vad, stage / "silero_vad.onnx")
-
-    # 自研引擎数据（manifest.bin + 词库/符号/表情等二进制），布局与运行时一致：<安装目录>\engine\data
+    # 语音运行库（sherpa-onnx-c-api / onnxruntime / silero_vad.onnx）自 2.0.5 起不再打进主包：
+    # 随语音包分发到 models/<id>/runtime/（见 tools/make_voice_pack.py 与 zime-server/src/voice.rs），
+    # 主包因此省下约 8.6 MB。离线语音模型同样由用户在 设置 → 语音 下载或导入语音包。
+    # 引擎数据（manifest.bin + 词库/符号/表情等二进制），布局与运行时一致：<安装目录>\engine\data
     if not (engine_data / "manifest.bin").is_file():
         sys.exit(f"缺少引擎数据目录（没有 manifest.bin）：{engine_data}")
     dst_data = stage / "engine" / "data"

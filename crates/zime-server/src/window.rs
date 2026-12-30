@@ -48,7 +48,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetSystemMetrics, KillTimer,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
+    KillTimer,
     LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, SetWindowPos, ShowWindow,
     TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW,
     MA_NOACTIVATE, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
@@ -1968,6 +1969,43 @@ fn ensure_back(w: i32, hgt: i32) -> bool {
     })
 }
 
+/// 首帧预热（窗口线程启动时调用一次）：按光标所在屏的缩放预建离屏缓冲，
+/// 并在窗口 DC 上把候选窗用到的几种字体与常用字串量一遍。
+/// 把「首次弹窗」才发生的 DIB 创建、字体选入与 GDI 字形缓存冷启动提前到启动期，
+/// 降低第一次按拼音时的首帧延迟（后续帧沿用已建好的缓冲与缓存）。
+fn warmup_first_frame(h: HWND) {
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+        let _ = sync_dpi_at(pt.x, pt.y);
+    }
+    let _ = ensure_back(sc(720), sc(420));
+    let dc = unsafe { GetDC(Some(h)) };
+    if dc.0.is_null() {
+        return;
+    }
+    let f_word = font(sc(font_px_word()));
+    let f_sel = font_w(sc(font_px_word()), sel_weight());
+    let f_idx = font(sc(font_px_idx()));
+    let f_py = py_font(sc(font_px_py()));
+    let f_hint = font(sc(13));
+    for (f, s) in [
+        (f_word, "你好"),
+        (f_sel, "你好"),
+        (f_idx, "1."),
+        (f_py, "nihao"),
+        (f_hint, "无候选，回车可上屏拼音"),
+    ] {
+        unsafe {
+            let old = SelectObject(dc, f.into());
+            let _ = text_width(dc, s);
+            SelectObject(dc, old);
+        }
+    }
+    unsafe {
+        let _ = ReleaseDC(Some(h), dc);
+    }
+}
+
 /// 把当前状态整帧渲染进后缓冲（此时屏幕上还是旧画面，不会露出半成品帧）。
 fn render_back(w: i32, hgt: i32) -> bool {
     if w <= 0 || hgt <= 0 || !ensure_back(w, hgt) {
@@ -2637,6 +2675,12 @@ fn refresh_window() {
         });
         // 系统关了界面动画（reduced_motion）时不做出现动效：直接满不透明显示
         let animate = !theme::reduced_motion();
+        // 出现动效（自下上移淡入）还没跑完就继续输入：窗口已显示，新一帧按新几何整帧上屏前
+        // 先收掉旧动效，否则后续定时器帧会拿新布局按旧动画基准再位移一次，连打时看起来一跳。
+        if !fresh && ANIM_T0.with(|c| c.borrow().is_some()) {
+            ANIM_T0.with(|c| *c.borrow_mut() = None);
+            let _ = KillTimer(Some(h), TIMER_SHOW);
+        }
         // 1) 整帧离屏渲染：这一步最耗时（文字/图形），期间屏幕上仍是旧画面
         if render_back(w, hgt) {
             opaque_back(w, hgt);
@@ -3168,6 +3212,7 @@ pub fn start() {
         let wdc = GetDC(Some(h));
         crate::emojitext::warmup(Some(wdc));
         let _ = ReleaseDC(Some(h), wdc);
+        warmup_first_frame(h);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
@@ -3387,6 +3432,11 @@ mod tests {
             let right = (1920, 0, 5760, 2160);
             let (x, y) = clamp_candidate_pos(5700, 2140, 300, 120, 28, right);
             assert!(x + 300 <= right.2 && y + 120 <= right.3);
+            // 上方副屏（负 y 坐标）贴着下沿：翻到光标上方后不得越过上界
+            let top = (-1920, -1080, 0, 0);
+            assert_eq!(clamp_candidate_pos(-200, -10, 300, 120, 28, top), (-304, -158));
+            // 窗口比工作区还宽：先夹左边界，不把窗口甩到工作区外
+            assert_eq!(clamp_candidate_pos(10, 10, 300, 120, 28, (0, 0, 200, 200)), (0, 10));
         }
 
     /// 防回归：拼音串与第一候选词中心线垂直对齐（用户定义，不得回归）。
