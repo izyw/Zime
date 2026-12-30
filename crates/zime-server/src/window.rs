@@ -33,12 +33,13 @@ use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
-    FillRect, GetDC, GetMonitorInfoW, GetTextExtentPoint32W, InvalidateRect, MonitorFromPoint,
-    ReleaseDC, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, ANTIALIASED_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DRAW_TEXT_FORMAT, DT_CENTER,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FIXED_PITCH,
-    HBRUSH, HDC, HFONT, MONITORINFO,
+    BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateRoundRectRgn,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetMonitorInfoW,
+    GetTextExtentPoint32W, InvalidateRect, MonitorFromPoint, ReleaseDC, SelectObject, SetBkMode,
+    SetTextColor, SetWindowRgn, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO,
+    BITMAPINFOHEADER, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
+    DT_SINGLELINE, DT_VCENTER, FIXED_PITCH, HBRUSH, HBITMAP, HDC, HFONT, HGDIOBJ, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -48,10 +49,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetSystemMetrics, KillTimer,
-    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes,
-    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST,
-    IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED,
+    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, SetWindowPos, ShowWindow,
+    TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW,
+    MA_NOACTIVATE, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
+    SW_SHOWNOACTIVATE, ULW_ALPHA, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED,
     WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_TIMER, WNDCLASSW,
 };
@@ -62,6 +63,8 @@ use crate::theme;
 
 /// 鼠标离开窗口（windows-rs 把它放在 UI::Controls 模块，直接写字面量免得为它开 feature）。
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+/// WM_ERASEBKGND：整窗由 paint 自己铺底，不需要系统擦背景（返回 1 表示已处理）
+const WM_ERASEBKGND_MSG: u32 = 0x0014;
 const WM_APP_REFRESH: u32 = WM_APP + 1;
 /// 光标闪烁定时器 id
 const TIMER_CARET: usize = 1;
@@ -1883,13 +1886,174 @@ fn prof_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("ZIME_PROFILE").is_some())
 }
 
-fn paint(h: HWND, dc: HDC) {
+/// 离屏后缓冲：整帧先画进这块 32 位 DIB，最后一次 BitBlt 贴到窗口 DC。
+/// 之前直接画窗口 DC：每键重绘要十几毫秒，期间系统会把「铺好底、还没画完字」的中间态
+/// 合成出去，看起来就是候选窗每按一键闪一下。
+struct BackBuf {
+    mem: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    /// DIB 像素起点（top-down，32 位 BGRX；每帧渲染完把 alpha 字节刷成 255）
+    bits: *mut u32,
+    cap_w: i32,
+    cap_h: i32,
+}
+
+impl Drop for BackBuf {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SelectObject(self.mem, self.old);
+            let _ = DeleteObject(HGDIOBJ(self.bmp.0));
+            let _ = DeleteDC(self.mem);
+        }
+    }
+}
+
+thread_local! {
+    static BACK: RefCell<Option<BackBuf>> = const { RefCell::new(None) };
+    /// 最近一次上屏的几何（x, y, w, h）：动画帧、悬停/光标重绘按它重放
+    static VIEW: Cell<(i32, i32, i32, i32)> = const { Cell::new((0, 0, 0, 0)) };
+    /// 当前整窗不透明度（0..255，已经过用户不透明度换算）
+    static CUR_ALPHA: Cell<u8> = const { Cell::new(255) };
+}
+
+/// 确保后缓冲至少能放下 `w×hgt`（只增不缩，避免尺寸来回变时反复建位图）。
+fn ensure_back(w: i32, hgt: i32) -> bool {
+    BACK.with(|c| {
+        let mut b = c.borrow_mut();
+        if let Some(bb) = b.as_ref() {
+            if bb.cap_w >= w && bb.cap_h >= hgt {
+                return true;
+            }
+        }
+        // 先释放旧缓冲再建新：同一时刻只占一块 DIB
+        *b = None;
+        let (nw, nh) = (w.max(640), hgt.max(120));
+        unsafe {
+            let screen = GetDC(None);
+            let mem = CreateCompatibleDC(Some(screen));
+            ReleaseDC(None, screen);
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: nw,
+                    biHeight: -nh, // 负高度 = top-down
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            match CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(bmp) => {
+                    let old = SelectObject(mem, HGDIOBJ(bmp.0));
+                    *b = Some(BackBuf {
+                        mem,
+                        bmp,
+                        old,
+                        bits: bits as *mut u32,
+                        cap_w: nw,
+                        cap_h: nh,
+                    });
+                    true
+                }
+                Err(_) => {
+                    let _ = DeleteDC(mem);
+                    false
+                }
+            }
+        }
+    })
+}
+
+/// 把当前状态整帧渲染进后缓冲（此时屏幕上还是旧画面，不会露出半成品帧）。
+fn render_back(w: i32, hgt: i32) -> bool {
+    if w <= 0 || hgt <= 0 || !ensure_back(w, hgt) {
+        return false;
+    }
+    BACK.with(|c| {
+        if let Some(bb) = c.borrow().as_ref() {
+            paint(bb.mem, w, hgt);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+/// 把后缓冲前 `w×hgt` 的 alpha 字节统一刷成 255：GDI 绘制不维护 alpha 通道，
+/// 而 UpdateLayeredWindow 用预乘 BGRA 做整窗合成，alpha 为 0 的像素会整块透明。
+fn opaque_back(w: i32, hgt: i32) {
+    BACK.with(|c| {
+        if let Some(bb) = c.borrow().as_ref() {
+            unsafe {
+                for y in 0..hgt {
+                    let row = bb.bits.add((y * bb.cap_w) as usize);
+                    for x in 0..w {
+                        *row.add(x as usize) |= 0xFF00_0000;
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// 原子上屏：位置、尺寸、内容与整窗不透明度由一次 UpdateLayeredWindow 同时生效。
+/// 分层窗口若改成 SetWindowPos 改几何、再往窗口 DC 画内容分两步走，DWM 会在两步之间
+/// 合成出「旧内容套新尺寸」「新内容被旧宽度裁掉」之类的过渡帧——逐键打字时窗口每键
+/// 都要变宽/移位/重排，这些中间帧看起来就是候选窗一闪一闪。整帧先在离屏缓冲画好，
+/// 再连同几何一次提交，屏幕上只会看到「旧帧 → 新帧」的干净切换。
+fn present(h: HWND, x: i32, y: i32, w: i32, hgt: i32, alpha: u8) -> bool {
+    let ok = BACK.with(|c| {
+        let b = c.borrow();
+        let Some(bb) = b.as_ref() else { return false };
+        if bb.cap_w < w || bb.cap_h < hgt {
+            return false;
+        }
+        let dst = POINT { x, y };
+        let size = SIZE { cx: w, cy: hgt };
+        let src = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: alpha,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        unsafe {
+            UpdateLayeredWindow(
+                h,
+                None,
+                Some(&dst),
+                Some(&size),
+                Some(bb.mem),
+                Some(&src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )
+            .is_ok()
+        }
+    });
+    if ok {
+        VIEW.with(|c| c.set((x, y, w, hgt)));
+        CUR_ALPHA.with(|c| c.set(alpha));
+    }
+    ok
+}
+
+fn paint(dc: HDC, w: i32, hgt: i32) {
     let timing = prof_on();
     let t0 = timing.then(std::time::Instant::now);
     let st = STATE.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
-    let mut rc = RECT::default();
+    let rc = RECT {
+        left: 0,
+        top: 0,
+        right: w,
+        bottom: hgt,
+    };
     unsafe {
-        let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(h, &mut rc);
         let b = bg_brush();
         FillRect(dc, &rc, b);
         SetBkMode(dc, TRANSPARENT);
@@ -1909,7 +2073,7 @@ fn paint(h: HWND, dc: HDC) {
     let mut t_emoji = 0.0f64;
     let t = theme::cur();
     let s = scale() as f32;
-    let (ww_win, wh_win) = (rc.right.max(l.w), rc.bottom.max(l.h));
+    let (ww_win, wh_win) = (w.max(l.w), hgt.max(l.h));
 
     // 纸面外描边（1px，圆角 12）：Win11 上由 DWM 按系统圆角描边（见 round_window），
     // 这里只在老系统（无 DWM 圆角，靠 SetWindowRgn 裁剪）时自绘，避免两套圆角叠出灰弧。
@@ -2264,17 +2428,15 @@ fn start_show_anim(h: HWND) {
     }
     ANIM_T0.with(|c| *c.borrow_mut() = Some(std::time::Instant::now()));
     ANIM_DY.with(|c| c.set(-999));
-    unsafe {
-        let _ = SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA);
-    }
     // 定时器必须建成功，否则首帧透明度 0 后再无消息推动动画，窗口会一直停在透明；
-    // 建不起来时放弃动画，直接恢复满不透明。
+    // 建不起来时放弃动画，直接把整窗恢复满不透明。
     let timer_ok = unsafe { SetTimer(Some(h), TIMER_SHOW, 15, None) } != 0;
     if !timer_ok {
         ANIM_T0.with(|c| *c.borrow_mut() = None);
         ANIM_DY.with(|c| c.set(-999));
-        unsafe {
-            let _ = SetLayeredWindowAttributes(h, COLORREF(0), theme::with_opacity(255), LWA_ALPHA);
+        let (x, y, w, hgt) = VIEW.with(|c| c.get());
+        if w > 0 && hgt > 0 {
+            let _ = present(h, x, y, w, hgt, theme::with_opacity(255));
         }
         return;
     }
@@ -2285,13 +2447,9 @@ fn tick_show_anim(h: HWND) {
     let Some(t0) = ANIM_T0.with(|c| *c.borrow()) else {
         // 定时器已结束后的陈旧消息：只要不在淡入/淡出中，就把不透明度拉回满值兜底
         if FADE_T0.with(|c| c.borrow().is_none()) && !FADE_OUT.with(|c| c.get()) {
-            unsafe {
-                let _ = SetLayeredWindowAttributes(
-                    h,
-                    COLORREF(0),
-                    theme::with_opacity(255),
-                    LWA_ALPHA,
-                );
+            let (x, y, w, hgt) = VIEW.with(|c| c.get());
+            if w > 0 && hgt > 0 {
+                let _ = present(h, x, y, w, hgt, theme::with_opacity(255));
             }
         }
         return;
@@ -2299,34 +2457,24 @@ fn tick_show_anim(h: HWND) {
     let elapsed = t0.elapsed().as_millis() as u32;
     let t = (elapsed as f32 / SHOW_MS as f32).clamp(0.0, 1.0);
     let ease = 1.0 - (1.0 - t) * (1.0 - t);
-    let (base_x, base_y) = WIN_GEO.with(|c| {
+    let (base_x, base_y, w, hgt) = WIN_GEO.with(|c| {
         let c = c.borrow();
-        (c.x, c.y)
+        (c.x, c.y, c.w, c.h)
     });
     let rise = (SHOW_RISE as f64 * scale()).round() as i32;
     let dy = ((1.0 - ease) * rise as f32).round() as i32;
     let alpha = theme::with_opacity((ease * 255.0).round().clamp(0.0, 255.0) as u8);
-    unsafe {
-        let _ = SetLayeredWindowAttributes(h, COLORREF(0), alpha, LWA_ALPHA);
-        // 位移没变时只改透明度，省掉 SetWindowPos（原本每 15ms 一次位置重设）
-        if ANIM_DY.with(|c| c.replace(dy)) != dy {
-            let _ = SetWindowPos(
-                h,
-                Some(HWND_TOPMOST),
-                base_x,
-                base_y + dy,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOSIZE | SWP_SHOWWINDOW,
-            );
-        }
+    if w > 0 && hgt > 0 {
+        let _ = present(h, base_x, base_y + dy, w, hgt, alpha);
     }
     if t >= 1.0 {
         ANIM_T0.with(|c| *c.borrow_mut() = None);
         unsafe {
             let _ = KillTimer(Some(h), TIMER_SHOW);
-            // 显式写回满不透明：不依赖最后一帧计算值，避免任何取整/配置边界导致停在半透明
-            let _ = SetLayeredWindowAttributes(h, COLORREF(0), theme::with_opacity(255), LWA_ALPHA);
+        }
+        // 显式写回满不透明：不依赖最后一帧计算值，避免任何取整/配置边界导致停在半透明
+        if w > 0 && hgt > 0 {
+            let _ = present(h, base_x, base_y, w, hgt, theme::with_opacity(255));
         }
     }
 }
@@ -2335,7 +2483,10 @@ fn stop_show_anim(h: HWND) {
     ANIM_T0.with(|c| *c.borrow_mut() = None);
     unsafe {
         let _ = KillTimer(Some(h), TIMER_SHOW);
-        let _ = SetLayeredWindowAttributes(h, COLORREF(0), theme::with_opacity(255), LWA_ALPHA);
+    }
+    let (x, y, w, hgt) = VIEW.with(|c| c.get());
+    if w > 0 && hgt > 0 {
+        let _ = present(h, x, y, w, hgt, theme::with_opacity(255));
     }
 }
 
@@ -2380,8 +2531,9 @@ fn tick_fade(h: HWND) {
             .round()
             .clamp(0.0, 255.0) as u8
     });
-    unsafe {
-        let _ = SetLayeredWindowAttributes(h, COLORREF(0), alpha, LWA_ALPHA);
+    let (x, y, w, hgt) = VIEW.with(|c| c.get());
+    if w > 0 && hgt > 0 {
+        let _ = present(h, x, y, w, hgt, alpha);
     }
     if t >= 1.0 {
         FADE_T0.with(|c| *c.borrow_mut() = None);
@@ -2389,12 +2541,11 @@ fn tick_fade(h: HWND) {
             let _ = KillTimer(Some(h), TIMER_FADE);
         }
         if out {
-            // 淡出完毕：真正隐藏窗口，并复位透明度避免下次出现前残留半透明
+            // 淡出完毕：真正隐藏窗口
             FADE_OUT.with(|c| c.set(false));
             WIN_GEO.with(|g| g.borrow_mut().shown = false);
             unsafe {
                 let _ = ShowWindow(h, SW_HIDE);
-                let _ = SetLayeredWindowAttributes(h, COLORREF(0), theme::with_opacity(255), LWA_ALPHA);
             }
         }
     }
@@ -2424,12 +2575,11 @@ fn refresh_window() {
         }
         return;
     }
-    // 刚从隐藏态被重新叫出来：取消可能还在跑的隐藏淡出，恢复满不透明
+    // 刚从隐藏态被重新叫出来：取消可能还在跑的隐藏淡出（满不透明由下面统一上屏恢复）
     if FADE_OUT.with(|c| c.replace(false)) {
         FADE_T0.with(|c| *c.borrow_mut() = None);
         unsafe {
             let _ = KillTimer(Some(h), TIMER_FADE);
-            let _ = SetLayeredWindowAttributes(h, COLORREF(0), theme::with_opacity(255), LWA_ALPHA);
         }
     }
     // 内容淡入标记（翻页后由 update_items 置位）：本帧消费掉
@@ -2481,45 +2631,17 @@ fn refresh_window() {
         // 宽度时退回旧行为（左上角贴光标右下角）。
         let want_x = single_want_x(st.layout.kind, st.cx, &st.layout, sx);
         let (x, y) = clamp_candidate_pos(want_x, sy, w, hgt, sc(28), wa);
-        let (fresh, need_pos, need_rgn) = WIN_GEO.with(|cell| {
+        let (fresh, need_rgn) = WIN_GEO.with(|cell| {
             let c = cell.borrow();
-            (
-                !c.shown,
-                !c.shown || c.x != x || c.y != y || c.w != w || c.h != hgt,
-                c.rgn_w != w || c.rgn_h != hgt,
-            )
+            (!c.shown, c.rgn_w != w || c.rgn_h != hgt)
         });
         // 系统关了界面动画（reduced_motion）时不做出现动效：直接满不透明显示
         let animate = !theme::reduced_motion();
-        // 从隐藏到显示：先把整窗透明度归零，避免首帧以满不透明闪一下（随后由动效淡入）
-        if fresh && animate {
-            let _ = SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA);
+        // 1) 整帧离屏渲染：这一步最耗时（文字/图形），期间屏幕上仍是旧画面
+        if render_back(w, hgt) {
+            opaque_back(w, hgt);
         }
-        if need_pos {
-            let _ = SetWindowPos(
-                h,
-                Some(HWND_TOPMOST),
-                x,
-                y,
-                w,
-                hgt,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-        }
-        // 布局/位置随 DPI 或边界钳制变化后，把实际屏幕矩形写回 STATE（右键菜单/测试定位用）
-        if let Ok(mut g) = STATE.lock() {
-            if let Some(s) = g.as_mut() {
-                s.x = x;
-                s.y = y;
-            }
-        }
-        // 老系统兜底：区域裁剪（CreateRoundRectRgn 的后两个参数是椭圆直径，要 2×半径才对得上绘制的圆角）
-        if need_rgn && !DWM_ROUND.with(|c| c.get()) {
-            let d = sc(T::WIN_RADIUS) * 2 + 1;
-            let rgn = CreateRoundRectRgn(0, 0, w + 1, hgt + 1, d, d);
-            let _ = SetWindowRgn(h, Some(rgn), true);
-        }
-        let _ = InvalidateRect(Some(h), None, true);
+        // 2) 记录本帧几何：出现动效按它做上移，后续动画帧也按它重放
         WIN_GEO.with(|cell| {
             let mut c = cell.borrow_mut();
             c.shown = true;
@@ -2530,6 +2652,29 @@ fn refresh_window() {
             c.rgn_w = w;
             c.rgn_h = hgt;
         });
+        // 老系统兜底：区域裁剪（CreateRoundRectRgn 的后两个参数是椭圆直径，要 2×半径才对得上绘制的圆角）
+        if need_rgn && !DWM_ROUND.with(|c| c.get()) {
+            let d = sc(T::WIN_RADIUS) * 2 + 1;
+            let rgn = CreateRoundRectRgn(0, 0, w + 1, hgt + 1, d, d);
+            let _ = SetWindowRgn(h, Some(rgn), true);
+        }
+        // 3) 原子上屏：位置、尺寸、内容、整窗不透明度一次提交，不存在两步之间的中间帧
+        let alpha0 = if fresh && animate { 0 } else { theme::with_opacity(255) };
+        if !present(h, x, y, w, hgt, alpha0) {
+            crate::log("WINP present failed");
+        }
+        if fresh {
+            // 出现：先置顶再显示（带动效时此刻 alpha=0，不会闪出旧内容）
+            raise_topmost();
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+        }
+        // 布局/位置随 DPI 或边界钳制变化后，把实际屏幕矩形写回 STATE（右键菜单/测试定位用）
+        if let Ok(mut g) = STATE.lock() {
+            if let Some(s) = g.as_mut() {
+                s.x = x;
+                s.y = y;
+            }
+        }
         if fresh {
             if animate {
                 start_show_anim(h);
@@ -2538,14 +2683,16 @@ fn refresh_window() {
             // 翻页 / 内容更新：同位置淡入，不再走出现动效（不位移）
             start_fade_in(h);
         }
-        // 不透明度兜底：当前没有任何透明度动画在跑时，确保这个分层窗口处于满不透明。
-        // 覆盖「系统关闭动画 / 定时器未送达 / 动画标记异常丢失」等分支——否则带 WS_EX_LAYERED
-        // 的窗口若从未设过属性或停在 0，会一直透明到下一次布局变化（升级后首次显示即透明）。
+        // 不透明度兜底：没有任何透明度动画在跑时，确保整窗处于满不透明
+        // （覆盖系统关闭动画、定时器未送达、动画标记异常丢失等异常分支）。
         if ANIM_T0.with(|c| c.borrow().is_none())
             && FADE_T0.with(|c| c.borrow().is_none())
             && !FADE_OUT.with(|c| c.get())
         {
-            let _ = SetLayeredWindowAttributes(h, COLORREF(0), theme::with_opacity(255), LWA_ALPHA);
+            let full = theme::with_opacity(255);
+            if CUR_ALPHA.with(|c| c.get()) != full {
+                let _ = present(h, x, y, w, hgt, full);
+            }
         }
     }
     if let Some(t0) = t0 {
@@ -2651,7 +2798,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 changed = true;
             }
             if changed {
-                let _ = InvalidateRect(Some(h), None, true);
+                let _ = InvalidateRect(Some(h), None, false);
             }
             LRESULT(0)
         }
@@ -2906,12 +3053,19 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             }
             LRESULT(0)
         }
+        WM_ERASEBKGND_MSG => LRESULT(1), // 内容由整帧合成上屏，不交给系统擦背景
         WM_PAINT => {
+            // 悬停/光标闪烁/换肤等引起的重绘：整帧重新渲染后原子上屏（几何不变，只换内容）
             let mut ps = PAINTSTRUCT::default();
-            let dc = BeginPaint(h, &mut ps);
+            let _ = BeginPaint(h, &mut ps);
             sync_dpi(h);
-            paint(h, dc);
             let _ = EndPaint(h, &ps);
+            let (x, y, w, hgt) = VIEW.with(|c| c.get());
+            if w > 0 && hgt > 0 && render_back(w, hgt) {
+                opaque_back(w, hgt);
+                let alpha = CUR_ALPHA.with(|c| c.get());
+                let _ = present(h, x, y, w, hgt, alpha);
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(h, msg, wparam, lparam),
@@ -2927,12 +3081,7 @@ pub fn apply_theme() {
             set_border_color(h, theme::cur().border);
         }
         crate::gfx::set_window_shadow(h, theme::shadow());
-        let _ = unsafe {
-            if WIN_GEO.with(|c| c.borrow().shown) {
-                let _ = SetLayeredWindowAttributes(h, COLORREF(0), theme::with_opacity(255), LWA_ALPHA);
-            }
-            InvalidateRect(Some(h), None, true)
-        };
+        let _ = unsafe { InvalidateRect(Some(h), None, false) };
     }
 }
 

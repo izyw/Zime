@@ -812,3 +812,27 @@ Emoji 候选形态：旧版会把 emoji 混进首页候选槽（`a` 首页第 5 
 - **探针**：`fuwuqi` → 服务器 23037、服务起 11138、服务气 8722、服务 583、副武器 −30720（掉出首屏）；`zhongguo` → 中国 23029、种过 3101（C3 必保）；`dianhua` → 电话 23052、点化 5969…；`kuaile` → 快乐 23034、快了 12433…；`xuexi` → 学习 23048、学系 12301…；`qingnian` → 青年 23033…；`tashiwodepengyou` → 他是我的朋友 31166。
 - **验证**：引擎 `cargo test --release --workspace` **137/0**（14 个测试程序）；宿主 **249/0**（16 个测试程序）；`engine-fuzz` 100,000 步 `ok`（panic 0、不变量 0、error 0，提交 6512 步/44237 字）；`engine-replay` 退出 0（top1 91.91%（1398/1521）、top7 100%、C1 93.96%、C2 100%、会话 220/220、`EXPECT_COMMIT` 449/449、`require` 违规 0）；`engine-bench --gate --repeats 3` 通过（PSS 26.4 MB 在 1.2× 容差内、1 万词 29.2 MB）；`tools/regress.py --no-ui` **387/387**；`engine/scripts/accept.py --stage p3 --skip-real --with-zime` 退出 0（G1 13/13、G2/G3/G4 各 1/1）。
 - **打包/部署**：`dist/Zime-2.0.2-setup.exe` 78,819,327 字节，SHA-256 `6da73896f636472cb66c34b7c9592eae1ae1a652b63ddded1f8e71194b7ba109`；`/S /UPDATE` 静默覆盖安装生效（`C:\Program Files\Zime` 程序与 0.1.5 数据哈希与构建产物一致，服务在线）。
+
+
+## 28. 候选窗逐键流畅度修复（2026-12-30，宿主 2.0.3 / 引擎 0.1.5）
+
+- **用户反馈**：「随着打字母的过程候选窗一闪一闪的，不丝滑」。
+- **根因定位**（抓屏帧分析 `diag_cand.py` / `diag_grab2.py` / `diag_seq2.py` / `diag_multi.py`）：
+  - 原 `paint()` 直接绘到窗口 DC，逐键整帧绘制实测 16–24 ms，`WM_ERASEBKGND` 默认先擦底；DWM 在绘制中途合成「铺好底尚未画完字」「只画了前半截候选」的中间帧；
+  - 可见状态下每键内容、尺寸、位置都在变，`SetWindowPos` 改几何与随后的 `WM_PAINT` 补画是两步，DWM 在两步之间合成「旧内容套新尺寸 / 新内容被旧宽度裁切 / 双箭头并存」的过渡帧（`diag_multi.py` 改造前 9/9 键在 23–43 ms 出现中间帧）；
+  - 首次出现的 `SetLayeredWindowAttributes(alpha=0)` + 120 ms 动效定时器使首帧推进延迟至约 150 ms 才见 alpha≈191（非逐键主因）。
+- **修复（`crates/zime-server/src/window.rs`）**：
+  - 线程局部 `BackBuf`：32 位 top-down DIB + 内存 DC 后缓冲（只增不缩），`render_back` 把整帧画到后缓冲，`opaque_back` 将绘制不维护的 alpha 字节置 `0xFF`；
+  - `present(h, x, y, w, hgt, alpha)`：`UpdateLayeredWindow(ULW_ALPHA)` 一次提交目标位置、尺寸、源后缓冲与整窗 `SourceConstantAlpha`，成功时记录 `VIEW` 几何与 `CUR_ALPHA`；位置/尺寸/内容/不透明度不再分步暴露；
+  - 出现动画（`start_show_anim`/`tick_show_anim`/`stop_show_anim`）、翻页淡入与隐藏淡出（`start_fade_in`/`start_hide_fade`/`tick_fade`）、悬停与选中重绘全部改为 `present` 重放同一后缓冲；
+  - `refresh_window` 可见分支：`render_back` + `opaque_back` → `present(h, x, y, w, hgt, fresh&&animate ? 0 : with_opacity(255))` → `fresh` 时 `raise_topmost()` + `ShowWindow(SW_SHOWNOACTIVATE)` → 启动出现动画/淡入；`FADE_OUT` 取消与兜底恢复满不透明也以 `present` 完成；
+  - `WM_ERASEBKGND` 返回 1（内容完全由整帧合成上屏）；全部 `InvalidateRect(..., true)` 改为 `false`；`SetLayeredWindowAttributes` / `LWA_ALPHA` / `SWP_SHOWWINDOW` 移除；`WM_PAINT` 仅按 `VIEW`/`CUR_ALPHA` 重放后缓冲（应对 DPI 切换或系统强制重绘）；
+  - 保留 `WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`、`WS_POPUP | WS_THICKFRAME`，DWM 圆角/投影、`cand_opacity`、`reduced_motion` 行为不变。
+- **实测**：
+  - `diag_multi.py`：9 个逐键过渡（`jin → jint → … → jintiantianq`）中间帧 **0**（改造前 9）；
+  - `diag_burst.py`：单键突发抓帧由旧帧直接跳到完整新帧，无半行/双箭头残留；
+  - `diag_seq2.py`：仅首次出现（`HIDE` 后第一键）有 4 帧过渡，均为完整内容的出现动效（上浮+淡入），非半帧；
+  - 首次出现：按键响应 ~1 ms 内回包，约 4.5 ms 窗口可见（内容已完整），动效 120 ms 完成；
+  - `diag_flip.py`：翻页淡入稳定帧与满不透明参考帧零差异；隐藏淡出后窗口隐藏；
+  - `server.log` 无 `WINP present failed`。
+- **验证**：宿主 `cargo test --release --workspace` **249/0**（16 个测试程序）；`tools/regress.py --no-ui` **387/387**（升级前、安装后各跑）；引擎未改（0.1.5，137/0 基线不变）；安装包 `dist/Zime-2.0.3-setup.exe` 78,821,484 字节，SHA-256 `d6667b1f2774aa7141d729f80c461c7a3fc48cc02be17c12d0d007289a19c42e`；`--no-build` 重打逐字节一致；`/S /UPDATE` 静默覆盖安装后 `zime-server.exe` sha256 `a78cf870ac54f8ff5b53f84d4776044968fdee8542d1b08e5df6acb7e847c6cd`、`engine/data/manifest.bin` `5f7b66bd…`、握手 `OK 5 zime-server-2.0.3`。

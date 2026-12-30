@@ -1,6 +1,24 @@
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `2.0.2`，对外显示 `V2.0.2`；默认末段 +1、逢 9 进位并让末段回到 1，如 1.6.9 → 1.7.1；大版本里程碑可按用户指定取整百，如 2.0.0）。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `2.0.3`，对外显示 `V2.0.3`；默认末段 +1、逢 9 进位并让末段回到 1，如 1.6.9 → 1.7.1；大版本里程碑可按用户指定取整百，如 2.0.0）。
+
+## [V2.0.3] — 2026-12-30
+
+**候选窗逐键流畅度修复（宿主 2.0.2 → 2.0.3，引擎 0.1.5 不变）**：针对反馈「随着打字母的过程候选窗一闪一闪的，不丝滑」。
+
+- **根因**：逐键刷新走「直接往窗口 DC 绘制整帧（实测 16–24 ms）→ `SetWindowPos` 改几何与尺寸 → 再等 `WM_PAINT` 补画」的多步流程，`WM_ERASEBKGND` 还会先擦背景；DWM 在绘制中途与两步更新之间合成出「铺好底未画完字」「旧内容套新尺寸 / 新内容被旧宽度裁切」「双箭头并存」的过渡帧，肉眼即闪烁。
+- **整帧离屏合成 + 原子上屏（`crates/zime-server/src/window.rs`）**：
+  - 线程局部 32 位 top-down DIB 后缓冲（`BackBuf`，只增不缩），整帧先渲染到后缓冲，绘制不维护的 alpha 通道统一补 `0xFF`（`opaque_back`），再以 `UpdateLayeredWindow(ULW_ALPHA)` 把**位置、尺寸、内容、整窗不透明度**一次提交，消除半帧与两步更新之间的中间态；
+  - 出现动画（上浮+淡入）、翻页淡入、隐藏淡出、悬停/选中重绘全部改为用 `present()` 重放同一后缓冲并带 alpha 提交；`SetLayeredWindowAttributes` / `LWA_ALPHA` / `SWP_SHOWWINDOW` 全部移除，`WM_ERASEBKGND` 返回 1（不交系统擦背景），各 `InvalidateRect` 改为不擦背景；
+  - 首次出现：先 `present(..., 0)` 定位定格 → `raise_topmost` → `ShowWindow(SW_SHOWNOACTIVATE)` → 15 ms 定时推动出现动画，首帧可见延迟由约 150 ms 降到约 4.5 ms；`WM_PAINT` 仅按最近上屏几何/不透明度重放后缓冲（DPI 切换 / 系统强制重绘时不闪）；
+  - 保留 `WS_EX_LAYERED` 与 `WS_THICKFRAME`，DWM 圆角与投影、`cand_opacity` 整窗不透明度、`reduced_motion` 减弱动效行为不变。
+- **实测（`diag_multi.py` / `diag_seq2.py` / `diag_burst.py` / `diag_flip.py` 抓屏帧分析）**：
+  - 逐键 9 个过渡（`jin → jint → … → jintiantianq`）过渡中间帧 **0**（改造前 9/9 键在 23–43 ms 出现中间帧）；
+  - 单键突发抓帧：按键后由旧帧直接跳到完整新帧，无半行/旧箭头残留；
+  - 翻页淡入后稳定帧与满不透明参考帧零差异；隐藏淡出后窗口隐藏；
+  - 首次出现：按键后约 4.5 ms 窗口可见（内容已完整，淡入/上浮动效按 120 ms 完成）；`server.log` 无上屏失败。
+- **验证**：宿主 `cargo test --release --workspace` **249/0**（16 个测试程序）；`tools/regress.py --no-ui` **387/387**；`/S /UPDATE` 静默覆盖安装后握手 `OK 5 zime-server-2.0.3`、`zime-server.exe` SHA-256 `a78cf870ac54f8ff5b53f84d4776044968fdee8542d1b08e5df6acb7e847c6cd`，装后回归 **387/387**；引擎未改（0.1.5，数据 `manifest.bin` `5f7b66bd…` 不变）。
+安装包 `Zime-2.0.3-setup.exe`（78,821,484 字节，SHA-256 `d6667b1f2774aa7141d729f80c461c7a3fc48cc02be17c12d0d007289a19c42e`）。
 
 ## [V2.0.2] — 2026-12-30
 
