@@ -800,10 +800,18 @@ fn install(a: &[String], silent: bool) -> i32 {
         wait_exit(silent);
         return 1;
     }
+    if !zime_reg::x86_dll_for(&dll).is_file() {
+        println!("错误：安装包内缺少 x86\\zime_tsf_probe.dll（32 位程序输入用）");
+        wait_exit(silent);
+        return 1;
+    }
 
     println!("[3/6] 注册输入法（需要几秒）……");
     match register_tip(&dll) {
-        Ok(()) => println!("      已注册为「{}」并加入当前用户输入法列表", PROFILE_DESC),
+        Ok(()) => println!(
+            "      已注册为「{}」并加入当前用户输入法列表（32 位与 64 位程序均可使用）",
+            PROFILE_DESC
+        ),
         Err(e) => {
             println!("      注册失败：{}", e);
             println!("      文件已解压，可稍后以管理员身份重跑本安装程序。");
@@ -843,7 +851,12 @@ fn install(a: &[String], silent: bool) -> i32 {
     notify_setting_change();
 
     // 安装结果自检：核心文件必须都在安装目录里，避免"报了成功、文件却没了"
-    for f in ["zime_tsf_probe.dll", "zime-server.exe", "zime-settings.exe"] {
+    for f in [
+        "zime_tsf_probe.dll",
+        "x86\\zime_tsf_probe.dll",
+        "zime-server.exe",
+        "zime-settings.exe",
+    ] {
         if !dir.join(f).is_file() {
             println!(
                 "错误：安装校验失败，{} 不在安装目录 {} 中（可能被其他程序移走），请重新运行安装程序。",
@@ -979,6 +992,9 @@ pub(crate) fn gui_install_flow(
     if !dll.is_file() {
         return Err("安装包内缺少 zime_tsf_probe.dll".to_string());
     }
+    if !zime_reg::x86_dll_for(&dll).is_file() {
+        return Err("安装包内缺少 x86\\zime_tsf_probe.dll（32 位程序输入用）".to_string());
+    }
     ev("[3/6] 注册输入法…".to_string(), 0.66);
     register_tip(&dll).map_err(|e| format!("注册输入法失败：{}", e))?;
     ev("[4/6] 写入卸载信息与快捷方式…".to_string(), 0.72);
@@ -1016,7 +1032,12 @@ pub(crate) fn gui_install_flow(
     ev("[6/6] 启动后台服务…".to_string(), 0.95);
     let _ = spawn_server(dir);
     // 收尾自检：关键文件必须还在安装目录里，避免目录被别的进程移走却报「安装完成」
-    for f in ["zime_tsf_probe.dll", "zime-server.exe", "zime-settings.exe"] {
+    for f in [
+        "zime_tsf_probe.dll",
+        "x86\\zime_tsf_probe.dll",
+        "zime-server.exe",
+        "zime-settings.exe",
+    ] {
         if !dir.join(f).is_file() {
             return Err(format!(
                 "安装校验失败：{} 不在安装目录 {} 中（可能被其他程序移走），请重新运行安装程序",
@@ -1337,6 +1358,17 @@ fn uninstall_files(dir: &Path, token: Option<&str>) -> i32 {
         if dir_token(dir).as_deref() != Some(t) {
             return 0;
         }
+    }
+    // 防宿主自动把服务重新拉起：先把服务 exe 改名让位（DLL/快捷方式再启动只会找不到文件），
+    // 再停掉仍在运行的服务进程；否则清理片刻间服务被重启，安装目录就移不进回收站也改不了名。
+    let server_exe = dir.join("zime-server.exe");
+    if server_exe.is_file() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let parked_exe = dir.join(format!("zime-server.exe.old.{}", stamp));
+        let _ = fs::rename(&server_exe, &parked_exe);
     }
     zime_reg::stop_server();
     let mut ok = move_to_recycle_bin(dir);

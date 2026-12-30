@@ -836,3 +836,17 @@ Emoji 候选形态：旧版会把 emoji 混进首页候选槽（`a` 首页第 5 
   - `diag_flip.py`：翻页淡入稳定帧与满不透明参考帧零差异；隐藏淡出后窗口隐藏；
   - `server.log` 无 `WINP present failed`。
 - **验证**：宿主 `cargo test --release --workspace` **249/0**（16 个测试程序）；`tools/regress.py --no-ui` **387/387**（升级前、安装后各跑）；引擎未改（0.1.5，137/0 基线不变）；安装包 `dist/Zime-2.0.3-setup.exe` 78,821,484 字节，SHA-256 `d6667b1f2774aa7141d729f80c461c7a3fc48cc02be17c12d0d007289a19c42e`；`--no-build` 重打逐字节一致；`/S /UPDATE` 静默覆盖安装后 `zime-server.exe` sha256 `a78cf870ac54f8ff5b53f84d4776044968fdee8542d1b08e5df6acb7e847c6cd`、`engine/data/manifest.bin` `5f7b66bd…`、握手 `OK 5 zime-server-2.0.3`。
+
+## 29. 32 位宿主（WPS）输入支持（2026-12-30，宿主 2.0.4 / 引擎 0.1.5）
+
+- **用户反馈**：「在 WPS 里不可用，打不出拼音来，怎么切换都是英文输出」。
+- **根因**：WPS 为 32 位进程（本机 6 个 `wps.exe` 进程均为 32 位映像）；TSF 组件按 `CLSID\InprocServer32` 查找，32 位进程读取 32 位注册表视图（`HKLM\SOFTWARE\WOW6432Node\Classes\CLSID\{…}`），而此前只在 64 位视图登记，32 位宿主找不到组件，切换后不进入 Zime 输入态、只能输出英文。CTF 的 LanguageProfile/Category 与用户输入法列表由 64 位 `register_tip` 写入后系统自动镜像到 `WOW6432Node`，只需补 CLSID/InprocServer32。
+- **改动**：
+  - `tools/pack.py`：新增 `i686-pc-windows-msvc` 目标构建 `zime_tsf_probe.dll`（PE machine `0x14c`，437,760 字节 / SHA-256 `017b587a14432e0a3d083e0cf6e922f9a02c423ed8c79e6dc720d13dd669bf74`），写入载荷 `x86\zime_tsf_probe.dll`；载荷 21 个文件，169.4 MB → 74.7 MB；
+  - `crates/zime-reg/src/lib.rs`：新增 `register_tip_x86`（`RegCreateKeyExW(..., KEY_WRITE | KEY_WOW64_32KEY)` 写 32 位视图默认值 = x86 DLL 绝对路径、`ThreadingModel=Apartment`）、`write_raw_ex`（透传 `REG_SAM_FLAGS`）、`x86_dll_for`、`registered_dll_path_x86`；`register_tip` 尾部检测同目录 `x86\zime_tsf_probe.dll` 存在即登记；`unregister_tip` 增 `delete_tree_x86`（把 `Software\Classes\…` 映射为物理键 `Software\Classes\WOW6432Node\…` 后复用 `delete_tree`）；新增单测 `x86_dll_lives_under_x86_subdir`；
+  - `crates/zime-setup/src/main.rs`：控制台与 GUI 安装均校验 `x86\zime_tsf_probe.dll` 并入自检列表；`uninstall_files` 在 `stop_server` 前先把 `zime-server.exe` 改名为 `zime-server.exe.old.<unix秒>`，防止宿主自动拉起服务导致安装目录移不进回收站；
+  - `crates/zime-ctl/src/main.rs`：`deploy`/`install` 同步 x86 DLL（`copy_x86_to_dev`），`uninstall` 一并删除，`status` 输出「32 位注册」路径。
+- **验证**：
+  - 宿主 `cargo test --release --workspace` **250/0**；`tools/regress.py --no-ui` **387/387**（装前装后各一次）；引擎未改（0.1.5，`manifest.bin` `5f7b66bd…` 不变）；
+  - 安装包 `dist/Zime-2.0.4-setup.exe` 79,042,877 字节，SHA-256 `667a4da9f67772c23e0603cb7af4c88efe3a11659058d13ff5e3c259d492bfdd`；`--no-build` 重打逐字节一致；`/S /UPDATE` 后 64/32 位 `InprocServer32` 分别指向 `C:\Program Files\Zime\zime_tsf_probe.dll`（528,896 字节，`5de3fd10…`）与 `C:\Program Files\Zime\x86\zime_tsf_probe.dll`（`ThreadingModel=Apartment`），安装文件与载荷逐字节一致，服务正常启动（PID 38556）；
+  - 删除 32 位 CLSID 后重跑安装器可写回；卸载后两个视图 CLSID 均无残留、安装目录成功移走；32 位 PowerShell 进程 `CoCreateInstance` 加载 x86 DLL 成功；32 位进程经 `TF_PROFILETYPE_INPUTPROCESSOR` 激活后加载已安装的 x86 DLL；服务日志有 32 位 WPS 进程（pid 30880）`IMEACTIVE on=1` 记录；真实 WPS 中按键上屏需重启 WPS 后复测。

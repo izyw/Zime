@@ -13,8 +13,9 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW,
-    RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, KEY_WRITE,
-    REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, KEY_WOW64_32KEY,
+    KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
+    RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
 use windows::Win32::UI::TextServices::{
     ITfCategoryMgr, ITfInputProcessorProfileMgr, ITfTextInputProcessor,
@@ -297,8 +298,20 @@ fn write_raw(
     root: HKEY,
     subkey: &str,
     name: Option<&str>,
-    ty: windows::Win32::System::Registry::REG_VALUE_TYPE,
+    ty: REG_VALUE_TYPE,
     data: Option<Vec<u8>>,
+) -> Result<(), String> {
+    write_raw_ex(root, subkey, name, ty, data, KEY_WRITE)
+}
+
+/// 带注册表视图标志的写入：`flags` 传 `KEY_WOW64_32KEY` 时落到 32 位视图（WOW6432Node）。
+fn write_raw_ex(
+    root: HKEY,
+    subkey: &str,
+    name: Option<&str>,
+    ty: REG_VALUE_TYPE,
+    data: Option<Vec<u8>>,
+    flags: REG_SAM_FLAGS,
 ) -> Result<(), String> {
     let sub = wide0(subkey);
     let mut hkey = HKEY::default();
@@ -309,7 +322,7 @@ fn write_raw(
             Some(0),
             None,
             REG_OPTION_NON_VOLATILE,
-            KEY_WRITE,
+            flags,
             None,
             &mut hkey,
             None,
@@ -400,7 +413,73 @@ pub fn register_tip(dll: &Path) -> Result<(), String> {
     write_profile_icon(dll);
 
     // 加入当前用户的输入法列表，否则 Win+空格 里根本没有这个条目
-    install_layout_or_tip(true)
+    install_layout_or_tip(true)?;
+
+    // 32 位宿主（32 位 WPS / Office 等）读 32 位注册表视图里的 CLSID：
+    // 同目录下带 `x86\zime_tsf_probe.dll` 就一并登记；没有则跳过（开发期 dev 目录不带 x86）。
+    let x86 = x86_dll_for(dll);
+    if x86.is_file() {
+        register_tip_x86(&x86)?;
+    }
+    Ok(())
+}
+
+/// 32 位宿主 DLL 的约定位置：与 64 位 DLL 同目录的 `x86\zime_tsf_probe.dll`。
+pub fn x86_dll_for(dll: &Path) -> PathBuf {
+    match dll.parent() {
+        Some(d) => d.join("x86").join("zime_tsf_probe.dll"),
+        None => PathBuf::from("x86").join("zime_tsf_probe.dll"),
+    }
+}
+
+/// 登记 32 位宿主用的 TSF 类：写 32 位注册表视图（WOW6432Node）下的 `CLSID\{…}` 与
+/// `InprocServer32`，指向 x86 版 DLL。32 位进程无法加载 64 位 DLL，缺这一项时
+/// 32 位程序（32 位 WPS 等）切到 Zime 也只会打出英文。
+/// CTF 的 LanguageProfile 与用户输入法列表由 64 位视图的 `register_tip` 写入并由系统镜像，无需重复。
+pub fn register_tip_x86(dll_x86: &Path) -> Result<(), String> {
+    let dll_str = dll_x86.to_string_lossy().to_string();
+    let clsid_sub = format!("Software\\Classes\\CLSID\\{}", CLSID_TIP_STR);
+    let flags = KEY_WRITE | KEY_WOW64_32KEY;
+    write_raw_ex(
+        HKEY_LOCAL_MACHINE,
+        &clsid_sub,
+        None,
+        REG_SZ,
+        Some(string_bytes("Zime TSF Text Service")),
+        flags,
+    )?;
+    let inproc = format!("{}\\InprocServer32", clsid_sub);
+    write_raw_ex(
+        HKEY_LOCAL_MACHINE,
+        &inproc,
+        None,
+        REG_SZ,
+        Some(string_bytes(&dll_str)),
+        flags,
+    )?;
+    write_raw_ex(
+        HKEY_LOCAL_MACHINE,
+        &inproc,
+        Some("ThreadingModel"),
+        REG_SZ,
+        Some(string_bytes("Apartment")),
+        flags,
+    )?;
+    Ok(())
+}
+
+/// 删除 32 位注册表视图（WOW6432Node）下的键树。64 位进程没有 WOW64 重定向，
+/// 把 `Software\…` 映射到 `Software\WOW6432Node\…` 的物理路径后交给同一个删除函数，
+/// 这样默认值、子键和键本身都会一次删干净。
+fn delete_tree_x86(root: HKEY, subkey: &str) -> Result<(), String> {
+    let physical = if let Some(rest) = subkey.strip_prefix("Software\\Classes\\") {
+        format!("Software\\Classes\\WOW6432Node\\{}", rest)
+    } else if let Some(rest) = subkey.strip_prefix("Software\\") {
+        format!("Software\\WOW6432Node\\{}", rest)
+    } else {
+        format!("Software\\WOW6432Node\\{}", subkey)
+    };
+    delete_tree(root, &physical)
 }
 
 /// 任务栏 / 托盘输入法指示器图标：CTF 从
@@ -511,6 +590,7 @@ pub fn unregister_tip() {
     }
     let clsid_sub = format!("Software\\Classes\\CLSID\\{}", CLSID_TIP_STR);
     let _ = delete_tree(HKEY_LOCAL_MACHINE, &clsid_sub);
+    let _ = delete_tree_x86(HKEY_LOCAL_MACHINE, &clsid_sub);
 }
 
 /// 读 InprocServer32 的默认值，核对注册表确实指到我们部署的文件。
@@ -531,6 +611,50 @@ pub fn registered_dll_path() -> Option<String> {
             Some(&mut size),
         )
     };
+    if st == ERROR_SUCCESS {
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..n]))
+    } else {
+        None
+    }
+}
+
+/// 读 32 位注册表视图里 InprocServer32 的默认值（32 位宿主进程实际加载的 DLL）。
+pub fn registered_dll_path_x86() -> Option<String> {
+    use windows::Win32::System::Registry::KEY_READ;
+    let sub = wide0(&format!(
+        "Software\\Classes\\CLSID\\{}\\InprocServer32",
+        CLSID_TIP_STR
+    ));
+    let mut hkey = HKEY::default();
+    let err = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(sub.as_ptr()),
+            Some(0),
+            KEY_READ | KEY_WOW64_32KEY,
+            &mut hkey,
+        )
+    };
+    if err != ERROR_SUCCESS {
+        return None;
+    }
+    let mut buf = [0u16; 1024];
+    let mut size = (buf.len() * 2) as u32;
+    let st = unsafe {
+        RegGetValueW(
+            hkey,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+            Some(&mut size),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
     if st == ERROR_SUCCESS {
         let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         Some(String::from_utf16_lossy(&buf[..n]))
@@ -818,6 +942,15 @@ mod version_tests {
         assert_eq!(display_version_of("2.10.3"), "2.10.3");
         assert_eq!(display_version_of("1.2.0-rc.1"), "1.2-rc.1");
         assert_eq!(display_version_of("1.2.1-beta.2"), "1.2.1-beta.2");
+    }
+
+    #[test]
+    fn x86_dll_lives_under_x86_subdir() {
+        let dll = Path::new(r"C:\Program Files\Zime\zime_tsf_probe.dll");
+        assert_eq!(
+            x86_dll_for(dll),
+            PathBuf::from(r"C:\Program Files\Zime\x86\zime_tsf_probe.dll")
+        );
     }
 
     #[test]

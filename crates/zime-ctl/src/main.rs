@@ -9,7 +9,7 @@
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use zime_reg::{
     install_layout_or_tip, is_registered, registered_dll_path, PROFILE_DESC,
@@ -93,6 +93,18 @@ fn copy_to_dev(src: &PathBuf, dst: &PathBuf) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+/// 源 DLL 同目录若带 `x86\zime_tsf_probe.dll`（安装布局），同步部署到 dev\x86 供 32 位宿主加载。
+fn copy_x86_to_dev(src: &Path) -> Result<(), String> {
+    let x86_src = zime_reg::x86_dll_for(src);
+    if !x86_src.is_file() {
+        return Ok(());
+    }
+    let dst = zime_reg::x86_dll_for(&dev_dll_path());
+    copy_to_dev(&x86_src, &dst)?;
+    println!("已更新 32 位 DLL：{}", dst.display());
+    Ok(())
 }
 
 fn dev_dir() -> PathBuf {
@@ -191,8 +203,9 @@ fn deploy(src_arg: Option<String>) -> Result<(), String> {
     } else {
         println!("未找到 {}，跳过服务更新。", server_src.display());
     }
-    // 2) TSF DLL
+    // 2) TSF DLL（64 位 + 同目录 x86 子目录里的 32 位）
     copy_to_dev(&src, &dst)?;
+    copy_x86_to_dev(&src)?;
     // 3) 核验
     let meta = fs::metadata(&dst).map_err(|e| format!("读取 {} 失败: {}", dst.display(), e))?;
     println!(
@@ -271,6 +284,7 @@ fn install(src_arg: Option<String>) -> Result<(), String> {
     let src = resolve_src(src_arg)?;
     let dst = dev_dll_path();
     copy_to_dev(&src, &dst)?;
+    copy_x86_to_dev(&src)?;
     zime_reg::register_tip(&dst)?;
     println!("已注册：{}", dst.display());
     println!("已加入当前用户的输入法列表。");
@@ -284,6 +298,10 @@ fn install(src_arg: Option<String>) -> Result<(), String> {
 fn uninstall() -> Result<(), String> {
     zime_reg::unregister_tip();
     let dll = dev_dll_path();
+    let x86 = zime_reg::x86_dll_for(&dll);
+    if x86.is_file() {
+        let _ = fs::remove_file(&x86);
+    }
     if dll.is_file() {
         if let Err(e) = fs::remove_file(&dll) {
             println!("已撤销注册；DLL 仍被占用未删除（{}）：{}", dll.display(), e);
@@ -315,6 +333,10 @@ fn status() {
             None => "HKLM Software\\Classes\\CLSID 无记录".to_string(),
         }
     );
+    match zime_reg::registered_dll_path_x86() {
+        Some(p) => println!("32 位注册：{}", p),
+        None => println!("32 位注册：未登记（32 位程序不会加载 Zime）"),
+    }
     println!("Profile：{} / zh-CN", PROFILE_DESC);
     let srv = dev_server_path();
     println!(

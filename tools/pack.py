@@ -92,6 +92,14 @@ def build(profile: str):
     r = subprocess.run(cmd, cwd=str(ROOT))
     if r.returncode != 0:
         sys.exit("编译失败")
+    # 32 位 TSF DLL（32 位 WPS / Office 等宿主加载）：需要 rustup target add i686-pc-windows-msvc
+    x86 = ["cargo", "build", "--target", "i686-pc-windows-msvc", "-p", "zime-tsf-probe"]
+    if profile == "release":
+        x86.insert(2, "--release")
+    print("[build]", " ".join(x86))
+    r = subprocess.run(x86, cwd=str(ROOT))
+    if r.returncode != 0:
+        sys.exit("32 位 DLL 编译失败（先执行 rustup target add i686-pc-windows-msvc）")
 
 
 def _clean_stage(stage: pathlib.Path):
@@ -130,6 +138,13 @@ def collect(stage: pathlib.Path, profile: str, engine_data: pathlib.Path):
         if not src.is_file():
             sys.exit(f"缺少文件：{src}")
         shutil.copy2(src, stage / name)
+
+    # 32 位 TSF DLL 放载荷的 x86/ 子目录（安装器一并解压并按 32 位视图注册）
+    x86_dll = ROOT / "target" / "i686-pc-windows-msvc" / profile / "zime_tsf_probe.dll"
+    if not x86_dll.is_file():
+        sys.exit(f"缺少 32 位 DLL：{x86_dll}")
+    (stage / "x86").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(x86_dll, stage / "x86" / "zime_tsf_probe.dll")
 
     # README 进载荷前做自引用脱敏（见 sanitize_readme），统一 LF 换行保证可复现
     readme = ROOT / "README.md"

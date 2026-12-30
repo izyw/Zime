@@ -1,6 +1,28 @@
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `2.0.3`，对外显示 `V2.0.3`；默认末段 +1、逢 9 进位并让末段回到 1，如 1.6.9 → 1.7.1；大版本里程碑可按用户指定取整百，如 2.0.0）。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `2.0.4`，对外显示 `V2.0.4`；默认末段 +1、逢 9 进位并让末段回到 1，如 1.6.9 → 1.7.1；大版本里程碑可按用户指定取整百，如 2.0.0）。
+
+## [V2.0.4] — 2026-12-30
+
+**32 位程序输入支持（宿主 2.0.3 → 2.0.4，引擎 0.1.5 不变）**：针对反馈「在 WPS 里不可用，打不出拼音，怎么切换都是英文输出」。
+
+- **根因**：WPS 为 32 位程序，而 Zime 此前只在 64 位注册表视图登记 TSF 组件（`HKLM\SOFTWARE\Classes\CLSID\{8E8E…}\InprocServer32` 仅 64 位视图有键），32 位宿主进程查找组件失败，切换后不进入 Zime 输入态，只能输出英文。
+- **32 位 TSF 组件随包分发（`tools/pack.py`）**：构建 `i686-pc-windows-msvc` 目标下的 `zime_tsf_probe.dll`（PE machine `0x14c`，437,760 字节），写入载荷 `x86\zime_tsf_probe.dll`；载荷 21 个文件，压缩前 169.4 MB → 压缩后 74.7 MB，安装器 exe 0.72 MB。
+- **注册/反注册（`crates/zime-reg/src/lib.rs`）**：
+  - 新增 `register_tip_x86`：64 位进程以 `RegCreateKeyExW(..., KEY_WRITE | KEY_WOW64_32KEY)` 写 32 位视图 `Software\Classes\CLSID\{8E8E…}\InprocServer32`（默认值 = `x86\zime_tsf_probe.dll` 绝对路径、`ThreadingModel=Apartment`）；`register_tip` 尾部检测同目录 `x86\zime_tsf_probe.dll` 存在即登记（开发期无该文件的目录自动跳过）；`write_raw` 拆出 `write_raw_ex` 支持透传 `REG_SAM_FLAGS`；
+  - `unregister_tip` 增 `delete_tree_x86`：把 `Software\Classes\…` 映射为物理键 `Software\Classes\WOW6432Node\…` 后复用 `delete_tree`（`RegDeleteTreeW`），卸载后 32 位视图 CLSID 无残留；新增 `registered_dll_path_x86` 供状态查询；
+  - 新增单测 `x86_dll_lives_under_x86_subdir`；CTF LanguageProfile/Category 与用户输入法列表由 64 位注册写入后系统自动镜像到 `WOW6432Node`，无需重复写。
+- **安装器与部署工具**：
+  - `crates/zime-setup/src/main.rs`：控制台与 GUI 安装流程均校验 `x86\zime_tsf_probe.dll` 存在并纳入安装自检列表，缺文件即报错退出；
+  - 卸载修复：`uninstall_files` 在 `stop_server` 前先把 `zime-server.exe` 改名为 `zime-server.exe.old.<unix秒>`，防止清理期间加载着 DLL 的宿主自动把服务拉起导致安装目录移不进回收站（此前卸载退出码 1、目录残留）；
+  - `crates/zime-ctl/src/main.rs`：`deploy`/`install` 同步 `x86\zime_tsf_probe.dll`，`uninstall` 一并删除，`status` 增加「32 位注册」路径显示。
+- **验证**：
+  - 宿主 `cargo test --release --workspace` **250/0**（含新增单测）；`tools/regress.py --no-ui` **387/387**（装前装后各一次）；引擎未改（0.1.5，`manifest.bin` `5f7b66bd…` 不变）；
+  - `Zime-2.0.4-setup.exe`（79,042,877 字节）`--no-build` 重打逐字节一致；`/S /UPDATE` 静默安装后 64 位与 32 位 `InprocServer32` 分别指向 `C:\Program Files\Zime\zime_tsf_probe.dll` 与 `C:\Program Files\Zime\x86\zime_tsf_probe.dll`（`ThreadingModel=Apartment`），安装文件与载荷逐字节一致，服务正常启动（PID 38556）；
+  - 删除 32 位 CLSID 后重跑安装器可重新写回；卸载后两个注册表视图均无 CLSID 残留、安装目录成功移走（被占用时改名为 `Zime.old.<stamp>` 入重启删除队列）；
+  - 32 位 PowerShell 进程 `CoCreateInstance` 成功加载 `C:\Program Files\Zime\x86\zime_tsf_probe.dll`；32 位进程经 `TF_PROFILETYPE_INPUTPROCESSOR` 激活后加载该 DLL；服务日志有 32 位 WPS 进程 `IMEACTIVE on=1` 记录；真实 WPS 中的按键上屏需重启 WPS 后复测。
+  - 组件哈希：`zime_tsf_probe.dll`（x64）528,896 字节 `5de3fd10f152b0fa9f12af65a666f8be99b3353808ddb6986bf606a6f87ad46c`；`x86\zime_tsf_probe.dll` 437,760 字节 `017b587a14432e0a3d083e0cf6e922f9a02c423ed8c79e6dc720d13dd669bf74`；`zime-server.exe` 3,229,696 字节 `580faaf69173abfeab3dea847becdc1fb13ea8652ffade4dcde691f93a41b38e`。
+安装包 `Zime-2.0.4-setup.exe`（79,042,877 字节，SHA-256 `667a4da9f67772c23e0603cb7af4c88efe3a11659058d13ff5e3c259d492bfdd`）。
 
 ## [V2.0.3] — 2026-12-30
 
