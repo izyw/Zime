@@ -7043,6 +7043,34 @@ fn handle_line(line: &str) -> (String, bool) {
                 None => ("ERR badarg\n".to_string(), false),
             }
         }
+        // PRED <x> <y> <sink> <hexword>...：空拼音联想展示（探针侧算好候选，服务只负责画窗）
+        "PRED" => {
+            let raw_x: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let raw_y: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let sink: isize = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let mut words: Vec<String> = Vec::new();
+            while let Some(h) = it.next() {
+                if let Some(w) = hex_decode(h) {
+                    if !w.is_empty() {
+                        words.push(w);
+                    }
+                }
+            }
+            if words.is_empty() {
+                ("OK pred 0\n".to_string(), false)
+            } else {
+                if sink != 0 {
+                    LAST_SINK.store(sink, Ordering::SeqCst);
+                }
+                let (x, y) = sane_cand_pos(raw_x, raw_y);
+                let n = words.len();
+                log(&format!("PRED n={} sink={} first={:?}", n, sink, words.first().map(|s| s.as_str()).unwrap_or("")));
+                window::show(Arc::from(""), Arc::new(words), x, y, None, 0, true, sink);
+                bar_set(cached_status());
+                bar::note_input();
+                (format!("OK pred {}\n", n), false)
+            }
+        }
         // FLIP <+1|-1>：翻页并更新候选窗 → LIST <n> <hex1> ...
         "FLIP" => {
             let t_all = std::time::Instant::now();

@@ -9,7 +9,9 @@
 #![allow(non_snake_case)]
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::rc::Rc;
 use std::mem::{zeroed, ManuallyDrop};
 use std::ptr;
 
@@ -254,6 +256,13 @@ thread_local! {
 thread_local! {
     /// 前文读取探针节流（1.5s 一次，仅用于 MVP 采样）。
     static CTX_PROBE_LAST: std::cell::Cell<Option<std::time::Instant>> = std::cell::Cell::new(None);
+}
+
+thread_local! {
+    /// 空输入联想：当前展示的候选词（探针保存，点击 WM_ZIME_CLICK 时用）。
+    static PRED_CANDS: RefCell<Vec<String>> = RefCell::new(Vec::new());
+    /// 高置信 next-word 表（`%LOCALAPPDATA%\Zime\predict.tsv`，按需加载一次）。
+    static PRED_TABLE: RefCell<Option<Rc<HashMap<String, Vec<String>>>>> = RefCell::new(None);
 }
 
 /// 相对当前按键起点的毫秒数（无起点时返回 -1）。
@@ -652,6 +661,13 @@ unsafe extern "system" fn sink_wndproc(
         if let Some(context) = ctx {
             if !empty {
                 commit_candidate(&context, idx);
+            } else {
+                let text = PRED_CANDS.with(|c| c.borrow().get(idx as usize).cloned());
+                if let Some(text) = text {
+                    PRED_CANDS.with(|c| c.borrow_mut().clear());
+                    log(&format!("  click prediction idx={} len={}", idx, text.chars().count()));
+                    request_edit(&context, Action::Commit(text));
+                }
             }
         }
         return windows::Win32::Foundation::LRESULT(0);
@@ -1785,8 +1801,131 @@ fn push_candidates(spelling: &str, x: i32, y: i32, cx: Option<i32>) -> Option<Ve
     parse_list(&resp)
 }
 
+fn zime_local_dir() -> std::path::PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("Zime")
+}
+
+/// 独立开关：config.ini 的 `predict=1/true/on/yes` 开启（默认关）。
+fn predict_enabled() -> bool {
+    let p = zime_local_dir().join("config.ini");
+    std::fs::read_to_string(p)
+        .ok()
+        .map(|s| {
+            s.lines().any(|l| {
+                l.strip_prefix("predict=").map(|v| {
+                    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes")
+                }).unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// 敏感窗口禁用：焦点控件带 ES_PASSWORD 样式（密码框）时不联想。
+fn is_sensitive_focus() -> bool {
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW, GetWindowThreadProcessId,
+            GUITHREADINFO, GWL_STYLE,
+        };
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            return true;
+        }
+        let mut gti = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        let tid = GetWindowThreadProcessId(fg, None);
+        if tid != 0 && GetGUIThreadInfo(tid, &mut gti).is_ok() && !gti.hwndFocus.is_invalid() {
+            let style = GetWindowLongPtrW(gti.hwndFocus, GWL_STYLE) as u64;
+            if style & 0x20 != 0 {
+                return true;
+            }
+        }
+        let style = GetWindowLongPtrW(fg, GWL_STYLE) as u64;
+        style & 0x20 != 0
+    }
+}
+
+fn pred_table() -> Option<Rc<HashMap<String, Vec<String>>>> {
+    PRED_TABLE.with(|cell| {
+        if cell.borrow().is_none() {
+            let p = zime_local_dir().join("predict.tsv");
+            let mut map = HashMap::new();
+            if let Ok(raw) = std::fs::read_to_string(p) {
+                for line in raw.lines() {
+                    let cols: Vec<&str> = line.split('\t').collect();
+                    if cols.len() >= 2 && !cols[0].is_empty() {
+                        map.insert(cols[0].to_string(), cols[1..].iter().map(|s| s.to_string()).collect());
+                    }
+                }
+            }
+            *cell.borrow_mut() = Some(Rc::new(map));
+        }
+        cell.borrow().clone()
+    })
+}
+
+/// 拼音缓冲为空时，按光标前文查高置信 trigram 表并让服务端在候选栏尾部展示 1~3 条联想。
+fn maybe_show_predictions(context: &ITfContext, ec: u32, range: Option<&ITfRange>) {
+    if !predict_enabled() || is_sensitive_focus() {
+        return;
+    }
+    let Some(table) = pred_table() else { return; };
+    if table.is_empty() {
+        return;
+    }
+    let raw = text_before_caret(context, ec, 64);
+    let trimmed = raw.trim_end_matches(|c: char| {
+        c.is_whitespace() || "，。！？；：、,.!?;:".contains(c)
+    });
+    if trimmed.is_empty() {
+        return;
+    }
+    let chars: Vec<(usize, char)> = trimmed.char_indices().collect();
+    let start_i = chars.len().saturating_sub(12);
+    let mut found: Option<Vec<String>> = None;
+    for idx in start_i..chars.len() {
+        let suffix = &trimmed[chars[idx].0..];
+        if let Some(v) = table.get(suffix) {
+            found = Some(v.clone());
+            break;
+        }
+    }
+    let Some(sugs) = found else { return; };
+    let sink = ensure_sink_window();
+    if sink == 0 {
+        return;
+    }
+    let (x, y, _cx) = match range {
+        Some(r) => place_caret_end(context, ec, r),
+        None => {
+            let (px, py) = caret_fallback();
+            (px, py, None)
+        }
+    };
+    if !valid_point(x, y) {
+        return;
+    }
+    let mut cmd = format!("PRED {} {} {}", x, y, sink);
+    for w in &sugs {
+        cmd.push(' ');
+        cmd.push_str(&hex_encode(w));
+    }
+    cmd.push('\n');
+    let resp = server_request(&cmd);
+    if resp.as_deref().map(|r| r.starts_with("OK pred")).unwrap_or(false) {
+        PRED_CANDS.with(|c| *c.borrow_mut() = sugs.clone());
+        log(&format!("  pred shown n={}", sugs.len()));
+    }
+}
+
 /// 收起候选窗。
 fn hide_candidates() {
+    PRED_CANDS.with(|c| c.borrow_mut().clear());
     let _ = server_request("HIDE\n");
 }
 
@@ -2763,6 +2902,9 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                     ms(t_endc, t1),
                     ms(t0, t1)
                 ));
+            }
+            if is_plain_commit {
+                maybe_show_predictions(&context, ec, after_range.as_ref());
             }
             log("  Commit ok");
             Ok(())
