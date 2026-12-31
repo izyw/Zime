@@ -4,11 +4,10 @@
 //! 数据文件不存在时本模块完全不参与，行为与旧版一致。
 
 use std::collections::HashMap;
-use std::fs::File;
 use std::path::Path;
+use crate::data::{open_map, read_text_opt};
 
 use memmap2::Mmap;
-use serde_json::Value;
 
 use crate::data::map_readonly;
 use crate::pipeline::ScoredCandidate;
@@ -95,10 +94,37 @@ fn read_varint64(buf: &[u8], pos: &mut usize) -> u64 {
     }
 }
 
+
+fn json_value_part<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
+    let pat = format!("\"{}\"", key);
+    let i = raw.find(&pat)? + pat.len();
+    let rest = &raw[i..];
+    let j = rest.find(':')?;
+    Some(&rest[j + 1..])
+}
+
+fn json_f64(raw: &str, key: &str) -> Option<f64> {
+    let s = json_value_part(raw, key)?.trim_start();
+    let end = s
+        .find(|c: char| !(c.is_ascii_digit() || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E'))
+        .unwrap_or(s.len());
+    s[..end].parse().ok()
+}
+
+fn json_u32(raw: &str, key: &str) -> Option<u32> {
+    json_f64(raw, key).map(|x| x as u32)
+}
+
+fn json_f64_array(raw: &str, key: &str) -> Option<Vec<f64>> {
+    let s = json_value_part(raw, key)?.trim_start();
+    let s = s.strip_prefix('[')?;
+    let end = s.find(']')?;
+    s[..end].split(',').map(|t| t.trim().parse::<f64>().ok()).collect()
+}
+
 impl RerankModel {
     fn load(char_bin: &Path, char_json: &Path, word_bin: &Path) -> Option<RerankModel> {
-        let file = File::open(char_bin).ok()?;
-        let map = map_readonly(&file).ok()?;
+        let map = open_map(char_bin)?;
         if map.len() < 32 || &map[0..8] != CMAGIC {
             return None;
         }
@@ -129,8 +155,7 @@ impl RerankModel {
             return None;
         }
 
-        let wfile = File::open(word_bin).ok()?;
-        let wmap = map_readonly(&wfile).ok()?;
+        let wmap = open_map(word_bin)?;
         if wmap.len() < 32 || &wmap[0..8] != WMAGIC {
             return None;
         }
@@ -169,14 +194,10 @@ impl RerankModel {
             return None;
         }
 
-        let raw = std::fs::read_to_string(char_json).ok()?;
-        let v: Value = serde_json::from_str(&raw).ok()?;
-        let nums = |key: &str| -> Option<Vec<f64>> {
-            v.get(key)?.as_array()?.iter().map(|x| x.as_f64()).collect()
-        };
-        let mean = nums("mean")?;
-        let scale = nums("scale")?;
-        let coef = nums("coef")?;
+        let raw = read_text_opt(char_json)?;
+        let mean = json_f64_array(&raw, "mean")?;
+        let scale = json_f64_array(&raw, "scale")?;
+        let coef = json_f64_array(&raw, "coef")?;
         if mean.len() != DIM || scale.len() != DIM || coef.len() != DIM {
             return None;
         }
@@ -205,14 +226,14 @@ impl RerankModel {
             n_wtri,
             vocab,
             max_word_len,
-            threshold_syllables: v.get("threshold_syllables")?.as_u64()? as u32,
-            beam_width: v.get("beam_width")?.as_u64()? as u32,
-            nbest_full: v.get("nbest_full")?.as_u64()? as u32,
-            gate_margin: v.get("gate_margin").and_then(|x| x.as_f64()).unwrap_or(0.0),
+            threshold_syllables: json_u32(&raw, "threshold_syllables")?,
+            beam_width: json_u32(&raw, "beam_width")?,
+            nbest_full: json_u32(&raw, "nbest_full")?,
+            gate_margin: json_f64(&raw, "gate_margin").unwrap_or(0.0),
             mean,
             scale,
             coef,
-            intercept: v.get("intercept")?.as_f64()?,
+            intercept: json_f64(&raw, "intercept")?,
         })
     }
 

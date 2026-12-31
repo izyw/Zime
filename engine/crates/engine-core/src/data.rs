@@ -733,6 +733,15 @@ pub(crate) fn map_readonly(file: &File) -> std::io::Result<Mmap> {
     unsafe { Mmap::map(file) }
 }
 
+pub(crate) fn open_map(path: &Path) -> Option<Mmap> {
+    let file = File::open(path).ok()?;
+    map_readonly(&file).ok()
+}
+
+pub(crate) fn read_text_opt(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path).ok()
+}
+
 impl Workspace {
     pub fn open(data_dir: &Path) -> Result<Workspace, OpenError> {
         Self::open_with(data_dir, WorkspaceOptions::default())
