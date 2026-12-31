@@ -260,7 +260,7 @@ thread_local! {
 
 thread_local! {
     /// 高置信 next-word 表（`%LOCALAPPDATA%\Zime\predict.tsv`，按需加载一次）。
-    static PRED_TABLE: RefCell<Option<Rc<HashMap<String, Vec<String>>>>> = RefCell::new(None);
+    static PRED_TABLE: RefCell<Option<Rc<HashMap<String, Vec<(String, String)>>>>> = RefCell::new(None);
 }
 
 /// 相对当前按键起点的毫秒数（无起点时返回 -1）。
@@ -1781,7 +1781,7 @@ fn server_translate(spelling: &str, index: usize) -> Option<Trans> {
 
 /// 让服务计算候选并弹出候选窗（位置为预编辑串左下角的屏幕坐标），返回候选列表。
 /// 让服务算候选并把候选窗弹到预编辑串下方。
-fn push_candidates(spelling: &str, x: i32, y: i32, cx: Option<i32>, pred: &[String]) -> Option<Vec<String>> {
+fn push_candidates(spelling: &str, x: i32, y: i32, cx: Option<i32>, pred: &[(String, String)]) -> Option<Vec<String>> {
     let sink = ensure_sink_window();
     // 第 5 个参数是预编辑串水平中心（单行形态对齐首选项用）；量不到时省略，服务端回落旧行为
     let mut cmd = match cx {
@@ -1791,9 +1791,11 @@ fn push_candidates(spelling: &str, x: i32, y: i32, cx: Option<i32>, pred: &[Stri
     if !pred.is_empty() {
         cmd.pop(); // 去掉换行，追加上下文预测词
         cmd.push_str(" P");
-        for w in pred {
+        for (w, py) in pred {
             cmd.push(' ');
             cmd.push_str(&hex_encode(w));
+            cmd.push(' ');
+            cmd.push_str(&hex_encode(py));
         }
         cmd.push('\n');
     }
@@ -1934,7 +1936,7 @@ fn is_sensitive_focus() -> bool {
     }
 }
 
-fn pred_table() -> Option<Rc<HashMap<String, Vec<String>>>> {
+fn pred_table() -> Option<Rc<HashMap<String, Vec<(String, String)>>>> {
     PRED_TABLE.with(|cell| {
         if cell.borrow().is_none() {
             let p = zime_local_dir().join("predict.tsv");
@@ -1942,8 +1944,19 @@ fn pred_table() -> Option<Rc<HashMap<String, Vec<String>>>> {
             if let Ok(raw) = std::fs::read_to_string(p) {
                 for line in raw.lines() {
                     let cols: Vec<&str> = line.split('\t').collect();
-                    if cols.len() >= 2 && !cols[0].is_empty() {
-                        map.insert(cols[0].to_string(), cols[1..].iter().map(|s| s.to_string()).collect());
+                    if cols.len() < 2 || cols[0].is_empty() {
+                        continue;
+                    }
+                    let mut items: Vec<(String, String)> = Vec::new();
+                    for c in &cols[1..] {
+                        if let Some((w, py)) = c.split_once(':') {
+                            if !w.is_empty() && !py.is_empty() {
+                                items.push((w.to_string(), py.to_string()));
+                            }
+                        }
+                    }
+                    if !items.is_empty() {
+                        map.insert(cols[0].to_string(), items);
                     }
                 }
             }
@@ -1955,7 +1968,7 @@ fn pred_table() -> Option<Rc<HashMap<String, Vec<String>>>> {
 
 /// 输入拼音串时：按光标前文（排除当前预编辑串）查高置信 next-word 表，
 /// 返回 1~3 个预测下一词；服务端把这些词在候选列表中提到的项排到前面。
-fn context_predictions(context: &ITfContext, ec: u32) -> Vec<String> {
+fn context_predictions(context: &ITfContext, ec: u32) -> Vec<(String, String)> {
     if !predict_enabled() || is_sensitive_focus() {
         return Vec::new();
     }
@@ -3326,7 +3339,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
 }
 
 /// 让服务算候选并把候选窗弹到预编辑串下方。
-fn show_candidates_at(spelling: &str, x: i32, y: i32, cx: Option<i32>, pred: &[String]) {
+fn show_candidates_at(spelling: &str, x: i32, y: i32, cx: Option<i32>, pred: &[(String, String)]) {
     match push_candidates(spelling, x, y, cx, pred) {
         Some(list) => {
             log(&format!(

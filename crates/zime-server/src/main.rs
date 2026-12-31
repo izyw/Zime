@@ -1038,7 +1038,7 @@ static LAST_SPELLING: std::sync::LazyLock<Mutex<SharedStr>> =
     std::sync::LazyLock::new(|| Mutex::new(empty_shared()));
 /// 最近一次 CAND 由探针带来的上下文预测词（前文预测的 1~3 个下一词）。
 /// page_items 会把这些词在候选列表中的项提到最前；与 LAST_PAGE/LAST_ITEMS 同步，COMMIT 下标才一致。
-static CTX_PRED: std::sync::LazyLock<Mutex<Vec<String>>> =
+static CTX_PRED: std::sync::LazyLock<Mutex<Vec<(String, String)>>> =
     std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
 /// 最近一次候选窗请求的宿主 sink 窗口句柄（探针隐藏窗口；Shift 组合中上屏原文的投递目标）。
 static LAST_SINK: AtomicIsize = AtomicIsize::new(0);
@@ -3655,6 +3655,28 @@ fn arrange_slots(
     (items, slots, has_sym, extra)
 }
 
+/// 输入串是否匹配预测词的拼音：完整/前缀拼音（yaoq）或简拼（yq / y）。
+fn pinyin_matches(spelling: &str, pinyin: &str) -> bool {
+    let sp = spelling.to_ascii_lowercase();
+    if sp.is_empty() {
+        return false;
+    }
+    let compact: String = pinyin
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if compact.starts_with(&sp) {
+        return true;
+    }
+    let initials: String = pinyin
+        .split_whitespace()
+        .filter_map(|s| s.chars().next())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    !initials.is_empty() && initials.starts_with(&sp)
+}
+
 /// 一页的最终显示候选：首页排序结果 + 注入的人工词（置顶/自定义词库）。
 /// 注入词插在已有置顶词之后（保持「置顶 > 自定义 > 词频 > 原顺序」），其余插在页首之前的第一非置顶位置。
 /// 同时记下每个位置的真实来源（LAST_PAGE）供 COMMIT 精确取词。
@@ -3682,6 +3704,36 @@ fn page_items(spelling: &str, c: &native::Candidates) -> (Arc<Vec<String>>, bool
             }
             items.push(w);
             slots.push(slot);
+        }
+        // 上下文联想（仅首页）：预测词 pinyin 匹配当前输入（全拼前缀/简拼）→ 注入或提前到最前。
+        // 之后按 page_size 裁剪溢出，LAST_PAGE 同步带 PSlot::Inj，COMMIT 下标一致。
+        let pred = CTX_PRED.lock().map(|g| g.clone()).unwrap_or_default();
+        if !pred.is_empty() && !spelling.is_empty() {
+            let mut chosen: Vec<String> = Vec::new();
+            for (w, py) in &pred {
+                if pinyin_matches(spelling, py) && !chosen.iter().any(|x| x == w) {
+                    chosen.push(w.clone());
+                }
+            }
+            if !chosen.is_empty() {
+                let mut front_items: Vec<String> = Vec::with_capacity(chosen.len());
+                let mut front_slots: Vec<PSlot> = Vec::with_capacity(chosen.len());
+                for w in &chosen {
+                    if let Some(pos) = items.iter().position(|x| x == w) {
+                        let w2 = items.remove(pos);
+                        let s2 = slots.remove(pos);
+                        front_items.push(w2);
+                        front_slots.push(s2);
+                    } else {
+                        front_items.push(w.clone());
+                        front_slots.push(PSlot::Inj(w.clone()));
+                    }
+                }
+                front_items.extend(items);
+                front_slots.extend(slots);
+                items = front_items;
+                slots = front_slots;
+            }
         }
         // 注入词（置顶 / 自定义 / 自造词）同样占首页槽位：超出 page_size 的尾部项顺延到溢出页最前面。
         // 不能让首页多出一项——既与「每页 N 个」不符，也会让单行 N 格装不下。
@@ -3785,37 +3837,6 @@ fn page_items(spelling: &str, c: &native::Candidates) -> (Arc<Vec<String>>, bool
                         }
                     }
                 }
-            }
-        }
-    }
-    // 上下文联想：前文预测词若在本页候选中，提到最前；同时重排 slots，保证 COMMIT 按显示下标取词一致
-    let pred = CTX_PRED.lock().map(|g| g.clone()).unwrap_or_default();
-    if !pred.is_empty() && items.len() > 1 {
-        let pairs: Vec<(String, PSlot)> = items.drain(..).zip(slots.drain(..)).collect();
-        let mut order: Vec<usize> = Vec::new();
-        for p in &pred {
-            if let Some(pos) = pairs
-                .iter()
-                .enumerate()
-                .find(|(i, (w, _))| !order.contains(i) && w.as_str() == p.as_str())
-                .map(|(i, _)| i)
-            {
-                order.push(pos);
-            }
-        }
-        if !order.is_empty() {
-            let mut newpairs: Vec<(String, PSlot)> = Vec::with_capacity(pairs.len());
-            for &i in &order {
-                newpairs.push(pairs[i].clone());
-            }
-            for (i, pair) in pairs.into_iter().enumerate() {
-                if !order.contains(&i) {
-                    newpairs.push(pair);
-                }
-            }
-            for (w, sl) in newpairs {
-                items.push(w);
-                slots.push(sl);
             }
         }
     }
@@ -7042,10 +7063,10 @@ fn handle_line(line: &str) -> (String, bool) {
             let raw_x: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
             let raw_y: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
             let sink: isize = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-            // 可选尾部：`<预编辑串中心x>` 和/或 `P <hex预测词>...`
+            // 可选尾部：`<预编辑串中心x>` 和/或 `P <hex词> <hex拼音> ...`（词/拼音成对）
             let rest: Vec<&str> = it.collect();
             let mut raw_cx: Option<i32> = None;
-            let mut pred_words: Vec<String> = Vec::new();
+            let mut pred_words: Vec<(String, String)> = Vec::new();
             let mut k = 0usize;
             if let Some(tok) = rest.get(k) {
                 if *tok != "P" {
@@ -7054,12 +7075,14 @@ fn handle_line(line: &str) -> (String, bool) {
                 }
             }
             if rest.get(k) == Some(&"P") {
-                for h in &rest[k + 1..] {
-                    if let Some(w) = hex_decode(h) {
-                        if !w.is_empty() {
-                            pred_words.push(w);
-                        }
+                let mut j = k + 1;
+                while j + 1 < rest.len() {
+                    let Some(w) = rest.get(j).and_then(|h| hex_decode(h)) else { j += 2; continue; };
+                    let Some(py) = rest.get(j + 1).and_then(|h| hex_decode(h)) else { j += 2; continue; };
+                    if !w.is_empty() && !py.is_empty() {
+                        pred_words.push((w, py));
                     }
+                    j += 2;
                 }
             }
             if sink != 0 {
