@@ -113,7 +113,7 @@ fn apply_option(opts: &mut SessionOptions, key: &str, val: &str) -> Result<(), S
         "nbest" | "nbest_full" => {
             let n: u8 = v.parse().map_err(|_| format!("非法 nbest 值：{v}"))?;
             if !(SessionOptions::MIN_NBEST_FULL..=SessionOptions::MAX_NBEST_FULL).contains(&n) {
-                return Err(format!("nbest={n} 超出 1..=32"));
+                return Err(format!("nbest={n} 超出 1..=64"));
             }
             opts.nbest_full = n;
         }

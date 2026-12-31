@@ -107,7 +107,7 @@ pub struct SessionOptions {
     pub emoji: bool,                  // 默认 false
     pub symbols: bool,                // 精确符号码候选并入流，默认 true；宿主自带符号注入时设 false
     pub show_raw: bool,               // 预编辑显示原始键串（false 时双拼显示规范拼音），默认 false
-    pub nbest_full: u8,               // 完整输入时每条切分路径列出的整句候选数，1..=32，默认 4
+    pub nbest_full: u8,               // 完整输入时每条切分路径列出的整句候选数，1..=64，默认 4
     pub beam_width: u8,               // 词图每层保留的路径束宽，2..=64，默认 8（调大扩整句 n-best 覆盖）
     // 宿主开关（ascii_mode / full_shape / ascii_punct）不进引擎；标点只把上下文传给 punct()
 }
