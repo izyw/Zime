@@ -1823,8 +1823,76 @@ fn predict_enabled() -> bool {
         .unwrap_or(false)
 }
 
+fn foreground_process_name() -> String {
+    unsafe {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId,
+        };
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            return String::new();
+        }
+        let pid = GetWindowThreadProcessId(fg, None);
+        if pid == 0 {
+            return String::new();
+        }
+        let h = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => h,
+            Err(_) => return String::new(),
+        };
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            h,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(h);
+        if ok {
+            return String::from_utf16_lossy(&buf[..len as usize])
+                .rsplit('\\')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+        }
+        String::new()
+    }
+}
+
 /// 敏感窗口禁用：焦点控件带 ES_PASSWORD 样式（密码框）时不联想。
 fn is_sensitive_focus() -> bool {
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
+        let fg = GetForegroundWindow();
+        if !fg.is_invalid() {
+            let mut buf = [0u16; 128];
+            let n = GetClassNameW(fg, &mut buf);
+            if n > 0 {
+                let cls = String::from_utf16_lossy(&buf[..n as usize]);
+                if cls.contains("Chrome_WidgetWin") || cls.contains("Mozilla") {
+                    return true;
+                }
+            }
+        }
+    }
+    let exe = foreground_process_name();
+    if matches!(
+        exe.as_str(),
+        "chrome.exe" | "msedge.exe" | "firefox.exe" | "iexplore.exe" | "brave.exe"
+            | "opera.exe" | "360se.exe" | "360chrome.exe" | "qqbrowser.exe"
+            | "sogouexplorer.exe" | "ucbrowser.exe"
+    ) {
+        // 浏览器密码框不体现在 Win32 ES_PASSWORD 上；MVP 阶段先整体跳过浏览器，
+        // 待接入 UIA 的 IsPassword 检测后再放行普通输入框。
+        return true;
+    }
     unsafe {
         use windows::Win32::UI::WindowsAndMessaging::{
             GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW, GetWindowThreadProcessId,
