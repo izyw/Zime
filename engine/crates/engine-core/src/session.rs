@@ -151,6 +151,28 @@ impl Session {
                 self.dirty = true;
             }
             OptionChange::ShowRaw(v) => self.opts.show_raw = v,
+            OptionChange::NbestFull(n) => {
+                if !(SessionOptions::MIN_NBEST_FULL..=SessionOptions::MAX_NBEST_FULL).contains(&n) {
+                    let mut out = self.output(Vec::new());
+                    out.error = Some(EngineError::Invariant(format!(
+                        "nbest_full={n} 超出 1..=32"
+                    )));
+                    return out;
+                }
+                self.opts.nbest_full = n;
+                self.dirty = true;
+            }
+            OptionChange::BeamWidth(w) => {
+                if !(SessionOptions::MIN_BEAM_WIDTH..=SessionOptions::MAX_BEAM_WIDTH).contains(&w) {
+                    let mut out = self.output(Vec::new());
+                    out.error = Some(EngineError::Invariant(format!(
+                        "beam_width={w} 超出 2..=64"
+                    )));
+                    return out;
+                }
+                self.opts.beam_width = w;
+                self.dirty = true;
+            }
         }
         self.output(Vec::new())
     }

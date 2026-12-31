@@ -41,8 +41,6 @@ use crate::user::{user_base_score, UserOverlay, UserRecord};
 pub const MAX_STREAM: usize = 384;
 /// 单条词边允许的最大音节数（长词覆盖足够；避免长输入下 O(k*L) 查询太宽）。
 pub const MAX_WORD_SYLLABLES: usize = 12;
-/// 每个前缀保留的整句候选束宽。
-const BEAM_WIDTH: usize = 8;
 /// 每条切分路径在每个位置保留的路径数。
 const SYLLABLE_PATHS: usize = 8;
 /// 单音节输入直接列出的词典条目上限（P2 C8：覆盖 8105 字表同音字数最多的音节，
@@ -56,8 +54,6 @@ const DIRECT_SINGLE_SYLLABLE: usize = 160;
 /// 完整覆盖输入（`j == k`）的多音节整词直出上限：把该读音下的词典整词全部列出
 /// （源词典同音整词通常 ≤ 20 条），不再只取前 8 条；部分前缀仍用 `DIRECT_PREFIX`。
 const DIRECT_FULL_WORD: usize = 64;
-/// 完整覆盖输入时，每个切分路径额外列出的整句候选束数量。
-const FULL_BEAM_EMIT: usize = 4;
 /// 部分覆盖（前缀）时，每个切分路径列出的候选束数量。
 const PARTIAL_BEAM_EMIT: usize = 2;
 /// 英文前缀补全（无拼音切分路径时启用）最多列出的条数。
@@ -1556,6 +1552,12 @@ pub(crate) fn generate(
         scratch.span_cache.clear();
     }
     // 边缓冲与自有文本池随 `Scratch` 跨刷新复用（见 `EdgeWord`）。
+    let nbest_full = opts
+        .nbest_full
+        .clamp(SessionOptions::MIN_NBEST_FULL, SessionOptions::MAX_NBEST_FULL) as usize;
+    let beam_width = opts
+        .beam_width
+        .clamp(SessionOptions::MIN_BEAM_WIDTH, SessionOptions::MAX_BEAM_WIDTH) as usize;
     crate::prof::timed(crate::prof::STAGE_TRANSLATE, || {
         for path in &paths {
             translate_path(
@@ -1565,6 +1567,8 @@ pub(crate) fn generate(
                 &ctx,
                 user,
                 fuzzy,
+                nbest_full,
+                beam_width,
                 &mut scratch.map,
                 &mut scratch.direct_first_done,
                 &mut scratch.beam_arena,
@@ -1727,7 +1731,7 @@ fn concat_cmp(arena: &[u8], poff: u32, plen: u32, edge: &[u8], other: &[u8]) -> 
 }
 
 /// 把 `arena[prefix_off..prefix_off+prefix_len]` + `edge` 作为新束文本插入有序束表
-/// （按 `(score 降序, text 字节序升序)`，同文本去重保留高分/先到者，至多 `BEAM_WIDTH` 条）。
+/// （按 `(score 降序, text 字节序升序)`，同文本去重保留高分/先到者，至多 `beam_width` 条）。
 /// 未被接纳（重复且分数不更高，或满且排在末位之后）时不在 arena 中分配任何字节。
 fn add_beam(
     list: &mut Vec<BeamState>,
@@ -1739,11 +1743,12 @@ fn add_beam(
     used_user: bool,
     word_edges: u32,
     edges: u32,
+    beam_width: usize,
 ) {
     let edge_b = edge.as_bytes();
     let new_len = prefix_len as usize + edge_b.len();
     // 束已满且分数严格低于末位：连字节比较都不必做。若与末位同分仍需按字典序比较。
-    if list.len() >= BEAM_WIDTH && score < list[BEAM_WIDTH - 1].score {
+    if list.len() >= beam_width && score < list[beam_width - 1].score {
         return;
     }
     let mut dup: Option<usize> = None;
@@ -1761,8 +1766,8 @@ fn add_beam(
             return;
         }
         list.remove(pos);
-    } else if list.len() >= BEAM_WIDTH {
-        let last = &list[BEAM_WIDTH - 1];
+    } else if list.len() >= beam_width {
+        let last = &list[beam_width - 1];
         if score < last.score {
             return;
         }
@@ -1806,7 +1811,7 @@ fn add_beam(
             edges,
         },
     );
-    if list.len() > BEAM_WIDTH {
+    if list.len() > beam_width {
         list.pop();
     }
 }
@@ -1972,6 +1977,8 @@ fn translate_path<'a>(
     ctx: &PathCtx<'_>,
     user: Option<&UserOverlay>,
     fuzzy: &FuzzyTable,
+    nbest_full: usize,
+    beam_width: usize,
     map: &mut HashMap<String, ScoredCandidate>,
     direct_first_done: &mut HashSet<u32>,
     beam_arena: &mut Vec<u8>,
@@ -2386,7 +2393,7 @@ fn translate_path<'a>(
             }
             let dst = &mut beams[j];
             // 束已满且最优可达分仍低于末位：整组转移不可能进榜，直接跳过。
-            if dst.len() >= BEAM_WIDTH {
+            if dst.len() >= beam_width {
                 if let Some(last) = dst.last() {
                     let best_possible = states[0].score + edges_buf[0].score;
                     if best_possible < last.score {
@@ -2399,15 +2406,15 @@ fn translate_path<'a>(
                 let edge_best = edges_buf[0].score;
                 for st in &states {
                     // states 按分数降序：最高边都进不了榜，后续更低的 state 直接停止。
-                    if dst.len() >= BEAM_WIDTH {
-                        let last_score = dst[BEAM_WIDTH - 1].score;
+                    if dst.len() >= beam_width {
+                        let last_score = dst[beam_width - 1].score;
                         if st.score + edge_best < last_score {
                             break;
                         }
                     }
                     for e in edges_buf.iter().take(edge_n) {
-                        if dst.len() >= BEAM_WIDTH
-                            && st.score + e.score < dst[BEAM_WIDTH - 1].score
+                        if dst.len() >= beam_width
+                            && st.score + e.score < dst[beam_width - 1].score
                         {
                             break;
                         }
@@ -2421,6 +2428,7 @@ fn translate_path<'a>(
                             st.used_user || e.used_user,
                             st.word_edges + if e.is_single { 0 } else { 1 },
                             st.edges + 1,
+                            beam_width,
                         );
                     }
                 }
@@ -2440,7 +2448,7 @@ fn translate_path<'a>(
     let secondary_pure_chars_blocked = |b: &BeamState| -> bool { k > ctx.min_syl && b.edges == k as u32 };
     if let Some(last) = beams.get(k) {
         let raw_end = path.byte_ends[k - 1];
-        for b in last.iter().take(FULL_BEAM_EMIT) {
+        for b in last.iter().take(nbest_full) {
             // 短输入主切分的多边拼接整句（给+握→「给握」、真的+此→「真的此」、
             // 吉林+冲→「吉林冲」）不是词典整词，不发射；整词（edges==1）与单字不受影响。
             if assembled_blocked(b) || secondary_pure_chars_blocked(b) {

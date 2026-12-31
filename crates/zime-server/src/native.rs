@@ -256,6 +256,8 @@ impl Native {
             // 避免精确符号码占满分页名额把字词挤到后续页。
             symbols: false,
             show_raw: false,
+            nbest_full: 4,
+            beam_width: 8,
         };
 
         let user = UserOverlay::new();

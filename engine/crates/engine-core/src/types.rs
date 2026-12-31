@@ -115,6 +115,10 @@ pub struct SessionOptions {
     pub symbols: bool,
     /// 预编辑是否显示原始键串（false 时双拼显示规范拼音；不影响键串与候选）。
     pub show_raw: bool,
+    /// 完整覆盖输入时，每个切分路径列出的整句候选束数量（默认 4；实验可开大以扩 n-best 覆盖）。
+    pub nbest_full: u8,
+    /// 词图每个音节层保留的路径束宽（默认 8；实验可开大以扩整句 n-best 覆盖）。
+    pub beam_width: u8,
 }
 
 impl Default for SessionOptions {
@@ -129,6 +133,8 @@ impl Default for SessionOptions {
             emoji: false,
             symbols: true,
             show_raw: false,
+            nbest_full: 4,
+            beam_width: 8,
         }
     }
 }
@@ -136,9 +142,15 @@ impl Default for SessionOptions {
 impl SessionOptions {
     pub const MIN_PAGE_SIZE: u16 = 1;
     pub const MAX_PAGE_SIZE: u16 = 10;
+    pub const MIN_NBEST_FULL: u8 = 1;
+    pub const MAX_NBEST_FULL: u8 = 32;
+    pub const MIN_BEAM_WIDTH: u8 = 2;
+    pub const MAX_BEAM_WIDTH: u8 = 64;
 
     pub fn is_valid(&self) -> bool {
         (Self::MIN_PAGE_SIZE..=Self::MAX_PAGE_SIZE).contains(&self.page_size)
+            && (Self::MIN_NBEST_FULL..=Self::MAX_NBEST_FULL).contains(&self.nbest_full)
+            && (Self::MIN_BEAM_WIDTH..=Self::MAX_BEAM_WIDTH).contains(&self.beam_width)
     }
 }
 
@@ -201,6 +213,8 @@ pub enum OptionChange {
     Traditional(bool),
     Emoji(bool),
     ShowRaw(bool),
+    NbestFull(u8),
+    BeamWidth(u8),
 }
 
 /// 规范音节下标半开区间；v0 候选 start 恒为 0。
