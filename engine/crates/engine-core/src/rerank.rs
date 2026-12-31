@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::data::map_readonly;
 use crate::pipeline::ScoredCandidate;
 
-const CMAGIC: &[u8; 8] = b"ZMRC1\0\0\0";
+const CMAGIC: &[u8; 8] = b"ZMRC2\0\0\0";
 const WMAGIC: &[u8; 8] = b"ZMRW1\0\0\0";
 const DIM: usize = 27;
 const BASE_DIM: usize = 12;
@@ -25,8 +25,14 @@ pub struct RerankModel {
     n_tri: u32,
     n_char: u64,
     off_uni: usize,
-    off_bi: usize,
-    off_tri: usize,
+    nblocks_bi: usize,
+    bi_fk_off: usize,
+    bi_offs_off: usize,
+    bi_data_off: usize,
+    nblocks_tri: usize,
+    tri_fk_off: usize,
+    tri_offs_off: usize,
+    tri_data_off: usize,
     wmap: Mmap,
     n_words: u32,
     n_wtokens: u64,
@@ -59,6 +65,36 @@ fn rd64(buf: &[u8], off: usize) -> u64 {
     u64::from_le_bytes(b)
 }
 
+#[inline]
+fn read_varint32(buf: &[u8], pos: &mut usize) -> u32 {
+    let mut res = 0u32;
+    let mut shift = 0u32;
+    loop {
+        let b = buf[*pos];
+        *pos += 1;
+        res |= ((b & 0x7f) as u32) << shift;
+        if b < 128 {
+            return res;
+        }
+        shift += 7;
+    }
+}
+
+#[inline]
+fn read_varint64(buf: &[u8], pos: &mut usize) -> u64 {
+    let mut res = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let b = buf[*pos];
+        *pos += 1;
+        res |= ((b & 0x7f) as u64) << shift;
+        if b < 128 {
+            return res;
+        }
+        shift += 7;
+    }
+}
+
 impl RerankModel {
     fn load(char_bin: &Path, char_json: &Path, word_bin: &Path) -> Option<RerankModel> {
         let file = File::open(char_bin).ok()?;
@@ -69,11 +105,27 @@ impl RerankModel {
         let v_char = rd32(&map, 8);
         let n_bi = rd32(&map, 12);
         let n_tri = rd32(&map, 16);
+        let block_size = rd32(&map, 20) as usize;
         let n_char = rd64(&map, 24);
-        let off_uni = 32usize;
-        let off_bi = off_uni + v_char as usize * 8;
-        let off_tri = off_bi + n_bi as usize * 8;
-        if map.len() < off_tri + n_tri as usize * 12 {
+        if block_size == 0 || map.len() < 80 {
+            return None;
+        }
+        let off_uni = rd64(&map, 32) as usize;
+        let bi_idx_off = rd64(&map, 40) as usize;
+        let bi_data_off = rd64(&map, 48) as usize;
+        let tri_idx_off = rd64(&map, 56) as usize;
+        let tri_data_off = rd64(&map, 64) as usize;
+        let nblocks_bi = (n_bi as usize + block_size - 1) / block_size;
+        let nblocks_tri = (n_tri as usize + block_size - 1) / block_size;
+        let bi_fk_off = bi_idx_off;
+        let bi_offs_off = bi_fk_off + nblocks_bi * 4;
+        let tri_fk_off = tri_idx_off;
+        let tri_offs_off = tri_fk_off + nblocks_tri * 8;
+        if off_uni + v_char as usize * 8 > map.len()
+            || bi_offs_off + (nblocks_bi + 1) * 4 > map.len()
+            || tri_offs_off + (nblocks_tri + 1) * 4 > map.len()
+            || tri_data_off >= map.len()
+        {
             return None;
         }
 
@@ -135,8 +187,14 @@ impl RerankModel {
             n_tri,
             n_char,
             off_uni,
-            off_bi,
-            off_tri,
+            nblocks_bi,
+            bi_fk_off,
+            bi_offs_off,
+            bi_data_off,
+            nblocks_tri,
+            tri_fk_off,
+            tri_offs_off,
+            tri_data_off,
             wmap,
             n_words,
             n_wtokens,
@@ -177,39 +235,75 @@ impl RerankModel {
 
     fn bi_count(&self, b: u32, a: u32) -> u32 {
         let key = (b << 16) | a;
-        let (mut lo, mut hi) = (0usize, self.n_bi as usize);
+        let (mut lo, mut hi) = (0usize, self.nblocks_bi);
         while lo < hi {
             let mid = (lo + hi) / 2;
-            if rd32(&self.map, self.off_bi + mid * 8) < key {
+            if rd32(&self.map, self.bi_fk_off + mid * 4) <= key {
                 lo = mid + 1;
             } else {
                 hi = mid;
             }
         }
-        if lo < self.n_bi as usize && rd32(&self.map, self.off_bi + lo * 8) == key {
-            rd32(&self.map, self.off_bi + lo * 8 + 4)
-        } else {
-            0
+        if lo == 0 {
+            return 0;
         }
+        let blk = lo - 1;
+        let start = rd32(&self.map, self.bi_offs_off + blk * 4) as usize;
+        let end = rd32(&self.map, self.bi_offs_off + (blk + 1) * 4) as usize;
+        let mut pos = self.bi_data_off + start;
+        let endp = self.bi_data_off + end;
+        let mut cur = rd32(&self.map, self.bi_fk_off + blk * 4);
+        let first_cnt = read_varint32(&self.map, &mut pos);
+        if cur == key {
+            return first_cnt;
+        }
+        while pos < endp {
+            let d = read_varint32(&self.map, &mut pos);
+            cur = cur.wrapping_add(d);
+            let cnt = read_varint32(&self.map, &mut pos);
+            if cur == key {
+                return cnt;
+            }
+            if cur > key {
+                return 0;
+            }
+        }
+        0
     }
 
     fn tri_count(&self, c: u32, b: u32, a: u32) -> u32 {
-        let hi = (c << 16) | b;
-        let (mut lo, mut hi_i) = (0usize, self.n_tri as usize);
+        let key = ((c as u64) << 32) | ((b as u64) << 16) | (a as u64);
+        let (mut lo, mut hi_i) = (0usize, self.nblocks_tri);
         while lo < hi_i {
             let mid = (lo + hi_i) / 2;
-            let base = self.off_tri + mid * 12;
-            let (h, l) = (rd32(&self.map, base), rd32(&self.map, base + 4));
-            if (h, l) < (hi, a) {
+            if rd64(&self.map, self.tri_fk_off + mid * 8) <= key {
                 lo = mid + 1;
             } else {
                 hi_i = mid;
             }
         }
-        if lo < self.n_tri as usize {
-            let base = self.off_tri + lo * 12;
-            if rd32(&self.map, base) == hi && rd32(&self.map, base + 4) == a {
-                return rd32(&self.map, base + 8);
+        if lo == 0 {
+            return 0;
+        }
+        let blk = lo - 1;
+        let start = rd32(&self.map, self.tri_offs_off + blk * 4) as usize;
+        let end = rd32(&self.map, self.tri_offs_off + (blk + 1) * 4) as usize;
+        let mut pos = self.tri_data_off + start;
+        let endp = self.tri_data_off + end;
+        let mut cur = rd64(&self.map, self.tri_fk_off + blk * 8);
+        let first_cnt = read_varint32(&self.map, &mut pos);
+        if cur == key {
+            return first_cnt;
+        }
+        while pos < endp {
+            let d = read_varint64(&self.map, &mut pos);
+            cur = cur.wrapping_add(d);
+            let cnt = read_varint32(&self.map, &mut pos);
+            if cur == key {
+                return cnt;
+            }
+            if cur > key {
+                return 0;
             }
         }
         0
