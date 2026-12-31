@@ -1866,8 +1866,26 @@ fn foreground_process_name() -> String {
     }
 }
 
-/// 敏感窗口禁用：焦点控件带 ES_PASSWORD 样式（密码框）时不联想。
+/// 用 UI Automation 查询当前焦点元素是否密码框（覆盖 Chrome/Office 等非 Win32 ES_PASSWORD 控件）。
+/// 返回 None 表示 UIA 不可用/查询失败，调用方需回退到保守的窗口级跳过。
+fn uia_focused_is_password() -> Option<bool> {
+    unsafe {
+        use windows::Win32::System::Com::CLSCTX_INPROC_SERVER;
+        use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
+        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+        let el = uia.GetFocusedElement().ok()?;
+        el.CurrentIsPassword().ok().map(|b| b.as_bool())
+    }
+}
+
+/// 敏感窗口禁用：UIA 判定为密码框；UIA 不可用时浏览器整窗保守跳过；另查 Win32 ES_PASSWORD 样式。
 fn is_sensitive_focus() -> bool {
+    let uia_pw = uia_focused_is_password();
+    if matches!(uia_pw, Some(true)) {
+        return true;
+    }
+    // 浏览器：UIA 默认拿不到渲染器内的密码框（默认辅助功能关闭，焦点元素只是 Pane），
+    // 无法可靠区分普通框与密码框，MVP 仍然整窗跳过；UIA IsPassword 用于 Office/Win32 等宿主。
     unsafe {
         use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
         let fg = GetForegroundWindow();
@@ -1889,8 +1907,6 @@ fn is_sensitive_focus() -> bool {
             | "opera.exe" | "360se.exe" | "360chrome.exe" | "qqbrowser.exe"
             | "sogouexplorer.exe" | "ucbrowser.exe"
     ) {
-        // 浏览器密码框不体现在 Win32 ES_PASSWORD 上；MVP 阶段先整体跳过浏览器，
-        // 待接入 UIA 的 IsPassword 检测后再放行普通输入框。
         return true;
     }
     unsafe {
