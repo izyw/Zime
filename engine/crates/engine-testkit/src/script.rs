@@ -68,6 +68,20 @@ fn apply_option(opts: &mut SessionOptions, key: &str, val: &str) -> Result<(), S
         "correction" => opts.correction = parse_bool(v)?,
         "learn" => opts.learn = parse_bool(v)?,
         "show_raw" | "showraw" => opts.show_raw = parse_bool(v)?,
+        "nbest" | "nbest_full" => {
+            let n: u8 = v.parse().map_err(|_| format!("非法 nbest 值：{v}"))?;
+            if !(SessionOptions::MIN_NBEST_FULL..=SessionOptions::MAX_NBEST_FULL).contains(&n) {
+                return Err(format!("nbest={n} 超出 1..=32"));
+            }
+            opts.nbest_full = n;
+        }
+        "beam" | "beam_width" => {
+            let w: u8 = v.parse().map_err(|_| format!("非法 beam 值：{v}"))?;
+            if !(SessionOptions::MIN_BEAM_WIDTH..=SessionOptions::MAX_BEAM_WIDTH).contains(&w) {
+                return Err(format!("beam_width={w} 超出 2..=64"));
+            }
+            opts.beam_width = w;
+        }
         other => return Err(format!("未知选项：{other}")),
     }
     Ok(())
@@ -89,6 +103,14 @@ pub fn parse_change(key: &str, val: &str) -> Result<OptionChange, String> {
         "correction" => OptionChange::Correction(parse_bool(v)?),
         "learn" => OptionChange::Learn(parse_bool(v)?),
         "show_raw" | "showraw" => OptionChange::ShowRaw(parse_bool(v)?),
+        "nbest" | "nbest_full" => {
+            let n: u8 = v.parse().map_err(|_| format!("非法 nbest 值：{v}"))?;
+            OptionChange::NbestFull(n)
+        }
+        "beam" | "beam_width" => {
+            let w: u8 = v.parse().map_err(|_| format!("非法 beam 值：{v}"))?;
+            OptionChange::BeamWidth(w)
+        }
         other => return Err(format!("未知选项：{other}")),
     })
 }
