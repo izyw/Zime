@@ -376,6 +376,24 @@ fn safe_join(root: &Path, name: &str) -> Option<PathBuf> {
     Some(out)
 }
 
+
+/// 首次安装把随包联想基础表复制到 %LOCALAPPDATA%\Zime\predict.tsv；已存在则保留
+/// （用户可能已放入自己训练的公文/日常域表，升级不覆盖）。
+fn seed_predict_table(dir: &Path) {
+    let src = dir.join("predict.tsv");
+    if !src.is_file() {
+        return;
+    }
+    let dst = zime_reg::data_dir().join("predict.tsv");
+    if dst.exists() {
+        return;
+    }
+    if let Some(parent) = dst.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::copy(&src, &dst);
+}
+
 fn extract(zip_bytes: Vec<u8>, dest: &Path) -> Result<(usize, u64), String> {
     extract_cb(zip_bytes, dest, &mut |_, _| {})
 }
@@ -816,6 +834,7 @@ fn install(a: &[String], silent: bool) -> i32 {
             return 1;
         }
     }
+    seed_predict_table(&dir);
 
     let dll = dir.join("zime_tsf_probe.dll");
     if !dll.is_file() {
@@ -1020,6 +1039,7 @@ pub(crate) fn gui_install_flow(
         let f = 0.10 + 0.50 * (i as f32 / total.max(1) as f32);
         ev(format!("[2/6] 正在解压文件… {}/{}", i, total), f);
     })?;
+    seed_predict_table(dir);
     ev(
         format!("[2/6] 解压完成：{} 个文件，{:.1} MB", n, b as f64 / 1048576.0),
         0.62,

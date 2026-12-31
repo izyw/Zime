@@ -146,6 +146,13 @@ def collect(stage: pathlib.Path, profile: str, engine_data: pathlib.Path):
     (stage / "x86").mkdir(parents=True, exist_ok=True)
     shutil.copy2(x86_dll, stage / "x86" / "zime_tsf_probe.dll")
 
+    # 空输入联想基础表（公共维基高置信表，不含任何私有公文专名）：安装后由安装器
+    # 复制到 %LOCALAPPDATA%\Zime\predict.tsv（仅当该位置不存在文件，避免覆盖用户本机域表）
+    pred_table = ROOT / "engine" / "assets" / "predict.tsv"
+    if not pred_table.is_file():
+        sys.exit(f"缺少联想基础表：{pred_table}")
+    shutil.copy2(pred_table, stage / "predict.tsv")
+
     # README 进载荷前做自引用脱敏（见 sanitize_readme），统一 LF 换行保证可复现
     readme = ROOT / "README.md"
     if not readme.is_file():
