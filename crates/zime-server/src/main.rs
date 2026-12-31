@@ -176,6 +176,8 @@ struct Config {
     /// 启动后自动在后台检查新版本（默认开）：只在状态栏图标上点一个红点，不自动下载；
     /// 检查只读取更新清单，不上传任何本机信息；可在设置里关闭。
     update_auto: bool,
+    /// 空输入高置信联想（实验，默认关）：config 开关，探针读取后决定是否查表展示。
+    predict: bool,
 }
 
 impl Default for Config {
@@ -229,6 +231,7 @@ impl Default for Config {
             update_url: String::new(),
             im_hot: String::new(),
             update_auto: true,
+            predict: false,
         }
     }
 }
@@ -409,6 +412,8 @@ fn load_config_exact() -> Arc<Config> {
                 c.im_hot = v.trim().to_string();
             } else if let Some(v) = line.strip_prefix("update_auto=") {
                 c.update_auto = truthy(v);
+            } else if let Some(v) = line.strip_prefix("predict=") {
+                c.predict = truthy(v);
             }
         }
     }
@@ -553,7 +558,7 @@ fn save_config(c: &Config) -> std::io::Result<()> {
     atomic_write(
         &p,
         format!(
-            "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nbar_auto_hide={}\nbar_hide_secs={}\nbar_show={}\nbar_hide_fullscreen={}\nfuzzy={}\n{}theme={}\ncand_opacity={}\ncand_shadow={}\nfontsize={}\nfontweight={}\nfont_cn={}\nfont_py={}\ncand_bg={}\ncand_text={}\ncand_hl={}\ncand_style={}\nsingle_py={}\nsel_fill={}\nsym_mid={}\npunct_map={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\nim_hot={}\nupdate_auto={}\n",
+            "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nbar_auto_hide={}\nbar_hide_secs={}\nbar_show={}\nbar_hide_fullscreen={}\nfuzzy={}\n{}theme={}\ncand_opacity={}\ncand_shadow={}\nfontsize={}\nfontweight={}\nfont_cn={}\nfont_py={}\ncand_bg={}\ncand_text={}\ncand_hl={}\ncand_style={}\nsingle_py={}\nsel_fill={}\nsym_mid={}\npunct_map={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\nim_hot={}\nupdate_auto={}\npredict={}\n",
             c.schema,
             c.emoji as u8,
             0u8, // ascii 是会话态，不落盘（始终写 0）
@@ -600,7 +605,8 @@ fn save_config(c: &Config) -> std::io::Result<()> {
             c.voice_refine,
             c.update_url,
             c.im_hot,
-            c.update_auto as u8
+            c.update_auto as u8,
+            c.predict as u8
         )
         .as_bytes(),
     )?;
@@ -7564,7 +7570,7 @@ fn handle_line(line: &str) -> (String, bool) {
             }
             (
                 format!(
-                    "CONF schema={} emoji={} layout={} page={} fuzzy={} theme={} cand_opacity={} cand_shadow={} fontsize={} fontweight={} font_cn={} font_py={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} punct_map={} bar_auto_hide={} bar_hide_secs={} bar_show={} bar_hide_fullscreen={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={}{} update_url={} update_auto={}\n",
+                    "CONF schema={} emoji={} layout={} page={} fuzzy={} theme={} cand_opacity={} cand_shadow={} fontsize={} fontweight={} font_cn={} font_py={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} punct_map={} bar_auto_hide={} bar_hide_secs={} bar_show={} bar_hide_fullscreen={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={}{} update_url={} update_auto={} predict={}\n",
                     c.schema,
                     c.emoji as u8,
                     if c.vertical { "vertical" } else { "horizontal" },
@@ -7600,7 +7606,8 @@ fn handle_line(line: &str) -> (String, bool) {
                     hex_or_dash(&c.syncdir),
                     hots,
                     hex_or_dash(&c.update_url),
-                    c.update_auto as u8
+                    c.update_auto as u8,
+                    c.predict as u8
                 ),
                 false,
             )
@@ -7905,6 +7912,15 @@ fn handle_line(line: &str) -> (String, bool) {
                     }
                     None => ("ERR bar_show\n".to_string(), false),
                 },
+                // SET predict <0|1>：空输入高置信联想（实验）→ 落盘；探针读取 config.ini 生效
+                "predict" => {
+                    let on = truthy(val);
+                    let mut c = load_config();
+                    c.predict = on;
+                    let _ = save_config(&c);
+                    log(&format!("SET predict={}", on as u8));
+                    (format!("OK predict {}\n", on as u8), false)
+                }
                 // SET learn <0|1>：用户词典学习开关 → 受管 patch + 子进程部署 + 重载引擎
                 "learn" => {
                     let on = truthy(val);

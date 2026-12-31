@@ -832,6 +832,8 @@ struct Draft {
     autostart: bool,
     /// 启动后自动在后台检查更新（只拉清单、仅状态栏红点提示，默认开）
     update_auto: bool,
+    /// 空输入高置信联想（实验，默认关）
+    predict: bool,
 }
 
 /// 「输入法」标签页：系统已安装的一款输入法（来自服务端 IMLIST）。
@@ -1305,6 +1307,7 @@ enum Message {
     Autostart(bool),
     /// 启动后自动在后台检查更新（走草稿，点「应用」生效）
     UpdateAuto(bool),
+    Predict(bool),
     /// 关窗 / 取消：确认保存并关闭 / 不保存直接关闭 / 返回
     CloseRequested,
     CloseConfirmSave,
@@ -1403,6 +1406,7 @@ impl Draft {
             im_hot: parse_im_hot_list(&c.get("im_hot", "")),
             autostart: c.flag("autostart", true),
             update_auto: c.flag("update_auto", true),
+            predict: c.flag("predict", false),
         }
     }
 
@@ -1448,6 +1452,7 @@ impl Draft {
             im_hot: Vec::new(),
             autostart: true,
             update_auto: true,
+            predict: false,
         }
     }
 }
@@ -1943,6 +1948,9 @@ impl App {
         if d.update_auto != s.update_auto {
             changes.push(("update_auto".into(), (d.update_auto as u8).to_string()));
         }
+        if d.predict != s.predict {
+            changes.push(("predict".into(), (d.predict as u8).to_string()));
+        }
         // 系统的输入法顺序 / 默认输入法 / 删除：直接写注册表（不在 config.ini 的 SET 体系里）
         // 先按已生效清单找出草稿里被移除的输入法，逐个从系统列表删掉；全部成功后才继续排顺序与默认。
         let removed: Vec<String> = self
@@ -2285,6 +2293,7 @@ impl App {
             Message::BarHideFullscreen(on) => self.draft.bar_hide_fullscreen = on,
             Message::Autostart(on) => self.draft.autostart = on,
             Message::UpdateAuto(on) => self.draft.update_auto = on,
+            Message::Predict(on) => self.draft.predict = on,
             Message::BarHideSecs(v) => {
                 // 只收数字（最多 4 位，覆盖 1–3600）；空串允许（应用时再校验范围）
                 if v.len() <= 4 && v.chars().all(|c| c.is_ascii_digit()) {
@@ -4160,6 +4169,13 @@ impl App {
                 .style(checkbox_style)
                 .on_toggle(Message::Learn),
             text("关闭后不再记新词，已记住的词仍然生效；切换需重新编译方案，约 5 秒。")
+                .size(12)
+                .color(u.muted),
+            checkbox(self.draft.predict)
+                .label("空输入联想（实验：上屏后按前文给出 1~3 条下一词，点击上屏）")
+                .style(checkbox_style)
+                .on_toggle(Message::Predict),
+            text("仅在拼音输入为空且高置信命中时显示；密码框、浏览器窗口不触发；只用本机词表，不联网、不记录原文。")
                 .size(12)
                 .color(u.muted),
             info_row(u, "内置词库", main_txt),
