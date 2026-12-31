@@ -259,8 +259,6 @@ thread_local! {
 }
 
 thread_local! {
-    /// 空输入联想：当前展示的候选词（探针保存，点击 WM_ZIME_CLICK 时用）。
-    static PRED_CANDS: RefCell<Vec<String>> = RefCell::new(Vec::new());
     /// 高置信 next-word 表（`%LOCALAPPDATA%\Zime\predict.tsv`，按需加载一次）。
     static PRED_TABLE: RefCell<Option<Rc<HashMap<String, Vec<String>>>>> = RefCell::new(None);
 }
@@ -661,13 +659,6 @@ unsafe extern "system" fn sink_wndproc(
         if let Some(context) = ctx {
             if !empty {
                 commit_candidate(&context, idx);
-            } else {
-                let text = PRED_CANDS.with(|c| c.borrow().get(idx as usize).cloned());
-                if let Some(text) = text {
-                    PRED_CANDS.with(|c| c.borrow_mut().clear());
-                    log(&format!("  click prediction idx={} len={}", idx, text.chars().count()));
-                    request_edit(&context, Action::Commit(text));
-                }
             }
         }
         return windows::Win32::Foundation::LRESULT(0);
@@ -1790,13 +1781,22 @@ fn server_translate(spelling: &str, index: usize) -> Option<Trans> {
 
 /// 让服务计算候选并弹出候选窗（位置为预编辑串左下角的屏幕坐标），返回候选列表。
 /// 让服务算候选并把候选窗弹到预编辑串下方。
-fn push_candidates(spelling: &str, x: i32, y: i32, cx: Option<i32>) -> Option<Vec<String>> {
+fn push_candidates(spelling: &str, x: i32, y: i32, cx: Option<i32>, pred: &[String]) -> Option<Vec<String>> {
     let sink = ensure_sink_window();
     // 第 5 个参数是预编辑串水平中心（单行形态对齐首选项用）；量不到时省略，服务端回落旧行为
-    let cmd = match cx {
+    let mut cmd = match cx {
         Some(c) => format!("CAND {} {} {} {} {}\n", hex_encode(spelling), x, y, sink, c),
         None => format!("CAND {} {} {} {}\n", hex_encode(spelling), x, y, sink),
     };
+    if !pred.is_empty() {
+        cmd.pop(); // 去掉换行，追加上下文预测词
+        cmd.push_str(" P");
+        for w in pred {
+            cmd.push(' ');
+            cmd.push_str(&hex_encode(w));
+        }
+        cmd.push('\n');
+    }
     let resp = server_request(&cmd)?;
     parse_list(&resp)
 }
@@ -1953,63 +1953,41 @@ fn pred_table() -> Option<Rc<HashMap<String, Vec<String>>>> {
     })
 }
 
-/// 拼音缓冲为空时，按光标前文查高置信 trigram 表并让服务端在候选栏尾部展示 1~3 条联想。
-fn maybe_show_predictions(context: &ITfContext, ec: u32, range: Option<&ITfRange>) {
+/// 输入拼音串时：按光标前文（排除当前预编辑串）查高置信 next-word 表，
+/// 返回 1~3 个预测下一词；服务端把这些词在候选列表中提到的项排到前面。
+fn context_predictions(context: &ITfContext, ec: u32) -> Vec<String> {
     if !predict_enabled() || is_sensitive_focus() {
-        return;
+        return Vec::new();
     }
-    let Some(table) = pred_table() else { return; };
+    let Some(table) = pred_table() else { return Vec::new(); };
     if table.is_empty() {
-        return;
+        return Vec::new();
     }
+    // 此刻选区/前文尾部可能仍是上一键的预编辑拼音（本键 SetText 之前读取），
+    // 统一把尾部 ASCII 拼音字母与标点空白去掉，剩下才是已上屏的前文。
     let raw = text_before_caret(context, ec, 64);
     let trimmed = raw.trim_end_matches(|c: char| {
-        c.is_whitespace() || "，。！？；：、,.!?;:".contains(c)
+        c.is_ascii_alphabetic()
+            || c == '\''
+            || c.is_whitespace()
+            || "，。！？；：、,.!?;:".contains(c)
     });
     if trimmed.is_empty() {
-        return;
+        return Vec::new();
     }
     let chars: Vec<(usize, char)> = trimmed.char_indices().collect();
     let start_i = chars.len().saturating_sub(12);
-    let mut found: Option<Vec<String>> = None;
     for idx in start_i..chars.len() {
         let suffix = &trimmed[chars[idx].0..];
         if let Some(v) = table.get(suffix) {
-            found = Some(v.clone());
-            break;
+            return v.clone();
         }
     }
-    let Some(sugs) = found else { return; };
-    let sink = ensure_sink_window();
-    if sink == 0 {
-        return;
-    }
-    let (x, y, _cx) = match range {
-        Some(r) => place_caret_end(context, ec, r),
-        None => {
-            let (px, py) = caret_fallback();
-            (px, py, None)
-        }
-    };
-    if !valid_point(x, y) {
-        return;
-    }
-    let mut cmd = format!("PRED {} {} {}", x, y, sink);
-    for w in &sugs {
-        cmd.push(' ');
-        cmd.push_str(&hex_encode(w));
-    }
-    cmd.push('\n');
-    let resp = server_request(&cmd);
-    if resp.as_deref().map(|r| r.starts_with("OK pred")).unwrap_or(false) {
-        PRED_CANDS.with(|c| *c.borrow_mut() = sugs.clone());
-        log(&format!("  pred shown n={}", sugs.len()));
-    }
+    Vec::new()
 }
 
 /// 收起候选窗。
 fn hide_candidates() {
-    PRED_CANDS.with(|c| c.borrow_mut().clear());
     let _ = server_request("HIDE\n");
 }
 
@@ -2712,6 +2690,10 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
         }
         Action::Update => {
             let spelling = with_host(|host| host.spelling.clone());
+            let preds = context_predictions(&context, ec);
+            if !preds.is_empty() {
+                log(&format!("  ctxpred n={}", preds.len()));
+            }
             let w = wide(&spelling);
             log(&format!("  Update spelling={:?} len={}", spelling, w.len()));
             let prof = prof_on();
@@ -2731,7 +2713,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 // 光标移到预编辑串末尾并同时取候选窗坐标（只克隆+折叠一次）
                 let (x, y, cx) = place_caret_end(&context, ec, &range);
                 t_caret = std::time::Instant::now();
-                show_candidates_at(&spelling, x, y, cx);
+                show_candidates_at(&spelling, x, y, cx, &preds);
                 t_query = std::time::Instant::now();
             } else {
                 // 开始新组合：之前宿主提前终止留下的残留拼音不再作为待替换目标
@@ -2778,7 +2760,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 t_attr = std::time::Instant::now();
                 let (x, y, cx) = place_caret_end(&context, ec, &r);
                 t_caret = std::time::Instant::now();
-                show_candidates_at(&spelling, x, y, cx);
+                show_candidates_at(&spelling, x, y, cx, &preds);
                 t_query = std::time::Instant::now();
                 with_host(|host| host.composition = Some(comp));
             }
@@ -2986,9 +2968,6 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                     ms(t_endc, t1),
                     ms(t0, t1)
                 ));
-            }
-            if is_plain_commit {
-                maybe_show_predictions(&context, ec, after_range.as_ref());
             }
             log("  Commit ok");
             Ok(())
@@ -3347,8 +3326,8 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
 }
 
 /// 让服务算候选并把候选窗弹到预编辑串下方。
-fn show_candidates_at(spelling: &str, x: i32, y: i32, cx: Option<i32>) {
-    match push_candidates(spelling, x, y, cx) {
+fn show_candidates_at(spelling: &str, x: i32, y: i32, cx: Option<i32>, pred: &[String]) {
+    match push_candidates(spelling, x, y, cx, pred) {
         Some(list) => {
             log(&format!(
                 "  candidates({})= {:?} @{},{} cx={:?}",

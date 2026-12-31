@@ -1036,6 +1036,10 @@ fn empty_slots() -> Arc<Vec<PSlot>> {
 /// 也用作「当前是否有组合拼写」的判据：CAND 写入，HIDE（提交/取消/失活）清空。
 static LAST_SPELLING: std::sync::LazyLock<Mutex<SharedStr>> =
     std::sync::LazyLock::new(|| Mutex::new(empty_shared()));
+/// 最近一次 CAND 由探针带来的上下文预测词（前文预测的 1~3 个下一词）。
+/// page_items 会把这些词在候选列表中的项提到最前；与 LAST_PAGE/LAST_ITEMS 同步，COMMIT 下标才一致。
+static CTX_PRED: std::sync::LazyLock<Mutex<Vec<String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
 /// 最近一次候选窗请求的宿主 sink 窗口句柄（探针隐藏窗口；Shift 组合中上屏原文的投递目标）。
 static LAST_SINK: AtomicIsize = AtomicIsize::new(0);
 /// 最近一次 CAND 的（原始拼写, 实际送进引擎的拼写）：COMMIT 的拼写来自探针原文，
@@ -3781,6 +3785,37 @@ fn page_items(spelling: &str, c: &native::Candidates) -> (Arc<Vec<String>>, bool
                         }
                     }
                 }
+            }
+        }
+    }
+    // 上下文联想：前文预测词若在本页候选中，提到最前；同时重排 slots，保证 COMMIT 按显示下标取词一致
+    let pred = CTX_PRED.lock().map(|g| g.clone()).unwrap_or_default();
+    if !pred.is_empty() && items.len() > 1 {
+        let pairs: Vec<(String, PSlot)> = items.drain(..).zip(slots.drain(..)).collect();
+        let mut order: Vec<usize> = Vec::new();
+        for p in &pred {
+            if let Some(pos) = pairs
+                .iter()
+                .enumerate()
+                .find(|(i, (w, _))| !order.contains(i) && w.as_str() == p.as_str())
+                .map(|(i, _)| i)
+            {
+                order.push(pos);
+            }
+        }
+        if !order.is_empty() {
+            let mut newpairs: Vec<(String, PSlot)> = Vec::with_capacity(pairs.len());
+            for &i in &order {
+                newpairs.push(pairs[i].clone());
+            }
+            for (i, pair) in pairs.into_iter().enumerate() {
+                if !order.contains(&i) {
+                    newpairs.push(pair);
+                }
+            }
+            for (w, sl) in newpairs {
+                items.push(w);
+                slots.push(sl);
             }
         }
     }
@@ -7007,9 +7042,32 @@ fn handle_line(line: &str) -> (String, bool) {
             let raw_x: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
             let raw_y: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
             let sink: isize = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-            let raw_cx: Option<i32> = it.next().and_then(|v| v.parse().ok());
+            // 可选尾部：`<预编辑串中心x>` 和/或 `P <hex预测词>...`
+            let rest: Vec<&str> = it.collect();
+            let mut raw_cx: Option<i32> = None;
+            let mut pred_words: Vec<String> = Vec::new();
+            let mut k = 0usize;
+            if let Some(tok) = rest.get(k) {
+                if *tok != "P" {
+                    raw_cx = tok.parse().ok();
+                    k += 1;
+                }
+            }
+            if rest.get(k) == Some(&"P") {
+                for h in &rest[k + 1..] {
+                    if let Some(w) = hex_decode(h) {
+                        if !w.is_empty() {
+                            pred_words.push(w);
+                        }
+                    }
+                }
+            }
             if sink != 0 {
                 LAST_SINK.store(sink, Ordering::SeqCst);
+            }
+            let pred_n = pred_words.len();
+            if let Ok(mut g) = CTX_PRED.lock() {
+                *g = pred_words;
             }
             match hex_decode(hex) {
                 Some(spelling) => {
@@ -7019,13 +7077,14 @@ fn handle_line(line: &str) -> (String, bool) {
                     prof_add(2, t_eng);
                     let t_log = std::time::Instant::now();
                     log(&format!(
-                        "CAND {:?} src={} n={} page={} last={} first={:?}",
+                        "CAND {:?} src={} n={} page={} last={} first={:?} pred={}",
                         spelling,
                         src,
                         list.len(),
                         page,
                         is_last,
-                        list.first().map(|s| s.as_str()).unwrap_or("")
+                        list.first().map(|s| s.as_str()).unwrap_or(""),
+                        pred_n
                     ));
                     log_candidates(|| format!("CANDFULL {:?} {:?}", spelling, list));
                     prof_add(3, t_log);
@@ -7113,6 +7172,9 @@ fn handle_line(line: &str) -> (String, bool) {
         // HIDE：只收候选窗并清空组合痕迹；不隐藏状态栏（状态栏显隐由输入活动 + 自动隐藏计时驱动）
         "HIDE" => {
             with_engine(|r| r.clear());
+            if let Ok(mut g) = CTX_PRED.lock() {
+                g.clear();
+            }
             window::hide();
             if let Ok(mut g) = LONG_STATE.lock() {
                 *g = None;

@@ -4172,10 +4172,10 @@ impl App {
                 .size(12)
                 .color(u.muted),
             checkbox(self.draft.predict)
-                .label("空输入联想（实验：上屏后按前文给出 1~3 条下一词，点击上屏）")
+                .label("上下文联想（实验：输入拼音时把前文预测的下一词排到候选栏前面）")
                 .style(checkbox_style)
                 .on_toggle(Message::Predict),
-            text("仅在拼音输入为空且高置信命中时显示；密码框、浏览器窗口不触发；只用本机词表，不联网、不记录原文。")
+            text("仅在输入拼音串时生效，不做空输入联想；密码框、浏览器窗口不触发；只用本机词表，不联网、不记录原文。")
                 .size(12)
                 .color(u.muted),
             info_row(u, "内置词库", main_txt),
