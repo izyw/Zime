@@ -10,6 +10,7 @@ profile = []
 
 [dependencies]
 memmap2 = "0.9"
+serde_json = "1"
 
 [lib]
 path = "src/lib.rs"

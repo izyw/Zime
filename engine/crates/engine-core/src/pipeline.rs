@@ -1552,12 +1552,19 @@ pub(crate) fn generate(
         scratch.span_cache.clear();
     }
     // 边缓冲与自有文本池随 `Scratch` 跨刷新复用（见 `EdgeWord`）。
-    let nbest_full = opts
+    let mut nbest_full = opts
         .nbest_full
         .clamp(SessionOptions::MIN_NBEST_FULL, SessionOptions::MAX_NBEST_FULL) as usize;
-    let beam_width = opts
+    let mut beam_width = opts
         .beam_width
         .clamp(SessionOptions::MIN_BEAM_WIDTH, SessionOptions::MAX_BEAM_WIDTH) as usize;
+    let long_rerank = ws
+        .rerank()
+        .filter(|m| min_syl >= m.threshold_syllables as usize);
+    if let Some(m) = long_rerank {
+        nbest_full = nbest_full.max(m.nbest_full as usize);
+        beam_width = beam_width.max(m.beam_width as usize);
+    }
     crate::prof::timed(crate::prof::STAGE_TRANSLATE, || {
         for path in &paths {
             translate_path(
@@ -1621,6 +1628,9 @@ pub(crate) fn generate(
         }));
         finalize_word_candidates(ws, opts, out, &mut scratch.dups);
     });
+    if let Some(m) = long_rerank {
+        crate::rerank::apply(m, out, min_syl as u32, raw.len() as u32);
+    }
     // 首条规范切分在循环结束后直接移出，避免每步克隆 ids/byte_ends。
     paths.into_iter().next()
 }

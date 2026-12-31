@@ -722,10 +722,12 @@ struct WorkspaceInner {
     data_version: DataVersion,
     /// v 面板符号分类（首次 `symbol_categories()` 时从 `symbols.bin` 懒解析）。
     symbol_cats: OnceLock<Vec<crate::types::SymbolCategory>>,
+    /// 可选的长输入统计重排模型（数据目录下 rerank-char.{bin,json} 存在才加载）。
+    rerank: Option<Arc<crate::rerank::RerankModel>>,
 }
 
 #[allow(unsafe_code)]
-fn map_readonly(file: &File) -> std::io::Result<Mmap> {
+pub(crate) fn map_readonly(file: &File) -> std::io::Result<Mmap> {
     // SAFETY: 词典产物以只读方式打开，mmap 生命周期内本进程不会写入或截断该文件；
     // 文件可能被外部替换属于部署层问题，由 Content hash 与只读权限约束。
     unsafe { Mmap::map(file) }
@@ -823,6 +825,7 @@ impl Workspace {
                 }),
             );
         }
+        let rerank = crate::rerank::load_from_dir(data_dir).map(Arc::new);
         Ok(Workspace {
             inner: Arc::new(WorkspaceInner {
                 schema_infos,
@@ -834,8 +837,13 @@ impl Workspace {
                     tool: manifest.tool,
                 },
                 symbol_cats: OnceLock::new(),
+                rerank,
             }),
         })
+    }
+
+    pub(crate) fn rerank(&self) -> Option<&crate::rerank::RerankModel> {
+        self.inner.rerank.as_deref()
     }
 
     pub fn schemas(&self) -> &[SchemaInfo] {

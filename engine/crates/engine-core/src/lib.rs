@@ -23,6 +23,9 @@ pub mod rank;
 /// 候选流水线：词典、整句、前缀、用户词（后续阶段追加英文/日期/Emoji/简繁等）。
 pub mod pipeline;
 
+/// 长输入字 n-gram 统计重排（实验特性；数据文件存在时启用）。
+pub mod rerank;
+
 /// 用户模型：学习事件、权重、覆盖层（design §7）。
 pub mod user;
 

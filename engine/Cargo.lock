@@ -23,6 +23,7 @@ name = "engine-core"
 version = "0.1.7"
 dependencies = [
  "memmap2",
+ "serde_json",
 ]
 
 [[package]]

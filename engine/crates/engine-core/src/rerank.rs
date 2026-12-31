@@ -1,0 +1,496 @@
+//! 长输入统计重排（实验特性）：可选数据文件 `rerank-char.bin`、`rerank-word.bin`、`rerank-char.json`。
+//!
+//! 字/词 n-gram 计数表以只读 mmap 方式打开（固定宽度记录，二分查找）；模型权重来自 JSON。
+//! 数据文件不存在时本模块完全不参与，行为与旧版一致。
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::path::Path;
+
+use memmap2::Mmap;
+use serde_json::Value;
+
+use crate::data::map_readonly;
+use crate::pipeline::ScoredCandidate;
+
+const CMAGIC: &[u8; 8] = b"ZMRC1\0\0\0";
+const WMAGIC: &[u8; 8] = b"ZMRW1\0\0\0";
+const DIM: usize = 27;
+const BASE_DIM: usize = 12;
+
+pub struct RerankModel {
+    map: Mmap,
+    v_char: u32,
+    n_bi: u32,
+    n_tri: u32,
+    n_char: u64,
+    off_uni: usize,
+    off_bi: usize,
+    off_tri: usize,
+    wmap: Mmap,
+    n_words: u32,
+    n_wtokens: u64,
+    w_uni: Vec<u32>,
+    off_wbi: usize,
+    n_wbi: u32,
+    off_wtri: usize,
+    n_wtri: u32,
+    vocab: HashMap<String, u32>,
+    max_word_len: usize,
+    pub threshold_syllables: u32,
+    pub beam_width: u32,
+    pub nbest_full: u32,
+    gate_margin: f64,
+    mean: Vec<f64>,
+    scale: Vec<f64>,
+    coef: Vec<f64>,
+    intercept: f64,
+}
+
+#[inline]
+fn rd32(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+#[inline]
+fn rd64(buf: &[u8], off: usize) -> u64 {
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&buf[off..off + 8]);
+    u64::from_le_bytes(b)
+}
+
+impl RerankModel {
+    fn load(char_bin: &Path, char_json: &Path, word_bin: &Path) -> Option<RerankModel> {
+        let file = File::open(char_bin).ok()?;
+        let map = map_readonly(&file).ok()?;
+        if map.len() < 32 || &map[0..8] != CMAGIC {
+            return None;
+        }
+        let v_char = rd32(&map, 8);
+        let n_bi = rd32(&map, 12);
+        let n_tri = rd32(&map, 16);
+        let n_char = rd64(&map, 24);
+        let off_uni = 32usize;
+        let off_bi = off_uni + v_char as usize * 8;
+        let off_tri = off_bi + n_bi as usize * 8;
+        if map.len() < off_tri + n_tri as usize * 12 {
+            return None;
+        }
+
+        let wfile = File::open(word_bin).ok()?;
+        let wmap = map_readonly(&wfile).ok()?;
+        if wmap.len() < 32 || &wmap[0..8] != WMAGIC {
+            return None;
+        }
+        let n_words = rd32(&wmap, 8);
+        let n_wbi = rd32(&wmap, 12);
+        let n_wtri = rd32(&wmap, 16);
+        let n_wtokens = rd64(&wmap, 24);
+        let mut pos = 32usize;
+        let mut vocab: HashMap<String, u32> = HashMap::with_capacity(n_words as usize);
+        let mut max_word_len = 1usize;
+        for id in 0..n_words {
+            if pos + 2 > wmap.len() {
+                return None;
+            }
+            let l = u16::from_le_bytes([wmap[pos], wmap[pos + 1]]) as usize;
+            pos += 2;
+            if pos + l > wmap.len() {
+                return None;
+            }
+            let s = std::str::from_utf8(&wmap[pos..pos + l]).ok()?.to_string();
+            pos += l;
+            max_word_len = max_word_len.max(s.chars().count());
+            vocab.insert(s, id);
+        }
+        if pos + n_words as usize * 4 > wmap.len() {
+            return None;
+        }
+        let mut w_uni = Vec::with_capacity(n_words as usize);
+        for i in 0..n_words as usize {
+            w_uni.push(rd32(&wmap, pos + i * 4));
+        }
+        pos += n_words as usize * 4;
+        let off_wbi = pos;
+        let off_wtri = off_wbi + n_wbi as usize * 8;
+        if wmap.len() < off_wtri + n_wtri as usize * 12 {
+            return None;
+        }
+
+        let raw = std::fs::read_to_string(char_json).ok()?;
+        let v: Value = serde_json::from_str(&raw).ok()?;
+        let nums = |key: &str| -> Option<Vec<f64>> {
+            v.get(key)?.as_array()?.iter().map(|x| x.as_f64()).collect()
+        };
+        let mean = nums("mean")?;
+        let scale = nums("scale")?;
+        let coef = nums("coef")?;
+        if mean.len() != DIM || scale.len() != DIM || coef.len() != DIM {
+            return None;
+        }
+        Some(RerankModel {
+            map,
+            v_char,
+            n_bi,
+            n_tri,
+            n_char,
+            off_uni,
+            off_bi,
+            off_tri,
+            wmap,
+            n_words,
+            n_wtokens,
+            w_uni,
+            off_wbi,
+            n_wbi,
+            off_wtri,
+            n_wtri,
+            vocab,
+            max_word_len,
+            threshold_syllables: v.get("threshold_syllables")?.as_u64()? as u32,
+            beam_width: v.get("beam_width")?.as_u64()? as u32,
+            nbest_full: v.get("nbest_full")?.as_u64()? as u32,
+            gate_margin: v.get("gate_margin").and_then(|x| x.as_f64()).unwrap_or(0.0),
+            mean,
+            scale,
+            coef,
+            intercept: v.get("intercept")?.as_f64()?,
+        })
+    }
+
+    fn uni_count(&self, code: u32) -> u32 {
+        let (mut lo, mut hi) = (0usize, self.v_char as usize);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if rd32(&self.map, self.off_uni + mid * 8) < code {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo < self.v_char as usize && rd32(&self.map, self.off_uni + lo * 8) == code {
+            rd32(&self.map, self.off_uni + lo * 8 + 4)
+        } else {
+            0
+        }
+    }
+
+    fn bi_count(&self, b: u32, a: u32) -> u32 {
+        let key = (b << 16) | a;
+        let (mut lo, mut hi) = (0usize, self.n_bi as usize);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if rd32(&self.map, self.off_bi + mid * 8) < key {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo < self.n_bi as usize && rd32(&self.map, self.off_bi + lo * 8) == key {
+            rd32(&self.map, self.off_bi + lo * 8 + 4)
+        } else {
+            0
+        }
+    }
+
+    fn tri_count(&self, c: u32, b: u32, a: u32) -> u32 {
+        let hi = (c << 16) | b;
+        let (mut lo, mut hi_i) = (0usize, self.n_tri as usize);
+        while lo < hi_i {
+            let mid = (lo + hi_i) / 2;
+            let base = self.off_tri + mid * 12;
+            let (h, l) = (rd32(&self.map, base), rd32(&self.map, base + 4));
+            if (h, l) < (hi, a) {
+                lo = mid + 1;
+            } else {
+                hi_i = mid;
+            }
+        }
+        if lo < self.n_tri as usize {
+            let base = self.off_tri + lo * 12;
+            if rd32(&self.map, base) == hi && rd32(&self.map, base + 4) == a {
+                return rd32(&self.map, base + 8);
+            }
+        }
+        0
+    }
+
+    fn char_features(&self, text: &str) -> [f64; 6] {
+        let ch: Vec<u32> = text
+            .chars()
+            .filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
+            .map(|c| c as u32)
+            .collect();
+        let n = ch.len();
+        if n == 0 {
+            return [0.0; 6];
+        }
+        let v_den = self.n_char as f64 + 0.1 * (self.v_char as f64 + 1.0);
+        let cu = |a: u32| (self.uni_count(a) as f64 + 0.1) / v_den;
+        let cbi = |b: u32, a: u32| -> f64 {
+            let cb = self.uni_count(b) as f64;
+            if cb > 0.0 {
+                (self.bi_count(b, a) as f64 + 8.0 * cu(a)) / (cb + 8.0)
+            } else {
+                cu(a)
+            }
+        };
+        let ctri = |c: u32, b: u32, a: u32| -> f64 {
+            let cab = self.bi_count(c, b) as f64;
+            if cab > 0.0 {
+                (self.tri_count(c, b, a) as f64 + 4.0 * cbi(b, a)) / (cab + 4.0)
+            } else {
+                cbi(b, a)
+            }
+        };
+        let mut us = 0.0f64;
+        let mut bs = 0.0f64;
+        let mut ts = 0.0f64;
+        for i in 0..n {
+            let a = ch[i];
+            let lu = cu(a).ln();
+            us += lu;
+            if i >= 1 {
+                let b = ch[i - 1];
+                let p = cbi(b, a);
+                let lb = p.ln();
+                bs += lb;
+                if i >= 2 {
+                    let c = ch[i - 2];
+                    ts += ctri(c, b, a).ln();
+                } else {
+                    ts += lb;
+                }
+            } else {
+                bs += lu;
+                ts += lu;
+            }
+        }
+        let nf = n as f64;
+        [us, bs, bs / nf, ts, ts / nf, nf]
+    }
+
+    fn wbi_count(&self, b: u32, a: u32) -> u32 {
+        let key = b * self.n_words + a;
+        let (mut lo, mut hi) = (0usize, self.n_wbi as usize);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if rd32(&self.wmap, self.off_wbi + mid * 8) < key {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo < self.n_wbi as usize && rd32(&self.wmap, self.off_wbi + lo * 8) == key {
+            rd32(&self.wmap, self.off_wbi + lo * 8 + 4)
+        } else {
+            0
+        }
+    }
+
+    fn wtri_count(&self, c: u32, b: u32, a: u32) -> u32 {
+        let hi_key = c * self.n_words + b;
+        let (mut lo, mut hi_i) = (0usize, self.n_wtri as usize);
+        while lo < hi_i {
+            let mid = (lo + hi_i) / 2;
+            let base = self.off_wtri + mid * 12;
+            let (h, l) = (rd32(&self.wmap, base), rd32(&self.wmap, base + 4));
+            if (h, l) < (hi_key, a) {
+                lo = mid + 1;
+            } else {
+                hi_i = mid;
+            }
+        }
+        if lo < self.n_wtri as usize {
+            let base = self.off_wtri + lo * 12;
+            if rd32(&self.wmap, base) == hi_key && rd32(&self.wmap, base + 4) == a {
+                return rd32(&self.wmap, base + 8);
+            }
+        }
+        0
+    }
+
+    fn segment_ids(&self, text: &str) -> Vec<u32> {
+        let s: String = text.chars().filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c)).collect();
+        if s.is_empty() {
+            return vec![1];
+        }
+        let chars = s.chars().count();
+        let mut boff: Vec<usize> = s.char_indices().map(|(i, _)| i).collect();
+        boff.push(s.len());
+        let mut ids = Vec::new();
+        let mut i = 0usize;
+        while i < chars {
+            let maxl = self.max_word_len.min(chars - i);
+            let mut hit: Option<(u32, usize)> = None;
+            for l in (1..=maxl).rev() {
+                if let Some(&id) = self.vocab.get(&s[boff[i]..boff[i + l]]) {
+                    hit = Some((id, l));
+                    break;
+                }
+            }
+            let (id, l) = match hit {
+                Some(x) => x,
+                None => (1, 1),
+            };
+            ids.push(id);
+            i += l;
+        }
+        if ids.is_empty() {
+            ids.push(1);
+        }
+        ids
+    }
+
+    fn word_features(&self, text: &str) -> [f64; 6] {
+        let ids = self.segment_ids(text);
+        let n = ids.len();
+        if n == 0 {
+            return [0.0; 6];
+        }
+        let vw = self.n_words as f64;
+        let nw = self.n_wtokens as f64;
+        let pu = |t: u32| (self.w_uni[t as usize] as f64 + 0.2) / (nw + 0.2 * vw);
+        let mut us = 0.0f64;
+        let mut bs = 0.0f64;
+        let mut ts = 0.0f64;
+        let w = |i: usize| -> u32 {
+            if i == 0 {
+                3
+            } else {
+                ids[i - 1]
+            }
+        };
+        for i in 1..=n {
+            let t = ids[i - 1];
+            let p1 = w(i - 1);
+            let put = pu(t);
+            us += put.ln();
+            let c1 = self.w_uni[p1 as usize] as f64;
+            let pb = if c1 > 0.0 {
+                (self.wbi_count(p1, t) as f64 + 20.0 * put) / (c1 + 20.0)
+            } else {
+                put
+            };
+            bs += pb.ln();
+            if i >= 2 {
+                let p2 = w(i - 2);
+                let cab = self.wbi_count(p2, p1) as f64;
+                let pt = if cab > 0.0 {
+                    (self.wtri_count(p2, p1, t) as f64 + 10.0 * pb) / (cab + 10.0)
+                } else {
+                    pb
+                };
+                ts += pt.ln();
+            } else {
+                ts += pb.ln();
+            }
+        }
+        let nf = n as f64;
+        [us, bs, bs / nf, ts, ts / nf, nf]
+    }
+
+    fn base_features(&self, text: &str) -> [f64; BASE_DIM] {
+        let c = self.char_features(text);
+        let w = self.word_features(text);
+        let mut out = [0.0f64; BASE_DIM];
+        out[..6].copy_from_slice(&c);
+        out[6..].copy_from_slice(&w);
+        out
+    }
+
+    pub fn logit(&self, x: &[f64; DIM]) -> f64 {
+        let mut s = self.intercept;
+        for i in 0..DIM {
+            s += ((x[i] - self.mean[i]) / self.scale[i]) * self.coef[i];
+        }
+        s
+    }
+}
+
+pub(crate) fn apply(model: &RerankModel, out: &mut Vec<ScoredCandidate>, k: u32, raw_len: u32) {
+    let mut idx: Vec<usize> = Vec::new();
+    for (i, sc) in out.iter().enumerate() {
+        if sc.cand.span.start == 0 && sc.cand.span.end == k && sc.raw_end == raw_len {
+            idx.push(i);
+        }
+    }
+    if idx.len() < 2 {
+        return;
+    }
+    let mut base: Vec<[f64; BASE_DIM]> = Vec::with_capacity(idx.len());
+    let mut eng: Vec<f64> = Vec::with_capacity(idx.len());
+    let mut top = f64::NEG_INFINITY;
+    for &i in &idx {
+        base.push(model.base_features(&out[i].cand.text));
+        let e = out[i].cand.score.0 as f64;
+        eng.push(e);
+        if e > top {
+            top = e;
+        }
+    }
+    let mut mx = [f64::NEG_INFINITY; BASE_DIM];
+    for f in &base {
+        for d in 0..BASE_DIM {
+            if f[d] > mx[d] {
+                mx[d] = f[d];
+            }
+        }
+    }
+    let mut scored: Vec<(usize, f64)> = Vec::with_capacity(idx.len());
+    for (j, &i) in idx.iter().enumerate() {
+        let b = base[j];
+        let mut x = [0.0f64; DIM];
+        x[0] = eng[j];
+        x[1] = eng[j] - top;
+        for d in 0..BASE_DIM {
+            x[2 + d] = b[d];
+            x[2 + BASE_DIM + d] = b[d] - mx[d];
+        }
+        x[DIM - 1] = out[i].cand.span.end as f64;
+        scored.push((i, model.logit(&x)));
+    }
+    let orig_idx = idx[0];
+    let orig_logit = scored
+        .iter()
+        .find(|&&(i, _)| i == orig_idx)
+        .map(|x| x.1)
+        .unwrap_or(f64::NEG_INFINITY);
+    scored.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    if scored[0].0 != orig_idx && (scored[0].1 - orig_logit) < model.gate_margin {
+        return;
+    }
+    let full_set: Vec<usize> = scored.iter().map(|x| x.0).collect();
+    let mut order: Vec<usize> = full_set.clone();
+    let mut is_full = vec![false; out.len()];
+    for &i in &full_set {
+        is_full[i] = true;
+    }
+    for i in 0..out.len() {
+        if !is_full[i] {
+            order.push(i);
+        }
+    }
+    let mut slots: Vec<Option<ScoredCandidate>> = out.drain(..).map(Some).collect();
+    let mut rebuilt: Vec<ScoredCandidate> = Vec::with_capacity(order.len());
+    for i in order {
+        if let Some(c) = slots[i].take() {
+            rebuilt.push(c);
+        }
+    }
+    *out = rebuilt;
+}
+
+pub(crate) fn load_from_dir(dir: &Path) -> Option<RerankModel> {
+    let bin = dir.join("rerank-char.bin");
+    let json = dir.join("rerank-char.json");
+    let word = dir.join("rerank-word.bin");
+    if !bin.exists() || !json.exists() || !word.exists() {
+        return None;
+    }
+    RerankModel::load(&bin, &json, &word)
+}

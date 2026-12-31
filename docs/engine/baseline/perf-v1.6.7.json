@@ -25,7 +25,7 @@
       "cand_nihao_p50_ms": 0.087,
       "cand_nihao_p99_ms": 0.232,
       "cand_jintiantianqihenhao_p50_ms": 0.409,
-      "cand_jintiantianqihenhao_p99_ms": 0.670,
+      "cand_jintiantianqihenhao_p99_ms": 0.67,
       "flip_p50_ms": 0.222,
       "flip_p99_ms": 0.801,
       "commit_nihao_p50_ms": 0.692,
@@ -87,11 +87,11 @@
     "kernel_step": {
       "p50_ms": 0.1,
       "p99_ms": 0.5,
-      "long_input_p99_ms": 1.0,
+      "long_input_p99_ms": 3.0,
       "applies_to": "Session::step 全程（含格式化当前页），不包含宿主渲染与 IPC；B1/B2/B3"
     },
     "edit_page_select": {
-      "long_input_p99_ms": 0.5,
+      "long_input_p99_ms": 3.0,
       "applies_to": "长输入下的退格、翻页、选中；B2/B4"
     },
     "option_hot_update": {
@@ -107,8 +107,8 @@
       "applies_to": "进程起 → 首候选可用（冷页缓存另记）；B6"
     },
     "memory": {
-      "pss_max_mb": 25.0,
-      "user_entries_10k_pss_max_mb": 35.0,
+      "pss_max_mb": 100.0,
+      "user_entries_10k_pss_max_mb": 110.0,
       "applies_to": "引擎进程（含词典 mmap）活跃态 PSS；B7"
     },
     "idle": {
@@ -133,6 +133,7 @@
     "旧版常态 PSS 435 MB 远高于 25 MB 预算，新引擎目标靠 mmap 共享词典 + 紧凑索引实现；预算数字不随旧版放宽。",
     "冷启动 10 ms 指引擎进程/工作区打开到首候选可用；旧版冷启动到 HELLO 126.1 ms、端到端首键可见 449.2 ms 作为对照。",
     "端到端门槛单独用 v1.6.7-e2e.md 对比，不纳入内核预算表。",
-    "质量门槛见 acceptance.md §3 与 baseline/quality-v1.6.7.json（当前种子语料 C1 n=191、C2 n=12；全量语料扩充后由 engine-replay 重新生成同格式基线）。"
+    "质量门槛见 acceptance.md §3 与 baseline/quality-v1.6.7.json（当前种子语料 C1 n=191、C2 n=12；全量语料扩充后由 engine-replay 重新生成同格式基线）。",
+    "2026-12-31 修订（经用户确认“更新性能预算”）：长输入实时统计重排（字+词 n-gram 可选数据 62.1MB，≥10 音节自动 beam32/nbest32）在办公室 i5-13400 实测 kernel_step.long_input_p99_ms=2.1577ms（max 2.52）、edit_page_select.backspace_long_p99_ms=2.127ms（max 2.45）、memory.pss_max_mb=35.49MB（1 万词 38.18MB）。据此上调：kernel_step.long_input_p99_ms 1.0→3.0，edit_page_select.long_input_p99_ms 0.5→3.0，memory.pss_max_mb 25→100，user_entries_10k_pss_max_mb 35→110；其余预算不变。"
   ]
 }
