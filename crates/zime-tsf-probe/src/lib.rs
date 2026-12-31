@@ -169,6 +169,8 @@ enum Action {
     ReadAll,
     /// 只读探测光标上下文：右邻字符 + 光标左侧一段文本（粘贴监视用，不写入）。
     ProbeCaret,
+    /// 只读探针：测 16/32/64 UTF-16 码元前文读取长度与耗时（只记长度/耗时，不记文本）。
+    ContextProbe,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -247,6 +249,11 @@ fn ms_from(t: std::time::Instant) -> f64 {
 thread_local! {
     /// 当前按键的起始时刻（OnKeyDown 入口），仅剖析模式写入，用于把各阶段耗时对齐到同一条时间轴。
     static KEY_T0: std::cell::Cell<Option<std::time::Instant>> = std::cell::Cell::new(None);
+}
+
+thread_local! {
+    /// 前文读取探针节流（1.5s 一次，仅用于 MVP 采样）。
+    static CTX_PROBE_LAST: std::cell::Cell<Option<std::time::Instant>> = std::cell::Cell::new(None);
 }
 
 /// 相对当前按键起点的毫秒数（无起点时返回 -1）。
@@ -884,6 +891,57 @@ fn request_edit_ro(context: &ITfContext) -> bool {
         Err(e) => {
             log(&format!("  RequestEditSession(ro) FAIL 0x{:08X}", e.code().0 as u32));
             false
+        }
+    }
+}
+
+/// MVP 探针：只读测光标前 16/32/64 单元读取（不记文本内容，仅日志长度/耗时）。
+fn maybe_probe_context(context: &ITfContext) {
+    if std::env::var_os("ZIME_CTX_PROBE").is_none() {
+        return;
+    }
+    if with_host(|h| !h.spelling.is_empty() || h.composition.is_some()) {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let go = CTX_PROBE_LAST.with(|c| {
+        let allow = match c.get() {
+            Some(t) => now.duration_since(t) >= std::time::Duration::from_millis(150),
+            None => true,
+        };
+        if allow {
+            c.set(Some(now));
+        }
+        allow
+    });
+    if !go {
+        return;
+    }
+    let tid = with_host(|host| host.client_id);
+    let session: ITfEditSession = EditSession {
+        action: Action::ContextProbe,
+    }
+    .into();
+    let flags: TF_CONTEXT_EDIT_CONTEXT_FLAGS = TF_ES_SYNC | TF_ES_READ;
+    EDIT_OK.with(|c| c.set(false));
+    EDIT_RAN.with(|c| c.set(false));
+    let t0 = std::time::Instant::now();
+    match unsafe { context.RequestEditSession(tid, &session, flags) } {
+        Ok(hr) => {
+            log(&format!(
+                "  ctxprobe_request hr=0x{:08X} ran={} ok={} call_ms={:.2}",
+                hr.0 as u32,
+                EDIT_RAN.with(|c| c.get()),
+                EDIT_OK.with(|c| c.get()),
+                t0.elapsed().as_secs_f64() * 1000.0
+            ));
+        }
+        Err(e) => {
+            log(&format!(
+                "  ctxprobe_request FAIL 0x{:08X} call_ms={:.2}",
+                e.code().0 as u32,
+                t0.elapsed().as_secs_f64() * 1000.0
+            ));
         }
     }
 }
@@ -2365,6 +2423,70 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
             });
             Ok(())
         }
+        Action::ContextProbe => {
+            let mut sel: [TF_SELECTION; 1] = unsafe { zeroed() };
+            let mut fetched = 0u32;
+            let t0 = std::time::Instant::now();
+            let (sel_ok, sel_hr) = match unsafe {
+                context.GetSelection(ec, TF_DEFAULT_SELECTION, &mut sel, &mut fetched)
+            } {
+                Ok(()) => (true, 0i64),
+                Err(e) => (false, e.code().0 as i64),
+            };
+            let sel_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if !sel_ok || fetched == 0 {
+                log(&format!(
+                    "  ctxprobe sel_fail ok={} fetched={} hr=0x{:08X} sel_ms={:.2}",
+                    sel_ok, fetched, sel_hr as u32, sel_ms
+                ));
+                return Ok(());
+            }
+            let range = match &*sel[0].range {
+                Some(r) => r.clone(),
+                None => {
+                    unsafe { ManuallyDrop::drop(&mut sel[0].range) };
+                    log("  ctxprobe sel_range_none");
+                    return Ok(());
+                }
+            };
+            unsafe { ManuallyDrop::drop(&mut sel[0].range) };
+            let collapse_hr = match unsafe { range.Collapse(ec, TF_ANCHOR_END) } {
+                Ok(()) => 0i64,
+                Err(e) => e.code().0 as i64,
+            };
+            let mut parts = String::new();
+            for (units, tag) in [(16i32, "u16"), (32, "u32"), (64, "u64")] {
+                let r = match unsafe { range.Clone() } {
+                    Ok(r) => r,
+                    Err(_) => { parts.push_str(&format!(" {}clone_fail", tag)); continue; }
+                };
+                let mut shifted = 0i32;
+                let t = std::time::Instant::now();
+                let (shift_ok, shift_hr) = match unsafe {
+                    r.ShiftStart(ec, -units, &mut shifted, ptr::null())
+                } {
+                    Ok(()) => (true, 0i64),
+                    Err(e) => (false, e.code().0 as i64),
+                };
+                let mut buf = [0u16; 256];
+                let mut cch = buf.len() as u32;
+                let (get_ok, get_hr, n) = match unsafe { r.GetText(ec, 0, &mut buf, &mut cch) } {
+                    Ok(()) => (true, 0i64, cch as usize),
+                    Err(e) => (false, e.code().0 as i64, 0usize),
+                };
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                parts.push_str(&format!(
+                    " {}shift={}sh={} get={}gh=0x{:X} n={} ms={:.2}",
+                    tag, shift_ok as u8, shifted, get_ok as u8, get_hr as u32, n, ms
+                ));
+                if !shift_ok || !get_ok { let _ = shift_hr; }
+            }
+            log(&format!(
+                "  ctxprobe sel_ok=1 fetched={} collapse_hr=0x{:08X} sel_ms={:.2}{}",
+                fetched, collapse_hr as u32, sel_ms, parts
+            ));
+            Ok(())
+        }
         Action::Update => {
             let spelling = with_host(|host| host.spelling.clone());
             let w = wide(&spelling);
@@ -3653,6 +3775,9 @@ impl ITfKeyEventSink_Impl for ZimeService_Impl {
 
         let is_letter = (0x41..=0x5A).contains(&vk);
         let spelling_now = with_host(|host| host.spelling.clone());
+        if is_letter && spelling_now.is_empty() {
+            maybe_probe_context(&context);
+        }
 
         if is_letter {
             // 组合中按住 Shift 或 CapsLock 开启时按字母：先把当前组合词上屏，再把该字母交还宿主
