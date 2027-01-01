@@ -2744,7 +2744,7 @@ fn rank_items(spelling: &str, items: &[String], orig: &[usize]) -> (Vec<String>,
 
 /// 当前页每个显示位置的真实来源：注入词 / 引擎第 i 个候选（原始下标）/ 符号表第 i 个。
 /// COMMIT 按它取词，注入词插在置顶词之后也不会再下标错位。
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum PSlot {
     Inj(String),
     /// 自定义短语：记录 code 以便 COMMIT 精确反查完整正文，避免按首行标题反查时撞车。
@@ -3720,34 +3720,46 @@ fn is_han2(w: &str) -> bool {
     w.chars().count() == 2 && w.chars().all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
 }
 
-/// 宿主层双字短词展示重排：只调整首页 items/slots 顺序，不改引擎候选流（保护 session/replay 契约）。
-fn short_word_display_reorder(spelling: &str, items: &mut [String], slots: &mut [PSlot]) {
-    if spelling.len() < 4 || !spelling.is_ascii() || items.len() < 2 { return; }
-    if load_config().schema != "rime_ice" { return; }
-    if items[0].is_empty() || !is_han2(&items[0]) || is_pinned_item(spelling, &items[0]) { return; }
-    let (mut wiki, gw, lex, _) = short_freq_get(&items[0]);
+/// 纯重排逻辑（供单测传入假词频表）；只交换 items/slots 对应位置，保证 COMMIT 下标一致。
+fn reorder_short_word_slice(
+    items: &mut [String],
+    slots: &mut [PSlot],
+    freq: &dyn Fn(&str) -> (u32, u32, bool, u32),
+) {
+    if items.len() < 2 { return; }
+    if items[0].is_empty() || !is_han2(&items[0]) { return; }
+    let (mut wiki, gw, lex, _) = freq(&items[0]);
     let mut chosen = 0usize;
     if wiki == 0 {
         let mut best_w = 0u32;
         for i in 1..items.len().min(7) {
             if !is_han2(&items[i]) { continue; }
-            let w = short_freq_get(&items[i]).0;
+            let w = freq(&items[i]).0;
             if w >= 120 && w > best_w { best_w = w; chosen = i; }
         }
     }
-    let cf = short_freq_get(&items[chosen]);
-    wiki = cf.0; let _ = (gw, lex);
+    let _ = (gw, lex);
+    let cf = freq(&items[chosen]);
     if cf.0 < 20 && cf.1 == 0 && !cf.2 {
         let mut best_d = 0u32;
         for i in 1..items.len().min(7) {
             if i == chosen || !is_han2(&items[i]) { continue; }
-            let d = short_freq_get(&items[i]).3;
+            let d = freq(&items[i]).3;
             if d > best_d { best_d = d; chosen = i; }
         }
     }
     if chosen != 0 && chosen < slots.len() {
-        items.swap(0, chosen); slots.swap(0, chosen);
+        items.swap(0, chosen);
+        slots.swap(0, chosen);
     }
+}
+
+/// 宿主层双字短词展示重排：只调整首页 items/slots 顺序，不改引擎候选流（保护 session/replay 契约）。
+fn short_word_display_reorder(spelling: &str, items: &mut [String], slots: &mut [PSlot]) {
+    if spelling.len() < 4 || !spelling.is_ascii() || items.len() < 2 { return; }
+    if load_config().schema != "rime_ice" { return; }
+    if items[0].is_empty() || !is_han2(&items[0]) || is_pinned_item(spelling, &items[0]) { return; }
+    reorder_short_word_slice(items, slots, &|w| short_freq_get(w));
 }
 
 fn page_items(spelling: &str, c: &native::Candidates) -> (Arc<Vec<String>>, bool) {
@@ -9638,5 +9650,62 @@ mod tests {
         }
         // 字母、数字 keysym 仍拒绝（避免与普通输入冲突）
         assert_eq!(parse_punct_map("65=x;48=y"), Vec::<(i32, String)>::new());
+    }
+}
+
+
+#[cfg(test)]
+mod short_reorder_tests {
+    use super::*;
+
+    fn mk(texts: &[&str]) -> (Vec<String>, Vec<PSlot>) {
+        (texts.iter().map(|s| s.to_string()).collect(), (0..texts.len()).map(PSlot::Engine).collect())
+    }
+
+    #[test]
+    fn promotes_frequent_word_and_swaps_slots() {
+        let (mut items, mut slots) = mk(&["选修", "选秀", "选", "玄", "宣"]);
+        let freq = |w: &str| match w {
+            "选修" => (0, 0, false, 0),
+            "选秀" => (200, 0, false, 0),
+            _ => (0, 0, false, 0),
+        };
+        reorder_short_word_slice(&mut items, &mut slots, &freq);
+        assert_eq!(items[0], "选秀");
+        assert_eq!(slots[0], PSlot::Engine(1));
+        assert_eq!(items[1], "选修");
+        assert_eq!(slots[1], PSlot::Engine(0));
+    }
+
+    #[test]
+    fn domain_fallback_when_base_unknown() {
+        let (mut items, mut slots) = mk(&["挡位", "当为", "档位", "党委"]);
+        let freq = |w: &str| match w {
+            "党委" => (10, 47, false, 47),
+            "挡位" => (0, 0, false, 0),
+            _ => (0, 0, false, 0),
+        };
+        reorder_short_word_slice(&mut items, &mut slots, &freq);
+        assert_eq!(items[0], "党委");
+        assert_eq!(slots[0], PSlot::Engine(3));
+    }
+
+    #[test]
+    fn common_base_word_not_displaced() {
+        let (mut items, mut slots) = mk(&["选秀", "选修"]);
+        let freq = |w: &str| if w == "选秀" { (500, 0, false, 0) } else { (9999, 0, false, 0) };
+        reorder_short_word_slice(&mut items, &mut slots, &freq);
+        assert_eq!(items[0], "选秀");
+        assert_eq!(slots[0], PSlot::Engine(0));
+    }
+
+    #[test]
+    fn pinned_item_check_is_separate_from_slice_reorder() {
+        // wrapper 层会在 is_pinned_item 为真时直接返回；纯 slice 只处理显式传入的候选。
+        let (mut items, mut slots) = mk(&["你号", "你好"]);
+        let freq = |w: &str| if w == "你号" { (0, 0, false, 0) } else { (9999, 0, false, 0) };
+        reorder_short_word_slice(&mut items, &mut slots, &freq);
+        assert_eq!(items[0], "你好"); // 模拟未经过 pinned 门控的极端情形
+        assert_eq!(slots[0], PSlot::Engine(1));
     }
 }
