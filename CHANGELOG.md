@@ -16,6 +16,7 @@
   - 文档：`docs/engine/ffi-data-layers.md`。
 - 验证：`cargo test --release --workspace` 通过；`engine-replay query,session` 退出 0（会话 220/220、EXPECT_COMMIT 449/449、top1 91.98%/top7 100%）；C ABI Linux 头文件编译链接与真实数据 `nihao→你好` 冒烟通过。
 - Windows P0/P1 实测（2027-01-02，Win11 10.0.26300）：2.0.7→2.1.1 升级用户数据 0 丢失；卸载/重装恢复注册与自启；64/32 位 TSF DLL 机器码/加载/导出与注册验证通过；远程会话 `regress.py --no-ui` 363/385（22 项状态栏/热键受非前台远程桌面限制），干净安装后 `--only proto` 71/71；payload 压缩构成与发布校验脚本 `tools/verify_release.py` 见 `docs/engine/windows-p0-p1-report.md`。
+- P0/P1 追加（2027-01-02）：`zime-bench --trials 200` 全过（CAND nihao P50 0.355 ms、长句 0.486 ms；压力后工作集 +1.2 MB、句柄 +0）；新增 `tools/win_lifecycle.ps1`（check/upgrade/cycle，备份/校验/回滚清单），本机 check/upgrade FAIL=0；实测 zstd-19 相比 deflate 对主数据可再省约 12~13 MB（安装器暂仍用 zip/deflate，待发布工程改造）。
 
 ## [V2.1.1] — 2027-01-01
 

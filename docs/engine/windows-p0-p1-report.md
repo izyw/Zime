@@ -88,3 +88,47 @@ payload：原始 **229,561,323 B**，zip 压缩 **122,638,715 B**，最终安装
   属于强歧义或低频语义，继续堆词频规则容易误伤常用首选。
 - 建议下一轮优先做可测的专项：为 2 音节词剩余错例建立独立回归集，再决定是否调整短词重排；
   每次候选改动仍必须通过 `engine-replay query,session`（220/220、449/449）与 bench gate。
+
+## 追加：长时/压力与性能（2027-01-02）
+
+在办公室电脑已安装 2.1.1 服务上运行 `zime-bench --trials 200 --md E:\test\p1_zime_bench.md`：
+- 全部检查通过（含候选完整性、四方案、词库强度、压力循环、多客户端并发、配置恢复）。
+- 延迟 P50/P99（持久连接）：
+  - PING 0.019 / 0.081 ms
+  - CAND `nihao` 0.355 / 0.719 ms；`zhongguo` 0.430 / 0.756 ms；长句 0.486 / 0.937 ms
+  - FLIP 翻页 0.091 / 0.315 ms
+  - CAND+COMMIT 两次往返 1.608 / 2.428 ms
+- 压力循环前/后：工作集 64.5→65.7 MB（+1.2 MB），私有内存 289.3→289.7 MB（+0.3 MB），
+  句柄 545→545（+0），GDI 0→0；无请求失败、无句柄泄漏。
+- 注：该进程私有内存为 288~290 MB，明显高于未加载长输入重排表时的基线，主要来自 mmap/私有映射的
+  重排表页；若做移动端/低配版应配合 core/extras 分层禁用 rerank。
+
+（说明：本轮为协议级压测；实机 UI 状态栏/热键仍需前台桌面人工确认。）
+
+## 追加：安装生命周期自动化（tools/win_lifecycle.ps1）
+
+- 新增 `tools/win_lifecycle.ps1`：
+  - `-Mode check`：备份并检查版本、文件、64/32 DLL PE、注册、自启、DLL 加载与导出、用户文件无丢失；
+  - `-Mode upgrade`：备份 → `/S /UPDATE` → 校验；
+  - `-Mode cycle`：备份 → `--uninstall /S` → `/S` 干净重装 → 校验。
+- 已在本机实测 `check` 与 `upgrade`（2.1.1→2.1.1 覆盖）均 `RESULT FAIL=0`；
+  备份目录 `E:\test\zime-lifecycle-backup\*`（含用户文件清单 JSON，可用于回滚）。
+- 脚本使用 UTF-8 BOM 保存，兼容 Windows PowerShell 5.1；安装/卸载等待改用 `WaitForExit`，避免
+  `/UPDATE` 拉起常驻 `zime-server` 导致 `Start-Process -Wait` 卡住。
+
+## 追加：更高压缩率实测（未改安装器）
+
+在服务器用同一批主数据文件测 `zstd -19`（对比现 ZIP deflate-9）：
+
+| 文件 | 原始 | zstd -19 | 现 deflate 压缩（payload） |
+|---|---:|---:|---:|
+| pinyin.full.lex | 81,884,166 | 36,191,773 | 39,757,777 |
+| abbrev.bin | 35,169,423 | 12,186,937 | 15,589,549 |
+| base.dict.yaml | 16,609,293 | 5,267,409 | 约 6.39 MB 组总计 |
+| 8105.dict.yaml | 115,728 | 54,387 | （含上组） |
+| rerank-char.bin | 64,323,873 | 45,405,030 | rerank 组 51,898,081 |
+
+- 仅上述大头估算，换 zstd 可再省约 12~13 MB（安装包约 123.4→110 MB 量级）；
+- 但安装器 `crates/zime-setup` 目前只启用 `zip/deflate` 解码，改成 zstd/LZMA 需要改载荷格式、
+  解码依赖与安装器自身体积，属于下一轮发布工程改造，本轮未切换默认格式。
+- 低风险可做的小项：`engine/host` YAML 去注释/转二进制（最高约数 MB），不影响完整包默认功能。
