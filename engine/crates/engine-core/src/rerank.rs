@@ -3,6 +3,7 @@
 //! 字/词 n-gram 计数表以只读 mmap 方式打开（固定宽度记录，二分查找）；模型权重来自 JSON。
 //! 数据文件不存在时本模块完全不参与，行为与旧版一致。
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::Path;
 use crate::data::{open_map, read_text_opt};
@@ -16,6 +17,27 @@ const CMAGIC: &[u8; 8] = b"ZMRC2\0\0\0";
 const WMAGIC: &[u8; 8] = b"ZMRW1\0\0\0";
 const DIM: usize = 27;
 const BASE_DIM: usize = 12;
+const SDIM: usize = 38;
+const SLOT_DIM: usize = 10;
+const SMAGIC: &[u8; 8] = b"ZMSL1\0\0\0";
+
+struct SlotModel {
+    map: Mmap,
+    n_words: u32,
+    wi_off: usize,
+    gi_off: usize,
+    wd_off: usize,
+    gd_off: usize,
+}
+
+struct SlotLR {
+    mean: Vec<f64>,
+    scale: Vec<f64>,
+    coef: Vec<f64>,
+    intercept: f64,
+    gate_margin: f64,
+    max_variants: usize,
+}
 
 pub struct RerankModel {
     map: Mmap,
@@ -50,6 +72,8 @@ pub struct RerankModel {
     scale: Vec<f64>,
     coef: Vec<f64>,
     intercept: f64,
+    slot: Option<SlotModel>,
+    slot_lr: Option<SlotLR>,
 }
 
 #[inline]
@@ -120,6 +144,186 @@ fn json_f64_array(raw: &str, key: &str) -> Option<Vec<f64>> {
     let s = s.strip_prefix('[')?;
     let end = s.find(']')?;
     s[..end].split(',').map(|t| t.trim().parse::<f64>().ok()).collect()
+}
+
+impl SlotModel {
+    fn word_group(&self, s: &str) -> Option<u32> {
+        let sb = s.as_bytes();
+        let (mut lo, mut hi) = (0usize, self.n_words as usize);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let off = rd32(&self.map, self.wi_off + mid * 8) as usize;
+            let p = self.wd_off + off;
+            if p + 2 > self.map.len() { return None; }
+            let l = u16::from_le_bytes([self.map[p], self.map[p + 1]]) as usize;
+            if p + 2 + l > self.map.len() { return None; }
+            let w = &self.map[p + 2..p + 2 + l];
+            match w.cmp(sb) {
+                Ordering::Less => lo = mid + 1,
+                Ordering::Greater => hi = mid,
+                Ordering::Equal => return Some(rd32(&self.map, self.wi_off + mid * 8 + 4)),
+            }
+        }
+        None
+    }
+
+    fn alts(&self, gid: u32) -> Vec<(String, u16, f32)> {
+        let mut out = Vec::new();
+        let q = match self.gi_off.checked_add(gid as usize * 4) { Some(x) => x, None => return out };
+        if q + 4 > self.map.len() { return out; }
+        let p = self.gd_off + rd32(&self.map, q) as usize;
+        if p + 2 > self.map.len() { return out; }
+        let n = u16::from_le_bytes([self.map[p], self.map[p + 1]]) as usize;
+        let mut p = p + 2;
+        for _ in 0..n {
+            if p + 8 > self.map.len() { break; }
+            let rank = u16::from_le_bytes([self.map[p], self.map[p + 1]]);
+            let wt = f32::from_le_bytes([self.map[p + 2], self.map[p + 3], self.map[p + 4], self.map[p + 5]]);
+            let l = u16::from_le_bytes([self.map[p + 6], self.map[p + 7]]) as usize;
+            p += 8;
+            if p + l > self.map.len() { break; }
+            if let Ok(s) = std::str::from_utf8(&self.map[p..p + l]) {
+                out.push((s.to_string(), rank, wt));
+            }
+            p += l;
+        }
+        out
+    }
+
+    fn segment(&self, text: &str) -> Vec<(String, Option<Vec<(String, u16, f32)>>)> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < text.len() {
+            let rest = &text[i..];
+            let mut bounds: Vec<usize> = rest.char_indices().map(|(b, _)| b).collect();
+            bounds.push(rest.len());
+            let maxc = bounds.len().saturating_sub(1);
+            let mut hit: Option<(usize, u32)> = None;
+            if maxc >= 2 {
+                for l in (2..=maxc.min(6)).rev() {
+                    let end = i + bounds[l];
+                    if let Some(gid) = self.word_group(&text[i..end]) {
+                        hit = Some((end, gid));
+                        break;
+                    }
+                }
+            }
+            if let Some((end, gid)) = hit {
+                let w = text[i..end].to_string();
+                let mut alts = self.alts(gid);
+                if !alts.iter().any(|a| a.0 == w) {
+                    let rk = alts.len() as u16;
+                    alts.push((w.clone(), rk, 1.0));
+                }
+                out.push((w, Some(alts)));
+                i = end;
+            } else {
+                let ch = rest.chars().next().unwrap();
+                let end = i + ch.len_utf8();
+                out.push((text[i..end].to_string(), None));
+                i = end;
+            }
+        }
+        out
+    }
+
+    fn expand(&self, seed: &str, max_variants: usize) -> Option<Vec<(String, [f64; SLOT_DIM])>> {
+        let segs = self.segment(seed);
+        let nslot = segs.len();
+        if nslot == 0 { return None; }
+        let mut counts: Vec<usize> = Vec::with_capacity(nslot);
+        let mut total: usize = 1;
+        let mut has_alt = false;
+        for (_, opts) in &segs {
+            let c = match opts { Some(a) => a.len().max(1), None => 1 };
+            if c > 1 { has_alt = true; }
+            counts.push(c);
+            total = total.saturating_mul(c);
+        }
+        if !has_alt || total == 0 || total > max_variants { return None; }
+        let total_len = seed.chars().count().max(1) as f64;
+        let mut out = Vec::new();
+        for code in 0..total {
+            let mut rem = code;
+            let mut idx = vec![0usize; nslot];
+            for s in 0..nslot {
+                idx[s] = rem % counts[s];
+                rem /= counts[s];
+            }
+            let mut text = String::new();
+            let mut changed = 0.0f64;
+            let mut rank_sum = 0.0f64;
+            let mut rank_max = 0.0f64;
+            let mut logw = 0.0f64;
+            let mut first: Option<f64> = None;
+            let mut last = 0.0f64;
+            let mut pos_sum = 0.0f64;
+            let mut chars_diff = 0.0f64;
+            for s in 0..nslot {
+                let (sw, opts) = &segs[s];
+                let (aw, rk, wt): (&str, u16, f32) = match opts {
+                    Some(list) if !list.is_empty() => {
+                        let a = &list[idx[s].min(list.len() - 1)];
+                        (a.0.as_str(), a.1, a.2)
+                    }
+                    _ => (sw.as_str(), 0, 1.0),
+                };
+                text.push_str(aw);
+                if aw != sw.as_str() {
+                    changed += 1.0;
+                    let pos = if nslot > 1 { s as f64 / (nslot - 1) as f64 } else { 0.0 };
+                    pos_sum += pos;
+                    if first.is_none() { first = Some(pos); }
+                    last = pos;
+                    chars_diff += aw.chars().zip(sw.chars()).filter(|(a, b)| a != b).count() as f64;
+                }
+                rank_sum += (1.0 + rk as f64).ln();
+                if (1.0 + rk as f64).ln() > rank_max { rank_max = (1.0 + rk as f64).ln(); }
+                logw += (wt.max(1.0) as f64).ln();
+            }
+            if text == seed { continue; }
+            let mut f = [0.0f64; SLOT_DIM];
+            f[0] = changed;
+            f[1] = changed / nslot as f64;
+            if changed > 0.0 {
+                f[2] = rank_sum / nslot as f64;
+                f[3] = rank_max;
+                f[4] = logw / nslot as f64;
+                f[5] = first.unwrap_or(0.0);
+                f[6] = last;
+                f[7] = pos_sum / changed;
+                f[8] = chars_diff / total_len;
+            }
+            f[9] = (total.max(1) as f64).ln();
+            out.push((text, f));
+        }
+        Some(out)
+    }
+}
+
+fn load_slot_files(dir: &Path) -> Option<(SlotModel, SlotLR)> {
+    let map = open_map(&dir.join("rerank-slot.bin"))?;
+    if map.len() < 64 || &map[0..8] != SMAGIC { return None; }
+    let n_words = rd32(&map, 8);
+    let wi_off = rd64(&map, 16) as usize;
+    let gi_off = rd64(&map, 24) as usize;
+    let wd_off = rd64(&map, 32) as usize;
+    let gd_off = rd64(&map, 40) as usize;
+    if wi_off + n_words as usize * 8 > map.len() || gi_off >= map.len() || wd_off >= map.len() || gd_off >= map.len() {
+        return None;
+    }
+    let raw = read_text_opt(&dir.join("rerank-slot.json"))?;
+    let mean = json_f64_array(&raw, "mean")?;
+    let scale = json_f64_array(&raw, "scale")?;
+    let coef = json_f64_array(&raw, "coef")?;
+    if mean.len() != SDIM || scale.len() != SDIM || coef.len() != SDIM { return None; }
+    let lr = SlotLR {
+        mean, scale, coef,
+        intercept: json_f64(&raw, "intercept")?,
+        gate_margin: json_f64(&raw, "gate_margin").unwrap_or(0.75),
+        max_variants: json_u32(&raw, "slot_max_variants").unwrap_or(512).max(2) as usize,
+    };
+    Some((SlotModel { map, n_words, wi_off, gi_off, wd_off, gd_off }, lr))
 }
 
 impl RerankModel {
@@ -234,6 +438,8 @@ impl RerankModel {
             scale,
             coef,
             intercept: json_f64(&raw, "intercept")?,
+            slot: None,
+            slot_lr: None,
         })
     }
 
@@ -524,6 +730,110 @@ impl RerankModel {
 }
 
 pub(crate) fn apply(model: &RerankModel, out: &mut Vec<ScoredCandidate>, k: u32, raw_len: u32) {
+    apply_base(model, out, k, raw_len);
+    if let (Some(slot), Some(lr)) = (&model.slot, &model.slot_lr) {
+        try_inject_slot(model, slot, lr, out, k, raw_len);
+    }
+}
+
+fn logit38(lr: &SlotLR, x: &[f64; SDIM]) -> f64 {
+    let mut s = lr.intercept;
+    for i in 0..SDIM {
+        s += ((x[i] - lr.mean[i]) / lr.scale[i]) * lr.coef[i];
+    }
+    s
+}
+
+fn try_inject_slot(
+    model: &RerankModel,
+    slot: &SlotModel,
+    lr: &SlotLR,
+    out: &mut Vec<ScoredCandidate>,
+    k: u32,
+    raw_len: u32,
+) {
+    // 取当前 top1 的完整候选作为词槽扩展种子
+    let seed_i = match out.iter().position(|sc| sc.cand.span.start == 0 && sc.cand.span.end == k && sc.raw_end == raw_len) {
+        Some(i) => i,
+        None => return,
+    };
+    let seed_text = out[seed_i].cand.text.clone();
+    let vars = match slot.expand(&seed_text, lr.max_variants) {
+        Some(v) if !v.is_empty() => v,
+        _ => return,
+    };
+    let idx: Vec<usize> = out.iter().enumerate()
+        .filter(|(_, sc)| sc.cand.span.start == 0 && sc.cand.span.end == k && sc.raw_end == raw_len)
+        .map(|(i, _)| i)
+        .collect();
+    if idx.is_empty() { return; }
+    let mut eng_base: Vec<[f64; BASE_DIM]> = Vec::with_capacity(idx.len());
+    let mut eng_score: Vec<f64> = Vec::with_capacity(idx.len());
+    let mut top_eng = f64::NEG_INFINITY;
+    for &i in &idx {
+        eng_base.push(model.base_features(&out[i].cand.text));
+        let sc = out[i].cand.score.0 as f64;
+        eng_score.push(sc);
+        if sc > top_eng { top_eng = sc; }
+    }
+    let mut mx_eng = [f64::NEG_INFINITY; BASE_DIM];
+    for b in &eng_base { for d in 0..BASE_DIM { if b[d] > mx_eng[d] { mx_eng[d] = b[d]; } } }
+    let mut best_eng = f64::NEG_INFINITY;
+    for j in 0..idx.len() {
+        let b = eng_base[j];
+        let mut x = [0.0f64; SDIM];
+        for d in 0..BASE_DIM {
+            x[d] = b[d];
+            x[BASE_DIM + d] = b[d] - mx_eng[d];
+        }
+        x[2 * BASE_DIM] = k as f64;
+        x[2 * BASE_DIM + 1] = 1.0;
+        x[2 * BASE_DIM + 2] = eng_score[j];
+        x[2 * BASE_DIM + 3] = eng_score[j] - top_eng;
+        let l = logit38(lr, &x);
+        if l > best_eng { best_eng = l; }
+    }
+    // 变体特征：base + 变体内相对 + 槽特征
+    let mut var_texts: Vec<&str> = Vec::new();
+    let mut var_base: Vec<[f64; BASE_DIM]> = Vec::new();
+    let mut var_slot: Vec<[f64; SLOT_DIM]> = Vec::new();
+    for (t, f) in &vars {
+        if out.iter().any(|sc| sc.cand.text == *t) { continue; }
+        var_texts.push(t.as_str());
+        var_base.push(model.base_features(t));
+        var_slot.push(*f);
+    }
+    if var_texts.is_empty() { return; }
+    let mut mx_var = [f64::NEG_INFINITY; BASE_DIM];
+    for b in &var_base { for d in 0..BASE_DIM { if b[d] > mx_var[d] { mx_var[d] = b[d]; } } }
+    let mut best_var = f64::NEG_INFINITY;
+    let mut best_vi = 0usize;
+    for j in 0..var_texts.len() {
+        let b = var_base[j];
+        let mut x = [0.0f64; SDIM];
+        for d in 0..BASE_DIM {
+            x[d] = b[d];
+            x[BASE_DIM + d] = b[d] - mx_var[d];
+        }
+        x[2 * BASE_DIM] = k as f64;
+        x[2 * BASE_DIM + 1] = 0.0;
+        for d in 0..SLOT_DIM { x[2 * BASE_DIM + 4 + d] = var_slot[j][d]; }
+        let l = logit38(lr, &x);
+        if l > best_var { best_var = l; best_vi = j; }
+    }
+    if best_var - best_eng < lr.gate_margin { return; }
+    let mut sc = out[seed_i].clone();
+    sc.cand.text = var_texts[best_vi].to_string();
+    sc.cand.comment = None;
+    sc.cand.score = out[seed_i].cand.score;
+    sc.raw_end = out[seed_i].raw_end;
+    sc.canonical = None;
+    sc.learn_text = None;
+    sc.commit_text = None;
+    out.insert(0, sc);
+}
+
+fn apply_base(model: &RerankModel, out: &mut Vec<ScoredCandidate>, k: u32, raw_len: u32) {
     let mut idx: Vec<usize> = Vec::new();
     for (i, sc) in out.iter().enumerate() {
         if sc.cand.span.start == 0 && sc.cand.span.end == k && sc.raw_end == raw_len {
@@ -607,5 +917,10 @@ pub(crate) fn load_from_dir(dir: &Path) -> Option<RerankModel> {
     if !bin.exists() || !json.exists() || !word.exists() {
         return None;
     }
-    RerankModel::load(&bin, &json, &word)
+    let mut model = RerankModel::load(&bin, &json, &word)?;
+    if let Some((slot, lr)) = load_slot_files(dir) {
+        model.slot = Some(slot);
+        model.slot_lr = Some(lr);
+    }
+    Some(model)
 }
