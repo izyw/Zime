@@ -49,6 +49,15 @@ pub const LANGID_ZH_CN: u16 = 0x0804;
 /// 预编辑显示属性标识（自定义 GUID，通过 ITfDisplayAttributeProvider 提供给 TSF）。
 pub const GUID_DISPLAY_ATTR: GUID = GUID::from_u128(0x8e8e0c4e_3b6e_4c7e_9e2b_4d5a5f1c7a03);
 
+/// 最近一次可回退的中文词/短语上屏（仅内存、短时有效；不落盘）。
+#[derive(Clone)]
+struct LastCommit {
+    text: String,
+    spelling: String,
+    at: std::time::Instant,
+    context: ITfContext,
+}
+
 /// 每线程的 TSF 会话状态（TSF TIP 是单线程套间对象，按线程各一份）。
 #[derive(Default)]
 struct Host {
@@ -85,6 +94,10 @@ struct Host {
     /// 历史上抓到的上下文（最新在前）：Word 会在同一线程里切换多个文档管理器，
     /// 最近抓到的那个可能已断开/只读，语音命令要逐个试到能真正执行编辑会话的为止。
     ctx_list: Vec<ITfContext>,
+    /// 最近一次候选上屏记录：紧跟一次 Backspace 可重新打开原拼音组合（词/短语级）。
+    last_commit: Option<LastCommit>,
+    /// 回退重开组合时保存原文，Esc 取消时恢复，避免把原文删掉。
+    reopen_original: Option<String>,
 }
 
 thread_local! {
@@ -153,7 +166,9 @@ enum Action {
     /// 标点直接插入：`mid` 时若插入的是两个字符的成对符号，插完把光标移到两个符号中间；
     /// `full` 为真表示当前是全角模式（此时不做「数字后标点保持半角」的替换）。
     InsertPunct { text: String, mid: bool, full: bool },
-    /// 取消：清空并结束组合。
+    /// 上屏后回退：把刚上屏的词/短语替换回原拼音组合并重新显示候选。
+    ReopenCommit { text: String, spelling: String },
+    /// 取消：清空并结束组合（回退重开时恢复原文）。
     Cancel,
     /// 语音通道：开始或改写预编辑串；已有组合时只重写稳定前缀之后的差异段。
     VoiceDraft(String),
@@ -2415,6 +2430,32 @@ macro_rules! step {
     };
 }
 
+/// 可回退上屏文本：2~12 个汉字（用户名/品牌/普通词），不处理标点、英文、长句。
+fn rollback_text_eligible(text: &str) -> bool {
+    let n = text.chars().count();
+    (2..=12).contains(&n) && text.chars().all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+}
+
+/// 可回退上屏必须有原拼音串（纯 ASCII 字母/撇号，1~32）。
+fn rollback_spelling_eligible(spelling: &str) -> bool {
+    let n = spelling.len();
+    (1..=32).contains(&n)
+        && spelling.bytes().all(|b| b.is_ascii_lowercase() || b == 0x27)
+}
+
+/// 取当前上下文里仍在 5 秒内的回退记录（上下文必须相同）。
+fn valid_rollback_record(context: &ITfContext) -> Option<LastCommit> {
+    with_host(|host| {
+        let rec = host.last_commit.as_ref()?;
+        if rec.at.elapsed() > std::time::Duration::from_secs(5)
+            || rec.context.as_raw() != context.as_raw()
+        {
+            return None;
+        }
+        Some(rec.clone())
+    })
+}
+
 /// 该键是否要由本 TIP 处理（OnTestKeyDown 与 OnKeyDown 用同一判据）。
 /// 注意：OnTestKeyDown 返回 FALSE 时 TSF 不会调 OnKeyDown。
 fn wants_key(vk: u32) -> bool {
@@ -2446,6 +2487,18 @@ fn wants_key(vk: u32) -> bool {
             return false;
         }
         return true;
+    }
+    // 上屏后立刻按 Backspace：如有 5 秒内的词/短语上屏记录，接管做回退重开；
+    // 校验失败会放行（OnKeyDown 返回 FALSE），保持普通删除。
+    if !composing && vk == VK_BACK.0 as u32 {
+        if with_host(|host| {
+            host.last_commit
+                .as_ref()
+                .map(|r| r.at.elapsed() <= std::time::Duration::from_secs(5))
+                .unwrap_or(false)
+        }) {
+            return true;
+        }
     }
     // 标点键：拼写为空时也要接管（交给引擎输出中文/全角标点），不能只放行英文符号
     if punct_vk(vk) {
@@ -3044,6 +3097,12 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
         Action::Commit(text) | Action::VoiceCommit(text) | Action::CommitMid(text) => {
             let is_plain_commit = matches!(action, Action::Commit(_));
             let is_mid_commit = matches!(action, Action::CommitMid(_));
+            let commit_spelling = with_host(|host| host.spelling.clone());
+            let commit_ctx = with_host(|host| host.context.clone());
+            let rollback_ok = is_plain_commit
+                && rollback_text_eligible(text)
+                && rollback_spelling_eligible(&commit_spelling)
+                && commit_ctx.is_some();
             let orphan = with_host(|host| host.orphan_spelling.clone());
             let w = wide(text);
             log(&format!("  Commit {:?}", text));
@@ -3105,6 +3164,19 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 host.voice_text.clear();
                 host.voice_host_prefix.clear();
                 host.in_voice = false;
+                host.reopen_original = None;
+                if rollback_ok {
+                    if let Some(ctx) = commit_ctx.clone() {
+                        host.last_commit = Some(LastCommit {
+                            text: text.clone(),
+                            spelling: commit_spelling.clone(),
+                            at: std::time::Instant::now(),
+                            context: ctx,
+                        });
+                    }
+                } else if is_plain_commit {
+                    host.last_commit = None;
+                }
             });
             if is_plain_commit {
                 // 成对符号中间输入完成（选词上屏/回车）：光标仍在右半闭符号前 → 自动右移一格，
@@ -3200,11 +3272,86 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
             hide_candidates();
             Ok(())
         }
+        Action::ReopenCommit { text, spelling } => {
+            log(&format!("  ReopenCommit text_len={} spelling_len={}", text.encode_utf16().count(), spelling.len()));
+            if composition.is_some() {
+                log("  ReopenCommit: existing composition, abort");
+                return Err(E_INVALIDARG.into());
+            }
+            let units = text.encode_utf16().count() as i32;
+            if units == 0 {
+                return Err(E_INVALIDARG.into());
+            }
+            let mut sel: [TF_SELECTION; 1] = unsafe { zeroed() };
+            let mut fetched = 0u32;
+            step!(unsafe { context.GetSelection(ec, TF_DEFAULT_SELECTION, &mut sel, &mut fetched) }, "reopen GetSelection");
+            if fetched == 0 {
+                return Err(E_INVALIDARG.into());
+            }
+            let range = match &*sel[0].range {
+                Some(r) => r.clone(),
+                None => {
+                    unsafe { ManuallyDrop::drop(&mut sel[0].range) };
+                    return Err(E_INVALIDARG.into());
+                }
+            };
+            unsafe { ManuallyDrop::drop(&mut sel[0].range) };
+            if unsafe { range.Collapse(ec, TF_ANCHOR_END) }.is_err() {
+                return Err(E_INVALIDARG.into());
+            }
+            let mut shifted = 0i32;
+            if unsafe { range.ShiftStart(ec, -units, &mut shifted, ptr::null()) }.is_err() || shifted != -units {
+                log(&format!("  ReopenCommit: ShiftStart got {} expect {}", shifted, -units));
+                return Err(E_INVALIDARG.into());
+            }
+            let (before, _) = read_range_text(&range, ec);
+            if before != *text {
+                log(&format!("  ReopenCommit: doc text mismatch (len={})", before.encode_utf16().count()));
+                return Err(E_INVALIDARG.into());
+            }
+            let comp_ctx: ITfContextComposition = context.cast()?;
+            let sink = with_host(|host| host.sink.clone());
+            let comp = unsafe {
+                match &sink {
+                    Some(s) => comp_ctx.StartComposition(ec, &range, s)?,
+                    None => comp_ctx.StartComposition(ec, &range, None)?,
+                }
+            };
+            let r = unsafe { comp.GetRange()? };
+            let w = wide(spelling);
+            unsafe { r.SetText(ec, 0, &w)? };
+            apply_display_attr(&context, ec, &r);
+            let (x, y, cx) = place_caret_end(&context, ec, &r);
+            let (preds, ctx_tail) = context_predictions(&context, ec);
+            let scene = scene_words_for(spelling);
+            show_candidates_at(spelling, x, y, cx, &preds, &ctx_tail, &scene);
+            with_host(|host| {
+                host.composition = Some(comp);
+                host.spelling = spelling.clone();
+                host.sel = 0;
+                host.orphan_spelling.clear();
+                host.cached_spelling.clear();
+                host.cached_cands.clear();
+                host.voice_text.clear();
+                host.voice_host_prefix.clear();
+                host.in_voice = false;
+                host.reopen_original = Some(text.clone());
+                host.last_commit = None;
+            });
+            log("  ReopenCommit ok");
+            Ok(())
+        }
         Action::Cancel | Action::VoiceCancel => {
             log("  Cancel");
+            let reopen_orig = with_host(|host| host.reopen_original.take());
             if let Some(comp) = &composition {
                 if let Ok(range) = unsafe { comp.GetRange() } {
-                    let _ = unsafe { range.SetText(ec, 0, &[]) };
+                    if let Some(orig) = &reopen_orig {
+                        let _ = unsafe { range.SetText(ec, 0, &wide(orig)) };
+                        set_caret_end(&context, ec, &range);
+                    } else {
+                        let _ = unsafe { range.SetText(ec, 0, &[]) };
+                    }
                 }
                 let _end_guard = mark_internal_end();
                 let _ = unsafe { comp.EndComposition(ec) };
@@ -3219,6 +3366,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 host.voice_text.clear();
                 host.voice_host_prefix.clear();
                 host.in_voice = false;
+                host.reopen_original = None;
             });
             hide_candidates();
             Ok(())
@@ -4026,6 +4174,8 @@ impl ITfTextInputProcessor_Impl for ZimeService_Impl {
             host.voice_text.clear();
             host.voice_host_prefix.clear();
             host.in_voice = false;
+            host.last_commit = None;
+            host.reopen_original = None;
         });
         hide_candidates();
         // 告诉服务：本线程已停用 Zime（切到别的输入法 / 停用 TIP）→ 状态栏隐藏
@@ -4204,6 +4354,7 @@ impl ITfKeyEventSink_Impl for ZimeService_Impl {
                 host.context = Some(context.clone());
                 host.spelling.push(ch);
                 host.sel = 0;
+                host.last_commit = None;
             });
             let t_re = std::time::Instant::now();
             request_edit(context, Action::Update);
@@ -4214,6 +4365,21 @@ impl ITfKeyEventSink_Impl for ZimeService_Impl {
         }
 
         if spelling_now.is_empty() {
+            // 上屏后回退：只对刚上屏的词/短语生效，严格校验失败则放行普通 Backspace。
+            if vk == VK_BACK.0 as u32 {
+                if let Some(rec) = valid_rollback_record(&context) {
+                    with_host(|host| host.context = Some(context.clone()));
+                    let ok = request_edit(
+                        &context,
+                        Action::ReopenCommit { text: rec.text.clone(), spelling: rec.spelling.clone() },
+                    );
+                    if ok {
+                        log(&format!("  rollback reopen ok from_len={}", rec.text.encode_utf16().count()));
+                        return Ok(BOOL(1));
+                    }
+                    log("  rollback reopen failed, fallback backspace");
+                }
+            }
             // 标点键：走服务端引擎标点器（中文标点 / 英文标点 / 全半角由开关决定）
             if punct_vk(vk) {
                 if let Some(ks) = punct_keysym(vk) {
