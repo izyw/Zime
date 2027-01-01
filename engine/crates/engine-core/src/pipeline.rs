@@ -1565,8 +1565,9 @@ pub(crate) fn generate(
         .rerank()
         .filter(|m| min_syl >= m.threshold_syllables as usize);
     if let Some(m) = long_rerank {
-        nbest_full = nbest_full.max(m.nbest_full as usize);
-        beam_width = beam_width.max(m.beam_width as usize);
+        let ext = min_syl >= m.beam_min_syllables.max(m.threshold_syllables) as usize;
+        nbest_full = nbest_full.max(if ext { m.nbest_full as usize } else { 32 });
+        beam_width = beam_width.max(if ext { m.beam_width as usize } else { 32 });
     }
     crate::prof::timed(crate::prof::STAGE_TRANSLATE, || {
         for path in &paths {

@@ -1048,6 +1048,9 @@ static CTX_PRED: std::sync::LazyLock<Mutex<Vec<(String, String)>>> =
 /// 最近一次 CAND 带来的光标前文尾部（仅当探针启用上下文功能且非敏感窗口时发送）。
 static CTX_TEXT: std::sync::LazyLock<Mutex<String>> =
     std::sync::LazyLock::new(|| Mutex::new(String::new()));
+/// 当前应用/拼写下探针回传的场景用户词（最近上屏词，最多 2 条）。
+static SCENE_WORDS: std::sync::LazyLock<Mutex<Vec<String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
 /// 最近一次候选窗请求的宿主 sink 窗口句柄（探针隐藏窗口；Shift 组合中上屏原文的投递目标）。
 static LAST_SINK: AtomicIsize = AtomicIsize::new(0);
 /// 最近一次 CAND 的（原始拼写, 实际送进引擎的拼写）：COMMIT 的拼写来自探针原文，
@@ -3737,6 +3740,30 @@ fn page_items(spelling: &str, c: &native::Candidates) -> (Arc<Vec<String>>, bool
                         front_slots.push(PSlot::Inj(w.clone()));
                     }
                 }
+                front_items.extend(items);
+                front_slots.extend(slots);
+                items = front_items;
+                slots = front_slots;
+            }
+        }
+        // 场景用户词（探针按当前应用+拼写回传的最近上屏词）：前置或注入首页。
+        let scene = SCENE_WORDS.lock().map(|g| g.clone()).unwrap_or_default();
+        if !scene.is_empty() && !spelling.is_empty() {
+            let mut front_items: Vec<String> = Vec::with_capacity(scene.len());
+            let mut front_slots: Vec<PSlot> = Vec::with_capacity(scene.len());
+            for w in &scene {
+                if front_items.iter().any(|x| x == w) { continue; }
+                if let Some(pos) = items.iter().position(|x| x == w) {
+                    let w2 = items.remove(pos);
+                    let s2 = slots.remove(pos);
+                    front_items.push(w2);
+                    front_slots.push(s2);
+                } else {
+                    front_items.push(w.clone());
+                    front_slots.push(PSlot::Inj(w.clone()));
+                }
+            }
+            if !front_items.is_empty() {
                 front_items.extend(items);
                 front_slots.extend(slots);
                 items = front_items;
@@ -7080,6 +7107,7 @@ fn handle_line(line: &str) -> (String, bool) {
             let mut raw_cx: Option<i32> = None;
             let mut pred_words: Vec<(String, String)> = Vec::new();
             let mut ctx_text = String::new();
+            let mut scene_words: Vec<String> = Vec::new();
             let mut k = 0usize;
             if let Some(tok) = rest.get(k) {
                 if *tok != "P" && *tok != "C" {
@@ -7107,6 +7135,15 @@ fn handle_line(line: &str) -> (String, bool) {
                         }
                         j += 2;
                     }
+                    "S" => {
+                        j += 1;
+                        while j < rest.len() && rest[j] != "P" && rest[j] != "C" && rest[j] != "S" {
+                            if let Some(w) = hex_decode(rest[j]) {
+                                if !w.is_empty() { scene_words.push(w); }
+                            }
+                            j += 1;
+                        }
+                    }
                     _ => j += 1,
                 }
             }
@@ -7119,6 +7156,9 @@ fn handle_line(line: &str) -> (String, bool) {
             }
             if let Ok(mut g) = CTX_TEXT.lock() {
                 *g = ctx_text;
+            }
+            if let Ok(mut g) = SCENE_WORDS.lock() {
+                *g = scene_words;
             }
             match hex_decode(hex) {
                 Some(spelling) => {
@@ -7199,6 +7239,9 @@ fn handle_line(line: &str) -> (String, bool) {
                 g.clear();
             }
             if let Ok(mut g) = CTX_TEXT.lock() {
+                g.clear();
+            }
+            if let Ok(mut g) = SCENE_WORDS.lock() {
                 g.clear();
             }
             window::hide();

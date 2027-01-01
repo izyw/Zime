@@ -1781,14 +1781,14 @@ fn server_translate(spelling: &str, index: usize) -> Option<Trans> {
 
 /// 让服务计算候选并弹出候选窗（位置为预编辑串左下角的屏幕坐标），返回候选列表。
 /// 让服务算候选并把候选窗弹到预编辑串下方。
-fn push_candidates(spelling: &str, x: i32, y: i32, cx: Option<i32>, pred: &[(String, String)], ctx_tail: &str) -> Option<Vec<String>> {
+fn push_candidates(spelling: &str, x: i32, y: i32, cx: Option<i32>, pred: &[(String, String)], ctx_tail: &str, scene: &[String]) -> Option<Vec<String>> {
     let sink = ensure_sink_window();
     // 第 5 个参数是预编辑串水平中心（单行形态对齐首选项用）；量不到时省略，服务端回落旧行为
     let mut cmd = match cx {
         Some(c) => format!("CAND {} {} {} {} {}\n", hex_encode(spelling), x, y, sink, c),
         None => format!("CAND {} {} {} {}\n", hex_encode(spelling), x, y, sink),
     };
-    if !pred.is_empty() || !ctx_tail.is_empty() {
+    if !pred.is_empty() || !ctx_tail.is_empty() || !scene.is_empty() {
         cmd.pop(); // 去掉换行，追加上下文预测词/前文
         if !pred.is_empty() {
             cmd.push_str(" P");
@@ -1803,6 +1803,13 @@ fn push_candidates(spelling: &str, x: i32, y: i32, cx: Option<i32>, pred: &[(Str
             cmd.push_str(" C ");
             cmd.push_str(&hex_encode(ctx_tail));
         }
+        if !scene.is_empty() {
+            cmd.push_str(" S");
+            for w in scene {
+                cmd.push(' ');
+                cmd.push_str(&hex_encode(w));
+            }
+        }
         cmd.push('\n');
     }
     let resp = server_request(&cmd)?;
@@ -1814,6 +1821,44 @@ fn zime_local_dir() -> std::path::PathBuf {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("."))
         .join("Zime")
+}
+
+/// 按应用场景记录用户上屏词：`%LOCALAPPDATA%\Zime\scene_freq.tsv`（exe\t拼写\t词）。
+fn scene_record_commit(spelling: &str, word: &str) {
+    if spelling.is_empty() || word.is_empty() { return; }
+    if !word.chars().all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) || word.chars().count() < 2 { return; }
+    if is_sensitive_focus() { return; }
+    let exe = foreground_process_name();
+    if exe.is_empty() { return; }
+    let path = zime_local_dir().join("scene_freq.tsv");
+    let _ = std::fs::create_dir_all(path.parent().unwrap_or(std::path::Path::new(".")));
+    let cur = std::fs::read_to_string(&path).unwrap_or_default();
+    let line = format!("{}\t{}\t{}\n", exe, spelling, word);
+    if cur.len() > 512 * 1024 { return; }
+    if !cur.lines().any(|l| l == line.trim_end()) {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            use std::io::Write;
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+}
+
+/// 当前应用、当前拼写对应的最近上屏词（最多 2 条，供服务端按场景前置候选）。
+fn scene_words_for(spelling: &str) -> Vec<String> {
+    if spelling.is_empty() { return Vec::new(); }
+    let exe = foreground_process_name();
+    if exe.is_empty() || is_sensitive_focus() { return Vec::new(); }
+    let cur = std::fs::read_to_string(zime_local_dir().join("scene_freq.tsv")).unwrap_or_default();
+    let mut out: Vec<String> = Vec::new();
+    for l in cur.lines().rev() {
+        let mut it = l.split('\t');
+        let (Some(e), Some(sp), Some(w)) = (it.next(), it.next(), it.next()) else { continue; };
+        if e == exe && sp == spelling && !out.iter().any(|x| x == w) {
+            out.push(w.to_string());
+            if out.len() >= 2 { break; }
+        }
+    }
+    out
 }
 
 /// 独立开关：config.ini 的 `predict=1/true/on/yes` 开启（默认关）。
@@ -2711,6 +2756,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
         Action::Update => {
             let spelling = with_host(|host| host.spelling.clone());
             let (preds, ctx_tail) = context_predictions(&context, ec);
+            let scene_words = scene_words_for(&spelling);
             if !preds.is_empty() {
                 log(&format!("  ctxpred n={}", preds.len()));
             }
@@ -2733,7 +2779,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 // 光标移到预编辑串末尾并同时取候选窗坐标（只克隆+折叠一次）
                 let (x, y, cx) = place_caret_end(&context, ec, &range);
                 t_caret = std::time::Instant::now();
-                show_candidates_at(&spelling, x, y, cx, &preds, &ctx_tail);
+                show_candidates_at(&spelling, x, y, cx, &preds, &ctx_tail, &scene_words);
                 t_query = std::time::Instant::now();
             } else {
                 // 开始新组合：之前宿主提前终止留下的残留拼音不再作为待替换目标
@@ -2780,7 +2826,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 t_attr = std::time::Instant::now();
                 let (x, y, cx) = place_caret_end(&context, ec, &r);
                 t_caret = std::time::Instant::now();
-                show_candidates_at(&spelling, x, y, cx, &preds, &ctx_tail);
+                show_candidates_at(&spelling, x, y, cx, &preds, &ctx_tail, &scene_words_for(&spelling));
                 t_query = std::time::Instant::now();
                 with_host(|host| host.composition = Some(comp));
             }
@@ -3346,8 +3392,8 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
 }
 
 /// 让服务算候选并把候选窗弹到预编辑串下方。
-fn show_candidates_at(spelling: &str, x: i32, y: i32, cx: Option<i32>, pred: &[(String, String)], ctx_tail: &str) {
-    match push_candidates(spelling, x, y, cx, pred, ctx_tail) {
+fn show_candidates_at(spelling: &str, x: i32, y: i32, cx: Option<i32>, pred: &[(String, String)], ctx_tail: &str, scene: &[String]) {
+    match push_candidates(spelling, x, y, cx, pred, ctx_tail, scene) {
         Some(list) => {
             log(&format!(
                 "  candidates({})= {:?} @{},{} cx={:?}",
@@ -3473,10 +3519,13 @@ fn resolve_commit(context: ITfContext, index: usize) -> Trans {
     match server_translate(&s, index) {
         Some(t) => {
             match &t {
-                Trans::Commit(txt, rest) => log(&format!(
-                    "  engine=server {:?} #{} -> {:?} rest={:?}",
-                    s, index, txt, rest
-                )),
+                Trans::Commit(txt, rest) => {
+                    if rest.is_none() { scene_record_commit(&s, txt); }
+                    log(&format!(
+                        "  engine=server {:?} #{} -> {:?} rest={:?}",
+                        s, index, txt, rest
+                    ));
+                }
                 Trans::Enter(code) => log(&format!(
                     "  engine=server {:?} #{} -> ENTER {:?}",
                     s, index, code
