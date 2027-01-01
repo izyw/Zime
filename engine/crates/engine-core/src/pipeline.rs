@@ -1645,6 +1645,49 @@ pub(crate) fn generate(
             crate::rerank::apply_context(m, out, min_syl as u32, raw.len() as u32, ctx_text);
         }
     }
+    // 体验型纠错候选（保守版）：仅在合法拼音但首候选低分时，生成邻键变体候选，
+    // 默认作为候补插在首位之后（不抢原 top1）；仅当原输出没有任何完整候选时才置顶。
+    if opts.correction && schema.info.codec == CodecKind::Full
+        && raw.len() >= 4 && raw.len() <= 12 && raw.bytes().all(|b| b.is_ascii_lowercase())
+    {
+        let fulls: Vec<(usize, i64)> = out.iter().enumerate()
+            .filter(|(_, sc)| sc.cand.span.start == 0 && sc.raw_end == raw.len() as u32)
+            .map(|(i, sc)| (i, sc.cand.score.0))
+            .collect();
+        let top_now = fulls.iter().map(|x| x.1).max();
+        if top_now.map_or(true, |t| t <= 0) {
+            let corrected = crate::prof::timed(crate::prof::STAGE_TRANSLATE, || {
+                correction_candidates(ws, schema, raw, opts, user, fuzzy, context, ctx_text, true)
+            });
+            if !corrected.is_empty() {
+                let mut good: Vec<ScoredCandidate> = corrected.into_iter()
+                    .filter(|sc| sc.cand.span.start == 0
+                        && sc.raw_end == raw.len() as u32 && sc.cand.score.0 >= 4 * crate::types::Score::SCALE)
+                    .collect();
+                good.sort_by_key(|sc| std::cmp::Reverse(sc.cand.score.0));
+                let mut seen: Vec<String> = out.iter().take(7).map(|sc| sc.cand.text.clone()).collect();
+                if out.is_empty() {
+                    let mut ins = 0usize;
+                    for sc in good.into_iter() {
+                        if sc.cand.text.is_empty() || seen.iter().any(|x| x == &sc.cand.text) { continue; }
+                        seen.push(sc.cand.text.clone());
+                        out.insert(ins.min(out.len()), sc);
+                        ins += 1;
+                        if ins >= 2 { break; }
+                    }
+                } else {
+                    let mut pos = 1usize;
+                    for sc in good.into_iter() {
+                        if sc.cand.text.is_empty() || seen.iter().any(|x| x == &sc.cand.text) { continue; }
+                        seen.push(sc.cand.text.clone());
+                        out.insert(pos.min(out.len()), sc);
+                        pos += 1;
+                        if pos >= 3 { break; }
+                    }
+                }
+            }
+        }
+    }
     // 首条规范切分在循环结束后直接移出，避免每步克隆 ids/byte_ends。
     paths.into_iter().next()
 }
