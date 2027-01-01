@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "engine-cli"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "engine-core",
  "engine-testkit",
@@ -13,21 +13,21 @@ dependencies = [
 
 [[package]]
 name = "engine-compiler"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "engine-core",
 ]
 
 [[package]]
 name = "engine-core"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "memmap2",
 ]
 
 [[package]]
 name = "engine-testkit"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "engine-core",
  "serde_json",
