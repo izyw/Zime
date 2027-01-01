@@ -3692,11 +3692,70 @@ fn pinyin_matches(spelling: &str, pinyin: &str) -> bool {
 /// 注入词插在已有置顶词之后（保持「置顶 > 自定义 > 词频 > 原顺序」），其余插在页首之前的第一非置顶位置。
 /// 同时记下每个位置的真实来源（LAST_PAGE）供 COMMIT 精确取词。
 /// 返回（最终显示候选, 首页是否含注入的符号类候选）。
+fn short_freq_table() -> &'static [u8] {
+    static T: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+        std::fs::read(native_data_dir().join("short-word-freq.bin")).unwrap_or_default()
+    });
+    &T
+}
+
+/// 返回 (wiki, gw, lex, dom)；文件缺失/不存在返回全 0。
+fn short_freq_get(w: &str) -> (u32, u32, bool, u32) {
+    let d = short_freq_table();
+    let key = w.as_bytes();
+    if key.len() != 6 || d.len() < 20 { return (0, 0, false, 0); }
+    let rec = 20usize; let n = d.len() / rec; let (mut lo, mut hi) = (0usize, n);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if &d[mid*rec..mid*rec+6] < key { lo = mid + 1; } else { hi = mid; }
+    }
+    if lo < n && &d[lo*rec..lo*rec+6] == key {
+        let u32at = |o: usize| u32::from_le_bytes([d[lo*rec+o], d[lo*rec+o+1], d[lo*rec+o+2], d[lo*rec+o+3]]);
+        return (u32at(6), u32at(10), d[lo*rec+18] != 0, u32at(14));
+    }
+    (0, 0, false, 0)
+}
+
+fn is_han2(w: &str) -> bool {
+    w.chars().count() == 2 && w.chars().all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+}
+
+/// 宿主层双字短词展示重排：只调整首页 items/slots 顺序，不改引擎候选流（保护 session/replay 契约）。
+fn short_word_display_reorder(spelling: &str, items: &mut [String], slots: &mut [PSlot]) {
+    if spelling.len() < 4 || !spelling.is_ascii() || items.len() < 2 { return; }
+    if load_config().schema != "rime_ice" { return; }
+    if items[0].is_empty() || !is_han2(&items[0]) || is_pinned_item(spelling, &items[0]) { return; }
+    let (mut wiki, gw, lex, _) = short_freq_get(&items[0]);
+    let mut chosen = 0usize;
+    if wiki == 0 {
+        let mut best_w = 0u32;
+        for i in 1..items.len().min(7) {
+            if !is_han2(&items[i]) { continue; }
+            let w = short_freq_get(&items[i]).0;
+            if w >= 120 && w > best_w { best_w = w; chosen = i; }
+        }
+    }
+    let cf = short_freq_get(&items[chosen]);
+    wiki = cf.0; let _ = (gw, lex);
+    if cf.0 < 20 && cf.1 == 0 && !cf.2 {
+        let mut best_d = 0u32;
+        for i in 1..items.len().min(7) {
+            if i == chosen || !is_han2(&items[i]) { continue; }
+            let d = short_freq_get(&items[i]).3;
+            if d > best_d { best_d = d; chosen = i; }
+        }
+    }
+    if chosen != 0 && chosen < slots.len() {
+        items.swap(0, chosen); slots.swap(0, chosen);
+    }
+}
+
 fn page_items(spelling: &str, c: &native::Candidates) -> (Arc<Vec<String>>, bool) {
     // 本页拼写句柄只分配一次：溢出页、LAST_PAGE 与 LAST_ITEMS 共用（省掉每键重复 to_string）
     let sp: SharedStr = SharedStr::from(spelling);
     let (mut items, mut slots, mut has_sym, extra) = arrange_slots(spelling, c);
     if c.page_no.max(0) == 0 {
+        short_word_display_reorder(spelling, &mut items, &mut slots);
         let t = std::time::Instant::now();
         let (inj_head, inj_tail) = inject_words(spelling, &items);
         prof_add(37, t);
