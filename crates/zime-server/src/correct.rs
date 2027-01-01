@@ -1176,6 +1176,48 @@ pub fn syllable_count_for_rank(s: &str) -> usize {
     syllable_count(s)
 }
 
+
+/// 输入串是否可能是（完整的或正在输入的）拼音前缀：整串能按合法音节切分，最后一段可以是音节前缀。
+/// 用于区分纯英文输入（okr/pdf/wifi/hello/chrome 等）与半截拼音（zhongg/bu 等）；
+/// `bug` 同时是 `buguo` 的前缀，按拼音前缀处理，避免打断中文输入。
+pub fn is_pinyin_prefix(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    if !s.bytes().all(|b| b.is_ascii_lowercase() || b == 0x27) {
+        return false;
+    }
+    for seg in s.split('\'') {
+        if seg.is_empty() {
+            continue;
+        }
+        let b = seg.as_bytes();
+        let n = b.len();
+        let mut dp = vec![false; n + 1];
+        dp[0] = true;
+        for i in 0..n {
+            if !dp[i] {
+                continue;
+            }
+            let max = (i + 6).min(n);
+            for j in (i + 1..=max).rev() {
+                let Ok(slice) = std::str::from_utf8(&b[i..j]) else { continue };
+                if j == n {
+                    if is_syllable(slice) || is_syllable_prefix(slice) {
+                        dp[n] = true;
+                    }
+                } else if is_syllable(slice) {
+                    dp[j] = true;
+                }
+            }
+        }
+        if !dp[n] {
+            return false;
+        }
+    }
+    true
+}
+
 /// 把拼写切成合法音节，返回最少音节个数（DP，按音节表可完全切分时）。
 /// 音节边界有歧义时取最少音节数的切分：如 `baoxiangongsi` 是 bao+xian+gong+si（4 音），
 /// 不能按最长匹配切成 bao+xiang+o+n+g+si（× 多出 2 个音）；`xian` 仍算 1 个音。
@@ -1483,4 +1525,14 @@ mod tests {
         assert!(dp_first_syllables("rime_ice", "nihao").is_none());
         assert!(dp_first_syllables("double_pinyin", "nih").is_none());
     }
+    #[test]
+    fn pinyin_prefix_filters_english_lookalikes() {
+        for w in ["women", "zhong", "zhongg", "bug", "nihao", "zhongguo", "lue"] {
+            assert!(super::is_pinyin_prefix(w), "应视为拼音前缀: {w}");
+        }
+        for w in ["okr", "pdf", "wifi", "hello", "chrome", "deepseek", "aigc", "chatgpt", ""] {
+            assert!(!super::is_pinyin_prefix(w), "应视为纯英文: {w}");
+        }
+    }
+
 }

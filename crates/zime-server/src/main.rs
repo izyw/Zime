@@ -987,6 +987,45 @@ fn ordered_engine(spelling: &str, items: &[String]) -> (Vec<String>, Vec<usize>)
     (order.iter().map(|&i| items[i].clone()).collect(), order)
 }
 
+
+/// 纯英文输入但词表没有精确命中时，补上当前输入的原样大小写变体候选（小写 / 首字母大写 / 全大写）。
+/// 只对「不像拼音前缀」的串生效（okr/pdf/wifi/hello/chrome…），不打断 zhongg/bu 等中文输入路径。
+fn english_exact_variants(spelling: &str, items: &[String]) -> Vec<String> {
+    if !ascii_word_input(spelling) || spelling.len() < 2 || correct::is_pinyin_prefix(spelling) {
+        return Vec::new();
+    }
+    let lower = spelling.to_ascii_lowercase();
+    let norm_eq = |w: &str| -> bool {
+        is_ascii_word(w)
+            && w.chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect::<String>()
+                == lower
+    };
+    if items.iter().any(|w| norm_eq(w)) {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |w: String| {
+        if !w.is_empty() && !items.iter().any(|x| x == &w) && !out.contains(&w) {
+            out.push(w);
+        }
+    };
+    push(lower.clone());
+    let mut cap = String::new();
+    for (i, c) in lower.chars().enumerate() {
+        if i == 0 {
+            cap.extend(c.to_uppercase());
+        } else {
+            cap.push(c);
+        }
+    }
+    push(cap);
+    push(lower.to_ascii_uppercase());
+    out
+}
+
 /// 首页（第 0 页）的候选排布：先按引擎顺序把汉字/词候选放满首页（常用字词最优先），
 /// 只有字词还不够填满一页时，才用引擎自带的符号/表情与符号表补充空位；
 /// 符号绝不抢占字词的位置（避免「jian」首页被 ⚔️ － − ⊖ 挤掉「键 渐 简」）。
@@ -3849,6 +3888,23 @@ fn page_items(spelling: &str, c: &native::Candidates) -> (Arc<Vec<String>>, bool
                 }
             }
             if !front_items.is_empty() {
+                front_items.extend(items);
+                front_slots.extend(slots);
+                items = front_items;
+                slots = front_slots;
+            }
+        }
+        // 纯英文且词表未命中：补当前输入的原样大小写变体（okr→okr/Okr/OKR、hello→hello/Hello/HELLO），
+        // 插在首页最前；之后与其它注入项一起按 page_size 裁剪/溢出，slots 同步保证 COMMIT 下标一致。
+        if !spelling.is_empty() {
+            let vars = english_exact_variants(spelling, &items);
+            if !vars.is_empty() {
+                let mut front_items: Vec<String> = Vec::with_capacity(vars.len() + items.len());
+                let mut front_slots: Vec<PSlot> = Vec::with_capacity(vars.len() + slots.len());
+                for w in vars {
+                    front_slots.push(PSlot::Inj(w.clone()));
+                    front_items.push(w);
+                }
                 front_items.extend(items);
                 front_slots.extend(slots);
                 items = front_items;
@@ -9755,4 +9811,17 @@ mod short_reorder_tests {
         assert_eq!(items[0], "你好"); // 模拟未经过 pinned 门控的极端情形
         assert_eq!(slots[0], PSlot::Engine(1));
     }
+    #[test]
+    fn english_exact_variants_only_for_non_pinyin_words() {
+        let empty: Vec<String> = vec![];
+        assert_eq!(english_exact_variants("okr", &empty), vec!["okr", "Okr", "OKR"]);
+        assert_eq!(english_exact_variants("hello", &empty), vec!["hello", "Hello", "HELLO"]);
+        // 拼音前缀（含半截拼音）不注入英文变体，避免打断中文输入
+        assert!(english_exact_variants("zhongg", &empty).is_empty());
+        assert!(english_exact_variants("bug", &empty).is_empty());
+        // 已有精确英文候选（大小写不敏感）也不重复补
+        let has = vec!["PDF".to_string()];
+        assert!(english_exact_variants("pdf", &has).is_empty());
+    }
+
 }
