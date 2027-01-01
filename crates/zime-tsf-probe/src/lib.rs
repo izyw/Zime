@@ -1980,18 +1980,27 @@ fn scene_words_for(spelling: &str) -> Vec<String> {
 }
 
 /// 独立开关：config.ini 的 `predict=1/true/on/yes` 开启（默认关）。
-fn predict_enabled() -> bool {
+fn config_bool(key: &str, default: bool) -> bool {
     let p = zime_local_dir().join("config.ini");
-    std::fs::read_to_string(p)
-        .ok()
-        .map(|s| {
-            s.lines().any(|l| {
-                l.strip_prefix("predict=").map(|v| {
-                    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes")
-                }).unwrap_or(false)
-            })
-        })
-        .unwrap_or(false)
+    let Ok(raw) = std::fs::read_to_string(p) else {
+        return default;
+    };
+    let needle = format!("{key}=");
+    for l in raw.lines() {
+        if let Some(v) = l.strip_prefix(&needle) {
+            let v = v.trim().to_ascii_lowercase();
+            return matches!(v.as_str(), "1" | "true" | "on" | "yes");
+        }
+    }
+    default
+}
+
+fn predict_enabled() -> bool {
+    config_bool("predict", false)
+}
+
+fn rollback_enabled() -> bool {
+    config_bool("undo_backspace", true)
 }
 
 fn foreground_process_name() -> String {
@@ -2490,7 +2499,7 @@ fn wants_key(vk: u32) -> bool {
     }
     // 上屏后立刻按 Backspace：如有 5 秒内的词/短语上屏记录，接管做回退重开；
     // 校验失败会放行（OnKeyDown 返回 FALSE），保持普通删除。
-    if !composing && vk == VK_BACK.0 as u32 {
+    if !composing && vk == VK_BACK.0 as u32 && rollback_enabled() {
         if with_host(|host| {
             host.last_commit
                 .as_ref()
@@ -4366,7 +4375,7 @@ impl ITfKeyEventSink_Impl for ZimeService_Impl {
 
         if spelling_now.is_empty() {
             // 上屏后回退：只对刚上屏的词/短语生效，严格校验失败则放行普通 Backspace。
-            if vk == VK_BACK.0 as u32 {
+            if vk == VK_BACK.0 as u32 && rollback_enabled() {
                 if let Some(rec) = valid_rollback_record(&context) {
                     with_host(|host| host.context = Some(context.clone()));
                     let ok = request_edit(

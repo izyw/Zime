@@ -183,6 +183,8 @@ struct Config {
     update_auto: bool,
     /// 上下文联想（实验，默认关）：输入拼音时探针查 predict.tsv，把预测词注入/提前到候选栏。
     predict: bool,
+    /// 上屏后 Backspace 回退重开候选（默认开；探针读取 config.ini 生效）
+    undo_backspace: bool,
 }
 
 impl Default for Config {
@@ -239,6 +241,7 @@ impl Default for Config {
             im_hot: String::new(),
             update_auto: true,
             predict: false,
+            undo_backspace: true,
         }
     }
 }
@@ -426,6 +429,8 @@ fn load_config_exact() -> Arc<Config> {
                 c.update_auto = truthy(v);
             } else if let Some(v) = line.strip_prefix("predict=") {
                 c.predict = truthy(v);
+            } else if let Some(v) = line.strip_prefix("undo_backspace=") {
+                c.undo_backspace = truthy(v);
             }
         }
     }
@@ -570,7 +575,7 @@ fn save_config(c: &Config) -> std::io::Result<()> {
     atomic_write(
         &p,
         format!(
-            "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nbar_auto_hide={}\nbar_hide_secs={}\nbar_show={}\nbar_hide_fullscreen={}\nfuzzy={}\n{}theme={}\ncand_opacity={}\ncand_shadow={}\nfontsize={}\nfontweight={}\nfont_cn={}\nfont_py={}\ncand_bg={}\ncand_text={}\ncand_hl={}\ncand_style={}\nsingle_py={}\nsel_fill={}\nsym_mid={}\npunct_map={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\nim_hot={}\nupdate_auto={}\npredict={}\nvoice_warmup={}\nvoice_idle_secs={}\n",
+            "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nbar_auto_hide={}\nbar_hide_secs={}\nbar_show={}\nbar_hide_fullscreen={}\nfuzzy={}\n{}theme={}\ncand_opacity={}\ncand_shadow={}\nfontsize={}\nfontweight={}\nfont_cn={}\nfont_py={}\ncand_bg={}\ncand_text={}\ncand_hl={}\ncand_style={}\nsingle_py={}\nsel_fill={}\nsym_mid={}\npunct_map={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\nim_hot={}\nupdate_auto={}\npredict={}\nundo_backspace={}\nvoice_warmup={}\nvoice_idle_secs={}\n",
             c.schema,
             c.emoji as u8,
             0u8, // ascii 是会话态，不落盘（始终写 0）
@@ -619,6 +624,7 @@ fn save_config(c: &Config) -> std::io::Result<()> {
             c.im_hot,
             c.update_auto as u8,
             c.predict as u8,
+            c.undo_backspace as u8,
             c.voice_warmup as u8,
             c.voice_idle_secs
         )
@@ -7824,7 +7830,7 @@ fn handle_line(line: &str) -> (String, bool) {
             }
             (
                 format!(
-                    "CONF schema={} emoji={} layout={} page={} fuzzy={} theme={} cand_opacity={} cand_shadow={} fontsize={} fontweight={} font_cn={} font_py={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} punct_map={} bar_auto_hide={} bar_hide_secs={} bar_show={} bar_hide_fullscreen={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={}{} update_url={} update_auto={} predict={} voice_warmup={} voice_idle_secs={}\n",
+                    "CONF schema={} emoji={} layout={} page={} fuzzy={} theme={} cand_opacity={} cand_shadow={} fontsize={} fontweight={} font_cn={} font_py={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} punct_map={} bar_auto_hide={} bar_hide_secs={} bar_show={} bar_hide_fullscreen={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={}{} update_url={} update_auto={} predict={} undo_backspace={} voice_warmup={} voice_idle_secs={}\n",
                     c.schema,
                     c.emoji as u8,
                     if c.vertical { "vertical" } else { "horizontal" },
@@ -7862,6 +7868,7 @@ fn handle_line(line: &str) -> (String, bool) {
                     hex_or_dash(&c.update_url),
                     c.update_auto as u8,
                     c.predict as u8,
+                    c.undo_backspace as u8,
                     c.voice_warmup as u8,
                     c.voice_idle_secs
                 ),
@@ -8202,6 +8209,15 @@ fn handle_line(line: &str) -> (String, bool) {
                     let _ = save_config(&c);
                     log(&format!("SET predict={}", on as u8));
                     (format!("OK predict {}\n", on as u8), false)
+                }
+                // SET undo_backspace <0|1>：上屏后 Backspace 回退开关 → 落盘；探针读取 config.ini 生效
+                "undo_backspace" => {
+                    let on = truthy(val);
+                    let mut c = load_config();
+                    c.undo_backspace = on;
+                    let _ = save_config(&c);
+                    log(&format!("SET undo_backspace={}", on as u8));
+                    (format!("OK undo_backspace {}\n", on as u8), false)
                 }
                 // SET learn <0|1>：用户词典学习开关 → 受管 patch + 子进程部署 + 重载引擎
                 "learn" => {

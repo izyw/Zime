@@ -559,7 +559,7 @@ fn main() -> iced::Result {
             cfg.get(&format!("hot_{}_key", act.id), act.default_key)
         };
         println!(
-            "配置：{} schema={} emoji={} layout={} page={} fuzzy={} hot_shot_key={} hot_trad_key={} hot_ascii_key={} hot_full_key={} hot_punct_key={} hot_bar_key={} hot_settings_key={} hot_voice_key={} theme={} fontsize={} fontweight={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} bar_auto_hide={} bar_hide_secs={} bar_hide_fullscreen={} ascii={} full={} punct={} trad={} welcome={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={} update_url={} predict={}",
+            "配置：{} schema={} emoji={} layout={} page={} fuzzy={} hot_shot_key={} hot_trad_key={} hot_ascii_key={} hot_full_key={} hot_punct_key={} hot_bar_key={} hot_settings_key={} hot_voice_key={} theme={} fontsize={} fontweight={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} bar_auto_hide={} bar_hide_secs={} bar_hide_fullscreen={} ascii={} full={} punct={} trad={} welcome={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={} update_url={} predict={} undo_backspace={}",
             config_path().display(),
             cfg.schema(),
             cfg.emoji() as u8,
@@ -605,7 +605,8 @@ fn main() -> iced::Result {
             cfg.flag("learn", true) as u8,
             if cfg.get("syncdir", "").is_empty() { "-".to_string() } else { cfg.get("syncdir", "") },
             if cfg.get("update_url", "").trim().is_empty() { "-".to_string() } else { redact_url(cfg.get("update_url", "").trim()) },
-            cfg.flag("predict", false) as u8
+            cfg.flag("predict", false) as u8,
+            cfg.flag("undo_backspace", true) as u8
         );
         return Ok(());
     }
@@ -835,6 +836,8 @@ struct Draft {
     update_auto: bool,
     /// 上下文联想（实验，默认关）
     predict: bool,
+    /// 上屏后 Backspace 回退重开候选（默认开）
+    undo_backspace: bool,
 }
 
 /// 「输入法」标签页：系统已安装的一款输入法（来自服务端 IMLIST）。
@@ -1119,6 +1122,7 @@ enum CardKind {
     CloudVoice,
     DictLearn,
     Startup,
+    InputAssist,
 }
 
 impl CardKind {
@@ -1134,6 +1138,7 @@ impl CardKind {
             CardKind::CloudVoice => "云端识别",
             CardKind::DictLearn => "词库概况",
             CardKind::Startup => "开机自启",
+            CardKind::InputAssist => "输入辅助",
         }
     }
 }
@@ -1309,6 +1314,7 @@ enum Message {
     /// 启动后自动在后台检查更新（走草稿，点「应用」生效）
     UpdateAuto(bool),
     Predict(bool),
+    UndoBackspace(bool),
     /// 关窗 / 取消：确认保存并关闭 / 不保存直接关闭 / 返回
     CloseRequested,
     CloseConfirmSave,
@@ -1408,6 +1414,7 @@ impl Draft {
             autostart: c.flag("autostart", true),
             update_auto: c.flag("update_auto", true),
             predict: c.flag("predict", false),
+            undo_backspace: c.flag("undo_backspace", true),
         }
     }
 
@@ -1454,6 +1461,7 @@ impl Draft {
             autostart: true,
             update_auto: true,
             predict: false,
+            undo_backspace: true,
         }
     }
 }
@@ -1740,6 +1748,10 @@ impl App {
             CardKind::Startup => {
                 self.draft.autostart = d.autostart;
             }
+            CardKind::InputAssist => {
+                self.draft.predict = d.predict;
+                self.draft.undo_backspace = d.undo_backspace;
+            }
         }
         self.note = format!(
             "「{}」已恢复为默认（点「应用」或「确定」生效）。",
@@ -1951,6 +1963,9 @@ impl App {
         }
         if d.predict != s.predict {
             changes.push(("predict".into(), (d.predict as u8).to_string()));
+        }
+        if d.undo_backspace != s.undo_backspace {
+            changes.push(("undo_backspace".into(), (d.undo_backspace as u8).to_string()));
         }
         // 系统的输入法顺序 / 默认输入法 / 删除：直接写注册表（不在 config.ini 的 SET 体系里）
         // 先按已生效清单找出草稿里被移除的输入法，逐个从系统列表删掉；全部成功后才继续排顺序与默认。
@@ -2295,6 +2310,7 @@ impl App {
             Message::Autostart(on) => self.draft.autostart = on,
             Message::UpdateAuto(on) => self.draft.update_auto = on,
             Message::Predict(on) => self.draft.predict = on,
+            Message::UndoBackspace(on) => self.draft.undo_backspace = on,
             Message::BarHideSecs(v) => {
                 // 只收数字（最多 4 位，覆盖 1–3600）；空串允许（应用时再校验范围）
                 if v.len() <= 4 && v.chars().all(|c| c.is_ascii_digit()) {
@@ -3715,6 +3731,7 @@ impl App {
                 items.push(self.view_schema(u));
                 items.push(self.view_fuzzy(u));
                 items.push(self.view_symbols(u));
+                items.push(self.view_input_assist(u));
                 items.push(self.view_startup(u));
                 items.push(self.view_config_io(u));
             }
@@ -4151,6 +4168,29 @@ impl App {
         card(col.into(), u)
     }
 
+    /// 常用标签页 · 输入辅助：上下文预测 / 上屏回退开关。
+    fn view_input_assist(&self, u: Ui) -> Element<'_, Message> {
+        let col = column![
+            card_head("输入辅助", u, CardKind::InputAssist),
+            checkbox(self.draft.predict)
+                .label("上下文预测与短句补全（输入拼音时把前文预测词/短语排到候选栏前面）")
+                .style(checkbox_style)
+                .on_toggle(Message::Predict),
+            text("仅在输入拼音串（全拼前缀或简拼如 yq）时生效，不做空输入联想；密码框、浏览器窗口不触发；只用本机词表，不联网、不记录原文。")
+                .size(12)
+                .color(u.muted),
+            checkbox(self.draft.undo_backspace)
+                .label("上屏后按 Backspace 回退重开候选（词/短语级纠错）")
+                .style(checkbox_style)
+                .on_toggle(Message::UndoBackspace),
+            text("仅对 5 秒内、同一输入上下文、刚上屏的 2~12 个纯汉字词/短语生效；校验失败按普通 Backspace 删除；单字、标点、英文和语音上屏不触发。")
+                .size(12)
+                .color(u.muted),
+        ]
+        .spacing(9);
+        card(col.into(), u)
+    }
+
     /// 词库标签页 · 卡片一：学习开关、规模概况与目录信息。
     fn view_dict_overview(&self, u: Ui) -> Element<'_, Message> {
         let d = &self.dict;
@@ -4170,13 +4210,6 @@ impl App {
                 .style(checkbox_style)
                 .on_toggle(Message::Learn),
             text("关闭后不再记新词，已记住的词仍然生效；切换需重新编译方案，约 5 秒。")
-                .size(12)
-                .color(u.muted),
-            checkbox(self.draft.predict)
-                .label("上下文联想（实验：输入拼音/简拼时把前文预测的下一词排到候选栏前面）")
-                .style(checkbox_style)
-                .on_toggle(Message::Predict),
-            text("仅在输入拼音串（全拼前缀或简拼如 yq）时生效，不做空输入联想；密码框、浏览器窗口不触发；只用本机词表，不联网、不记录原文。")
                 .size(12)
                 .color(u.muted),
             info_row(u, "内置词库", main_txt),
