@@ -160,6 +160,10 @@ struct Config {
     /// 语音触发方式：`hold`（按住说话、松手结束，默认）或 `toggle`（按一下开始、再按一下结束）；
     /// 状态栏麦克风按钮与两种模式无关，固定为点击切换。
     voice_mode: String,
+    /// 是否在服务启动时后台预热语音模型（默认 0：首次语音输入时懒加载，正常打字不占语音内存）
+    voice_warmup: bool,
+    /// 语音引擎闲置自动释放秒数（默认 300 = 5 分钟；环境变量 ZIME_VOICE_IDLE_SECS 可覆盖）
+    voice_idle_secs: u64,
     /// 用户词典学习开关（默认开）：关闭时在受管 patch 里写 `translator/enable_user_dict: false`
     learn: bool,
     /// 用户词库同步目录（空 = 默认 `%LOCALAPPDATA%\Zime\sync`；可指到网盘目录做跨机同步）
@@ -223,6 +227,8 @@ impl Default for Config {
             voice_key: String::new(),
             cloud_agree: false,
             voice_mode: "hold".to_string(),
+            voice_warmup: false,
+            voice_idle_secs: voice::IDLE_RELEASE_DEFAULT_SECS,
             learn: true,
             syncdir: String::new(),
             vpack_url: String::new(),
@@ -396,6 +402,10 @@ fn load_config_exact() -> Arc<Config> {
                 c.cloud_agree = truthy(v);
             } else if let Some(v) = line.strip_prefix("voice_mode=") {
                 c.voice_mode = if v.trim().eq_ignore_ascii_case("toggle") { "toggle".into() } else { "hold".into() };
+            } else if let Some(v) = line.strip_prefix("voice_warmup=") {
+                c.voice_warmup = truthy(v);
+            } else if let Some(v) = line.strip_prefix("voice_idle_secs=") {
+                c.voice_idle_secs = v.trim().parse::<u64>().unwrap_or(300).clamp(30, 86_400);
             } else if let Some(v) = line.strip_prefix("learn=") {
                 c.learn = truthy(v);
             } else if let Some(v) = line.strip_prefix("syncdir=") {
@@ -558,7 +568,7 @@ fn save_config(c: &Config) -> std::io::Result<()> {
     atomic_write(
         &p,
         format!(
-            "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nbar_auto_hide={}\nbar_hide_secs={}\nbar_show={}\nbar_hide_fullscreen={}\nfuzzy={}\n{}theme={}\ncand_opacity={}\ncand_shadow={}\nfontsize={}\nfontweight={}\nfont_cn={}\nfont_py={}\ncand_bg={}\ncand_text={}\ncand_hl={}\ncand_style={}\nsingle_py={}\nsel_fill={}\nsym_mid={}\npunct_map={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\nim_hot={}\nupdate_auto={}\npredict={}\n",
+            "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nbar_auto_hide={}\nbar_hide_secs={}\nbar_show={}\nbar_hide_fullscreen={}\nfuzzy={}\n{}theme={}\ncand_opacity={}\ncand_shadow={}\nfontsize={}\nfontweight={}\nfont_cn={}\nfont_py={}\ncand_bg={}\ncand_text={}\ncand_hl={}\ncand_style={}\nsingle_py={}\nsel_fill={}\nsym_mid={}\npunct_map={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\nim_hot={}\nupdate_auto={}\npredict={}\nvoice_warmup={}\nvoice_idle_secs={}\n",
             c.schema,
             c.emoji as u8,
             0u8, // ascii 是会话态，不落盘（始终写 0）
@@ -606,7 +616,9 @@ fn save_config(c: &Config) -> std::io::Result<()> {
             c.update_url,
             c.im_hot,
             c.update_auto as u8,
-            c.predict as u8
+            c.predict as u8,
+            c.voice_warmup as u8,
+            c.voice_idle_secs
         )
         .as_bytes(),
     )?;
@@ -7753,7 +7765,7 @@ fn handle_line(line: &str) -> (String, bool) {
             }
             (
                 format!(
-                    "CONF schema={} emoji={} layout={} page={} fuzzy={} theme={} cand_opacity={} cand_shadow={} fontsize={} fontweight={} font_cn={} font_py={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} punct_map={} bar_auto_hide={} bar_hide_secs={} bar_show={} bar_hide_fullscreen={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={}{} update_url={} update_auto={} predict={}\n",
+                    "CONF schema={} emoji={} layout={} page={} fuzzy={} theme={} cand_opacity={} cand_shadow={} fontsize={} fontweight={} font_cn={} font_py={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} punct_map={} bar_auto_hide={} bar_hide_secs={} bar_show={} bar_hide_fullscreen={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={}{} update_url={} update_auto={} predict={} voice_warmup={} voice_idle_secs={}\n",
                     c.schema,
                     c.emoji as u8,
                     if c.vertical { "vertical" } else { "horizontal" },
@@ -7790,7 +7802,9 @@ fn handle_line(line: &str) -> (String, bool) {
                     hots,
                     hex_or_dash(&c.update_url),
                     c.update_auto as u8,
-                    c.predict as u8
+                    c.predict as u8,
+                    c.voice_warmup as u8,
+                    c.voice_idle_secs
                 ),
                 false,
             )
@@ -7945,6 +7959,32 @@ fn handle_line(line: &str) -> (String, bool) {
                     }
                     log(&format!("SET update_auto={}", on as u8));
                     (format!("OK update_auto {}\n", on as u8), false)
+                }
+                // SET voice_warmup <0|1>：是否启动时后台预热语音模型（默认 0，懒加载）
+                "voice_warmup" => {
+                    let on = truthy(val);
+                    let mut c = load_config();
+                    c.voice_warmup = on;
+                    let _ = save_config(&c);
+                    if on {
+                        voice::spawn_warmup();
+                    }
+                    log(&format!("SET voice_warmup={}", on as u8));
+                    (format!("OK voice_warmup {}\n", on as u8), false)
+                }
+                // SET voice_idle_secs <秒>：语音引擎闲置释放阈值（30..86400）
+                "voice_idle_secs" => {
+                    let Ok(v) = val.parse::<u64>() else {
+                        return ("ERR voice_idle_secs\n".to_string(), false);
+                    };
+                    if !(30..=86_400).contains(&v) {
+                        return ("ERR voice_idle_secs\n".to_string(), false);
+                    }
+                    let mut c = load_config();
+                    c.voice_idle_secs = v;
+                    let _ = save_config(&c);
+                    log(&format!("SET voice_idle_secs={}", v));
+                    (format!("OK voice_idle_secs {}\n", v), false)
                 }
                 // SET voice_provider <none|openai>：云端识别供应商（默认 none，不联网）
                 "voice_provider" => {
@@ -8995,7 +9035,12 @@ fn main() {
     }
     init_engine();
     voice::spawn_idle_watcher();
-    voice::spawn_warmup();
+    let vcfg = load_config();
+    if vcfg.voice_warmup {
+        voice::spawn_warmup();
+    } else {
+        log("VOICE warmup skipped: voice_warmup=0 (lazy load on first voice input)");
+    }
     spawn_update_watcher();
     // 多实例并发：每个工作线程保留一个命名管道实例，可同时服务多个客户端。
     // 引擎访问由 ENGINE 互斥串行化（引擎 非线程安全），窗口状态自带锁。

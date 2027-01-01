@@ -132,3 +132,19 @@ payload：原始 **229,561,323 B**，zip 压缩 **122,638,715 B**，最终安装
 - 但安装器 `crates/zime-setup` 目前只启用 `zip/deflate` 解码，改成 zstd/LZMA 需要改载荷格式、
   解码依赖与安装器自身体积，属于下一轮发布工程改造，本轮未切换默认格式。
 - 低风险可做的小项：`engine/host` YAML 去注释/转二进制（最高约数 MB），不影响完整包默认功能。
+
+## 追加：语音模型常驻内存治理（2027-01-02）
+
+排查发现此前 289MB 私有内存并非文本引擎/重排表，而是 `%LOCALAPPDATA%\Zime\voice\models` 中已下载的
+sherpa-onnx 流式语音模型被 `voice::spawn_warmup()` 在服务启动时自动加载常驻。实测：
+
+- 隐藏语音模型目录（不预热）：工作集 61.8 MB / 私有 50.6 MB / 句柄 302；
+- 有语音模型并预热：工作集 301.7 MB / 私有 283.9 MB；
+- 对照 Rime（V1.6.7 基线）：工作集 143.3 MB / 私有 124.3 MB / 句柄 467。
+
+改造：
+- `voice_warmup` 默认 `0`：启动只写日志 `VOICE warmup skipped`，首次 `VOICESTART`/语音热键时懒加载；
+  配置 `voice_warmup=1` 或 `SET voice_warmup 1` 可恢复启动预热；
+- `voice_idle_secs` 默认 `300`（5 分钟，`30..86400`，`ZIME_VOICE_IDLE_SECS` 覆盖）；
+  闲置释放后内存回落（实测 30s 阈值：284→70 MB 私有，93 MB 工作集；正常懒加载启动 49 MB/62 MB）；
+- 宿主单测 102/102 通过。

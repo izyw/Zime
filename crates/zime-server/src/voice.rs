@@ -75,9 +75,9 @@ impl Drop for StartGuard {
         STARTING.store(false, Ordering::SeqCst);
     }
 }
-/// 闲置释放阈值（秒），默认 24 小时；`ZIME_VOICE_IDLE_SECS` 可覆盖（测试用）。
-/// 默认常驻：释放后下次按键要重新加载模型（约 4 秒），体验上就是「按了没反应」。
-const IDLE_RELEASE_DEFAULT_SECS: u64 = 24 * 3600;
+/// 闲置释放阈值（秒），默认 5 分钟；`ZIME_VOICE_IDLE_SECS` 可覆盖（测试用）。
+/// 语音模型按需加载；闲置释放后下次按键会重新加载（约 4 秒）。
+pub(crate) const IDLE_RELEASE_DEFAULT_SECS: u64 = 300;
 
 fn lock_g() -> std::sync::MutexGuard<'static, Global> {
     G.lock().unwrap_or_else(|e| e.into_inner())
@@ -436,11 +436,10 @@ fn ensure_engine() -> Result<Arc<Engine>, String> {
     Ok(e)
 }
 
-/// 闲置释放引擎：懒加载 + 闲置（默认 24 小时，见 `IDLE_RELEASE_DEFAULT_SECS`）无语音活动
-/// 且没有会话在跑时释放流式/精修模型；下次说话再懒加载（加载期间先采集，音频不丢）。
-/// 服务启动后在后台预热流式引擎（约 4 秒）：提前准备好后，第一次按语音热键 / 点麦克风
-/// 可以立刻开始采集与识别，不再出现「按了半天没反应」。
-/// 预热开始与成功都刷新活动时间，避免刚预热好的引擎被闲置监视当成「从未使用」释放。
+/// 闲置释放引擎：懒加载 + 闲置（默认 5 分钟，见 `IDLE_RELEASE_DEFAULT_SECS` / `voice_idle_secs`）
+/// 无语音活动且没有会话在跑时释放流式/精修模型；下次说话再懒加载（加载期间先采集，音频不丢）。
+/// 仅当配置 `voice_warmup=1` 时服务启动后才后台预热流式引擎；默认懒加载，避免常驻打字
+/// 场景为未使用的语音模型付出数百 MB 内存。
 pub fn spawn_warmup() {
     std::thread::Builder::new()
         .name("zime-voice-warm".into())
@@ -473,14 +472,17 @@ pub fn spawn_warmup() {
 }
 
 pub fn spawn_idle_watcher() {
-    let limit_secs = std::env::var("ZIME_VOICE_IDLE_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(IDLE_RELEASE_DEFAULT_SECS)
-        .max(1);
     std::thread::Builder::new()
         .name("zime-voice-idle".into())
         .spawn(move || loop {
+            let limit_secs = std::env::var("ZIME_VOICE_IDLE_SECS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|v| *v >= 1)
+                .unwrap_or_else(|| {
+                    let c = crate::load_config();
+                    c.voice_idle_secs.max(30)
+                });
             std::thread::sleep(Duration::from_millis(if limit_secs < 30 { 500 } else { 15_000 }));
             release_if_idle(limit_secs);
         })
