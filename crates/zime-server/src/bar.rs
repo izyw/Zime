@@ -1086,6 +1086,7 @@ fn foreground_is_fullscreen() -> bool {
 /// 状态栏每次置顶都会跑到候选窗之上（同为置顶窗，后置顶者在上），所以置顶完立即把候选窗
 /// 重新提到最上面（候选窗不可见时该调用为空操作）。
 fn show_bar(h: HWND) {
+    GEO.with(|g| g.borrow_mut().shown = true);
     unsafe {
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
         let _ = SetWindowPos(
@@ -1114,6 +1115,7 @@ unsafe fn touch_input(h: HWND) {
         if foreground_is_fullscreen() {
             if IsWindowVisible(h).as_bool() {
                 tip_hide(h);
+                GEO.with(|g| g.borrow_mut().shown = false);
                 let _ = ShowWindow(h, SW_HIDE);
             }
         } else {
@@ -1171,6 +1173,7 @@ unsafe fn on_hide_timer(h: HWND) {
     let need_ms = HIDE_SECS.load(Ordering::SeqCst).saturating_mul(1000);
     if last.elapsed().as_millis().min(u64::MAX as u128) as u64 >= need_ms {
         tip_hide(h);
+        GEO.with(|g| g.borrow_mut().shown = false);
         let _ = ShowWindow(h, SW_HIDE);
     } else {
         arm_hide_timer(h);
@@ -1292,6 +1295,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 && !USER_HIDDEN.load(Ordering::SeqCst)
             {
                 tip_hide(h);
+                GEO.with(|g| g.borrow_mut().shown = false);
                 let _ = ShowWindow(h, SW_HIDE);
                 let _ = KillTimer(Some(h), HIDE_TIMER);
                 HIDE_TIMER_ARMED.store(false, Ordering::SeqCst);
@@ -1422,6 +1426,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 let _ = KillTimer(Some(h), HIDE_TIMER);
                 HIDE_TIMER_ARMED.store(false, Ordering::SeqCst);
                 tip_hide(h);
+                GEO.with(|g| g.borrow_mut().shown = false);
                 let _ = ShowWindow(h, SW_HIDE);
             }
             LRESULT(0)
@@ -1644,7 +1649,8 @@ pub fn toggle_visible() -> bool {
     unsafe {
         if IsWindowVisible(h).as_bool() {
             tip_hide(h);
-            let _ = ShowWindow(h, SW_HIDE);
+            GEO.with(|g| g.borrow_mut().shown = false);
+        let _ = ShowWindow(h, SW_HIDE);
             USER_HIDDEN.store(true, Ordering::SeqCst);
             let _ = KillTimer(Some(h), HIDE_TIMER);
             HIDE_TIMER_ARMED.store(false, Ordering::SeqCst);
