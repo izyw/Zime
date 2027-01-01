@@ -966,6 +966,7 @@ fn correction_candidates(
     user: Option<&UserOverlay>,
     fuzzy: &FuzzyTable,
     context: &ExternalContext,
+    ctx_text: &str,
 ) -> Vec<ScoredCandidate> {
     if schema.info.codec != CodecKind::Full
         || raw.len() < 3
@@ -998,6 +999,7 @@ fn correction_candidates(
             user,
             fuzzy,
             context,
+            ctx_text,
             &mut sub_scratch,
             &mut sub_out,
         );
@@ -1228,6 +1230,7 @@ pub(crate) fn generate(
     user: Option<&UserOverlay>,
     fuzzy: &FuzzyTable,
     context: &ExternalContext,
+    ctx_text: &str,
     scratch: &mut Scratch,
     out: &mut Vec<ScoredCandidate>,
 ) -> Option<pinyin::SyllablePath> {
@@ -1452,7 +1455,7 @@ pub(crate) fn generate(
             // 纠错（P2 C6）：简拼也未命中的非法拼写兜底纠正手误（仅在 `correction` 开启时）。
             if opts.correction {
                 let corrected = crate::prof::timed(crate::prof::STAGE_TRANSLATE, || {
-                    correction_candidates(ws, schema, raw, opts, user, fuzzy, context)
+                    correction_candidates(ws, schema, raw, opts, user, fuzzy, context, ctx_text)
                 });
                 if !corrected.is_empty() {
                     let mut combined = if phrase_cands.is_empty() {
@@ -1630,6 +1633,11 @@ pub(crate) fn generate(
     });
     if let Some(m) = long_rerank {
         crate::rerank::apply(m, out, min_syl as u32, raw.len() as u32);
+    }
+    if !ctx_text.is_empty() {
+        if let Some(m) = ws.rerank() {
+            crate::rerank::apply_context(m, out, min_syl as u32, raw.len() as u32, ctx_text);
+        }
     }
     // 首条规范切分在循环结束后直接移出，避免每步克隆 ids/byte_ends。
     paths.into_iter().next()

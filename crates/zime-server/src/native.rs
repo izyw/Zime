@@ -448,6 +448,11 @@ impl Native {
         }
     }
 
+    /// 设置光标前文（用于引擎上下文感知重排；空串关闭）。
+    pub fn set_context_text(&mut self, text: &str) {
+        self.session.set_context_text(text);
+    }
+
     pub fn candidates(&mut self, spelling: &str) -> Candidates {
         self.refresh_context();
         if self.ascii_mode {

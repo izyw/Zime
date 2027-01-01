@@ -35,6 +35,8 @@ pub struct Session {
     context: ExternalContext,
     /// 跨刷新复用的候选生成工作区（候选表/束表/arena/跨度缓存的容量保留）。
     scratch: pipeline::Scratch,
+    /// 光标前文（仅上下文感知重排使用；空串表示关闭，不读不传由宿主决定）。
+    ctx_text: String,
 }
 
 impl Session {
@@ -74,6 +76,7 @@ impl Session {
             dirty: true,
             context: ExternalContext::default(),
             scratch: pipeline::Scratch::default(),
+            ctx_text: String::new(),
         })
     }
 
@@ -354,6 +357,16 @@ impl Session {
         self.dirty = true;
     }
 
+    /// 设置光标前文（用于上下文感知重排；只保留末尾 64 个字符，空串关闭）。
+    pub fn set_context_text(&mut self, text: &str) {
+        let n = text.chars().count();
+        let tail: String = if n > 64 { text.chars().skip(n - 64).collect() } else { text.to_string() };
+        if tail != self.ctx_text {
+            self.ctx_text = tail;
+            self.dirty = true;
+        }
+    }
+
     fn refresh(&mut self) {
         if !self.dirty {
             return;
@@ -376,6 +389,7 @@ impl Session {
             Some(&self.user),
             &self.fuzzy,
             &self.context,
+            &self.ctx_text,
             &mut self.scratch,
             &mut out,
         );

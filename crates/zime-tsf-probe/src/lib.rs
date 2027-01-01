@@ -1781,21 +1781,27 @@ fn server_translate(spelling: &str, index: usize) -> Option<Trans> {
 
 /// 让服务计算候选并弹出候选窗（位置为预编辑串左下角的屏幕坐标），返回候选列表。
 /// 让服务算候选并把候选窗弹到预编辑串下方。
-fn push_candidates(spelling: &str, x: i32, y: i32, cx: Option<i32>, pred: &[(String, String)]) -> Option<Vec<String>> {
+fn push_candidates(spelling: &str, x: i32, y: i32, cx: Option<i32>, pred: &[(String, String)], ctx_tail: &str) -> Option<Vec<String>> {
     let sink = ensure_sink_window();
     // 第 5 个参数是预编辑串水平中心（单行形态对齐首选项用）；量不到时省略，服务端回落旧行为
     let mut cmd = match cx {
         Some(c) => format!("CAND {} {} {} {} {}\n", hex_encode(spelling), x, y, sink, c),
         None => format!("CAND {} {} {} {}\n", hex_encode(spelling), x, y, sink),
     };
-    if !pred.is_empty() {
-        cmd.pop(); // 去掉换行，追加上下文预测词
-        cmd.push_str(" P");
-        for (w, py) in pred {
-            cmd.push(' ');
-            cmd.push_str(&hex_encode(w));
-            cmd.push(' ');
-            cmd.push_str(&hex_encode(py));
+    if !pred.is_empty() || !ctx_tail.is_empty() {
+        cmd.pop(); // 去掉换行，追加上下文预测词/前文
+        if !pred.is_empty() {
+            cmd.push_str(" P");
+            for (w, py) in pred {
+                cmd.push(' ');
+                cmd.push_str(&hex_encode(w));
+                cmd.push(' ');
+                cmd.push_str(&hex_encode(py));
+            }
+        }
+        if !ctx_tail.is_empty() {
+            cmd.push_str(" C ");
+            cmd.push_str(&hex_encode(ctx_tail));
         }
         cmd.push('\n');
     }
@@ -1967,13 +1973,9 @@ fn pred_table() -> Option<Rc<HashMap<String, Vec<(String, String)>>>> {
 
 /// 输入拼音串时：按光标前文（排除当前预编辑串）查高置信 next-word 表，
 /// 返回 1~3 个预测下一词；服务端把这些词在候选列表中提到的项排到前面。
-fn context_predictions(context: &ITfContext, ec: u32) -> Vec<(String, String)> {
+fn context_predictions(context: &ITfContext, ec: u32) -> (Vec<(String, String)>, String) {
     if !predict_enabled() || is_sensitive_focus() {
-        return Vec::new();
-    }
-    let Some(table) = pred_table() else { return Vec::new(); };
-    if table.is_empty() {
-        return Vec::new();
+        return (Vec::new(), String::new());
     }
     // 此刻选区/前文尾部可能仍是上一键的预编辑拼音（本键 SetText 之前读取），
     // 统一把尾部 ASCII 拼音字母与标点空白去掉，剩下才是已上屏的前文。
@@ -1985,17 +1987,23 @@ fn context_predictions(context: &ITfContext, ec: u32) -> Vec<(String, String)> {
             || "，。！？；：、,.!?;:".contains(c)
     });
     if trimmed.is_empty() {
-        return Vec::new();
+        return (Vec::new(), String::new());
+    }
+    // 上下文感知重排只使用前文末尾（引擎取末尾 2 个汉字特征；最多发送 16 个字符）
+    let tail: String = trimmed.chars().rev().take(16).collect::<Vec<_>>().into_iter().rev().collect();
+    let Some(table) = pred_table() else { return (Vec::new(), tail); };
+    if table.is_empty() {
+        return (Vec::new(), tail);
     }
     let chars: Vec<(usize, char)> = trimmed.char_indices().collect();
     let start_i = chars.len().saturating_sub(12);
     for idx in start_i..chars.len() {
         let suffix = &trimmed[chars[idx].0..];
         if let Some(v) = table.get(suffix) {
-            return v.clone();
+            return (v.clone(), tail);
         }
     }
-    Vec::new()
+    (Vec::new(), tail)
 }
 
 /// 收起候选窗。
@@ -2702,7 +2710,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
         }
         Action::Update => {
             let spelling = with_host(|host| host.spelling.clone());
-            let preds = context_predictions(&context, ec);
+            let (preds, ctx_tail) = context_predictions(&context, ec);
             if !preds.is_empty() {
                 log(&format!("  ctxpred n={}", preds.len()));
             }
@@ -2725,7 +2733,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 // 光标移到预编辑串末尾并同时取候选窗坐标（只克隆+折叠一次）
                 let (x, y, cx) = place_caret_end(&context, ec, &range);
                 t_caret = std::time::Instant::now();
-                show_candidates_at(&spelling, x, y, cx, &preds);
+                show_candidates_at(&spelling, x, y, cx, &preds, &ctx_tail);
                 t_query = std::time::Instant::now();
             } else {
                 // 开始新组合：之前宿主提前终止留下的残留拼音不再作为待替换目标
@@ -2772,7 +2780,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 t_attr = std::time::Instant::now();
                 let (x, y, cx) = place_caret_end(&context, ec, &r);
                 t_caret = std::time::Instant::now();
-                show_candidates_at(&spelling, x, y, cx, &preds);
+                show_candidates_at(&spelling, x, y, cx, &preds, &ctx_tail);
                 t_query = std::time::Instant::now();
                 with_host(|host| host.composition = Some(comp));
             }
@@ -3338,8 +3346,8 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
 }
 
 /// 让服务算候选并把候选窗弹到预编辑串下方。
-fn show_candidates_at(spelling: &str, x: i32, y: i32, cx: Option<i32>, pred: &[(String, String)]) {
-    match push_candidates(spelling, x, y, cx, pred) {
+fn show_candidates_at(spelling: &str, x: i32, y: i32, cx: Option<i32>, pred: &[(String, String)], ctx_tail: &str) {
+    match push_candidates(spelling, x, y, cx, pred, ctx_tail) {
         Some(list) => {
             log(&format!(
                 "  candidates({})= {:?} @{},{} cx={:?}",

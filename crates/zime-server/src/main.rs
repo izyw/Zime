@@ -735,6 +735,11 @@ impl Backend {
             Backend::Native(r) => r.select_schema(id),
         }
     }
+    fn set_context_text(&mut self, text: &str) {
+        match self {
+            Backend::Native(r) => r.set_context_text(text),
+        }
+    }
     fn candidates(&mut self, spelling: &str) -> native::Candidates {
         match self {
             Backend::Native(r) => r.candidates(spelling),
@@ -1040,6 +1045,9 @@ static LAST_SPELLING: std::sync::LazyLock<Mutex<SharedStr>> =
 /// page_items 会把这些词在候选列表中的项提到最前；与 LAST_PAGE/LAST_ITEMS 同步，COMMIT 下标才一致。
 static CTX_PRED: std::sync::LazyLock<Mutex<Vec<(String, String)>>> =
     std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+/// 最近一次 CAND 带来的光标前文尾部（仅当探针启用上下文功能且非敏感窗口时发送）。
+static CTX_TEXT: std::sync::LazyLock<Mutex<String>> =
+    std::sync::LazyLock::new(|| Mutex::new(String::new()));
 /// 最近一次候选窗请求的宿主 sink 窗口句柄（探针隐藏窗口；Shift 组合中上屏原文的投递目标）。
 static LAST_SINK: AtomicIsize = AtomicIsize::new(0);
 /// 最近一次 CAND 的（原始拼写, 实际送进引擎的拼写）：COMMIT 的拼写来自探针原文，
@@ -3919,7 +3927,11 @@ fn engine_candidates(spelling: &str) -> (Arc<Vec<String>>, &'static str, usize, 
     let eff: SharedStr = SharedStr::from(spelling);
     // 纠错（模糊音/邻键容错）由引擎会话内部完成，宿主只按原拼写查询
     let t_q = std::time::Instant::now();
-    let queried = with_engine(|r| r.candidates(spelling));
+    let ctx_now = CTX_TEXT.lock().map(|g| g.clone()).unwrap_or_default();
+    let queried = with_engine(|r| {
+        r.set_context_text(&ctx_now);
+        r.candidates(spelling)
+    });
     prof_add(7, t_q);
     if let Ok(mut g) = LAST_SPELLING.lock() {
         *g = eff.clone();
@@ -7067,22 +7079,35 @@ fn handle_line(line: &str) -> (String, bool) {
             let rest: Vec<&str> = it.collect();
             let mut raw_cx: Option<i32> = None;
             let mut pred_words: Vec<(String, String)> = Vec::new();
+            let mut ctx_text = String::new();
             let mut k = 0usize;
             if let Some(tok) = rest.get(k) {
-                if *tok != "P" {
+                if *tok != "P" && *tok != "C" {
                     raw_cx = tok.parse().ok();
                     k += 1;
                 }
             }
-            if rest.get(k) == Some(&"P") {
-                let mut j = k + 1;
-                while j + 1 < rest.len() {
-                    let Some(w) = rest.get(j).and_then(|h| hex_decode(h)) else { j += 2; continue; };
-                    let Some(py) = rest.get(j + 1).and_then(|h| hex_decode(h)) else { j += 2; continue; };
-                    if !w.is_empty() && !py.is_empty() {
-                        pred_words.push((w, py));
+            let mut j = k;
+            while j < rest.len() {
+                match rest[j] {
+                    "P" => {
+                        j += 1;
+                        while j + 1 < rest.len() && rest[j] != "C" {
+                            let Some(w) = rest.get(j).and_then(|h| hex_decode(h)) else { j += 2; continue; };
+                            let Some(py) = rest.get(j + 1).and_then(|h| hex_decode(h)) else { j += 2; continue; };
+                            if !w.is_empty() && !py.is_empty() {
+                                pred_words.push((w, py));
+                            }
+                            j += 2;
+                        }
                     }
-                    j += 2;
+                    "C" => {
+                        if let Some(ctx) = rest.get(j + 1).and_then(|h| hex_decode(h)) {
+                            ctx_text = ctx;
+                        }
+                        j += 2;
+                    }
+                    _ => j += 1,
                 }
             }
             if sink != 0 {
@@ -7091,6 +7116,9 @@ fn handle_line(line: &str) -> (String, bool) {
             let pred_n = pred_words.len();
             if let Ok(mut g) = CTX_PRED.lock() {
                 *g = pred_words;
+            }
+            if let Ok(mut g) = CTX_TEXT.lock() {
+                *g = ctx_text;
             }
             match hex_decode(hex) {
                 Some(spelling) => {
@@ -7168,6 +7196,9 @@ fn handle_line(line: &str) -> (String, bool) {
         "HIDE" => {
             with_engine(|r| r.clear());
             if let Ok(mut g) = CTX_PRED.lock() {
+                g.clear();
+            }
+            if let Ok(mut g) = CTX_TEXT.lock() {
                 g.clear();
             }
             window::hide();

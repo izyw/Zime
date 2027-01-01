@@ -503,6 +503,8 @@ struct QueryCase {
     input: String,
     expect: Vec<String>,
     require: String,
+    /// 可选第 8 列（TSV 脚标 8）：上下文感知重排用的前文；其他用例为空。
+    context: String,
 }
 
 fn parse_cases(path: &Path) -> Result<Vec<QueryCase>, String> {
@@ -539,6 +541,7 @@ fn parse_cases(path: &Path) -> Result<Vec<QueryCase>, String> {
             } else {
                 fields[6].to_string()
             },
+            context: fields.get(8).map(|s| s.to_string()).unwrap_or_default(),
         });
     }
     Ok(cases)
@@ -704,6 +707,7 @@ fn jsonl_case_from_value(v: &serde_json::Value, idx: usize) -> Result<QueryCase,
     let require = get_str("require")?
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "top7".to_string());
+    let context = get_str("context")?.unwrap_or_default();
     Ok(QueryCase {
         id,
         cat,
@@ -712,6 +716,7 @@ fn jsonl_case_from_value(v: &serde_json::Value, idx: usize) -> Result<QueryCase,
         input,
         expect,
         require,
+        context,
     })
 }
 
@@ -933,6 +938,9 @@ fn cmd_batch(args: &[String]) -> Result<(), String> {
             }
         };
         session.set_context(ctx);
+        if !q.context.is_empty() {
+            session.set_context_text(&q.context);
+        }
         let mut last = feed_text(&mut session, &q.input);
         let mut texts: Vec<String> = Vec::new();
         let mut cands: Vec<String> = Vec::new();

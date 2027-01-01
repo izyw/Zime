@@ -40,6 +40,15 @@ struct SlotLR {
     max_engine_score: f64,
 }
 
+/// 上下文感知重排模型（9 维：rank/score/score_gap_top/n_chars/is_single + 4 个字级上下文特征）。
+struct CtxLR {
+    mean: Vec<f64>,
+    scale: Vec<f64>,
+    coef: Vec<f64>,
+    intercept: f64,
+    gate_margin: f64,
+}
+
 pub struct RerankModel {
     map: Mmap,
     v_char: u32,
@@ -75,6 +84,7 @@ pub struct RerankModel {
     intercept: f64,
     slot: Option<SlotModel>,
     slot_lr: Option<SlotLR>,
+    ctx: Option<CtxLR>,
 }
 
 #[inline]
@@ -328,6 +338,19 @@ fn load_slot_files(dir: &Path) -> Option<(SlotModel, SlotLR)> {
     Some((SlotModel { map, n_words, wi_off, gi_off, wd_off, gd_off }, lr))
 }
 
+fn load_ctx_model(dir: &Path) -> Option<CtxLR> {
+    let raw = read_text_opt(&dir.join("ctx-rerank.json"))?;
+    let mean = json_f64_array(&raw, "mean")?;
+    let scale = json_f64_array(&raw, "scale")?;
+    let coef = json_f64_array(&raw, "coef")?;
+    if mean.len() != 9 || scale.len() != 9 || coef.len() != 9 { return None; }
+    Some(CtxLR {
+        mean, scale, coef,
+        intercept: json_f64(&raw, "intercept")?,
+        gate_margin: json_f64(&raw, "gate_margin").unwrap_or(1.0),
+    })
+}
+
 impl RerankModel {
     fn load(char_bin: &Path, char_json: &Path, word_bin: &Path) -> Option<RerankModel> {
         let map = open_map(char_bin)?;
@@ -442,6 +465,7 @@ impl RerankModel {
             intercept: json_f64(&raw, "intercept")?,
             slot: None,
             slot_lr: None,
+            ctx: None,
         })
     }
 
@@ -591,6 +615,48 @@ impl RerankModel {
         }
         let nf = n as f64;
         [us, bs, bs / nf, ts, ts / nf, nf]
+    }
+
+    fn char_context_features(&self, context: &str, text: &str) -> [f64; 4] {
+        let mut prev: Vec<u32> = context.chars()
+            .filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
+            .map(|c| c as u32).collect();
+        if prev.len() > 2 { prev = prev[prev.len() - 2..].to_vec(); }
+        let cand: Vec<u32> = text.chars()
+            .filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
+            .map(|c| c as u32).collect();
+        if cand.is_empty() { return [0.0; 4]; }
+        let start = prev.len();
+        let mut seq = prev;
+        seq.extend(cand);
+        let n = seq.len();
+        if start >= n { return [0.0; 4]; }
+        let v_den = self.n_char as f64 + 0.1 * (self.v_char as f64 + 1.0);
+        let cu = |a: u32| (self.uni_count(a) as f64 + 0.1) / v_den;
+        let cbi = |b: u32, a: u32| -> f64 {
+            let cb = self.uni_count(b) as f64;
+            if cb > 0.0 { (self.bi_count(b, a) as f64 + 8.0 * cu(a)) / (cb + 8.0) } else { cu(a) }
+        };
+        let ctri = |c: u32, b: u32, a: u32| -> f64 {
+            let cab = self.bi_count(c, b) as f64;
+            if cab > 0.0 { (self.tri_count(c, b, a) as f64 + 4.0 * cbi(b, a)) / (cab + 4.0) } else { cbi(b, a) }
+        };
+        let mut tri_lp = 0.0f64; let mut bi_lp = 0.0f64; let mut uni_lp = 0.0f64; let mut first_lp = 0.0f64;
+        for i in start..n {
+            let a = seq[i];
+            let b = if i >= 1 { Some(seq[i - 1]) } else { None };
+            let cc = if i >= 2 { Some(seq[i - 2]) } else { None };
+            let lpt = match (cc, b) {
+                (Some(c), Some(bb)) => ctri(c, bb, a).ln(),
+                (None, Some(bb)) => cbi(bb, a).ln(),
+                _ => cu(a).ln(),
+            };
+            let lpb = match b { Some(bb) => cbi(bb, a).ln(), None => cu(a).ln() };
+            let lpu = cu(a).ln();
+            tri_lp += lpt; bi_lp += lpb; uni_lp += lpu;
+            if i == start { first_lp = lpt; }
+        }
+        [tri_lp, bi_lp, tri_lp - uni_lp, first_lp]
     }
 
     fn wbi_count(&self, b: u32, a: u32) -> u32 {
@@ -839,6 +905,56 @@ fn try_inject_slot(
     out.insert(0, sc);
 }
 
+pub(crate) fn apply_context(
+    model: &RerankModel,
+    out: &mut Vec<ScoredCandidate>,
+    k: u32,
+    raw_len: u32,
+    ctx_text: &str,
+) {
+    let Some(cm) = &model.ctx else { return; };
+    if !ctx_text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) { return; }
+    let idx: Vec<usize> = out.iter().enumerate()
+        .filter(|(_, sc)| sc.cand.span.start == 0 && sc.cand.span.end == k && sc.raw_end == raw_len)
+        .map(|(i, _)| i)
+        .collect();
+    if idx.len() < 2 { return; }
+    let mut scores: Vec<f64> = Vec::with_capacity(idx.len());
+    for &i in &idx { scores.push(out[i].cand.score.0 as f64); }
+    let top = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let mut logits: Vec<f64> = Vec::with_capacity(idx.len());
+    for (rank, &oi) in idx.iter().enumerate() {
+        let sc = &out[oi].cand;
+        let n_chars = sc.text.chars().count();
+        let cf = model.char_context_features(ctx_text, &sc.text);
+        let x = [rank as f64, scores[rank], scores[rank] - top, n_chars as f64,
+                 if n_chars == 1 { 1.0 } else { 0.0 }, cf[0], cf[1], cf[2], cf[3]];
+        let mut l = cm.intercept;
+        for d in 0..9 { l += ((x[d] - cm.mean[d]) / cm.scale[d]) * cm.coef[d]; }
+        logits.push(l);
+    }
+    let mut best = 0usize;
+    for j in 1..logits.len() {
+        if logits[j] > logits[best] { best = j; }
+    }
+    if best == 0 || logits[best] - logits[0] < cm.gate_margin { return; }
+    // 重排：最佳完整候选提前到完整候选首位（其余保持原顺序）
+    let mut new_idx: Vec<usize> = idx.clone();
+    new_idx.remove(best);
+    new_idx.insert(0, idx[best]);
+    let mut rest: Vec<usize> = (0..out.len()).filter(|i| !idx.contains(i)).collect();
+    let mut full_order: Vec<usize> = new_idx;
+    // 非完整候选按原位置插在完整候选后（与原输出排序口径保持一致）
+    full_order.append(&mut rest);
+    let old = std::mem::take(out);
+    let mut slots: Vec<Option<ScoredCandidate>> = old.into_iter().map(Some).collect();
+    for i in full_order {
+        if let Some(sc) = slots.get_mut(i).and_then(|s| s.take()) {
+            out.push(sc);
+        }
+    }
+}
+
 fn apply_base(model: &RerankModel, out: &mut Vec<ScoredCandidate>, k: u32, raw_len: u32) {
     let mut idx: Vec<usize> = Vec::new();
     for (i, sc) in out.iter().enumerate() {
@@ -928,5 +1044,6 @@ pub(crate) fn load_from_dir(dir: &Path) -> Option<RerankModel> {
         model.slot = Some(slot);
         model.slot_lr = Some(lr);
     }
+    model.ctx = load_ctx_model(dir);
     Some(model)
 }
