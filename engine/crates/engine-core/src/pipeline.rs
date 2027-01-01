@@ -1679,9 +1679,10 @@ pub(crate) fn generate(
                     let margin = best_c.cand.score.0 as f64 - penalty - oscore as f64;
                     if !ctx_text.is_empty() && ctx_text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
                         if let Some(m) = ws.rerank() {
+                            let (min_gap, min_gain) = crate::rerank::correction_thresholds(m);
                             let co = crate::rerank::context_logit_one(m, ctx_text, &out[oi].cand.text, oscore as f64, 0, oscore as f64);
                             let cc = crate::rerank::context_logit_one(m, ctx_text, &best_c.cand.text, best_c.cand.score.0 as f64, 0, best_c.cand.score.0 as f64);
-                            if cc > co + 1.2 && margin >= 2000.0 { promote = true; }
+                            if cc > co + min_gain && margin >= min_gap { promote = true; }
                         }
                     }
                 }

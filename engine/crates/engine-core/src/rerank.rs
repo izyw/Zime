@@ -49,6 +49,8 @@ struct CtxLR {
     intercept: f64,
     gate_margin: f64,
     cache_bonus: f64,
+    corr_min_gap: f64,
+    corr_min_ctx_gain: f64,
 }
 
 pub struct RerankModel {
@@ -354,6 +356,8 @@ fn load_ctx_model(dir: &Path) -> Option<CtxLR> {
         intercept: json_f64(&raw, "intercept")?,
         gate_margin: json_f64(&raw, "gate_margin").unwrap_or(1.0),
         cache_bonus: json_f64(&raw, "cache_bonus").unwrap_or(0.0),
+        corr_min_gap: json_f64(&raw, "corr_min_gap").unwrap_or(2000.0),
+        corr_min_ctx_gain: json_f64(&raw, "corr_min_ctx_gain").unwrap_or(1.2),
     })
 }
 
@@ -981,6 +985,10 @@ pub(crate) fn context_logit_one(model: &RerankModel, ctx_text: &str, text: &str,
     for d in 0..cm.dim { l += ((x[d] - cm.mean[d]) / cm.scale[d]) * cm.coef[d]; }
     if cm.cache_bonus > 0.0 && n_chars >= 2 && ctx_text.contains(text) { l += cm.cache_bonus; }
     l
+}
+
+pub(crate) fn correction_thresholds(model: &RerankModel) -> (f64, f64) {
+    model.ctx.as_ref().map(|c| (c.corr_min_gap, c.corr_min_ctx_gain)).unwrap_or((2000.0, 1.2))
 }
 
 pub(crate) fn apply_context(
