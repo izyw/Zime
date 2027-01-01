@@ -57,6 +57,14 @@ fn main() {
     println!("cargo:rerun-if-changed={}", rc_src.display());
     println!("cargo:rerun-if-changed={}", ico.display());
     println!("cargo:rerun-if-changed=build.rs");
+    // payload.zip 变化时重编：pack.py 打好载荷后把路径经 ZIME_PAYLOAD_ZIP 传进来
+    let payload_zip = std::env::var_os("ZIME_PAYLOAD_ZIP")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file());
+    if let Some(p) = &payload_zip {
+        println!("cargo:rerun-if-changed={}", p.display());
+    }
+    println!("cargo:rerun-if-env-changed=ZIME_PAYLOAD_ZIP");
 
     // 只对 Windows 目标嵌入；其它平台无需图标资源
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -83,6 +91,41 @@ fn main() {
         }
         _ => {
             println!("cargo:warning=rc.exe 编译图标资源失败，跳过嵌入");
+        }
+    }
+
+    // 载荷资源：pack.py 经 ZIME_PAYLOAD_ZIP 传入 dist/payload-<ver>.zip，
+    // 这里生成一行 .rc 把它编成 RCDATA（整数名 24，语言 en-US），
+    // 与图标 .res 一起交给链接器——顺序上 payload 的 .res 必须在图标之后。
+    // 缺文件时大声警告（安装包没有载荷装不上），但不让普通 dev build 失败：
+    // 只有打正式包（pack.py）才设这个环境变量。
+    if let Some(zip) = payload_zip {
+        let payload_rc = out_dir.join("zime_payload.rc");
+        let zip_disp = zip.display().to_string().replace('\\', "/");
+        let body = format!("24 RCDATA \"{}\"\n", zip_disp);
+        if std::fs::write(&payload_rc, body.as_bytes()).is_ok() {
+            let payload_res = out_dir.join("zime_payload.res");
+            let work = out_dir.clone();
+            let st = Command::new(&rc)
+                .arg("/nologo")
+                .arg("/l")
+                .arg("1033")
+                .arg("/fo")
+                .arg(&payload_res)
+                .arg(&payload_rc)
+                .current_dir(&work)
+                .status();
+            match st {
+                Ok(s) if s.success() && payload_res.is_file() => {
+                    println!("cargo:rustc-link-arg={}", payload_res.display());
+                }
+                _ => {
+                    println!(
+                        "cargo:warning=rc.exe 编译载荷资源失败（{}），安装包将缺少载荷",
+                        zip.display()
+                    );
+                }
+            }
         }
     }
 }

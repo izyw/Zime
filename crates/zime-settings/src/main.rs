@@ -4954,28 +4954,20 @@ impl App {
         card(col.into(), u)
     }
 
-    /// 开机自启：写入当前用户启动项（HKCU Run）的开关；关闭后仍可手动运行或打开设置时拉起服务。
+    /// 开机自启说明：输入法的后台服务必须随登录启动（关掉就没有输入法了），
+    /// 因此不再提供可关的开关——安装时写入启动项、服务每次启动自对齐路径、
+    /// 卸载时才删除。卡片只保留状态说明，不放开关。
     fn view_startup(&self, u: Ui) -> Element<'_, Message> {
-        let head = row![
-            column![
-                text("登录后自动启动 Zime 服务").size(14).color(u.txt),
-                text("登录 Windows 后自动在后台启动 Zime 服务，不用手动打开；关闭后仍可在打开设置界面或重新运行程序时启动。")
-                    .size(12)
-                    .color(u.muted),
-            ]
-            .spacing(2)
-            .width(Length::Fill),
-            toggler(self.draft.autostart)
-                .size(22.0)
-                .on_toggle(Message::Autostart)
-                .style(toggler_style),
+        let cur = zime_reg::autostart_command().unwrap_or_else(|| "(未设置)".to_string());
+        let head = column![
+            text("登录 Windows 后自动启动 Zime 服务").size(14).color(u.txt),
+            text("输入法需要后台服务常驻才能工作，登录后自动启动是输入法的标准装法（与微软拼音等一致），无需手动开启。安装时已写入启动项，服务每次启动会自动刷新路径；卸载时才删除。").size(12).color(u.muted),
         ]
-        .spacing(12)
-        .align_y(iced::Alignment::Center);
+        .spacing(2);
         let col = column![
             card_head("开机自启", u, CardKind::Startup),
             head,
-            text("写入当前用户的启动项；若被安全软件拦截或系统策略禁用，应用时会在这里显示失败原因，原设置保持不变。")
+            text(format!("当前启动项：{}（被安全软件拦截或系统策略禁用时，请在卡巴斯基等安全软件中放行 Zime 安装目录）", cur))
                 .size(12)
                 .color(u.muted),
         ]

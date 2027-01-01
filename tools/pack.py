@@ -2,11 +2,14 @@
 """Zime 安装包打包脚本。
 
 流程：
-  1. cargo build --release（可 --no-build 跳过）
-  2. 收集运行所需文件到 dist/stage
-  3. 用 zipfile(deflate) 压成 dist/payload-<ver>.zip
-  4. 生成单文件安装包：setup.exe + payload + [magic][len]
-     （尾部格式见 crates/zime-setup/src/main.rs 的 MAGIC / TRAILER）
+  1. 收集运行所需文件到 dist/stage（先打好 payload.zip；阶段 2 的编译供它使用）
+  2. 用 zipfile(deflate) 压成 dist/payload-<ver>.zip
+  3. cargo build 生成 zime-setup.exe——build.rs 把 payload.zip 用 rc.exe
+     编成 RCDATA 资源（整数名 24）交给链接器，载荷进 PE 标准资源段；
+     安装器用 FindResourceW 读。弃尾附拼接：尾巴藏载荷自解压是木马经典形态，
+     未签名时易被杀软行为检测误判；手动往 PE 塞资源会破坏段布局直接加载失败，
+     只能走链接器这条正道。
+     （旧尾附读回逻辑在 zime-setup 里保留作兼容兜底。）
 
 关于「自引用」：README 随载荷分发，而 README 里写着安装包自身的大小与 SHA-256。
 文件不可能内嵌自己的哈希，所以载荷里的 README 去掉这两项自引用数字、改为指向发布页
@@ -77,7 +80,7 @@ def workspace_version() -> str:
     return "0.0.0"
 
 
-def build(profile: str):
+def build(profile: str, env=None):
     cmd = ["cargo", "build", "--workspace"]
     if profile == "release":
         cmd.append("--release")
@@ -89,7 +92,7 @@ def build(profile: str):
         "-p", "zime-setup",
     ]
     print("[build]", " ".join(cmd))
-    r = subprocess.run(cmd, cwd=str(ROOT))
+    r = subprocess.run(cmd, cwd=str(ROOT), env=env)
     if r.returncode != 0:
         sys.exit("编译失败")
     # 32 位 TSF DLL（32 位 WPS / Office 等宿主加载）：需要 rustup target add i686-pc-windows-msvc
@@ -214,12 +217,9 @@ def make_zip(stage: pathlib.Path, zpath: pathlib.Path):
     return sum(e[2].stat().st_size for e in entries if e[2] is not None)
 
 
-def assemble(setup_exe: pathlib.Path, payload: pathlib.Path, out: pathlib.Path):
-    data = setup_exe.read_bytes()
-    pz = payload.read_bytes()
-    tail = MAGIC + len(pz).to_bytes(8, "little")
-    out.write_bytes(data + pz + tail)
-    return len(data), len(pz)
+def embed_payload_res(setup_exe: pathlib.Path, payload: pathlib.Path, out: pathlib.Path):
+    """旧尾附拼接已弃用，保留空壳仅作历史兼容（不再被调用）。"""
+    sys.exit("本函数已废弃：/S 改走 build.rs 资源嵌入流程，见 pack.py 主流程")
 
 
 def main():
@@ -241,26 +241,48 @@ def main():
     if not (engine_data / "manifest.bin").is_file():
         sys.exit(f"缺少引擎数据（--engine-data 或 ZIME_ENGINE_DATA）：{engine_data}")
 
-    if not args.no_build:
-        build(args.profile)
-
+    # 阶段顺序：先打 payload.zip（stage 收集的是上一轮编译产物），
+    # 再编译 zime-setup——build.rs 会把 payload.zip 编进资源段。
+    # 首轮 stage 若缺文件先统一报错； --no-build 时 payload 已有、直接编 setup
+    # 仍需 payload.zip 在位（由 embed 前校验把关）。
     stage = DIST / "stage"
     _clean_stage(stage)
     stage.mkdir(parents=True)
 
-    print("[stage] 收集文件…")
-    collect(stage, args.profile, engine_data)
+    if args.no_build:
+        # 无编译：要求上次的 payload 已在位，仍需把它编进 setup（只编 setup 一家）
+        payload = DIST / f"payload-{ver}.zip"
+        if not payload.is_file():
+            sys.exit(f"--no-build 时缺少载荷 {payload}，请先跑完整打包")
+        print("[stage] 跳过收集（--no-build）")
+    else:
+        print("[stage] 收集文件…")
+        collect(stage, args.profile, engine_data)
 
-    payload = DIST / f"payload-{ver}.zip"
-    print("[zip] 压缩载荷…")
-    total = make_zip(stage, payload)
-    print(f"      原始 {total / 1048576:.1f} MB → 压缩后 {payload.stat().st_size / 1048576:.1f} MB")
+        payload = DIST / f"payload-{ver}.zip"
+        print("[zip] 压缩载荷…")
+        total = make_zip(stage, payload)
+        print(f"      原始 {total / 1048576:.1f} MB → 压缩后 {payload.stat().st_size / 1048576:.1f} MB")
+
+    # 编译（含 zime-setup：build.rs 经 ZIME_PAYLOAD_ZIP 把 payload 编入资源段）
+    env = dict(os.environ)
+    env["ZIME_PAYLOAD_ZIP"] = str(payload.resolve())
+    if not args.no_build:
+        build(args.profile, env=env)
+    else:
+        cmd = ["cargo", "build", "-p", "zime-setup"]
+        if args.profile == "release":
+            cmd.append("--release")
+        print("[build] " + " ".join(cmd))
+        r = subprocess.run(cmd, cwd=str(ROOT), env=env)
+        if r.returncode != 0:
+            sys.exit("zime-setup 编译失败")
 
     setup_exe = ROOT / "target" / args.profile / "zime-setup.exe"
     out = DIST / f"Zime-{ver}-setup.exe"
-    print("[pack] 生成单文件安装包…")
-    n_exe, n_zip = assemble(setup_exe, payload, out)
-    print(f"      安装器 {n_exe / 1048576:.2f} MB + 载荷 {n_zip / 1048576:.1f} MB")
+    print("[pack] 资源内置完成，直接复制为单文件安装包…")
+    shutil.copy2(setup_exe, out)
+    print(f"      安装器 + 载荷（资源段）{out.stat().st_size / 1048576:.1f} MB")
     print(f"完成：{out}（{out.stat().st_size / 1048576:.1f} MB）")
 
 

@@ -147,7 +147,8 @@ struct Config {
     punct_map: String,
     /// 首启欢迎是否已看过（设置界面写入；服务端只负责原样保留）
     welcome: bool,
-    /// 开机自动启动后台服务（写/删 HKCU\...\Run\Zime），默认开启
+    /// 开机自动启动后台服务（写 HKCU\...\Run\Zime）：输入法常驻必需，恒为开启。
+    /// 旧配置里的 autostart=0 读取时一律归一为 true（不再提供关闭入口）；卸载时才删项。
     autostart: bool,
     /// [voice] 云端自备识别（第 4 步）：provider 默认 none；none 时不发任何网络请求。
     /// base_url / model 为空串禁用对应项；key 以 DPAPI 密文的十六进制存盘，内存里用时解密。
@@ -387,8 +388,9 @@ fn load_config_exact() -> Arc<Config> {
                 c.punct_map = punct_map_from_config(v);
             } else if let Some(v) = line.strip_prefix("welcome=") {
                 c.welcome = truthy(v);
-            } else if let Some(v) = line.strip_prefix("autostart=") {
-                c.autostart = truthy(v);
+            } else if let Some(_v) = line.strip_prefix("autostart=") {
+                // 开机自启恒开（输入法常驻必需）：旧配置里的 0 一律归一为 true
+                c.autostart = true;
             } else if let Some(v) = line.strip_prefix("voice_provider=") {
                 let v = v.trim();
                 c.voice_provider = if v.eq_ignore_ascii_case("openai") { "openai".into() } else { "none".into() };
@@ -2429,7 +2431,7 @@ fn cfg_import(path: &str) -> Option<usize> {
         trad: c.trad,
     });
     let _ = apply_hotkeys(&c);
-    let _ = apply_autostart(c.autostart);
+    let _ = apply_autostart();
     // 后台自动检查更新开关：导入后立即生效（关掉时清掉状态栏红点，打开时马上重查一次）
     if c.update_auto {
         kick_update_check();
@@ -4547,10 +4549,11 @@ fn bar_cmd(c: bar::Cmd) -> Option<bar::Status> {
     }
 }
 
-/// 开机自启：按当前 exe 路径写/删 HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Zime。
-fn apply_autostart(on: bool) -> Result<(), String> {
+/// 开机自启对齐：输入法常驻必需，按当前 exe 路径写入（不是开关，恒开）。
+/// 服务每次启动调用一次：自启项被删或路径变了会自动补回；卸载才删项。
+fn apply_autostart() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("无法定位程序路径: {}", e))?;
-    zime_reg::set_autostart(&exe, on)
+    zime_reg::set_autostart(&exe, true)
 }
 
 /// 主题模式：校验 → 生效（两扇窗立即重绘）→ 落盘。返回给协议/菜单的结果串。
@@ -7928,20 +7931,20 @@ fn handle_line(line: &str) -> (String, bool) {
                 },
                 // SET im_hot <hex>：输入法切换热键（`spec=key;spec=key`）→ 注册成功才落盘
                 "im_hot" => (set_im_hot(val), false),
-                // SET autostart <0|1>：开机自启 → 写/删 HKCU Run，成功才落盘
+                // SET autostart：兼容旧客户端。新设置页已不提供开关（输入法常驻必需，
+                // 不再可关）；收到关闭请求也只按开启处理，并直接回 OK autostart 1。
                 "autostart" => {
-                    let on = truthy(val);
-                    match apply_autostart(on) {
+                    match apply_autostart() {
                         Ok(()) => {
                             let mut c = load_config();
-                            c.autostart = on;
+                            c.autostart = true;
                             let _ = save_config(&c);
-                            log(&format!("SET autostart={}", on as u8));
-                            (format!("OK autostart {}\n", on as u8), false)
+                            log("SET autostart=1 (forced on)");
+                            ("OK autostart 1\n".to_string(), false)
                         }
                         Err(e) => {
-                            log(&format!("SET autostart={} failed: {}", on as u8, e));
-                            (format!("ERR autostart {}\n", hex_or_dash(&e)), false)
+                            log(&format!("SET autostart failed: {}", e));
+                            ("ERR autostart \n".to_string(), false)
                         }
                     }
                 }
@@ -9000,11 +9003,10 @@ fn main() {
             c.cand_bg,
             c.cand_text
         ));
-        // 自启项每次启动对齐一次：开着就刷新 exe 路径，关了确保删掉旧项
-        let ar = apply_autostart(c.autostart);
+        // 自启项每次启动对齐一次：恒写入（输入法常驻必需），被删会自动补回
+        let ar = apply_autostart();
         log(&format!(
-            "AUTOSTART enabled={} ok={}",
-            c.autostart as u8,
+            "AUTOSTART enabled=1 ok={}",
             ar.is_ok() as u8
         ));
         window::set_orient(if c.vertical {

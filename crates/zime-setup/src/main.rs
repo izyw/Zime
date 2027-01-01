@@ -1,7 +1,11 @@
 //! Zime 输入法安装程序 / 卸载程序。
 //!
-//! 单文件分发：本 exe 末尾追加了一段 ZIP 载荷（见 `tools/pack.py`），
-//! 运行时从自身尾部读出并解压，因此用户只需要拿到一个 `Zime-1.3.1-setup.exe`。
+//! 单文件分发：ZIP 载荷放在本 exe 的 PE 资源段（RCDATA 资源，见 `tools/pack.py`
+//! 的 `embed_payload_res`——用 rc.exe 生成 .res 后经 MSVC 链接器编入），
+//! 运行时用 FindResourceW/LoadResource/LockResource 从资源段读出并解压，
+//! 因此用户只需要拿到一个 `Zime-1.3.1-setup.exe`。不再用 PE 尾部追加：
+//! 「可执行文件尾巴藏载荷自解压」正是木马投放的经典形态，未签名时极易被
+//! 卡巴斯基等杀软按行为检测误判（PDM:Trojan.Win32.Generic）。
 //!
 //! 用法：
 //!   Zime-1.3.1-setup.exe                     视窗安装界面（默认目录 %ProgramFiles%\Zime）
@@ -32,7 +36,10 @@ use zime_reg::{
 };
 
 const MAGIC: &[u8; 12] = b"ZIMEPAYLOAD1";
-const TRAILER: usize = 20; // magic(12) + len u64le(8)
+const TRAILER: usize = 20; // magic(12) + len u64le(8)，旧尾附格式（仅回退读取用）
+// PE 资源段里的 ZIP 载荷：RCDATA 类型（10）+ 整数名 24（见 tools/embed_payload.py）
+const RT_RCDATA: u32 = 10;
+const RES_PAYLOAD_ID: u32 = 24;
 // 版本号只在根 Cargo.toml 写一次；这里用 zime_reg::version_tag()/display_version() 派生。
 
 fn main() {
@@ -295,8 +302,53 @@ fn looks_like_install_dir(dir: &Path) -> bool {
 
 // ---------------------------------------------------------------- 载荷
 
-/// 从自身 exe 尾部取出 ZIP 载荷。
+/// 取安装载荷：优先 PE 资源段里的 RCDATA（现行格式，`tools/pack.py` 用 rc.exe
+/// 把 ZIP 编进资源段）；拿不到时回退读 exe 尾部的旧尾附格式（`[MAGIC][len]`），
+/// 兼容旧安装包与调试构建。返回 ZIP 字节（调用方自行解压）。
 fn payload() -> Result<Vec<u8>, String> {
+    if let Some(p) = payload_from_resource() {
+        return Ok(p);
+    }
+    payload_from_tail()
+}
+
+/// 从本 exe 的 PE 资源段读 RCDATA 资源（整数名 24）。读不到返回 None（回退尾附）。
+fn payload_from_resource() -> Option<Vec<u8>> {
+    use windows::Win32::System::LibraryLoader::{
+        FindResourceW, GetModuleHandleW, LoadResource, LockResource, SizeofResource,
+    };
+    unsafe {
+        let hmod = GetModuleHandleW(None).ok()?;
+        let hres = FindResourceW(
+            Some(hmod.into()),
+            PCWSTR::from_raw(RES_PAYLOAD_ID as *const u16),
+            PCWSTR::from_raw(RT_RCDATA as *const u16),
+        );
+        if hres.0.is_null() {
+            return None;
+        }
+        let size = SizeofResource(Some(hmod.into()), hres);
+        if size == 0 {
+            return None;
+        }
+        let hglob = LoadResource(Some(hmod.into()), hres).ok()?;
+        let ptr = LockResource(hglob) as *const u8;
+        if ptr.is_null() {
+            return None;
+        }
+        let mut out = vec![0u8; size as usize];
+        std::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), out.len());
+        // 与尾附共用同一套健全性校验：必须是 ZIP（PK 头）。
+        if out.len() < 4 || &out[..2] != b"PK" {
+            return None;
+        }
+        Some(out)
+    }
+}
+
+/// 从自身 exe 尾部取出旧尾附格式的 ZIP 载荷（`[ZIP][MAGIC][len]`）。
+/// 保留仅为兼容旧安装包/调试构建；现行包已改走资源段。
+fn payload_from_tail() -> Result<Vec<u8>, String> {
     let exe = env::current_exe().map_err(|e| format!("取自身路径失败: {}", e))?;
     let mut f = fs::File::open(&exe).map_err(|e| format!("打开自身失败: {}", e))?;
     let total = f
@@ -311,7 +363,7 @@ fn payload() -> Result<Vec<u8>, String> {
     let mut t = [0u8; TRAILER];
     f.read_exact(&mut t).map_err(|e| format!("读载荷信息失败: {}", e))?;
     if &t[..12] != MAGIC {
-        return Err("这不是完整的 Zime 安装包（找不到载荷标记）".to_string());
+        return Err("这不是完整的 Zime 安装包（找不到载荷）".to_string());
     }
     let n = u64::from_le_bytes(t[12..20].try_into().unwrap()) as usize;
     if n == 0 || n + TRAILER > total {
