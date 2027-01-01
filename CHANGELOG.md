@@ -1,6 +1,23 @@
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `2.0.8`，对外显示 `V2.0.8`；默认末段 +1、逢 9 进位并让末段回到 1，如 1.6.9 → 1.7.1；大版本里程碑可按用户指定取整百，如 2.0.0）。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `2.0.9`，对外显示 `V2.0.9`；默认末段 +1、逢 9 进位并让末段回到 1，如 1.6.9 → 1.7.1；大版本里程碑可按用户指定取整百，如 2.0.0）。
+
+## [V2.0.9] — 2026-12-31
+
+**上下文感知重排 v2、场景用户词库、长输入 beam40、邻键纠错补候选（宿主 2.0.8 → 2.0.9，引擎 0.1.8 → 0.1.9）**
+
+- **引擎（0.1.9）**
+  - 上下文感知重排：新增 `ctx-rerank.json`（17 维 LR：5 基础 + 4 字级 + 8 词级上下文特征，词级复用 `rerank-word.bin` 词表/最长匹配分词）；`Session::set_context_text` 保留末尾 160 字符，`apply_context` 以 gate 0.5 重排完整候选并含 `cache_bonus=0.8`（最近前文出现过的 ≥2 字词加权）；无上下文/无数据时行为不变。
+  - 长输入优化：`rerank-char.json` 采用 `beam_width=40, nbest_full=40`（替代 0.1.8 的 32）；clean 2,834 句 top1 **799→814（+15，修18/回归3）**；Windows bench 长输入 P99 **3.5433 ms**、长退格 **3.5308 ms**、双拼长串 **0.8834 ms**、PSS 34.77 MB / 1 万词 37.38 MB，全部预算内。
+  - 邻键纠错补候选：`neighbor_alternatives` 对合法拼音低分输入（len 4–12、完整候选首分≤0）生成单键邻键变体；高置信变体插入第 2/3 位，仅当存在汉字前文且 v2 上下文 logit 优势 > `corr_min_ctx_gain=0.5`、扣 `typo_penalty` 后分差 ≥ `corr_min_gap=0` 才置顶；原输出为空才置顶补充。带前文 typo 评测 1,524 条 top1 **285→394（+109）**，正常带前文组 top1/top7 零回归；官方无上下文 query top1/top7 保持 **1335/1457**。
+  - 引擎测试 `cargo test --release --workspace` 全部通过；默认 replay 退出 0（会话 220/220、`EXPECT_COMMIT` 449/449、top1 91.98%）。
+- **宿主（2.0.9）**
+  - 探针：`predict=1` 且非敏感窗口时发送 `CAND ... P ... C <hex前文160字符>`，并支持按应用场景的 `S <hex词>` 回传；成功上屏纯汉字词写入本机 `scene_freq.tsv`（`exe\t拼写\t词`），敏感窗口跳过、不写原文日志。
+  - 服务端：`CTX_TEXT` 透传上下文、`SCENE_WORDS` 首页前置/注入场景词（items/slots 同步，COMMIT 下标一致）；上下文重排默认仍由 `predict` 开关控制。
+  - Windows 宿主 `cargo test --release --workspace` 通过（`TEST_EXIT=0`）；默认 replay/既有回归不退化。
+  - 说明：`ctx-rerank.json`、`rerank-char.json`（beam40）随 `engine/data` 进入安装包；`predict` 默认关。
+
+  - 安装包 `Zime-2.0.9-setup.exe`（122851618 字节，SHA-256 `66f924ac7483238f17814b2c591ea822d2b794d9ae7d624b3079d2faa0cbd256`）；`--no-build` 重打逐字节一致；随包含 `ctx-rerank.json`（17 维上下文重排模型）与 `rerank-char.json`（beam_width=40/nbest_full=40）。
 
 ## [V2.0.8] — 2026-12-31
 
