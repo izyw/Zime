@@ -98,6 +98,39 @@ pub(crate) fn dedupe_typo(raw: &str) -> Option<String> {
 /// （`nohao`→`nihao`）两类手误；漏打/改错字母只在长度 5–10 时启用，避免把打字中途
 /// 的前缀纠正掉（`nhao`/`ihao` 应保持空页），也避免长串枚举大量合法备选拖慢刷新。
 /// 候选在复用缓冲里校验，仅合法者才分配 `String`。
+/// 邻键误触候选拼写：对合法拼音输入也生成单键相邻替换后的合法拼写（最多 32 个），
+/// 用于输入本身有合法但低分候选时的容错候选（体验型纠错，不替代精确词）。
+pub(crate) fn neighbor_alternatives(raw: &str) -> Vec<String> {
+    let b = raw.as_bytes();
+    if b.len() < 4 || b.len() > 16 || !b.iter().all(|c| c.is_ascii_lowercase()) {
+        return Vec::new();
+    }
+    fn nb(c: u8) -> &'static [u8] {
+        match c {
+            b'q' => b"wa", b'w' => b"qes", b'e' => b"wrd", b'r' => b"etf", b't' => b"ryg",
+            b'y' => b"tuh", b'u' => b"yij", b'i' => b"uok", b'o' => b"ipl", b'p' => b"ol",
+            b'a' => b"qsz", b's' => b"awdx", b'd' => b"sefc", b'f' => b"drtg", b'g' => b"ftyh",
+            b'h' => b"gyuj", b'j' => b"huik", b'k' => b"jiol", b'l' => b"kop",
+            b'z' => b"asx", b'x' => b"zsdc", b'c' => b"xdfv", b'v' => b"cfgb", b'b' => b"vghn",
+            b'n' => b"bhjm", b'm' => b"njk", _ => b"",
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for i in 0..b.len() {
+        for &c in nb(b[i]) {
+            let mut v = b.to_vec();
+            v[i] = c;
+            if !is_valid_pinyin_bytes(&v) { continue; }
+            let s = String::from_utf8(v).unwrap_or_default();
+            if s != raw && !out.iter().any(|x| x == &s) {
+                out.push(s);
+                if out.len() >= 32 { return out; }
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn typo_alternatives(raw: &str) -> Vec<String> {
     let b = raw.as_bytes();
     if b.len() < 4 || !b.iter().all(|c| c.is_ascii_lowercase()) {

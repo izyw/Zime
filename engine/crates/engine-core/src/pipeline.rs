@@ -967,6 +967,7 @@ fn correction_candidates(
     fuzzy: &FuzzyTable,
     context: &ExternalContext,
     ctx_text: &str,
+    allow_valid: bool,
 ) -> Vec<ScoredCandidate> {
     if schema.info.codec != CodecKind::Full
         || raw.len() < 3
@@ -974,9 +975,13 @@ fn correction_candidates(
     {
         return Vec::new();
     }
-    let alts = match crate::correction::dedupe_typo(raw) {
-        Some(d) => vec![d],
-        None => crate::correction::typo_alternatives(raw),
+    let alts = if allow_valid {
+        crate::correction::neighbor_alternatives(raw)
+    } else {
+        match crate::correction::dedupe_typo(raw) {
+            Some(d) => vec![d],
+            None => crate::correction::typo_alternatives(raw),
+        }
     };
     if alts.is_empty() {
         return Vec::new();
@@ -1455,7 +1460,7 @@ pub(crate) fn generate(
             // 纠错（P2 C6）：简拼也未命中的非法拼写兜底纠正手误（仅在 `correction` 开启时）。
             if opts.correction {
                 let corrected = crate::prof::timed(crate::prof::STAGE_TRANSLATE, || {
-                    correction_candidates(ws, schema, raw, opts, user, fuzzy, context, ctx_text)
+                    correction_candidates(ws, schema, raw, opts, user, fuzzy, context, ctx_text, false)
                 });
                 if !corrected.is_empty() {
                     let mut combined = if phrase_cands.is_empty() {
