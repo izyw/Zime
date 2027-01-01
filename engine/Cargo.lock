@@ -26,6 +26,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine-ffi"
+version = "0.1.9"
+dependencies = [
+ "engine-core",
+]
+
+[[package]]
 name = "engine-testkit"
 version = "0.1.9"
 dependencies = [

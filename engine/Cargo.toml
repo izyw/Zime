@@ -5,6 +5,7 @@ members = [
     "crates/engine-compiler",
     "crates/engine-cli",
     "crates/engine-testkit",
+    "crates/engine-ffi",
 ]
 
 [workspace.package]

@@ -5,12 +5,11 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use crate::data::{open_map, read_text_opt};
 
 use memmap2::Mmap;
 
-use crate::data::map_readonly;
 use crate::pipeline::ScoredCandidate;
 
 const CMAGIC: &[u8; 8] = b"ZMRC2\0\0\0";
@@ -317,8 +316,8 @@ impl SlotModel {
     }
 }
 
-fn load_slot_files(dir: &Path) -> Option<(SlotModel, SlotLR)> {
-    let map = open_map(&dir.join("rerank-slot.bin"))?;
+fn load_slot_files(bin: &Path, json: &Path) -> Option<(SlotModel, SlotLR)> {
+    let map = open_map(bin)?;
     if map.len() < 64 || &map[0..8] != SMAGIC { return None; }
     let n_words = rd32(&map, 8);
     let wi_off = rd64(&map, 16) as usize;
@@ -328,7 +327,7 @@ fn load_slot_files(dir: &Path) -> Option<(SlotModel, SlotLR)> {
     if wi_off + n_words as usize * 8 > map.len() || gi_off >= map.len() || wd_off >= map.len() || gd_off >= map.len() {
         return None;
     }
-    let raw = read_text_opt(&dir.join("rerank-slot.json"))?;
+    let raw = read_text_opt(json)?;
     let mean = json_f64_array(&raw, "mean")?;
     let scale = json_f64_array(&raw, "scale")?;
     let coef = json_f64_array(&raw, "coef")?;
@@ -343,8 +342,8 @@ fn load_slot_files(dir: &Path) -> Option<(SlotModel, SlotLR)> {
     Some((SlotModel { map, n_words, wi_off, gi_off, wd_off, gd_off }, lr))
 }
 
-fn load_ctx_model(dir: &Path) -> Option<CtxLR> {
-    let raw = read_text_opt(&dir.join("ctx-rerank.json"))?;
+fn load_ctx_model(json: &Path) -> Option<CtxLR> {
+    let raw = read_text_opt(json)?;
     let mean = json_f64_array(&raw, "mean")?;
     let scale = json_f64_array(&raw, "scale")?;
     let coef = json_f64_array(&raw, "coef")?;
@@ -1132,18 +1131,28 @@ fn apply_base(model: &RerankModel, out: &mut Vec<ScoredCandidate>, k: u32, raw_l
     *out = rebuilt;
 }
 
-pub(crate) fn load_from_dir(dir: &Path) -> Option<RerankModel> {
-    let bin = dir.join("rerank-char.bin");
-    let json = dir.join("rerank-char.json");
-    let word = dir.join("rerank-word.bin");
-    if !bin.exists() || !json.exists() || !word.exists() {
-        return None;
-    }
+fn find_in(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    dirs.iter().map(|d| d.join(name)).find(|p| p.is_file())
+}
+
+/// 分层加载：各文件可在任一数据层目录中（基础包优先，随后可选包）。
+pub(crate) fn load_from_dirs(dirs: &[PathBuf]) -> Option<RerankModel> {
+    let bin = find_in(dirs, "rerank-char.bin")?;
+    let json = find_in(dirs, "rerank-char.json")?;
+    let word = find_in(dirs, "rerank-word.bin")?;
     let mut model = RerankModel::load(&bin, &json, &word)?;
-    if let Some((slot, lr)) = load_slot_files(dir) {
-        model.slot = Some(slot);
-        model.slot_lr = Some(lr);
+    if let (Some(sb), Some(sj)) = (
+        find_in(dirs, "rerank-slot.bin"),
+        find_in(dirs, "rerank-slot.json"),
+    ) {
+        if let Some((slot, lr)) = load_slot_files(&sb, &sj) {
+            model.slot = Some(slot);
+            model.slot_lr = Some(lr);
+        }
     }
-    model.ctx = load_ctx_model(dir);
+    if let Some(cj) = find_in(dirs, "ctx-rerank.json") {
+        model.ctx = load_ctx_model(&cj);
+    }
     Some(model)
 }
+

@@ -7,13 +7,13 @@
 
 use std::fs::File;
 use std::io::{BufRead, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use engine_core::types::{
     Candidate, CandidateKind, CandidateSource, Effect, Event, ExternalContext, FuzzyMask,
-    MoveUnit, OptionChange, PunctContext, SchemaId, SessionOptions, StepOutput,
+    MoveUnit, OptionChange, PunctContext, SchemaId, SessionOptions, StepOutput, WorkspaceOptions,
 };
 use engine_core::{Session, UserClear, UserOverlay, Workspace};
 
@@ -63,6 +63,29 @@ fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 
 /// 可选 `--user <user.tsv>`：导入用户层快照（kind=word/pin/erase/phrase），
 /// 让 CLI 复现宿主带入用户层后的候选流；未传时等同空用户层。
+
+/// 打开数据工作区：支持 `--extra-data <dir>` 可重复分层与 `--allow-missing-ext` 轻量包。
+fn open_workspace(args: &[String]) -> Result<Workspace, String> {
+    let data = flag(args, "--data").ok_or("缺少 --data <dir>")?;
+    let mut extra_dirs = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--extra-data" {
+            let v = args.get(i + 1).ok_or("--extra-data 缺少目录")?;
+            extra_dirs.push(PathBuf::from(v));
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    let allow_missing_ext = args.iter().any(|a| a == "--allow-missing-ext");
+    Workspace::open_with(
+        Path::new(data),
+        WorkspaceOptions { extra_dirs, allow_missing_ext, ..WorkspaceOptions::default() },
+    )
+    .map_err(|e| format!("打开数据失败：{e}"))
+}
+
 fn load_user_arg(args: &[String]) -> Result<Option<UserOverlay>, String> {
     let Some(path) = flag(args, "--user") else {
         return Ok(None);
@@ -302,13 +325,12 @@ fn print_output(out: &StepOutput) {
 }
 
 fn cmd_interactive(args: &[String]) -> Result<(), String> {
-    let data = flag(args, "--data").ok_or("缺少 --data <dir>")?;
     let schema = flag(args, "--schema").unwrap_or("pinyin.full");
     let (opts, ctx) = match flag(args, "--options") {
         Some(s) => parse_options_full(s)?,
         None => (SessionOptions::default(), ExternalContext::default()),
     };
-    let ws = Workspace::open(Path::new(data)).map_err(|e| format!("打开数据失败：{e}"))?;
+    let ws = open_workspace(args)?;
     let user = load_user_arg(args)?;
     let mut session = Session::new(&ws, SchemaId::new(schema), opts, user)
         .map_err(|e| format!("创建会话失败：{e}"))?;
@@ -848,7 +870,6 @@ fn batch_scripts(ws: &Workspace, path: &Path, out_path: &str) -> Result<(), Stri
 }
 
 fn cmd_batch(args: &[String]) -> Result<(), String> {
-    let data = flag(args, "--data").ok_or("batch 需要 --data <dir>")?;
     let cases_path = flag(args, "--cases").ok_or("batch 需要 --cases <file>")?;
     let out_path = flag(args, "--out").ok_or("batch 需要 --out <jsonl>")?;
     let max_page: u32 = flag(args, "--max-page")
@@ -857,7 +878,7 @@ fn cmd_batch(args: &[String]) -> Result<(), String> {
         .unwrap_or(8);
     let case_path = Path::new(cases_path);
     let kind = detect_cases_kind(case_path)?;
-    let ws = Workspace::open(Path::new(data)).map_err(|e| format!("打开数据失败：{e}"))?;
+    let ws = open_workspace(args)?;
     if kind == CasesKind::Scripts {
         return batch_scripts(&ws, case_path, out_path);
     }

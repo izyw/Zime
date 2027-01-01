@@ -2520,7 +2520,7 @@ fn print_schema_stats(id: &SchemaId, stats: &LexStats, name: &str) {
 
 fn cmd_inspect(args: &[String]) -> Result<(), String> {
     let out = flag(args, "--out").ok_or("inspect 需要 --out <dir>")?;
-    let ws = Workspace::open_with(Path::new(out), WorkspaceOptions { verify_hashes: true })
+    let ws = Workspace::open_with(Path::new(out), WorkspaceOptions { verify_hashes: true, ..WorkspaceOptions::default() })
         .map_err(|e| format!("打开产物失败：{e}"))?;
     let v = ws.data_version();
     println!("数据格式版本：{}", v.format);
@@ -2570,7 +2570,7 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
     let out = flag(args, "--out").ok_or("verify 需要 --out <dir>")?;
     let out_dir = Path::new(out);
     // 1) 打开并强制校验全部哈希
-    let ws = Workspace::open_with(out_dir, WorkspaceOptions { verify_hashes: true })
+    let ws = Workspace::open_with(out_dir, WorkspaceOptions { verify_hashes: true, ..WorkspaceOptions::default() })
         .map_err(|e| format!("校验失败：{e}"))?;
     let v = ws.data_version();
     println!(

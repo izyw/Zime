@@ -1,6 +1,7 @@
 //! 对外类型（api-v0 §3–§4）。字段与语义以 `docs/engine/api-v0.md` 为准。
 
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// 方案 id：稳定、小写点分，如 `pinyin.full`、`pinyin.double.xiaohe`。
@@ -98,6 +99,13 @@ pub struct SchemaInfo {
 pub struct WorkspaceOptions {
     /// 打开时是否对全部产物重算 SHA-256（仅诊断/测试开启；默认只校验头部与长度，避免冷启动触碰整份文件）。
     pub verify_hashes: bool,
+    /// 可选数据分层目录：主目录找不到某个数据文件时，按顺序在额外目录中查找。
+    /// 用于“基础包 + 可选模型/编码包”的移动端/多端分发；文件仍按 manifest 校验大小与哈希。
+    pub extra_dirs: Vec<PathBuf>,
+    /// 轻量数据包允许缺少 manifest 登记的扩展产物（如 abbrev/rerank 等可选能力）：
+    /// 缺失的扩展会被跳过，引擎按能力不可用降级，而不是拒绝启动。
+    /// 词典方案文件仍必须存在。
+    pub allow_missing_ext: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use memmap2::Mmap;
@@ -747,6 +747,17 @@ impl Workspace {
         Self::open_with(data_dir, WorkspaceOptions::default())
     }
 
+    /// 分层打开：主目录优先，其余目录按顺序补全缺失文件（基础包 + 可选模型包）。
+    pub fn open_layered(data_dir: &Path, extra_dirs: &[PathBuf]) -> Result<Workspace, OpenError> {
+        Self::open_with(
+            data_dir,
+            WorkspaceOptions {
+                extra_dirs: extra_dirs.to_vec(),
+                ..WorkspaceOptions::default()
+            },
+        )
+    }
+
     pub fn open_with(data_dir: &Path, opts: WorkspaceOptions) -> Result<Workspace, OpenError> {
         let manifest_path = data_dir.join(MANIFEST_FILE);
         let raw = match std::fs::read(&manifest_path) {
@@ -755,10 +766,24 @@ impl Workspace {
             Err(e) => return Err(OpenError::Io(e.to_string())),
         };
         let manifest = parse_manifest(&raw)?;
+        let mut layer_dirs: Vec<PathBuf> = Vec::with_capacity(1 + opts.extra_dirs.len());
+        layer_dirs.push(data_dir.to_path_buf());
+        layer_dirs.extend(opts.extra_dirs.iter().cloned());
+        let find_layer = |name: &str| -> Option<PathBuf> {
+            for d in &layer_dirs {
+                let p = d.join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+            None
+        };
         let mut schema_infos = Vec::with_capacity(manifest.schemas.len());
         let mut schemas = HashMap::with_capacity(manifest.schemas.len());
         for ms in &manifest.schemas {
-            let path = data_dir.join(&ms.file);
+            let path = find_layer(&ms.file).ok_or_else(|| {
+                OpenError::BadManifest(format!("缺少词典文件 {}", ms.file))
+            })?;
             let file = File::open(&path).map_err(|e| match e.kind() {
                 std::io::ErrorKind::NotFound => OpenError::BadManifest(format!("缺少词典文件 {}", ms.file)),
                 _ => OpenError::Io(e.to_string()),
@@ -799,13 +824,22 @@ impl Workspace {
             if exts.contains_key(&me.tag) {
                 return Err(OpenError::BadManifest(format!("扩展产物 tag {} 重复", me.tag)));
             }
-            let path = data_dir.join(&me.file);
-            let file = File::open(&path).map_err(|e| match e.kind() {
-                std::io::ErrorKind::NotFound => {
-                    OpenError::BadManifest(format!("缺少扩展产物 {}", me.file))
+            let Some(path) = find_layer(&me.file) else {
+                if opts.allow_missing_ext {
+                    continue;
                 }
-                _ => OpenError::Io(e.to_string()),
-            })?;
+                return Err(OpenError::BadManifest(format!("缺少扩展产物 {}", me.file)));
+            };
+            let file = match File::open(&path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if opts.allow_missing_ext {
+                        continue;
+                    }
+                    return Err(OpenError::BadManifest(format!("缺少扩展产物 {}", me.file)));
+                }
+                Err(e) => return Err(OpenError::Io(e.to_string())),
+            };
             let meta = file.metadata().map_err(|e| OpenError::Io(e.to_string()))?;
             if meta.len() != me.size {
                 return Err(OpenError::BadManifest(format!(
@@ -834,7 +868,7 @@ impl Workspace {
                 }),
             );
         }
-        let rerank = crate::rerank::load_from_dir(data_dir).map(Arc::new);
+        let rerank = crate::rerank::load_from_dirs(&layer_dirs).map(Arc::new);
         Ok(Workspace {
             inner: Arc::new(WorkspaceInner {
                 schema_infos,

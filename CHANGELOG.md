@@ -2,6 +2,20 @@
 
 格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `2.1.1`，对外显示 `V2.1.1`；默认末段 +1、逢 9 进位并让末段回到 1，如 1.6.9 → 1.7.1；大版本里程碑可按用户指定取整百，如 2.0.0）。
 
+## [Unreleased]
+
+**跨平台 FFI 与轻量数据分层（开发中，未发版）**
+
+- 新增 `engine-ffi` crate（`rlib`/`staticlib`/`cdylib`）与稳定 C ABI v1 头文件 `engine/crates/engine-ffi/include/zime_engine.h`：
+  - 不透明 `ZimeEngine`/`ZimeSession`/`ZimeStep` 句柄，覆盖输入事件、候选/preedit/effect 访问、选项热更新、上下文/时间注入、用户 TSV 导入导出；
+  - FFI 边界捕获 Rust panic，`engine-core` 保持 `#![deny(unsafe_code)]`；供 Linux/macOS/Android/iOS 宿主薄适配复用。
+- 引擎数据支持分层加载：
+  - `WorkspaceOptions` 新增 `extra_dirs`、`allow_missing_ext`，`Workspace::open_layered` 先查主数据包再按序查可选包，缺失的可选扩展按能力不可用降级；
+  - `engine-cli` 支持 `--extra-data`（可重复）与 `--allow-missing-ext`；
+  - 新增 `engine/scripts/build_data_layers.py`：拆为 `core`（84,943,883 B：manifest + 词典 + 小型内建表）与 `extras`（108,999,068 B：abbrev/rerank/ctx/短词频），分层打开与完整数据候选/分数一致；
+  - 文档：`docs/engine/ffi-data-layers.md`。
+- 验证：`cargo test --release --workspace` 通过；`engine-replay query,session` 退出 0（会话 220/220、EXPECT_COMMIT 449/449、top1 91.98%/top7 100%）；C ABI Linux 头文件编译链接与真实数据 `nihao→你好` 冒烟通过。
+
 ## [V2.1.1] — 2027-01-01
 
 **双字短词宿主展示重排（宿主 2.0.9 → 2.1.1；引擎代码保持 0.1.9，随包新增短词频数据）**
