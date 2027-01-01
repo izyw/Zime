@@ -780,39 +780,70 @@ impl Workspace {
         };
         let mut schema_infos = Vec::with_capacity(manifest.schemas.len());
         let mut schemas = HashMap::with_capacity(manifest.schemas.len());
+        // 多个方案共用同一份词典文件（如全拼+三套双拼指向 pinyin.full.lex）时，
+        // 只建立一份 Mmap 视图与 Lex 索引，避免重复映射带来的虚拟内存/工作集开销。
+        let mut lex_cache: HashMap<PathBuf, (Arc<Lex>, Option<[u8; 32]>)> = HashMap::new();
         for ms in &manifest.schemas {
             let path = find_layer(&ms.file).ok_or_else(|| {
                 OpenError::BadManifest(format!("缺少词典文件 {}", ms.file))
             })?;
-            let file = File::open(&path).map_err(|e| match e.kind() {
-                std::io::ErrorKind::NotFound => OpenError::BadManifest(format!("缺少词典文件 {}", ms.file)),
-                _ => OpenError::Io(e.to_string()),
-            })?;
-            let meta = file.metadata().map_err(|e| OpenError::Io(e.to_string()))?;
-            if meta.len() != ms.size {
-                return Err(OpenError::BadManifest(format!(
-                    "词典文件 {} 大小不匹配（期望 {}，实际 {}）",
-                    ms.file,
-                    ms.size,
-                    meta.len()
-                )));
-            }
-            let map = map_readonly(&file).map_err(|e| OpenError::Io(e.to_string()))?;
-            if opts.verify_hashes {
-                let h = sha256(&map[..]);
-                if h != ms.hash {
-                    return Err(OpenError::HashMismatch {
-                        file: ms.file.clone(),
-                    });
+            let (lex, verified_hash) = if let Some((lex, h)) = lex_cache.get(&path) {
+                let meta = std::fs::metadata(&path).map_err(|e| OpenError::Io(e.to_string()))?;
+                if meta.len() != ms.size {
+                    return Err(OpenError::BadManifest(format!(
+                        "词典文件 {} 大小不匹配（期望 {}，实际 {}）",
+                        ms.file,
+                        ms.size,
+                        meta.len()
+                    )));
                 }
-            }
-            let lex = Lex::new(map)?;
+                if opts.verify_hashes {
+                    let actual = h.as_ref().ok_or_else(|| OpenError::HashMismatch {
+                        file: ms.file.clone(),
+                    })?;
+                    if actual != &ms.hash {
+                        return Err(OpenError::HashMismatch {
+                            file: ms.file.clone(),
+                        });
+                    }
+                }
+                (lex.clone(), *h)
+            } else {
+                let file = File::open(&path).map_err(|e| match e.kind() {
+                    std::io::ErrorKind::NotFound => OpenError::BadManifest(format!("缺少词典文件 {}", ms.file)),
+                    _ => OpenError::Io(e.to_string()),
+                })?;
+                let meta = file.metadata().map_err(|e| OpenError::Io(e.to_string()))?;
+                if meta.len() != ms.size {
+                    return Err(OpenError::BadManifest(format!(
+                        "词典文件 {} 大小不匹配（期望 {}，实际 {}）",
+                        ms.file,
+                        ms.size,
+                        meta.len()
+                    )));
+                }
+                let map = map_readonly(&file).map_err(|e| OpenError::Io(e.to_string()))?;
+                let hash = if opts.verify_hashes {
+                    let h = sha256(&map[..]);
+                    if h != ms.hash {
+                        return Err(OpenError::HashMismatch {
+                            file: ms.file.clone(),
+                        });
+                    }
+                    Some(h)
+                } else {
+                    None
+                };
+                let lex = Arc::new(Lex::new(map)?);
+                lex_cache.insert(path.clone(), (lex.clone(), hash));
+                (lex, hash)
+            };
             schema_infos.push(ms.info.clone());
             schemas.insert(
                 ms.info.id.as_str().to_string(),
                 Arc::new(Schema {
                     info: ms.info.clone(),
-                    lex: Arc::new(lex),
+                    lex,
                     file: ms.file.clone(),
                     hash: ms.hash,
                     size: ms.size,
