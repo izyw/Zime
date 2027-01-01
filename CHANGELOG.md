@@ -1,6 +1,6 @@
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `2.1.1`，对外显示 `V2.1.1`；默认末段 +1、逢 9 进位并让末段回到 1，如 1.6.9 → 1.7.1；大版本里程碑可按用户指定取整百，如 2.0.0）。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `2.1.2`，对外显示 `V2.1.2`；默认末段 +1、逢 9 进位并让末段回到 1，如 1.6.9 → 1.7.1；大版本里程碑可按用户指定取整百，如 2.0.0）。
 
 ## [Unreleased]
 
@@ -19,6 +19,24 @@
 - P0/P1 追加（2027-01-02）：`zime-bench --trials 200` 全过（CAND nihao P50 0.355 ms、长句 0.486 ms；压力后工作集 +1.2 MB、句柄 +0）；新增 `tools/win_lifecycle.ps1`（check/upgrade/cycle，备份/校验/回滚清单），本机 check/upgrade FAIL=0；实测 zstd-19 相比 deflate 对主数据可再省约 12~13 MB（安装器暂仍用 zip/deflate，待发布工程改造）。
 - 语音内存优化（未发版）：默认关闭启动自动预热（`voice_warmup=0`），首次语音输入懒加载；新增配置 `voice_warmup`、`voice_idle_secs`（默认 300 秒，环境变量 `ZIME_VOICE_IDLE_SECS` 仍可覆盖）与 SET 协议；实测无水印语音模型时正常服务私有内存约 49 MB / 工作集 62 MB，预热时约 285/302 MB，闲置释放后回落到约 70/93 MB；宿主单测 102/102。
 
+
+## [V2.1.2] — 2027-01-02
+
+**改动归属：输入法（宿主）2.1.1 → 2.1.2；引擎 0.1.9 → 0.2.0**
+
+- **输入法宿主（2.1.2）**
+  - 语音模型默认不再启动预热：`voice_warmup=0`，首次语音输入才懒加载（约 5~6 秒，采集先排队不丢语音）；配置 `voice_warmup=1` 或 `SET voice_warmup 1` 可恢复启动预热。
+  - 新增语音引擎闲置释放：`voice_idle_secs` 默认 300 秒（5 分钟，范围 30..86400，`SET voice_idle_secs` 与 `ZIME_VOICE_IDLE_SECS` 可调）；闲置巡检动态读取配置并释放模型，下次语音再懒加载。
+  - 实测（Win11）：无语音模型常驻时工作集 61.8 MB / 私有 50.6 MB / 句柄 302；带语音模型自动预热 301.7 / 283.9 MB；闲置 30s 释放后 93.3 / 70.1 MB；宿主测试 `cargo test --release -p zime-server` 102/0。
+  - 新增 Windows 验收工具：`tools/win_lifecycle.ps1`（check/upgrade/cycle，备份/校验/回滚清单）、`tools/verify_release.py`（manifest/安装包/payload 校验）。
+  - Win11 实测：2.0.7→2.1.1 升级用户数据 0 丢失，卸载/重装恢复注册与自启；64/32 位 TSF DLL PE/加载导出/注册验证通过；远程回归 363/385（22 项状态栏/全局热键受非前台远程桌面限制），干净安装 `--only proto` 71/71。
+- **引擎（0.2.0）**
+  - 新增 `engine-ffi` 跨平台 C ABI v1（`rlib`/`staticlib`/`cdylib` + `zime_engine.h`），覆盖引擎/会话/事件/候选/preedit/effect/选项/上下文时间/用户 TSV；FFI 边界捕获 panic，engine-core 保持 `#[deny(unsafe_code)]`。
+  - 轻量数据分层：`WorkspaceOptions.extra_dirs`/`allow_missing_ext`、`Workspace::open_layered`、`engine-cli --extra-data/--allow-missing-ext`、`scripts/build_data_layers.py`；拆为 core（84,943,883 B）与 extras（108,999,068 B），分层与完整数据候选/分数一致。
+  - 多个方案共用同一词典文件时只建立一份 mmap 视图并共享 `Lex`，减少重复映射/打开与校验；`engine-replay` 保持 220/220、449/449、top1 91.98%/top7 100%。
+- **验证与工具**
+  - `zime-bench --trials 200` 全过（CAND nihao P50 0.355 ms、长句 0.486 ms；压力后工作集 +1.2 MB、私有 +0.3 MB、句柄 +0）；发布校验脚本对 2.1.2 安装包核验通过。
+  - 安装包 `Zime-2.1.2-setup.exe`（123408420 字节，SHA-256 `4a42aa37bbac5b6da9771c69d641165635118a279edc70ee4315728333e9ad1b`）。
 
 ## [V2.1.1] — 2027-01-01
 
