@@ -1067,6 +1067,10 @@ struct App {
     upd_url: String,
     /// 用户词条列表是否展开显示全部（默认只显示最近 12 条，避免越攒越长）
     dict_expand: bool,
+    /// 我的词搜索框（按词或编码过滤已加载的最近词条）
+    dict_query: String,
+    /// 首启向导步骤（0..2）
+    welcome_step: u8,
     /// 本机已安装的字体族名（去重排序；外观页「中文字体 / 拼音字体」下拉用）
     sys_fonts: Vec<String>,
     /// 输入法管理器：草稿顺序（可上下移动、切换默认）、已生效顺序、是否已取回、提示语、
@@ -1229,6 +1233,7 @@ enum Message {
     /// 展开 / 收起用户词条列表
     ToggleDictExpand,
     /// 删除一条用户词（词，编码）
+    DictQuery(String),
     DictDelete(String, String),
     /// 弹出文件选择框导入词库 TSV
     PickImport,
@@ -1252,6 +1257,9 @@ enum Message {
     UpdateInstallPoll,
     ReopenSettings,
     DismissWelcome,
+    WelcomeNext,
+    WelcomePrev,
+    WelcomeSkip,
     ResetDefaults,
     /// 撤回「恢复默认」的二次确认
     CancelReset,
@@ -1523,6 +1531,8 @@ impl App {
             dict_busy: None,
             confirm_clear: false,
             dict_expand: false,
+            dict_query: String::new(),
+            welcome_step: 0,
             sys_fonts: list_system_fonts(),
             ims: Vec::new(),
             saved_ims: Vec::new(),
@@ -2585,6 +2595,9 @@ impl App {
             Message::ToggleDictExpand => {
                 self.dict_expand = !self.dict_expand;
             }
+            Message::DictQuery(q) => {
+                self.dict_query = q;
+            }
             Message::DictDelete(word, code) => {
                 if self.dict_busy.is_some() {
                     return Task::none();
@@ -3126,6 +3139,21 @@ impl App {
                     let _ = std::process::Command::new(exe).spawn();
                 }
                 std::process::exit(0);
+            }
+            Message::WelcomeNext => {
+                if self.welcome_step < 2 {
+                    self.welcome_step += 1;
+                }
+            }
+            Message::WelcomePrev => {
+                self.welcome_step = self.welcome_step.saturating_sub(1);
+            }
+            Message::WelcomeSkip => {
+                self.show_welcome = false;
+                let mut cfg = load_config();
+                cfg.set("welcome", "1");
+                let _ = save_config(&cfg);
+                ui_state_set("seen_version", zime_reg::VERSION);
             }
             Message::DismissWelcome => {
                 self.show_welcome = false;
@@ -3835,25 +3863,89 @@ impl App {
         card(col.into(), u)
     }
 
-    /// 首启欢迎卡片：只在第一次打开设置时出现，点「知道了」后落盘 welcome=1。
+    /// 首启三步向导：输入习惯 / 输入辅助 / 开始使用；可跳过，完成或跳过都写 welcome=1。
     fn view_welcome(&self, u: Ui) -> Element<'_, Message> {
-        let tips = [
-            "按 Shift 切换中 / 英文；空格或回车选第一候选，数字键选候选，↑↓ / 滚轮 / - = 翻页，Esc 取消。",
-            "右下角状态栏在输入时显示，停止输入一段时间后自动隐藏；可拖动，左键点按钮切状态，右键有快捷菜单与「设置…」。",
-            "右下角状态栏的齿轮按钮可随时打开本设置；截图、简繁等全局快捷键在「快捷键」标签页里勾选与改键。",
-            "改动先暂存，底部「取消 / 应用 / 确定」三键收口；应用即时生效，不必重启。",
-        ];
-        let mut col = column![text("欢迎使用 Zime 输入法").size(16).color(u.txt)].spacing(6);
-        for t in tips {
-            col = col.push(text(format!("• {}", t)).size(12).color(u.muted));
+        let step = self.welcome_step.min(2);
+        let mut col = column![
+            row![
+                text("欢迎使用 Zime 输入法").size(16).color(u.txt),
+                Space::new().width(Length::Fill),
+                text(format!("步骤 {}/3", step + 1)).size(12).color(u.muted),
+            ]
+            .align_y(iced::Alignment::Center),
+        ]
+        .spacing(8);
+        match step {
+            0 => {
+                col = col.push(text("第 1 步 · 快速了解").size(13).color(u.txt));
+                for t in [
+                    "按 Shift 切换中 / 英文；空格或回车选第一候选，数字键选候选，↑↓ / 滚轮 / - = 翻页，Esc 取消。",
+                    "候选栏右下角显示页码（末页标「末页」）；上屏后立刻按 Backspace 可回退重开刚上屏的词。",
+                    "所有词库与设置都保存在本机，不联网、不上传输入原文。",
+                ] {
+                    col = col.push(text(format!("• {}", t)).size(12).color(u.muted));
+                }
+            }
+            1 => {
+                col = col.push(text("第 2 步 · 输入辅助").size(13).color(u.txt));
+                col = col.push(
+                    checkbox(self.draft.predict)
+                        .label("上下文预测与短句补全（输入拼音时把前文预测词/短语排到候选栏前面）")
+                        .style(checkbox_style)
+                        .on_toggle(Message::Predict),
+                );
+                col = col.push(
+                    checkbox(self.draft.undo_backspace)
+                        .label("上屏后按 Backspace 回退重开候选（词/短语级纠错）")
+                        .style(checkbox_style)
+                        .on_toggle(Message::UndoBackspace),
+                );
+                col = col.push(text("默认：上下文预测关闭、上屏回退开启；之后可在「常用 → 输入辅助」随时修改。").size(12).color(u.muted));
+            }
+            _ => {
+                col = col.push(text("第 3 步 · 开始使用").size(13).color(u.txt));
+                for t in [
+                    "「常用」页可切换输入方案、配置导入导出与词库导入导出。",
+                    "「外观」页顶部有实时候选窗预览，调字号/主题/颜色立即看到效果。",
+                    "「词库」页可管理我的词、自定义短语和学习数据。",
+                ] {
+                    col = col.push(text(format!("• {}", t)).size(12).color(u.muted));
+                }
+            }
         }
-        col = col.push(row![
-            Space::new().width(Length::Fill),
-            button(text("知道了").size(12))
-                .padding([5, 16])
-                .style(primary_button)
-                .on_press(Message::DismissWelcome),
-        ]);
+        let mut nav = row![
+            button(text("跳过").size(12))
+                .padding([5, 12])
+                .style(secondary_button)
+                .on_press(Message::WelcomeSkip),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
+        if step > 0 {
+            nav = nav.push(
+                button(text("上一步").size(12))
+                    .padding([5, 12])
+                    .style(secondary_button)
+                    .on_press(Message::WelcomePrev),
+            );
+        }
+        nav = nav.push(Space::new().width(Length::Fill));
+        if step < 2 {
+            nav = nav.push(
+                button(text("下一步").size(12))
+                    .padding([5, 16])
+                    .style(primary_button)
+                    .on_press(Message::WelcomeNext),
+            );
+        } else {
+            nav = nav.push(
+                button(text("完成，开始使用").size(12))
+                    .padding([5, 16])
+                    .style(primary_button)
+                    .on_press(Message::DismissWelcome),
+            );
+        }
+        col = col.push(nav);
         container(col)
             .padding(16)
             .width(Length::Fill)
@@ -4231,17 +4323,53 @@ impl App {
         .align_y(iced::Alignment::Center)
         .width(Length::Fill)]
         .spacing(8);
-        if self.dict_rows.is_empty() {
+        col = col.push(
+            text_input("按词或编码搜索（仅匹配已加载的最近词条）", &self.dict_query)
+                .on_input(Message::DictQuery)
+                .padding([6, 10])
+                .size(12)
+                .style(text_input_style)
+                .width(Length::Fill),
+        );
+        if !self.dict_query.trim().is_empty() {
             col = col.push(
-                text("还没有记住的词。平时用数字键选非首候选上屏，Zime 就会记住；也可以点「导入 TSV…」批量导入。")
+                row![
+                    text(format!("搜索：{}", self.dict_query.trim())).size(12).color(u.muted),
+                    Space::new().width(Length::Fill),
+                    button(text("清空搜索").size(12))
+                        .padding([3, 10])
+                        .style(secondary_button)
+                        .on_press(Message::DictQuery(String::new())),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center),
+            );
+        }
+        let q = self.dict_query.trim().to_lowercase();
+        let filtered: Vec<&DictRow> = self
+            .dict_rows
+            .iter()
+            .filter(|r| {
+                q.is_empty()
+                    || r.word.to_lowercase().contains(&q)
+                    || r.code.to_lowercase().contains(&q)
+            })
+            .collect();
+        if filtered.is_empty() {
+            col = col.push(
+                text(if q.is_empty() {
+                    "还没有记住的词。平时用数字键选非首候选上屏，Zime 就会记住；也可以点「导入 TSV…」批量导入。"
+                } else {
+                    "没有匹配的词条。只搜索已加载的最近词条；可清空搜索或展开列表后再找。"
+                })
                     .size(12)
                     .color(u.muted),
             );
         }
         // 默认只显示最近 12 条，避免用户词越攒越多把页面拖长；可一键展开 / 收起
         const DICT_COLLAPSED: usize = 12;
-        let shown = if self.dict_expand { self.dict_rows.len() } else { DICT_COLLAPSED.min(self.dict_rows.len()) };
-        for row in &self.dict_rows[..shown] {
+        let shown = if self.dict_expand { filtered.len() } else { DICT_COLLAPSED.min(filtered.len()) };
+        for row in &filtered[..shown] {
             let bd = u.border;
             let bg = u.hover;
             let w = row.word.clone();
@@ -4269,18 +4397,18 @@ impl App {
                     }),
             );
         }
-        if self.dict_rows.len() > DICT_COLLAPSED {
+        if filtered.len() > DICT_COLLAPSED {
             col = col.push(
                 row![
                     text(if self.dict_expand {
-                        format!("共 {} 条，已显示前 {} 条（按最近使用排序）。", group_thousands(self.dict_total as u64), self.dict_rows.len())
+                        format!("共 {} 条，已显示前 {} 条（按最近使用排序）。", group_thousands(self.dict_total as u64), filtered.len())
                     } else {
                         format!("共 {} 条，仅显示最近 {} 条。", group_thousands(self.dict_total as u64), shown)
                     })
                     .size(12)
                     .color(u.muted),
                     Space::new().width(Length::Fill),
-                    button(text(if self.dict_expand { "收起".to_string() } else { format!("展开全部（{} 条）", self.dict_rows.len()) }).size(12))
+                    button(text(if self.dict_expand { "收起".to_string() } else { format!("展开全部（{} 条）", filtered.len()) }).size(12))
                         .padding([3, 10])
                         .style(secondary_button)
                         .on_press(Message::ToggleDictExpand),

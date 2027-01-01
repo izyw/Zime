@@ -2132,7 +2132,29 @@ fn paint(dc: HDC, w: i32, hgt: i32) {
         // 英文态：预编辑串与光标用中性墨灰（ink3），朱砂只留给中文输入与候选选中
         let ascii = ascii_on();
         let py_fg = if ascii { t.ink3 } else { t.ink2 };
-        draw_gdi(dc, &disp, l.py_rect, py_font(l.font_py), py_fg, DT_LEFT, Some(t.surface));
+        // 中文多音节：已切分完成的前半段用较浅 ink3、当前最后一节用 ink2，
+        // 让用户一眼看出正在输入哪一段；超宽截断/英文态仍整串单色绘制。
+        let syls = crate::correct::split_syllables(&st.spelling);
+        let mut layered = false;
+        if !ascii && !l.py_fade {
+            if let Some(v) = syls.as_ref() {
+                if v.len() > 1 {
+                    let n = v.len();
+                    let prefix = format!("{}'", v[..n - 1].join("'"));
+                    let last = v[n - 1];
+                    let f = py_font(l.font_py);
+                    let wp = tw(dc, f, &prefix);
+                    let r1 = RECT { left: l.py_rect.left, right: l.py_rect.left + wp, ..l.py_rect };
+                    let r2 = RECT { left: l.py_rect.left + wp, right: l.py_rect.right, ..l.py_rect };
+                    draw_gdi(dc, &prefix, r1, f, t.ink3, DT_LEFT, Some(t.surface));
+                    draw_gdi(dc, last, r2, f, t.ink2, DT_LEFT, Some(t.surface));
+                    layered = true;
+                }
+            }
+        }
+        if !layered {
+            draw_gdi(dc, &disp, l.py_rect, py_font(l.font_py), py_fg, DT_LEFT, Some(t.surface));
+        }
         if l.en_rect.right > l.en_rect.left {
             draw_gdi(dc, "EN", l.en_rect, mono(sc(11)), t.ink3, DT_LEFT, Some(t.surface));
         }
