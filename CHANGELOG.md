@@ -1,35 +1,28 @@
-## [Unreleased]
-
-- 候选窗：新增指向光标的小三角（窗内上下留白绘制，候选窗在光标下方时顶部朝上、翻到光标上方时底部朝下；位置跟随光标/组字中心并夹在圆角内侧，不改变窗口几何与热区）。
-- 状态栏：新增紧凑模式（默认开，`bar_compact`）：平时只显示图标 + 中/英 + 「⋯」，鼠标悬停展开全部启用按钮，移出自动收起；支持设置开关与 `SET bar_compact 0|1`，窗口展开/收起保持右下边缘并受工作区钳制。
-- 交互：拼音串输入支持内部光标编辑（←/→ 移动光标、字母在光标处插入、Backspace 删除光标前字符、Delete 删除光标后字符）；候选切换改用 Tab/Shift+Tab，候选窗拼音串光标同步显示；Win11 记事本实测 `nihao`+←←+`x`→`nihxao`→Backspace→`nihao`→空格→`你好`。
-- 候选窗：多音节拼音预编辑串分层显示（已完成音节用浅墨、当前最后一节用深墨；截断/英文态保持单色）。
-- 设置：我的词新增按词/编码搜索与「清空搜索」；首启欢迎升级为三步向导（快速了解 → 输入辅助开关 → 开始使用，可上一步/下一步/跳过）。
-- 设置：常用页新增「输入辅助」卡片，提供「上下文预测与短句补全」（`predict`，默认关）与「上屏后按 Backspace 回退重开候选」（`undo_backspace`，默认开）两个开关；探针按 `config.ini` 即时生效，`SET undo_backspace` 可落盘，`zime-settings --check` 输出新字段。
-- 输入法宿主：新增词/短语上屏后立即按 Backspace 的回退重开（仅 5 秒内同一上下文、2~12 个纯汉字、原拼音可恢复；严格校验失败自动放行普通删除；Esc 恢复原文；单字/标点/英文不拦截）。已在 Win11 记事本实测：`jiyao` 选「既要」→ Backspace 回到 `jiyao` 候选 → 选「纪要」替换成功；Esc 撤销回退恢复原文。
-- 输入法宿主：纯英文输入且词表未命中时，候选栏自动补当前输入的大小写变体（如 `okr` → okr/Okr/OKR、`hello` → hello/Hello/HELLO），仅对非拼音前缀生效，不打断 `zhongg`/`bug` 等中文拼音输入；宿主测试 104/104。
-
 # 变更记录（CHANGELOG）
 
-格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `2.1.2`，对外显示 `V2.1.2`；默认末段 +1、逢 9 进位并让末段回到 1，如 1.6.9 → 1.7.1；大版本里程碑可按用户指定取整百，如 2.0.0）。
+格式参照 Keep a Changelog；版本号规则见 README「版本号管理」：Cargo 里维护三段版本号（当前 `2.1.3`，对外显示 `V2.1.3`；默认末段 +1、逢 9 进位并让末段回到 1，如 1.6.9 → 1.7.1；大版本里程碑可按用户指定取整百，如 2.0.0）。
 
-## [Unreleased]
+## [V2.1.3] — 2027-01-02
 
-**跨平台 FFI 与轻量数据分层（开发中，未发版）**
+**改动归属：输入法（宿主）2.1.2 → 2.1.3；引擎保持 0.2.0（无引擎改动）**
 
-- 新增 `engine-ffi` crate（`rlib`/`staticlib`/`cdylib`）与稳定 C ABI v1 头文件 `engine/crates/engine-ffi/include/zime_engine.h`：
-  - 不透明 `ZimeEngine`/`ZimeSession`/`ZimeStep` 句柄，覆盖输入事件、候选/preedit/effect 访问、选项热更新、上下文/时间注入、用户 TSV 导入导出；
-  - FFI 边界捕获 Rust panic，`engine-core` 保持 `#![deny(unsafe_code)]`；供 Linux/macOS/Android/iOS 宿主薄适配复用。
-- 引擎数据支持分层加载：
-  - `WorkspaceOptions` 新增 `extra_dirs`、`allow_missing_ext`，`Workspace::open_layered` 先查主数据包再按序查可选包，缺失的可选扩展按能力不可用降级；
-  - `engine-cli` 支持 `--extra-data`（可重复）与 `--allow-missing-ext`；
-  - 新增 `engine/scripts/build_data_layers.py`：拆为 `core`（84,943,883 B：manifest + 词典 + 小型内建表）与 `extras`（108,999,068 B：abbrev/rerank/ctx/短词频），分层打开与完整数据候选/分数一致；
-  - 文档：`docs/engine/ffi-data-layers.md`。
-- 验证：`cargo test --release --workspace` 通过；`engine-replay query,session` 退出 0（会话 220/220、EXPECT_COMMIT 449/449、top1 91.98%/top7 100%）；C ABI Linux 头文件编译链接与真实数据 `nihao→你好` 冒烟通过。
-- Windows P0/P1 实测（2027-01-02，Win11 10.0.26300）：2.0.7→2.1.1 升级用户数据 0 丢失；卸载/重装恢复注册与自启；64/32 位 TSF DLL 机器码/加载/导出与注册验证通过；远程会话 `regress.py --no-ui` 363/385（22 项状态栏/热键受非前台远程桌面限制），干净安装后 `--only proto` 71/71；payload 压缩构成与发布校验脚本 `tools/verify_release.py` 见 `docs/engine/windows-p0-p1-report.md`。
-- P0/P1 追加（2027-01-02）：`zime-bench --trials 200` 全过（CAND nihao P50 0.355 ms、长句 0.486 ms；压力后工作集 +1.2 MB、句柄 +0）；新增 `tools/win_lifecycle.ps1`（check/upgrade/cycle，备份/校验/回滚清单），本机 check/upgrade FAIL=0；实测 zstd-19 相比 deflate 对主数据可再省约 12~13 MB（安装器暂仍用 zip/deflate，待发布工程改造）。
-- 语音内存优化（未发版）：默认关闭启动自动预热（`voice_warmup=0`），首次语音输入懒加载；新增配置 `voice_warmup`、`voice_idle_secs`（默认 300 秒，环境变量 `ZIME_VOICE_IDLE_SECS` 仍可覆盖）与 SET 协议；实测无水印语音模型时正常服务私有内存约 49 MB / 工作集 62 MB，预热时约 285/302 MB，闲置释放后回落到约 70/93 MB；宿主单测 102/102。
-
+- **输入体验**
+  - 新增上屏回退纠错：2~12 个纯汉字词/短语上屏后 5 秒内按 `Backspace` 可重新打开原拼音候选（`Esc` 恢复原文）；严格校验上下文与文档文本，失败自动放行普通删除。
+  - 拼音串支持内部光标编辑：`←`/`→` 移动光标，字母在光标处插入，`Backspace` 删除光标前字母，`Delete` 删除光标后字母，`'` 在光标处插入；候选切换改为 `Tab`/`Shift+Tab`，候选窗拼音光标同步显示。
+  - 纯英文输入词表未命中时自动补当前输入的大小写变体（如 `okr → okr/Okr/OKR`、`hello → hello/Hello/HELLO`）；仅对非拼音前缀生效，不打断 `zhongg`/`bug` 等中文拼音输入。
+  - 候选窗多音节拼音预编辑分层显示（已完成音节浅墨、当前最后音节深墨）；新增指向光标的小三角（在光标下方时顶部朝上、翻到上方时底部朝下）。
+  - 状态栏新增紧凑胶囊模式（默认开，`bar_compact`）：平时显示图标 + 中/英 + `⋯`，悬停展开全部按钮，移出自动收起；支持设置开关与 `SET bar_compact 0|1`。
+- **设置与交互**
+  - 设置 → 常用 → 输入辅助新增两个开关：上下文预测与短句补全（`predict`）、上屏后 Backspace 回退（`undo_backspace`）。
+  - 设置 → 常用 → 状态栏新增紧凑模式开关。
+  - 首启欢迎升级为三步向导（快速了解 → 输入辅助 → 开始使用，可上一步/下一步/跳过）。
+  - 我的词新增按词/编码搜索、当前搜索提示与清空搜索。
+  - 按键说明与 README 同步更新键位；`zime-settings --check` 新增 `undo_backspace` / `bar_compact` 字段。
+- **验证**
+  - 宿主单元测试 104 passed / 0 failed；设置测试 15 passed / 0 failed。
+  - Win11 记事本实测：上屏回退重开候选、拼音串光标编辑（`nihao` + `←←` + `x` → `nihxao` → Backspace → `nihao` → 空格 → `你好`）。
+  - Win11 实机验证状态栏紧凑模式：收起 98px、悬停展开 288px、移出收回 98px；候选窗小三角下方/上方两向截图检查通过。
+  - 安装包 `Zime-2.1.3-setup.exe`（123436544 字节，SHA-256 `244adba2c6b485cfbee22af09b0d4829dd55a12390e5a39c767aa1891345c1ca`）。
 
 ## [V2.1.2] — 2027-01-02
 
