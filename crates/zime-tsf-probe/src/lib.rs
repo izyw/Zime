@@ -71,6 +71,8 @@ struct Host {
     composition: Option<ITfComposition>,
     /// 当前拼音串。
     spelling: String,
+    /// 拼音串内部光标位置（字节下标，0..=spelling.len()；ASCII 拼音/撇号单字节）。
+    cursor: usize,
     /// 宿主提前终止组合（如打开候选右键菜单后点到菜单外面）时，还留在文档里的原始拼音串。
     /// 记下来后，用户再点选候选仍能向服务取词，并把文档光标前这段残留拼音替换成汉字。
     orphan_spelling: String,
@@ -78,7 +80,7 @@ struct Host {
     /// 省掉一次「COMMIT 拼写 序号」往返；翻页时由 flip 响应同步更新。
     cached_spelling: String,
     cached_cands: Vec<String>,
-    /// 当前页选中的候选下标（0 起）：←/→/Tab 切换，空格/回车上屏；新输入、翻页、清空时归 0。
+    /// 当前页选中的候选下标（0 起）：Tab/Shift+Tab 切换，空格/回车上屏；新输入、翻页、清空时归 0。
     /// 与服务端候选窗的选中态通过 `SEL <idx>` 保持同步。
     sel: usize,
     /// 语音通道：当前组合串（与拼音 `spelling` 分开记，互不误清）。
@@ -1906,30 +1908,30 @@ fn push_candidates(spelling: &str, x: i32, y: i32, cx: Option<i32>, pred: &[(Str
         Some(c) => format!("CAND {} {} {} {} {}\n", hex_encode(spelling), x, y, sink, c),
         None => format!("CAND {} {} {} {}\n", hex_encode(spelling), x, y, sink),
     };
-    if !pred.is_empty() || !ctx_tail.is_empty() || !scene.is_empty() {
-        cmd.pop(); // 去掉换行，追加上下文预测词/前文
-        if !pred.is_empty() {
-            cmd.push_str(" P");
-            for (w, py) in pred {
-                cmd.push(' ');
-                cmd.push_str(&hex_encode(w));
-                cmd.push(' ');
-                cmd.push_str(&hex_encode(py));
-            }
+    cmd.pop(); // 去掉换行，追加拼音串光标与上下文预测词/前文
+    let cur = with_host(|h| h.cursor.min(h.spelling.len()));
+    cmd.push_str(&format!(" U {}", cur));
+    if !pred.is_empty() {
+        cmd.push_str(" P");
+        for (w, py) in pred {
+            cmd.push(' ');
+            cmd.push_str(&hex_encode(w));
+            cmd.push(' ');
+            cmd.push_str(&hex_encode(py));
         }
-        if !ctx_tail.is_empty() {
-            cmd.push_str(" C ");
-            cmd.push_str(&hex_encode(ctx_tail));
-        }
-        if !scene.is_empty() {
-            cmd.push_str(" S");
-            for w in scene {
-                cmd.push(' ');
-                cmd.push_str(&hex_encode(w));
-            }
-        }
-        cmd.push('\n');
     }
+    if !ctx_tail.is_empty() {
+        cmd.push_str(" C ");
+        cmd.push_str(&hex_encode(ctx_tail));
+    }
+    if !scene.is_empty() {
+        cmd.push_str(" S");
+        for w in scene {
+            cmd.push(' ');
+            cmd.push_str(&hex_encode(w));
+        }
+    }
+    cmd.push('\n');
     let resp = server_request(&cmd)?;
     parse_list(&resp)
 }
@@ -2207,7 +2209,7 @@ fn sync_selection(idx: usize) {
     let _ = server_request(&format!("SEL {}\n", idx));
 }
 
-/// 在当前页候选间移动选中项：`step = ±1`，两端循环（←/→ 与 Shift+Tab/Tab）。
+/// 在当前页候选间移动选中项：`step = ±1`，两端循环（Shift+Tab/Tab）。
 fn move_selection(step: i32) {
     let (idx, len) = with_host(|host| {
         let len = if host.cached_spelling == host.spelling {
@@ -2351,6 +2353,7 @@ fn place_caret_end(
     context: &ITfContext,
     ec: u32,
     range: &windows::Win32::UI::TextServices::ITfRange,
+    cursor_units: Option<usize>,
 ) -> (i32, i32, Option<i32>) {
     // 先量「整段 range」的外接矩形：组合串是单行文本，末尾光标就在 (right, bottom)。
     // 关键修复：已有组合串时，折叠后的空 range 在部分宿主（记事本 TSF）里 GetTextExt
@@ -2384,7 +2387,16 @@ fn place_caret_end(
             return (p.0, p.1, None);
         }
     };
-    let _ = unsafe { caret.Collapse(ec, TF_ANCHOR_END) };
+    match cursor_units {
+        Some(u) => {
+            let _ = unsafe { caret.Collapse(ec, TF_ANCHOR_START) };
+            let mut shifted = 0i32;
+            let _ = unsafe { caret.ShiftEnd(ec, u as i32, &mut shifted, ptr::null()) };
+        }
+        None => {
+            let _ = unsafe { caret.Collapse(ec, TF_ANCHOR_END) };
+        }
+    }
     let p = match pt {
         Some(p) => p,
         None => caret_point_of(context, ec, &caret),
@@ -2942,7 +2954,8 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 apply_display_attr(&context, ec, &range);
                 t_attr = std::time::Instant::now();
                 // 光标移到预编辑串末尾并同时取候选窗坐标（只克隆+折叠一次）
-                let (x, y, cx) = place_caret_end(&context, ec, &range);
+                let cur = with_host(|h| h.cursor.min(h.spelling.len()));
+                let (x, y, cx) = place_caret_end(&context, ec, &range, Some(cur));
                 t_caret = std::time::Instant::now();
                 show_candidates_at(&spelling, x, y, cx, &preds, &ctx_tail, &scene_words);
                 t_query = std::time::Instant::now();
@@ -2989,7 +3002,8 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 t_settext = std::time::Instant::now();
                 apply_display_attr(&context, ec, &r);
                 t_attr = std::time::Instant::now();
-                let (x, y, cx) = place_caret_end(&context, ec, &r);
+                let cur = with_host(|h| h.cursor.min(h.spelling.len()));
+                let (x, y, cx) = place_caret_end(&context, ec, &r, Some(cur));
                 t_caret = std::time::Instant::now();
                 show_candidates_at(&spelling, x, y, cx, &preds, &ctx_tail, &scene_words_for(&spelling));
                 t_query = std::time::Instant::now();
@@ -3093,6 +3107,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
             with_host(|host| {
                 host.composition = None;
                 host.spelling = rest.clone();
+                host.cursor = rest.len();
                 host.orphan_spelling.clear();
                 host.cached_spelling.clear();
                 host.cached_cands.clear();
@@ -3330,13 +3345,14 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
             let w = wide(spelling);
             unsafe { r.SetText(ec, 0, &w)? };
             apply_display_attr(&context, ec, &r);
-            let (x, y, cx) = place_caret_end(&context, ec, &r);
+            let (x, y, cx) = place_caret_end(&context, ec, &r, None);
             let (preds, ctx_tail) = context_predictions(&context, ec);
             let scene = scene_words_for(spelling);
             show_candidates_at(spelling, x, y, cx, &preds, &ctx_tail, &scene);
             with_host(|host| {
                 host.composition = Some(comp);
                 host.spelling = spelling.clone();
+                host.cursor = spelling.len();
                 host.sel = 0;
                 host.orphan_spelling.clear();
                 host.cached_spelling.clear();
@@ -3446,7 +3462,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 // 整串 range 重新取：挂显示属性 + 光标放串尾
                 let full = step!(unsafe { comp.GetRange() }, "comp.GetRange(voice full)");
                 apply_display_attr(&context, ec, &full);
-                let (x, y, _) = place_caret_end(&context, ec, &full);
+                let (x, y, _) = place_caret_end(&context, ec, &full, None);
                 let (readback, rlen) = read_range_text(&full, ec);
                 log(&format!(
                     "  voice draft old={:?} new={:?} prefix={} tail={:?} shifted={} readback={:?} rlen={} caret=({},{}) dt={:.2}ms",
@@ -3577,7 +3593,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 let r = step!(unsafe { comp.GetRange() }, "comp.GetRange(voice new)");
                 step!(unsafe { r.SetText(ec, 0, &w) }, "range.SetText(voice new)");
                 apply_display_attr(&context, ec, &r);
-                let (x, y, _) = place_caret_end(&context, ec, &r);
+                let (x, y, _) = place_caret_end(&context, ec, &r, None);
                 let (readback, rlen) = read_range_text(&r, ec);
                 log(&format!(
                     "  voice begin text={:?} tail={:?} readback={:?} rlen={} caret=({},{}) dt={:.2}ms",
@@ -3810,6 +3826,7 @@ fn apply_commit(context: &ITfContext, res: Trans) {
             with_host(|host| {
                 host.context = Some(context.clone());
                 host.spelling = code;
+                host.cursor = host.spelling.len();
                 host.sel = 0;
             });
             request_edit(context, Action::Update);
@@ -4361,7 +4378,9 @@ impl ITfKeyEventSink_Impl for ZimeService_Impl {
             let ch = (vk as u8 as char).to_ascii_lowercase();
             with_host(|host| {
                 host.context = Some(context.clone());
-                host.spelling.push(ch);
+                let pos = host.cursor.min(host.spelling.len());
+                host.spelling.insert(pos, ch);
+                host.cursor = pos + 1;
                 host.sel = 0;
                 host.last_commit = None;
             });
@@ -4428,13 +4447,53 @@ impl ITfKeyEventSink_Impl for ZimeService_Impl {
                 flip_candidates(true);
                 Ok(BOOL(1))
             }
-            // 选中切换：← 上一个、→ 下一个（当前页内循环，不翻页）
+            // 拼音串内移动光标（← / →）；候选切换仍可用 Tab / Shift+Tab
             v if v == VK_LEFT.0 as u32 => {
-                move_selection(-1);
+                let changed = with_host(|host| {
+                    let c = host.cursor.min(host.spelling.len());
+                    if c > 0 {
+                        host.cursor = c - 1;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if changed {
+                    request_edit(context, Action::Update);
+                }
                 Ok(BOOL(1))
             }
             v if v == VK_RIGHT.0 as u32 => {
-                move_selection(1);
+                let changed = with_host(|host| {
+                    let len = host.spelling.len();
+                    let c = host.cursor.min(len);
+                    if c < len {
+                        host.cursor = c + 1;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if changed {
+                    request_edit(context, Action::Update);
+                }
+                Ok(BOOL(1))
+            }
+            // Delete：删除拼音串光标后的字符
+            v if v == 0x2E => {
+                let changed = with_host(|host| {
+                    let len = host.spelling.len();
+                    let c = host.cursor.min(len);
+                    if c < len {
+                        host.spelling.remove(c);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if changed {
+                    request_edit(context, Action::Update);
+                }
                 Ok(BOOL(1))
             }
             // Tab 切到下一个候选（Shift+Tab 上一个）
@@ -4446,7 +4505,11 @@ impl ITfKeyEventSink_Impl for ZimeService_Impl {
             v if v == VK_BACK.0 as u32 => {
                 let empty = with_host(|host| {
                     host.context = Some(context.clone());
-                    host.spelling.pop();
+                    let c = host.cursor.min(host.spelling.len());
+                    if c > 0 {
+                        host.spelling.remove(c - 1);
+                        host.cursor = c - 1;
+                    }
                     host.sel = 0;
                     host.spelling.is_empty()
                 });
@@ -4461,7 +4524,9 @@ impl ITfKeyEventSink_Impl for ZimeService_Impl {
             v if v == 0xDE && (unsafe { GetKeyState(0x10) } as u16 & 0x8000) == 0 => {
                 with_host(|host| {
                     host.context = Some(context.clone());
-                    host.spelling.push('\'');
+                    let pos = host.cursor.min(host.spelling.len());
+                    host.spelling.insert(pos, '\'');
+                    host.cursor = pos + 1;
                     host.sel = 0;
                 });
                 request_edit(context, Action::Update);

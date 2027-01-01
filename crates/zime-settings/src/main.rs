@@ -6192,14 +6192,15 @@ impl App {
 
     /// 输入时的固定按键（不可改，给用户当速查表）。
     fn view_keys_help(&self, u: Ui) -> Element<'_, Message> {
-        let rows: [(&str, &str); 7] = [
+        let rows: [(&str, &str); 8] = [
             ("Shift", "切换中 / 英文"),
-            ("← → / Tab", "在当前页候选间切换选中项"),
+            ("Tab / Shift+Tab", "在当前页候选间切换选中项"),
+            ("← →", "在拼音串内移动光标，可插入/删除/修改拼音"),
             ("空格 / 回车", "选中的候选上屏（默认第一候选）"),
             ("数字 1–9", "选对应候选上屏"),
             ("↑ ↓ / - = / 滚轮", "上一页 / 下一页"),
             ("Esc", "取消当前输入"),
-            ("Backspace", "删除最后一个拼音字母"),
+            ("Backspace", "删除拼音串光标前一个字母"),
         ];
         let mut col = column![section_title("输入时按键", u)].spacing(8);
         for (k, v) in rows {

@@ -25,7 +25,7 @@
 #![allow(non_snake_case)]
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::core::PCWSTR;
@@ -247,6 +247,16 @@ enum Hit {
     More,
 }
 
+/// 候选窗组字串内的光标位置（原始拼写字节下标；usize::MAX = 串尾）。
+static PREEDIT_CURSOR: AtomicUsize = AtomicUsize::new(usize::MAX);
+pub fn set_preedit_cursor(pos: usize) {
+    PREEDIT_CURSOR.store(pos, Ordering::Relaxed);
+}
+fn preedit_cursor(spelling_len: usize) -> usize {
+    let v = PREEDIT_CURSOR.load(Ordering::Relaxed);
+    if v == usize::MAX { spelling_len } else { v.min(spelling_len) }
+}
+
 /// 一次布局的产物：每项矩形 / 文本子矩形 + 窗口尺寸 + 按钮热区。
 #[derive(Clone, Default)]
 struct Layout {
@@ -293,6 +303,8 @@ struct Layout {
     pager: bool,
     /// 生成本布局时的缩放（×1000）：缩放变化后布局需重算
     scale_q: i32,
+    /// 生成本布局时的预编辑光标（原始拼写字节）
+    cur: usize,
     /// 多行候选项（正文含 `\n`）的行距（物理像素，已按缩放）
     line_h: i32,
     font_word: i32,
@@ -565,6 +577,7 @@ fn layout_stale(st: &State) -> bool {
         || st.layout.kind != cur_kind()
         || st.layout.scale_q != scale_q()
         || st.layout.en_badge != en_badge_on()
+        || st.layout.cur != preedit_cursor(st.spelling.len())
 }
 
 /// 更新缩放比例；变化时让字体与圆角区域缓存失效。
@@ -621,6 +634,27 @@ fn spelling_display(spelling: &str) -> String {
         Some(syls) if syls.len() > 1 => syls.join("'"),
         _ => spelling.to_string(),
     }
+}
+
+/// 原始拼写字节偏移 cur 之前的显示串（含已插入的音节分隔撇号），用于给候选窗拼音光标定位。
+fn spelling_display_prefix(spelling: &str, cur: usize) -> String {
+    let disp = spelling_display(spelling);
+    let mut out = String::new();
+    let mut raw = 0usize;
+    for ch in disp.chars() {
+        if ch == '\'' {
+            if cur > raw {
+                out.push(ch);
+            }
+            continue;
+        }
+        if raw >= cur {
+            break;
+        }
+        out.push(ch);
+        raw += ch.len_utf8();
+    }
+    out
 }
 
 /// 展开面板的（列数, 宽度）：默认 5 列 392；按当前字号算「一格至少容下
@@ -788,6 +822,7 @@ fn compute_layout(
     let mut l = Layout::default();
     l.items_len = items.len();
     l.scale_q = scale_q();
+    l.cur = preedit_cursor(spelling.len());
     l.en_badge = en_badge_on();
     // 组字串按音节加撇号显示；下面所有量宽与绘制都用这份文本
     let disp = spelling_display(spelling);
@@ -1183,12 +1218,17 @@ fn compute_layout(
             // 组字串（拼音 + 朱砂光标）：放不下时截断并在尾部渐隐，避免与页码重叠
             let py_limit = if pager { l.page_rect.left - sc(6) } else { w - pad_r };
             let want = py_left + py_w + sc(2);
-            let (py_right, caret_left) = if l.py_draw && want > py_limit {
+            let (py_right, end_caret) = if l.py_draw && want > py_limit {
                 l.py_fade = true;
                 (py_limit, (py_limit - cw).max(py_left))
             } else {
                 (want, want)
             };
+            let cur_w = if l.py_draw { tw(hdc, f_py, &spelling_display_prefix(spelling, l.cur)) } else { 0 };
+            let caret_left = if l.py_draw {
+                if l.py_fade && l.cur >= spelling.len() { end_caret }
+                else { (py_left + cur_w).min((py_right - cw).max(py_left)) }
+            } else { end_caret };
             l.py_rect = RECT {
                 left: py_left,
                 top: pad_t,
@@ -1356,12 +1396,17 @@ fn compute_layout(
             // 组字串放不下时截断并在尾部渐隐，不压到右侧翻页器
             let py_limit = x0 - sc(6);
             let want = py_left + py_w + sc(2);
-            let (py_right, caret_left) = if l.py_draw && want > py_limit {
+            let (py_right, end_caret) = if l.py_draw && want > py_limit {
                 l.py_fade = true;
                 (py_limit, (py_limit - cw).max(py_left))
             } else {
                 (want, want)
             };
+            let cur_w = if l.py_draw { tw(hdc, f_py, &spelling_display_prefix(spelling, l.cur)) } else { 0 };
+            let caret_left = if l.py_draw {
+                if l.py_fade && l.cur >= spelling.len() { end_caret }
+                else { (py_left + cur_w).min((py_right - cw).max(py_left)) }
+            } else { end_caret };
             l.py_rect = RECT {
                 left: py_left,
                 top: py_top,

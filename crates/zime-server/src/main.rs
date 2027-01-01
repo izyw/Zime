@@ -7237,9 +7237,10 @@ fn handle_line(line: &str) -> (String, bool) {
             let mut pred_words: Vec<(String, String)> = Vec::new();
             let mut ctx_text = String::new();
             let mut scene_words: Vec<String> = Vec::new();
+            let mut preedit_cur: Option<usize> = None;
             let mut k = 0usize;
             if let Some(tok) = rest.get(k) {
-                if *tok != "P" && *tok != "C" {
+                if *tok != "P" && *tok != "C" && *tok != "S" && *tok != "U" {
                     raw_cx = tok.parse().ok();
                     k += 1;
                 }
@@ -7266,12 +7267,18 @@ fn handle_line(line: &str) -> (String, bool) {
                     }
                     "S" => {
                         j += 1;
-                        while j < rest.len() && rest[j] != "P" && rest[j] != "C" && rest[j] != "S" {
+                        while j < rest.len() && rest[j] != "P" && rest[j] != "C" && rest[j] != "S" && rest[j] != "U" {
                             if let Some(w) = hex_decode(rest[j]) {
                                 if !w.is_empty() { scene_words.push(w); }
                             }
                             j += 1;
                         }
+                    }
+                    "U" => {
+                        if let Some(v) = rest.get(j + 1).and_then(|x| x.parse::<usize>().ok()) {
+                            preedit_cur = Some(v);
+                        }
+                        j += 2;
                     }
                     _ => j += 1,
                 }
@@ -7292,6 +7299,7 @@ fn handle_line(line: &str) -> (String, bool) {
             match hex_decode(hex) {
                 Some(spelling) => {
                     prof_add(1, t_all);
+                    window::set_preedit_cursor(preedit_cur.unwrap_or(spelling.len()));
                     let t_eng = std::time::Instant::now();
                     let (list, src, page, is_last) = engine_candidates(&spelling);
                     prof_add(2, t_eng);
