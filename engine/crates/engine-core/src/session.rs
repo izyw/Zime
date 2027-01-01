@@ -357,10 +357,10 @@ impl Session {
         self.dirty = true;
     }
 
-    /// 设置光标前文（用于上下文感知重排；只保留末尾 64 个字符，空串关闭）。
+    /// 设置光标前文（用于上下文感知重排与短期文档缓存；只保留末尾 160 个字符，空串关闭）。
     pub fn set_context_text(&mut self, text: &str) {
         let n = text.chars().count();
-        let tail: String = if n > 64 { text.chars().skip(n - 64).collect() } else { text.to_string() };
+        let tail: String = if n > 160 { text.chars().skip(n - 160).collect() } else { text.to_string() };
         if tail != self.ctx_text {
             self.ctx_text = tail;
             self.dirty = true;

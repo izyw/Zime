@@ -1979,7 +1979,7 @@ fn context_predictions(context: &ITfContext, ec: u32) -> (Vec<(String, String)>,
     }
     // 此刻选区/前文尾部可能仍是上一键的预编辑拼音（本键 SetText 之前读取），
     // 统一把尾部 ASCII 拼音字母与标点空白去掉，剩下才是已上屏的前文。
-    let raw = text_before_caret(context, ec, 64);
+    let raw = text_before_caret(context, ec, 160);
     let trimmed = raw.trim_end_matches(|c: char| {
         c.is_ascii_alphabetic()
             || c == '\''
@@ -1989,8 +1989,8 @@ fn context_predictions(context: &ITfContext, ec: u32) -> (Vec<(String, String)>,
     if trimmed.is_empty() {
         return (Vec::new(), String::new());
     }
-    // 上下文感知重排只使用前文末尾（引擎取末尾 2 个汉字特征；最多发送 16 个字符）
-    let tail: String = trimmed.chars().rev().take(16).collect::<Vec<_>>().into_iter().rev().collect();
+    // 上下文感知重排/缓存复用前文尾部（最多 160 个字符，引擎同样截断到 160）
+    let tail: String = trimmed.chars().rev().take(160).collect::<Vec<_>>().into_iter().rev().collect();
     let Some(table) = pred_table() else { return (Vec::new(), tail); };
     if table.is_empty() {
         return (Vec::new(), tail);

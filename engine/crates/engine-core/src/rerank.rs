@@ -42,11 +42,13 @@ struct SlotLR {
 
 /// 上下文感知重排模型（9 维：rank/score/score_gap_top/n_chars/is_single + 4 个字级上下文特征）。
 struct CtxLR {
+    dim: usize,
     mean: Vec<f64>,
     scale: Vec<f64>,
     coef: Vec<f64>,
     intercept: f64,
     gate_margin: f64,
+    cache_bonus: f64,
 }
 
 pub struct RerankModel {
@@ -343,11 +345,14 @@ fn load_ctx_model(dir: &Path) -> Option<CtxLR> {
     let mean = json_f64_array(&raw, "mean")?;
     let scale = json_f64_array(&raw, "scale")?;
     let coef = json_f64_array(&raw, "coef")?;
-    if mean.len() != 9 || scale.len() != 9 || coef.len() != 9 { return None; }
+    let dim = json_u32(&raw, "dim").unwrap_or(mean.len() as u32) as usize;
+    if dim != 9 && dim != 17 { return None; }
+    if mean.len() != dim || scale.len() != dim || coef.len() != dim { return None; }
     Some(CtxLR {
-        mean, scale, coef,
+        dim, mean, scale, coef,
         intercept: json_f64(&raw, "intercept")?,
         gate_margin: json_f64(&raw, "gate_margin").unwrap_or(1.0),
+        cache_bonus: json_f64(&raw, "cache_bonus").unwrap_or(0.0),
     })
 }
 
@@ -659,6 +664,57 @@ impl RerankModel {
         [tri_lp, bi_lp, tri_lp - uni_lp, first_lp]
     }
 
+    fn word_context_features(&self, context: &str, text: &str) -> [f64; 8] {
+        let ctx_clean: String = context.chars()
+            .filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c)).collect();
+        let ctx_ids = self.segment_ids(&ctx_clean);
+        self.word_context_features_with_ids(&ctx_ids, text)
+    }
+
+    fn word_context_features_with_ids(&self, ctx_ids: &[u32], text: &str) -> [f64; 8] {
+        let cand_ids = self.segment_ids(text);
+        if cand_ids.is_empty() { return [0.0; 8]; }
+        let vw = self.n_words as f64;
+        let nw = self.n_wtokens as f64;
+        let pu = |t: u32| (self.w_uni.get(t as usize).copied().unwrap_or(0) as f64 + 0.2) / (nw + 0.2 * vw);
+        let w_uni_at = |t: u32| self.w_uni.get(t as usize).copied().unwrap_or(0) as f64;
+        let mut lp_bi = 0.0f64; let mut lp_tri = 0.0f64; let mut lp_uni = 0.0f64;
+        let mut first = 0.0f64; let mut min_lp = 0.0f64; let mut hit_any = 0.0f64;
+        let n = cand_ids.len();
+        for i in 0..n {
+            let t = cand_ids[i];
+            let p1 = if i == 0 {
+                if !ctx_ids.is_empty() { ctx_ids[ctx_ids.len() - 1] } else { 3 }
+            } else if i == 1 {
+                cand_ids[0]
+            } else { cand_ids[i - 1] };
+            let p2 = if i == 0 {
+                if ctx_ids.len() >= 2 { Some(ctx_ids[ctx_ids.len() - 2]) } else { None }
+            } else if i == 1 {
+                if !ctx_ids.is_empty() { Some(ctx_ids[ctx_ids.len() - 1]) } else { None }
+            } else { Some(cand_ids[i - 2]) };
+            let put = pu(t);
+            let c1 = w_uni_at(p1);
+            let pb = if c1 > 0.0 { (self.wbi_count(p1, t) as f64 + 20.0 * put) / (c1 + 20.0) } else { put };
+            let pt = match p2 {
+                Some(q) => {
+                    let cab = self.wbi_count(q, p1);
+                    if cab > 0 { (self.wtri_count(q, p1, t) as f64 + 10.0 * pb) / (cab as f64 + 10.0) } else { pb }
+                }
+                None => pb,
+            };
+            let lb = pb.ln(); let lt = pt.ln(); let lu = put.ln();
+            lp_bi += lb; lp_tri += lt; lp_uni += lu;
+            if i == 0 { first = lb; }
+            if n > 1 {
+                if i == 0 { min_lp = lb; } else if lb < min_lp { min_lp = lb; }
+            } else { min_lp = lb; }
+            if self.wbi_count(p1, t) > 0 { hit_any = 1.0; }
+        }
+        let lf: f64 = cand_ids.iter().map(|&t| (1.0 + w_uni_at(t)).ln()).sum();
+        [lp_bi, lp_tri, lp_uni, lp_bi - lp_uni, first, min_lp, hit_any, lf]
+    }
+
     fn wbi_count(&self, b: u32, a: u32) -> u32 {
         let key = b * self.n_words + a;
         let (mut lo, mut hi) = (0usize, self.n_wbi as usize);
@@ -922,15 +978,29 @@ pub(crate) fn apply_context(
     let mut scores: Vec<f64> = Vec::with_capacity(idx.len());
     for &i in &idx { scores.push(out[i].cand.score.0 as f64); }
     let top = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let ctx_ids = if cm.dim > 9 {
+        let clean: String = ctx_text.chars().filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c)).collect();
+        Some(model.segment_ids(&clean))
+    } else { None };
     let mut logits: Vec<f64> = Vec::with_capacity(idx.len());
     for (rank, &oi) in idx.iter().enumerate() {
         let sc = &out[oi].cand;
         let n_chars = sc.text.chars().count();
         let cf = model.char_context_features(ctx_text, &sc.text);
-        let x = [rank as f64, scores[rank], scores[rank] - top, n_chars as f64,
-                 if n_chars == 1 { 1.0 } else { 0.0 }, cf[0], cf[1], cf[2], cf[3]];
+        let mut x = [0.0f64; 17];
+        x[0] = rank as f64; x[1] = scores[rank]; x[2] = scores[rank] - top; x[3] = n_chars as f64;
+        x[4] = if n_chars == 1 { 1.0 } else { 0.0 };
+        x[5..9].copy_from_slice(&cf);
+        if cm.dim > 9 {
+            let wf = model.word_context_features_with_ids(ctx_ids.as_deref().unwrap_or(&[]), &sc.text);
+            x[9..17].copy_from_slice(&wf);
+        }
         let mut l = cm.intercept;
-        for d in 0..9 { l += ((x[d] - cm.mean[d]) / cm.scale[d]) * cm.coef[d]; }
+        for d in 0..cm.dim { l += ((x[d] - cm.mean[d]) / cm.scale[d]) * cm.coef[d]; }
+        // 文档/会话缓存：最近前文出现过的多字词（≥2 汉字）优先复用。
+        if cm.cache_bonus > 0.0 && n_chars >= 2 && ctx_text.contains(&sc.text) {
+            l += cm.cache_bonus;
+        }
         logits.push(l);
     }
     let mut best = 0usize;
