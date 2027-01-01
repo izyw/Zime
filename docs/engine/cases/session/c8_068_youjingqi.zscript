@@ -4,7 +4,7 @@
 # user: clean
 T youjingqi
 P +6
-S 0
+S 1
 EXPECT_COMMIT 蚴
 ASSERT_EFFECTS commit
 ASSERT_COMPOSING
