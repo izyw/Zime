@@ -559,7 +559,7 @@ fn main() -> iced::Result {
             cfg.get(&format!("hot_{}_key", act.id), act.default_key)
         };
         println!(
-            "配置：{} schema={} emoji={} layout={} page={} fuzzy={} hot_shot_key={} hot_trad_key={} hot_ascii_key={} hot_full_key={} hot_punct_key={} hot_bar_key={} hot_settings_key={} hot_voice_key={} theme={} fontsize={} fontweight={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} bar_auto_hide={} bar_hide_secs={} bar_hide_fullscreen={} ascii={} full={} punct={} trad={} welcome={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={} update_url={} predict={} undo_backspace={}",
+            "配置：{} schema={} emoji={} layout={} page={} fuzzy={} hot_shot_key={} hot_trad_key={} hot_ascii_key={} hot_full_key={} hot_punct_key={} hot_bar_key={} hot_settings_key={} hot_voice_key={} theme={} fontsize={} fontweight={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} bar_auto_hide={} bar_hide_secs={} bar_hide_fullscreen={} bar_compact={} ascii={} full={} punct={} trad={} welcome={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={} update_url={} predict={} undo_backspace={}",
             config_path().display(),
             cfg.schema(),
             cfg.emoji() as u8,
@@ -587,6 +587,7 @@ fn main() -> iced::Result {
             cfg.bar_auto_hide() as u8,
             cfg.bar_hide_secs(),
             cfg.bar_hide_fullscreen() as u8,
+            cfg.flag("bar_compact", true) as u8,
             cfg.flag("ascii", false) as u8,
             cfg.flag("full", false) as u8,
             cfg.flag("punct", false) as u8,
@@ -810,6 +811,8 @@ struct Draft {
     bar_show: Vec<String>,
     /// 前台为全屏应用（游戏 / 全屏视频 / 演示）时是否暂不显示状态栏（默认开）
     bar_hide_fullscreen: bool,
+    /// 状态栏紧凑模式（默认开）：平时只显示图标 + 中/英 + ⋯，悬停展开全部按钮
+    bar_compact: bool,
     /// [voice] 云端自备识别：provider（none/openai）、接口地址、模型名
     voice_provider: String,
     voice_base_url: String,
@@ -1317,6 +1320,8 @@ enum Message {
     CfgIoDone(String),
     /// 状态栏全屏避让开关
     BarHideFullscreen(bool),
+    /// 状态栏紧凑模式（走草稿，点「应用」生效）
+    BarCompact(bool),
     /// 开机自启开关（走草稿，点「应用」生效）
     Autostart(bool),
     /// 启动后自动在后台检查更新（走草稿，点「应用」生效）
@@ -1400,6 +1405,7 @@ impl Draft {
             bar_hide_secs: c.bar_hide_secs().to_string(),
             bar_show: c.bar_show().split(',').map(|x| x.to_string()).collect(),
             bar_hide_fullscreen: c.bar_hide_fullscreen(),
+            bar_compact: c.flag("bar_compact", true),
             voice_provider: match c.get("voice_provider", "none").as_str() {
                 "openai" => "openai",
                 _ => "none",
@@ -1455,6 +1461,7 @@ impl Draft {
             bar_hide_secs: "60".to_string(),
             bar_show: BAR_SHOW_ITEMS.iter().map(|(id, _)| id.to_string()).collect(),
             bar_hide_fullscreen: true,
+            bar_compact: true,
             voice_provider: "none".to_string(),
             voice_base_url: String::new(),
             voice_model: String::new(),
@@ -1702,6 +1709,7 @@ impl App {
                 self.draft.bar_hide_secs = d.bar_hide_secs;
                 self.draft.bar_show = d.bar_show;
                 self.draft.bar_hide_fullscreen = d.bar_hide_fullscreen;
+                self.draft.bar_compact = d.bar_compact;
             }
             CardKind::Schema => self.draft.schema = d.schema,
             CardKind::Fuzzy => self.draft.fuzzy = d.fuzzy,
@@ -1917,6 +1925,9 @@ impl App {
         }
         if d.bar_hide_fullscreen != s.bar_hide_fullscreen {
             changes.push(("bar_hide_fullscreen".into(), (d.bar_hide_fullscreen as u8).to_string()));
+        }
+        if d.bar_compact != s.bar_compact {
+            changes.push(("bar_compact".into(), (d.bar_compact as u8).to_string()));
         }
         if d.bar_show != s.bar_show {
             changes.push(("bar_show".into(), canon_bar_show(&d.bar_show.join(","))));
@@ -2317,6 +2328,7 @@ impl App {
             }
             Message::BarAutoHide(on) => self.draft.bar_auto_hide = on,
             Message::BarHideFullscreen(on) => self.draft.bar_hide_fullscreen = on,
+            Message::BarCompact(on) => self.draft.bar_compact = on,
             Message::Autostart(on) => self.draft.autostart = on,
             Message::UpdateAuto(on) => self.draft.update_auto = on,
             Message::Predict(on) => self.draft.predict = on,
@@ -5182,6 +5194,22 @@ impl App {
             }
             btn_rows.push(r.into());
         }
+        let compact = row![
+            column![
+                text("紧凑模式（悬停展开）").size(14).color(u.txt),
+                text("平时只显示输入法图标、中/英状态和「⋯」，鼠标悬停展开全部按钮；移出后自动收起。")
+                    .size(12)
+                    .color(u.muted),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            toggler(self.draft.bar_compact)
+                .size(22.0)
+                .on_toggle(Message::BarCompact)
+                .style(toggler_style),
+        ]
+        .spacing(12)
+        .align_y(iced::Alignment::Center);
         let fullscreen = row![
             column![
                 text("全屏应用时暂不显示状态栏").size(14).color(u.txt),
@@ -5202,10 +5230,11 @@ impl App {
             card_head("状态栏", u, CardKind::StatusBar),
             head,
             input_field("隐藏等待时长", secs.into(), u),
+            compact,
             fullscreen,
             text("状态栏按钮").size(13).color(u.txt),
             column(btn_rows).spacing(6),
-            text("勾选要显示的按钮（至少保留一个）；隐藏按钮不影响对应功能。自动隐藏只看是否在打字：输入时显示，停手到点收起，鼠标停在状态栏上不会收起；关闭后可用热键（默认 Ctrl+Alt+B）手动收起或呼出。全屏避让只对覆盖整个显示器的全屏窗口生效（最大化窗口不触发），默认开启。")
+            text("勾选要显示的按钮（至少保留一个）；隐藏按钮不影响对应功能。自动隐藏只看是否在打字：输入时显示，停手到点收起，鼠标停在状态栏上不会收起；关闭后可用热键（默认 Ctrl+Alt+B）手动收起或呼出。全屏避让只对覆盖整个显示器的全屏窗口生效（最大化窗口不触发），默认开启。紧凑模式下按钮仍在原位置展开，拖动与自动隐藏照常工作。")
                 .size(12)
                 .color(u.muted),
         ]

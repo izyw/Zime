@@ -108,6 +108,8 @@ struct Config {
     bar_hide_secs: u32,
     /// 状态栏：前台为全屏应用（游戏 / 全屏视频 / 演示）时是否暂不显示（默认开）
     bar_hide_fullscreen: bool,
+    /// 状态栏紧凑模式（默认开）：平时只显示图标+中/英+⋯，悬停展开全部按钮
+    bar_compact: bool,
     /// 模糊音规则代码（逗号分隔，细粒度：zh-z,ch-c,...；兼容旧档位 zcs,nl,fh,ng）
     fuzzy: String,
     /// 全局快捷键：每项一个开关 + 一个键位（规范写法，见 hotkey::parse）；
@@ -203,6 +205,7 @@ impl Default for Config {
             bar_auto_hide: true,
             bar_hide_secs: bar::HIDE_SECS_DEFAULT,
             bar_hide_fullscreen: true,
+            bar_compact: true,
             fuzzy: String::new(),
             hot_on: std::array::from_fn(|i| hotkey::ACTS[i].default_on),
             hot_key: std::array::from_fn(|i| hotkey::ACTS[i].default_key.to_string()),
@@ -324,6 +327,8 @@ fn load_config_exact() -> Arc<Config> {
                 }
             } else if let Some(v) = line.strip_prefix("bar_hide_fullscreen=") {
                 c.bar_hide_fullscreen = truthy(v);
+            } else if let Some(v) = line.strip_prefix("bar_compact=") {
+                c.bar_compact = truthy(v);
             } else if let Some(v) = line.strip_prefix("fuzzy=") {
                 c.fuzzy = v.trim().to_string();
             } else if let Some((k, v)) = line.strip_prefix("hot_").and_then(|r| r.split_once('=')) {
@@ -539,6 +544,7 @@ fn apply_style(c: &Config) {
     bar::set_auto_hide(c.bar_auto_hide, c.bar_hide_secs);
     // 全屏应用时暂不显示状态栏（默认开）
     bar::set_hide_fullscreen(c.bar_hide_fullscreen);
+    bar::set_compact(c.bar_compact);
 }
 
 /// 原子写文件：先写同目录临时文件，再 rename 覆盖目标；失败时清理临时文件。
@@ -575,7 +581,7 @@ fn save_config(c: &Config) -> std::io::Result<()> {
     atomic_write(
         &p,
         format!(
-            "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nbar_auto_hide={}\nbar_hide_secs={}\nbar_show={}\nbar_hide_fullscreen={}\nfuzzy={}\n{}theme={}\ncand_opacity={}\ncand_shadow={}\nfontsize={}\nfontweight={}\nfont_cn={}\nfont_py={}\ncand_bg={}\ncand_text={}\ncand_hl={}\ncand_style={}\nsingle_py={}\nsel_fill={}\nsym_mid={}\npunct_map={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\nim_hot={}\nupdate_auto={}\npredict={}\nundo_backspace={}\nvoice_warmup={}\nvoice_idle_secs={}\n",
+            "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nbar_auto_hide={}\nbar_hide_secs={}\nbar_show={}\nbar_hide_fullscreen={}\nbar_compact={}\nfuzzy={}\n{}theme={}\ncand_opacity={}\ncand_shadow={}\nfontsize={}\nfontweight={}\nfont_cn={}\nfont_py={}\ncand_bg={}\ncand_text={}\ncand_hl={}\ncand_style={}\nsingle_py={}\nsel_fill={}\nsym_mid={}\npunct_map={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\nim_hot={}\nupdate_auto={}\npredict={}\nundo_backspace={}\nvoice_warmup={}\nvoice_idle_secs={}\n",
             c.schema,
             c.emoji as u8,
             0u8, // ascii 是会话态，不落盘（始终写 0）
@@ -590,6 +596,7 @@ fn save_config(c: &Config) -> std::io::Result<()> {
             c.bar_hide_secs,
             c.bar_show,
             c.bar_hide_fullscreen as u8,
+            c.bar_compact as u8,
             c.fuzzy,
             hots,
             c.theme,
@@ -7838,7 +7845,7 @@ fn handle_line(line: &str) -> (String, bool) {
             }
             (
                 format!(
-                    "CONF schema={} emoji={} layout={} page={} fuzzy={} theme={} cand_opacity={} cand_shadow={} fontsize={} fontweight={} font_cn={} font_py={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} punct_map={} bar_auto_hide={} bar_hide_secs={} bar_show={} bar_hide_fullscreen={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={}{} update_url={} update_auto={} predict={} undo_backspace={} voice_warmup={} voice_idle_secs={}\n",
+                    "CONF schema={} emoji={} layout={} page={} fuzzy={} theme={} cand_opacity={} cand_shadow={} fontsize={} fontweight={} font_cn={} font_py={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} punct_map={} bar_auto_hide={} bar_hide_secs={} bar_show={} bar_hide_fullscreen={} bar_compact={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={}{} update_url={} update_auto={} predict={} undo_backspace={} voice_warmup={} voice_idle_secs={}\n",
                     c.schema,
                     c.emoji as u8,
                     if c.vertical { "vertical" } else { "horizontal" },
@@ -7863,6 +7870,7 @@ fn handle_line(line: &str) -> (String, bool) {
                     c.bar_hide_secs,
                     c.bar_show,
                     c.bar_hide_fullscreen as u8,
+                    c.bar_compact as u8,
                     c.autostart as u8,
                     c.voice_provider,
                     hex_or_dash(&c.voice_base_url),
@@ -8413,6 +8421,19 @@ fn handle_line(line: &str) -> (String, bool) {
                         }
                         None => ("ERR punct_map\n".to_string(), false),
                     }
+                }
+                // SET bar_compact <0|1>：状态栏紧凑模式（悬停展开）→ 立即重排 + 落盘
+                "bar_compact" => {
+                    if val != "0" && val != "1" {
+                        return ("ERR bar_compact\n".to_string(), false);
+                    }
+                    let on = val == "1";
+                    let mut c = load_config();
+                    c.bar_compact = on;
+                    let _ = save_config(&c);
+                    bar::set_compact(on);
+                    log(&format!("SET bar_compact={}", on as u8));
+                    (format!("OK bar_compact {}\n", on as u8), false)
                 }
                 // SET bar_auto_hide <0|1>：停止输入后是否自动隐藏状态栏 → 立即重算计时 + 落盘
                 "bar_auto_hide" => {

@@ -190,6 +190,8 @@ enum Btn {
     Shot,
     Voice,
     Settings,
+    /// 紧凑模式收起态的「⋯」展开入口（点击/悬停展开全部按钮）
+    More,
 }
 
 /// 状态栏按钮定制：位掩码决定显示哪些按钮（默认全部显示）。
@@ -205,6 +207,23 @@ pub const SHOW_ITEMS: [(&str, u32); 7] = [
 ];
 const SHOW_ALL: u32 = 127;
 static SHOW: Mutex<u32> = Mutex::new(SHOW_ALL);
+/// 状态栏紧凑模式（默认开）：平时只显示图标 + 中/英 + ⋯，鼠标悬停展开全部按钮。
+static COMPACT: AtomicBool = AtomicBool::new(true);
+/// 当前是否已悬停展开（仅紧凑模式下有意义）。
+static EXPANDED: AtomicBool = AtomicBool::new(false);
+
+/// 设置紧凑模式（设置页/配置读取时调用）；窗口线程下一拍按新状态重排。
+pub fn set_compact(on: bool) {
+    let changed = COMPACT.swap(on, Ordering::SeqCst) != on;
+    EXPANDED.store(false, Ordering::SeqCst);
+    if changed {
+        if let Some(h) = hwnd() {
+            unsafe {
+                let _ = PostMessageW(Some(h), WM_APP_REFRESH, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
 
 /// 解析按钮显示清单：空串 / `all` = 全部；未知记号忽略；结果至少保留一个按钮。
 /// 返回按固定顺序拼好的规范写法（配置与 CONF 用同一口径）。
@@ -276,6 +295,7 @@ fn btn_shown(b: Btn) -> bool {
         Btn::Shot => 16,
         Btn::Voice => 32,
         Btn::Settings => 64,
+        Btn::More => 0,
     };
     show_mask() & bit != 0
 }
@@ -558,6 +578,30 @@ fn compute_bar(hdc: HDC, _st: &Status) -> BarLayout {
         bottom: btop + bh,
     };
     x += lw + gap;
+    if COMPACT.load(Ordering::SeqCst) && !EXPANDED.load(Ordering::SeqCst) {
+        // 紧凑收起态：图标 + 中/英 + ⋯；其余按钮悬停展开后再显示。
+        let mut btns: Vec<(Btn, RECT)> = Vec::new();
+        let aw = btn_width(hdc, f, "中", "英");
+        btns.push((
+            Btn::Ascii,
+            RECT { left: x, top: btop, right: x + aw, bottom: btop + bh },
+        ));
+        x += aw + gap;
+        let mw = btn_width(hdc, f, "⋯", "⋯");
+        btns.push((
+            Btn::More,
+            RECT { left: x, top: btop, right: x + mw, bottom: btop + bh },
+        ));
+        x += mw;
+        return BarLayout {
+            w: (x + pad).max(pad * 2 + 1),
+            h: hgt,
+            logo,
+            sep_logo: RECT::default(),
+            btns,
+            sep: RECT::default(),
+        };
+    }
     // 图标与文字开关组之间的分隔线
     let sl = x + sc(T::SEP_M);
     let sep_logo = RECT {
@@ -772,6 +816,7 @@ unsafe fn paint(h: HWND, dc: HDC) {
             Btn::Shot => false,
             Btn::Voice => von,
             Btn::Settings => false,
+            Btn::More => false,
         };
         // 文字开关：默认组合（中文/半角/中文标点/简体）用深墨字，非默认状态（英文/全角/
         // 英文标点/繁体）才用朱砂红；右侧图标按钮保持「激活朱砂、悬停/按下深墨、常态次墨」
@@ -784,14 +829,16 @@ unsafe fn paint(h: HWND, dc: HDC) {
             t.ink2
         };
         match b {
-            Btn::Ascii | Btn::Full | Btn::Punct | Btn::Trad => {
+            Btn::Ascii | Btn::Full | Btn::Punct | Btn::Trad | Btn::More => {
                 let idx = match b {
                     Btn::Ascii => 0,
                     Btn::Full => 1,
                     Btn::Punct => 2,
-                    _ => 3,
+                    Btn::Trad => 3,
+                    Btn::More => 4,
+                    _ => 0,
                 };
-                let txt = label(idx, &st);
+                let txt = if matches!(b, Btn::More) { "⋯" } else { label(idx, &st) };
                 let mut tr = *r;
                 // 汉字 / 标点用 DirectWrite 居中抗锯齿绘制；失败退回 GDI
                 if !crate::emojitext::draw_center(dc, txt, tr, fpx, T::FONT_W, col) {
@@ -1306,6 +1353,10 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 move_window(raw_nx, raw_ny);
                 return LRESULT(0);
             }
+            if COMPACT.load(Ordering::SeqCst) && !EXPANDED.load(Ordering::SeqCst) {
+                EXPANDED.store(true, Ordering::SeqCst);
+                let _ = PostMessageW(Some(h), WM_APP_REFRESH, WPARAM(0), LPARAM(0));
+            }
             let zone = zone_at(x);
             let (changed, tracking) = GEO.with(|g| {
                 let mut c = g.borrow_mut();
@@ -1342,6 +1393,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 c.hover = Zone::None;
                 c.pressed = Zone::None;
             });
+            if COMPACT.load(Ordering::SeqCst) && EXPANDED.swap(false, Ordering::SeqCst) {
+                let _ = PostMessageW(Some(h), WM_APP_REFRESH, WPARAM(0), LPARAM(0));
+            }
             tip_hide(h);
             let _ = InvalidateRect(Some(h), None, false);
             // 鼠标悬停期间到期的自动隐藏被推迟了：离开后按剩余时间（或立即）收起
@@ -1427,14 +1481,25 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 popup_menu(h, lparam);
                 return LRESULT(0);
             }
-            let which = match zone {
-                Zone::Btn(0) => Some(Toggle::Ascii),
-                Zone::Btn(1) => Some(Toggle::Full),
-                Zone::Btn(2) => Some(Toggle::Punct),
-                Zone::Btn(3) => Some(Toggle::Trad),
-                Zone::Btn(4) => Some(Toggle::Shot),
-                Zone::Btn(5) => Some(Toggle::Voice),
-                Zone::Btn(6) => Some(Toggle::Settings),
+            let clicked_btn = match zone {
+                Zone::Btn(i) => layout_now().btns.get(i).map(|(b, _)| *b),
+                _ => None,
+            };
+            if matches!(clicked_btn, Some(Btn::More)) {
+                if COMPACT.load(Ordering::SeqCst) && !EXPANDED.load(Ordering::SeqCst) {
+                    EXPANDED.store(true, Ordering::SeqCst);
+                    let _ = PostMessageW(Some(h), WM_APP_REFRESH, WPARAM(0), LPARAM(0));
+                }
+                return LRESULT(0);
+            }
+            let which = match clicked_btn {
+                Some(Btn::Ascii) => Some(Toggle::Ascii),
+                Some(Btn::Full) => Some(Toggle::Full),
+                Some(Btn::Punct) => Some(Toggle::Punct),
+                Some(Btn::Trad) => Some(Toggle::Trad),
+                Some(Btn::Shot) => Some(Toggle::Shot),
+                Some(Btn::Voice) => Some(Toggle::Voice),
+                Some(Btn::Settings) => Some(Toggle::Settings),
                 _ => None,
             };
             if let Some(t) = which {
