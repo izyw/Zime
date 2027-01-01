@@ -799,10 +799,12 @@ pub fn create_shortcut(
     Ok(())
 }
 
-/// 让正在运行的服务进程优雅退出（管道 SHUTDOWN；连不上就按映像名强杀）。
+/// 让正在运行的服务进程优雅退出（管道 SHUTDOWN）。
+/// 不再用 taskkill /F 按映像名强杀兜底：强制终止进程是杀软行为检测的典型触发动作，
+/// 且无差别强杀可能误伤用户手动启动的开发版服务。正常路径下 SHUTDOWN 必然回 BYE；
+/// 连不上管道基本等于服务没在跑，直接返回（原强杀分支仅在旧版服务卡死时才触发）。
 pub fn stop_server() {
     use std::io::{BufRead, BufReader, Write};
-    let mut stopped = false;
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -811,14 +813,7 @@ pub fn stop_server() {
         let _ = f.write_all(b"SHUTDOWN\n");
         let mut line = String::new();
         let _ = BufReader::new(f).read_line(&mut line);
-        stopped = line.starts_with("BYE");
-    }
-    if !stopped {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/IM", "zime-server.exe", "/F"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        let _stopped = line.starts_with("BYE");
     }
     std::thread::sleep(std::time::Duration::from_millis(150));
 }

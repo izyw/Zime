@@ -673,8 +673,8 @@ unsafe extern "system" fn sink_wndproc(
         let sp = with_host(|h| h.spelling.clone());
         let has_comp = with_host(|h| h.composition.is_some());
         log(&format!(
-            "  shift-surface: raw={:?} ctx={} comp={}",
-            sp,
+            "  shift-surface: len={} ctx={} comp={}",
+            sp.len(),
             ctx.is_some(),
             has_comp
         ));
@@ -808,6 +808,109 @@ fn modifier_down() -> bool {
         }
     }
     false
+}
+
+// ---------------------------------------------------------------------------
+// Shift 单击识别（TSF 内部）：替代旧的全局低级键盘钩子。
+// 全局 WH_KEYBOARD_LL 钩子是键盘记录器与木马的标配形态，未签名常驻会触发卡巴斯基
+// 等杀软的行为检测（PDM:Trojan.Win32.Generic）。改由探针在 TSF 按键事件里自己识别：
+// 按下/松开只在本线程记时间戳，松开时判定「单击」后由 handle_shift_tap 上屏拼写并
+// 通知服务端切换中/英。代价：只有 Zime 输入法激活（正聚焦文本框）时单击 Shift 才
+// 切换，桌面等非文本焦点处不触发。
+// ---------------------------------------------------------------------------
+
+/// 单击 Shift（按下到松开期间没按过其它键、持续不超过该时长）切换中/英文。
+const SHIFT_TAP_MAX_MS: u64 = 600;
+
+#[derive(Default)]
+struct ShiftTapProbe {
+    /// bit0 = 左 Shift（或通用 VK_SHIFT 0x10），bit1 = 右 Shift
+    mask: u32,
+    /// 本轮 Shift 期间按过别的键 / 同时按着 Ctrl·Alt·Win（组合键，不算单击）
+    used: bool,
+    down_ms: u64,
+}
+
+thread_local! {
+    /// 本线程（TSF 线程）的 Shift 单击判定状态机。
+    static SHIFT_TAP_PROBE: RefCell<ShiftTapProbe> = RefCell::new(ShiftTapProbe::default());
+}
+
+fn is_shift_vk(vk: u32) -> bool {
+    matches!(vk, 0x10 | 0xA0 | 0xA1)
+}
+
+/// Shift 按下：记下起始时刻（与修饰键同时按下则本轮作废）。TSF 可能对同一次按下
+/// 先后调 OnTestKeyDown 与 OnKeyDown：重复调用只刷新时刻、保留 used 判定，幂等。
+fn shift_probe_down(right: bool) {
+    let bit: u32 = if right { 2 } else { 1 };
+    let mods_held = unsafe {
+        (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0
+            || (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0
+            || (GetKeyState(0x5B) as u16 & 0x8000) != 0
+            || (GetKeyState(0x5C) as u16 & 0x8000) != 0
+    };
+    let now = tick_ms();
+    SHIFT_TAP_PROBE.with(|c| {
+        let mut s = c.borrow_mut();
+        let old = s.mask;
+        s.mask |= bit;
+        if old == 0 {
+            s.used = mods_held;
+        }
+        s.down_ms = now;
+    });
+}
+
+/// 非 Shift 键按下（Shift 按着时）：本轮按组合键用，不算单击。
+fn shift_probe_other_key() {
+    SHIFT_TAP_PROBE.with(|c| {
+        let mut s = c.borrow_mut();
+        if s.mask != 0 {
+            s.used = true;
+        }
+    });
+}
+
+/// Shift 松开结算：返回 true 表示「单击 Shift」成立。
+/// 松开必须配对本侧按下：锁屏/睡眠唤醒可能只收到孤立松开，只清状态、不触发。
+fn shift_probe_up(right: bool) -> bool {
+    let bit: u32 = if right { 2 } else { 1 };
+    SHIFT_TAP_PROBE.with(|c| {
+        let mut s = c.borrow_mut();
+        let old = s.mask;
+        s.mask &= !bit;
+        if old & !bit != 0 {
+            return false; // 另一个 Shift 还按着，等它松开再结算
+        }
+        s.mask = 0;
+        let used = s.used;
+        s.used = true;
+        let paired = old & bit != 0;
+        let dur = tick_ms().wrapping_sub(s.down_ms);
+        paired && !used && dur <= SHIFT_TAP_MAX_MS
+    })
+}
+
+/// 识别到 Shift 单击：组合中把当前拼音原串作为英文上屏并结束组合（与旧服务端
+/// WM_ZIME_SHIFT_SURF 路径同效，只是改由探针本地完成），然后通知服务端切英文模式；
+/// 无组合时只通知服务端切换中/英。日志只记长度，不记拼写原文。
+fn handle_shift_tap(context: Option<ITfContext>) {
+    let spelling = with_host(|h| h.spelling.clone());
+    let composing = !spelling.is_empty();
+    if composing {
+        // 优先用本次事件的上下文；拿不到时用已缓存的最近上下文（OnTestKeyDown 已存入 Host）
+        let ctx = context.or_else(|| with_host(|h| h.context.clone()));
+        if let Some(ctx) = &ctx {
+            request_edit(ctx, Action::Commit(spelling.clone()));
+        }
+    }
+    log(&format!(
+        "  shift-tap composing={} len={}",
+        composing as u8,
+        spelling.len()
+    ));
+    let _ = server_request(&format!("SHIFTTAP {}\n", composing as u8));
 }
 
 // ---------------------------------------------------------------------------
@@ -2761,7 +2864,7 @@ fn do_edit(action: &Action, ec: u32) -> Result<()> {
                 log(&format!("  ctxpred n={}", preds.len()));
             }
             let w = wide(&spelling);
-            log(&format!("  Update spelling={:?} len={}", spelling, w.len()));
+            log(&format!("  Update len={}", w.len()));
             let prof = prof_on();
             let t_start = std::time::Instant::now();
             let t_settext: std::time::Instant;
@@ -3546,7 +3649,7 @@ fn resolve_commit(context: ITfContext, index: usize) -> Trans {
 fn apply_commit(context: &ITfContext, res: Trans) {
     match res {
         Trans::Enter(code) => {
-            log(&format!("  Enter panel spelling={:?}", code));
+            log(&format!("  Enter panel len={}", code.len()));
             with_host(|host| {
                 host.context = Some(context.clone());
                 host.spelling = code;
@@ -3960,8 +4063,8 @@ impl ITfCompositionSink_Impl for ZimeService_Impl {
         });
         if !orphan.is_empty() {
             log(&format!(
-                "OnCompositionTerminated: external, orphan spelling={:?}",
-                orphan
+                "OnCompositionTerminated: external, orphan len={}",
+                orphan.len()
             ));
         } else if kept.is_empty() {
             log("OnCompositionTerminated");
@@ -4000,6 +4103,13 @@ impl ITfKeyEventSink_Impl for ZimeService_Impl {
             with_host(|host| host.context = Some(c.clone()));
         }
         let vk = wparam.0 as u32;
+        // Shift 单击识别（TSF 内部版）：Shift 本身 wants_key=false 会放行，但 TSF 仍先调
+        // 本回调，借此记按下时刻；松开在 OnKeyUp/OnTestKeyUp 结算。其它键按下打断本轮。
+        if is_shift_vk(vk) {
+            shift_probe_down(vk == 0xA1);
+        } else {
+            shift_probe_other_key();
+        }
         // 成对符号中间粘贴：按住 Ctrl/Shift 的组合键 wants_key 会放行给宿主、不走 OnKeyDown，
         // 在按键前记下光标快照并启动粘贴监视；其它任何按键一律取消未完成的粘贴监视。
         match paste_gesture(vk) {
@@ -4016,11 +4126,21 @@ impl ITfKeyEventSink_Impl for ZimeService_Impl {
         Ok(BOOL(want as i32))
     }
 
-    fn OnTestKeyUp(&self, _pic: Ref<ITfContext>, _wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
+    fn OnTestKeyUp(&self, pic: Ref<ITfContext>, wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
+        let vk = wparam.0 as u32;
+        if is_shift_vk(vk) && shift_probe_up(vk == 0xA1) {
+            let ctx: Option<ITfContext> = pic.ok().ok().cloned();
+            handle_shift_tap(ctx);
+        }
         Ok(BOOL(0))
     }
 
-    fn OnKeyUp(&self, _pic: Ref<ITfContext>, _wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
+    fn OnKeyUp(&self, pic: Ref<ITfContext>, wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
+        let vk = wparam.0 as u32;
+        if is_shift_vk(vk) && shift_probe_up(vk == 0xA1) {
+            let ctx: Option<ITfContext> = pic.ok().ok().cloned();
+            handle_shift_tap(ctx);
+        }
         Ok(BOOL(0))
     }
 
@@ -4034,6 +4154,14 @@ impl ITfKeyEventSink_Impl for ZimeService_Impl {
             return Ok(BOOL(0));
         };
         let vk = wparam.0 as u32;
+        // Shift 单击识别（TSF 内部版）第二处落点：部分宿主（实测新记事本）不调
+        // OnTestKeyDown，Shift 按下只能在这里看到；TSF 也可能两个回调都调，重复
+        // shift_probe_down 幂等（只刷新时刻、不重置 used）。Shift 本身仍放行（want=false）。
+        if is_shift_vk(vk) {
+            shift_probe_down(vk == 0xA1);
+        } else {
+            shift_probe_other_key();
+        }
         // 成对符号中间粘贴：Ctrl+V / Shift+Insert 会被 wants_key 放行（want=false），必须在放行前
         // 识别手势并启动粘贴监视。OnTestKeyDown 在部分宿主（实测 Win11 记事本）不被调用，只能靠这里；
         // 其它按键一律取消未完成的粘贴监视。
@@ -4211,7 +4339,7 @@ impl ITfKeyEventSink_Impl for ZimeService_Impl {
                     host.context = Some(context.clone());
                     host.spelling.clone()
                 });
-                log(&format!("  Enter commit spelling={:?}", text));
+                log(&format!("  Enter commit len={}", text.len()));
                 if !text.is_empty() {
                     request_edit(context, Action::Commit(text));
                 }

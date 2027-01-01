@@ -5057,47 +5057,28 @@ fn hotkey_action(idx: usize) {
     }
 }
 
-/// 单击（不按其它键）Shift 切换中/英文：由热键线程的低级键盘钩子识别后丢到独立线程执行。
-/// 若当前有组合拼写（正在打拼音）：把拼音原文作为英文直接上屏，并切到英文模式（后续字母直通）；
-/// 没有组合拼写时就是普通的中/英切换。
-fn shift_toggle_ascii() {
-    let kb_flags = hotkey::last_shift_tap_flags();
-    let raw = LAST_RAW.lock().map(|g| g.clone()).unwrap_or_else(|_| empty_shared());
+/// 处理探针发来的 SHIFTTAP <0|1>（探针在 TSF 按键事件里识别到的 Shift 单击，
+/// 1 = 当时正在组合、拼写已由探针本地原样上屏）。
+/// Shift 识别已从服务端的全局 WH_KEYBOARD_LL 钩子搬到探针内部（OnTestKeyDown/
+/// OnKeyDown 记按下、OnKeyUp/OnTestKeyUp 结算），服务端只切会话态，与原来
+/// shift_toggle_ascii 的状态切换部分等价；探针已上屏时这里只清服务端组合痕迹。
+fn shift_apply_from_probe(composing: bool) {
     let mut st = status_now();
-    if !raw.is_empty() {
-        let sink = {
-            let s = LAST_SINK.load(Ordering::SeqCst);
-            if s != 0 { s } else { VOICE_SINK.load(Ordering::SeqCst) }
-        };
-        let posted = sink != 0
-            && unsafe {
-                windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    Some(windows::Win32::Foundation::HWND(sink as *mut core::ffi::c_void)),
-                    WM_ZIME_SHIFT_SURF,
-                    windows::Win32::Foundation::WPARAM(0),
-                    windows::Win32::Foundation::LPARAM(0),
-                )
-                .is_ok()
-            };
-        if posted {
-            if let Ok(mut g) = LAST_RAW.lock() {
-                *g = empty_shared();
-            }
-            if let Ok(mut g) = LAST_SPELLING.lock() {
-                *g = empty_shared();
-            }
-            if let Ok(mut g) = LAST_EFF.lock() {
-                *g = (empty_shared(), empty_shared());
-            }
-        }
+    if composing {
         st.ascii = true;
-        log(&format!(
-            "SHIFT tap composing raw={:?} sink={} posted={} -> ascii=1 flags=0x{:X}",
-            raw, sink, posted as u8, kb_flags
-        ));
+        if let Ok(mut g) = LAST_RAW.lock() {
+            *g = empty_shared();
+        }
+        if let Ok(mut g) = LAST_SPELLING.lock() {
+            *g = empty_shared();
+        }
+        if let Ok(mut g) = LAST_EFF.lock() {
+            *g = (empty_shared(), empty_shared());
+        }
+        log("SHIFT tap composing -> ascii=1 (probe surfaced spelling)");
     } else {
         st.ascii = !st.ascii;
-        log(&format!("SHIFT tap ascii={} flags=0x{:X}", st.ascii as u8, kb_flags));
+        log(&format!("SHIFT tap ascii={}", st.ascii as u8));
     }
     apply_status(st);
     bar_set(st);
@@ -8664,6 +8645,13 @@ fn handle_line(line: &str) -> (String, bool) {
                 }
             }
         }
+        // SHIFTTAP <0|1>：探针在 TSF 按键事件里识别到的 Shift 单击（1=当时正在组合，
+        // 拼写已由探针本地原样上屏）→ 切会话态（组合时强制英文，否则翻转中/英）
+        "SHIFTTAP" => {
+            let composing = it.next().unwrap_or("0") != "0";
+            shift_apply_from_probe(composing);
+            ("OK shift\n".to_string(), false)
+        }
         "SHUTDOWN" => ("BYE\n".to_string(), true),
         _ => ("ERR unknown\n".to_string(), false),
     }
@@ -8931,7 +8919,7 @@ fn main() {
         .spawn(ime_watcher);
     {
         let c = load_config();
-        hotkey::start(hotkey_action, shift_toggle_ascii);
+        hotkey::start(hotkey_action);
         let _ = apply_hotkeys(&c);
     }
     init_engine();
