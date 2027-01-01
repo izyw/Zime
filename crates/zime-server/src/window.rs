@@ -35,7 +35,7 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateRoundRectRgn,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetMonitorInfoW,
-    GetTextExtentPoint32W, InvalidateRect, MonitorFromPoint, ReleaseDC, SelectObject, SetBkMode,
+    GetTextExtentPoint32W, InvalidateRect, MonitorFromPoint, Polygon, ReleaseDC, SelectObject, SetBkMode,
     SetTextColor, SetWindowRgn, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO,
     BITMAPINFOHEADER, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
     DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
@@ -1961,6 +1961,8 @@ thread_local! {
     static VIEW: Cell<(i32, i32, i32, i32)> = const { Cell::new((0, 0, 0, 0)) };
     /// 当前整窗不透明度（0..255，已经过用户不透明度换算）
     static CUR_ALPHA: Cell<u8> = const { Cell::new(255) };
+    /// 候选窗指向小三角：(是否在光标上方 → 三角画在窗底朝下, 三角中心 x（窗内坐标）)
+    static ARROW_INFO: RefCell<Option<(bool, i32)>> = const { RefCell::new(None) };
 }
 
 /// 确保后缓冲至少能放下 `w×hgt`（只增不缩，避免尺寸来回变时反复建位图）。
@@ -2168,6 +2170,34 @@ fn paint(dc: HDC, w: i32, hgt: i32) {
             bottom: wh_win,
         };
         round_stroke(dc, r, sc(T::WIN_RADIUS), 4, t.border, t.surface);
+    }
+
+    // 指向光标的小三角（窗内留白内的实心小三角；高对比/无动画不影响）
+    if let Some((above, ax)) = ARROW_INFO.with(|c| *c.borrow()) {
+        let half = sc(4);
+        let hgt_tri = sc(4);
+        let pts = if above {
+            // 候选窗在光标上方：底边朝下指向光标
+            [
+                POINT { x: ax, y: hgt - sc(1) },
+                POINT { x: ax - half, y: hgt - sc(1) - hgt_tri },
+                POINT { x: ax + half, y: hgt - sc(1) - hgt_tri },
+            ]
+        } else {
+            // 候选窗在光标下方：顶边朝上指向光标
+            [
+                POINT { x: ax, y: 1 },
+                POINT { x: ax - half, y: 1 + hgt_tri },
+                POINT { x: ax + half, y: 1 + hgt_tri },
+            ]
+        };
+        unsafe {
+            let br = CreateSolidBrush(rgb(t.ink3));
+            let old = SelectObject(dc, HGDIOBJ(br.0));
+            let _ = Polygon(dc, &pts);
+            let _ = SelectObject(dc, old);
+            let _ = DeleteObject(HGDIOBJ(br.0));
+        }
     }
 
     // 组字串 + 光标（双行上沿 / 单行行首 / 面板底栏）
@@ -2748,6 +2778,17 @@ fn refresh_window() {
             ANIM_T0.with(|c| *c.borrow_mut() = None);
             let _ = KillTimer(Some(h), TIMER_SHOW);
         }
+        // 指向光标的小三角：候选窗在光标下方（y≈sy）时画顶部朝上；翻到光标上方时画底部朝下。
+        // 位置取光标/组字串中心并夹在圆角内侧，只画在窗内预留的上下留白里，不改变窗口几何与热区。
+        let above = y < sy - 1;
+        let target_sx = if matches!(st.layout.kind, Kind::Single | Kind::SingleWrap) {
+            st.cx.unwrap_or(st.x)
+        } else {
+            st.x
+        };
+        let half = sc(4);
+        let ax = (target_sx - x).clamp(sc(T::WIN_RADIUS) + half, (w - sc(T::WIN_RADIUS) - half).max(sc(T::WIN_RADIUS) + half));
+        ARROW_INFO.with(|c| *c.borrow_mut() = Some((above, ax)));
         // 1) 整帧离屏渲染：这一步最耗时（文字/图形），期间屏幕上仍是旧画面
         if render_back(w, hgt) {
             opaque_back(w, hgt);
