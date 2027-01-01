@@ -1882,10 +1882,6 @@ fn uia_focused_is_password() -> Option<bool> {
 
 /// 敏感窗口禁用：UIA 判定为密码框；UIA 不可用时浏览器整窗保守跳过；另查 Win32 ES_PASSWORD 样式。
 fn is_sensitive_focus() -> bool {
-    let uia_pw = uia_focused_is_password();
-    if matches!(uia_pw, Some(true)) {
-        return true;
-    }
     // 浏览器：UIA 默认拿不到渲染器内的密码框（默认辅助功能关闭，焦点元素只是 Pane），
     // 无法可靠区分普通框与密码框，MVP 仍然整窗跳过；UIA IsPassword 用于 Office/Win32 等宿主。
     unsafe {
@@ -1932,8 +1928,11 @@ fn is_sensitive_focus() -> bool {
             }
         }
         let style = GetWindowLongPtrW(fg, GWL_STYLE) as u64;
-        style & 0x20 != 0
+        if style & 0x20 != 0 {
+            return true;
+        }
     }
+    matches!(uia_focused_is_password(), Some(true))
 }
 
 fn pred_table() -> Option<Rc<HashMap<String, Vec<(String, String)>>>> {

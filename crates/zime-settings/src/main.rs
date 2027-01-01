@@ -559,7 +559,7 @@ fn main() -> iced::Result {
             cfg.get(&format!("hot_{}_key", act.id), act.default_key)
         };
         println!(
-            "配置：{} schema={} emoji={} layout={} page={} fuzzy={} hot_shot_key={} hot_trad_key={} hot_ascii_key={} hot_full_key={} hot_punct_key={} hot_bar_key={} hot_settings_key={} hot_voice_key={} theme={} fontsize={} fontweight={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} bar_auto_hide={} bar_hide_secs={} bar_hide_fullscreen={} ascii={} full={} punct={} trad={} welcome={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={} update_url={}",
+            "配置：{} schema={} emoji={} layout={} page={} fuzzy={} hot_shot_key={} hot_trad_key={} hot_ascii_key={} hot_full_key={} hot_punct_key={} hot_bar_key={} hot_settings_key={} hot_voice_key={} theme={} fontsize={} fontweight={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} bar_auto_hide={} bar_hide_secs={} bar_hide_fullscreen={} ascii={} full={} punct={} trad={} welcome={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={} update_url={} predict={}",
             config_path().display(),
             cfg.schema(),
             cfg.emoji() as u8,
@@ -604,7 +604,8 @@ fn main() -> iced::Result {
             },
             cfg.flag("learn", true) as u8,
             if cfg.get("syncdir", "").is_empty() { "-".to_string() } else { cfg.get("syncdir", "") },
-            if cfg.get("update_url", "").trim().is_empty() { "-".to_string() } else { redact_url(cfg.get("update_url", "").trim()) }
+            if cfg.get("update_url", "").trim().is_empty() { "-".to_string() } else { redact_url(cfg.get("update_url", "").trim()) },
+            cfg.flag("predict", false) as u8
         );
         return Ok(());
     }
@@ -832,7 +833,7 @@ struct Draft {
     autostart: bool,
     /// 启动后自动在后台检查更新（只拉清单、仅状态栏红点提示，默认开）
     update_auto: bool,
-    /// 空输入高置信联想（实验，默认关）
+    /// 上下文联想（实验，默认关）
     predict: bool,
 }
 

@@ -176,7 +176,7 @@ struct Config {
     /// 启动后自动在后台检查新版本（默认开）：只在状态栏图标上点一个红点，不自动下载；
     /// 检查只读取更新清单，不上传任何本机信息；可在设置里关闭。
     update_auto: bool,
-    /// 空输入高置信联想（实验，默认关）：config 开关，探针读取后决定是否查表展示。
+    /// 上下文联想（实验，默认关）：输入拼音时探针查 predict.tsv，把预测词注入/提前到候选栏。
     predict: bool,
 }
 
@@ -7131,34 +7131,6 @@ fn handle_line(line: &str) -> (String, bool) {
                 None => ("ERR badarg\n".to_string(), false),
             }
         }
-        // PRED <x> <y> <sink> <hexword>...：空拼音联想展示（探针侧算好候选，服务只负责画窗）
-        "PRED" => {
-            let raw_x: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-            let raw_y: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-            let sink: isize = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-            let mut words: Vec<String> = Vec::new();
-            while let Some(h) = it.next() {
-                if let Some(w) = hex_decode(h) {
-                    if !w.is_empty() {
-                        words.push(w);
-                    }
-                }
-            }
-            if words.is_empty() {
-                ("OK pred 0\n".to_string(), false)
-            } else {
-                if sink != 0 {
-                    LAST_SINK.store(sink, Ordering::SeqCst);
-                }
-                let (x, y) = sane_cand_pos(raw_x, raw_y);
-                let n = words.len();
-                log(&format!("PRED n={} sink={} first={:?}", n, sink, words.first().map(|s| s.as_str()).unwrap_or("")));
-                window::show(Arc::from(""), Arc::new(words), x, y, None, 0, true, sink);
-                bar_set(cached_status());
-                bar::note_input();
-                (format!("OK pred {}\n", n), false)
-            }
-        }
         // FLIP <+1|-1>：翻页并更新候选窗 → LIST <n> <hex1> ...
         "FLIP" => {
             let t_all = std::time::Instant::now();
@@ -7997,7 +7969,7 @@ fn handle_line(line: &str) -> (String, bool) {
                     }
                     None => ("ERR bar_show\n".to_string(), false),
                 },
-                // SET predict <0|1>：空输入高置信联想（实验）→ 落盘；探针读取 config.ini 生效
+                // SET predict <0|1>：上下文联想（实验）→ 落盘；探针读取 config.ini 生效
                 "predict" => {
                     let on = truthy(val);
                     let mut c = load_config();
