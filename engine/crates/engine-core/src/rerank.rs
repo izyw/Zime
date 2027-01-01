@@ -963,6 +963,26 @@ fn try_inject_slot(
     out.insert(0, sc);
 }
 
+/// 计算单个候选在上下文 v2 模型下的 logit（无上下文/无模型返回 0）。
+pub(crate) fn context_logit_one(model: &RerankModel, ctx_text: &str, text: &str, score: f64, rank: usize, top: f64) -> f64 {
+    let Some(cm) = &model.ctx else { return 0.0; };
+    if !ctx_text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) { return 0.0; }
+    let n_chars = text.chars().count();
+    let cf = model.char_context_features(ctx_text, text);
+    let mut x = [0.0f64; 17];
+    x[0] = rank as f64; x[1] = score; x[2] = score - top; x[3] = n_chars as f64;
+    x[4] = if n_chars == 1 { 1.0 } else { 0.0 };
+    x[5..9].copy_from_slice(&cf);
+    if cm.dim > 9 {
+        let wf = model.word_context_features(ctx_text, text);
+        x[9..17].copy_from_slice(&wf);
+    }
+    let mut l = cm.intercept;
+    for d in 0..cm.dim { l += ((x[d] - cm.mean[d]) / cm.scale[d]) * cm.coef[d]; }
+    if cm.cache_bonus > 0.0 && n_chars >= 2 && ctx_text.contains(text) { l += cm.cache_bonus; }
+    l
+}
+
 pub(crate) fn apply_context(
     model: &RerankModel,
     out: &mut Vec<ScoredCandidate>,

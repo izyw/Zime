@@ -968,6 +968,7 @@ fn correction_candidates(
     context: &ExternalContext,
     ctx_text: &str,
     allow_valid: bool,
+    selected_alt: Option<&mut Option<String>>,
 ) -> Vec<ScoredCandidate> {
     if schema.info.codec != CodecKind::Full
         || raw.len() < 3
@@ -1032,6 +1033,7 @@ fn correction_candidates(
     let Some((_, alt)) = best else {
         return Vec::new();
     };
+    if let Some(slot_out) = selected_alt { *slot_out = Some(alt.clone()); }
     let candidates = best_cands;
     let alt_len = alt.len() as u32;
     let raw_len = raw.len() as u32;
@@ -1460,7 +1462,7 @@ pub(crate) fn generate(
             // 纠错（P2 C6）：简拼也未命中的非法拼写兜底纠正手误（仅在 `correction` 开启时）。
             if opts.correction {
                 let corrected = crate::prof::timed(crate::prof::STAGE_TRANSLATE, || {
-                    correction_candidates(ws, schema, raw, opts, user, fuzzy, context, ctx_text, false)
+                    correction_candidates(ws, schema, raw, opts, user, fuzzy, context, ctx_text, false, None)
                 });
                 if !corrected.is_empty() {
                     let mut combined = if phrase_cands.is_empty() {
@@ -1656,8 +1658,9 @@ pub(crate) fn generate(
             .collect();
         let top_now = fulls.iter().map(|x| x.1).max();
         if top_now.map_or(true, |t| t <= 0) {
+            let mut sel_alt: Option<String> = None;
             let corrected = crate::prof::timed(crate::prof::STAGE_TRANSLATE, || {
-                correction_candidates(ws, schema, raw, opts, user, fuzzy, context, ctx_text, true)
+                correction_candidates(ws, schema, raw, opts, user, fuzzy, context, ctx_text, true, Some(&mut sel_alt))
             });
             if !corrected.is_empty() {
                 let mut good: Vec<ScoredCandidate> = corrected.into_iter()
@@ -1665,7 +1668,33 @@ pub(crate) fn generate(
                         && sc.raw_end == raw.len() as u32 && sc.cand.score.0 >= 4 * crate::types::Score::SCALE)
                     .collect();
                 good.sort_by_key(|sc| std::cmp::Reverse(sc.cand.score.0));
+                // 上下文匹配 + 键位惩罚：仅当纠正候选明显优于原首位时才允许直接置顶
+                let mut promote = false;
+                if let (Some(alt), Some(best_c), Some((oi, oscore))) = (
+                    sel_alt.as_deref(),
+                    good.first(),
+                    fulls.iter().max_by_key(|x| x.1).copied(),
+                ) {
+                    let penalty = crate::correction::typo_penalty(raw, alt) as f64;
+                    let margin = best_c.cand.score.0 as f64 - penalty - oscore as f64;
+                    if !ctx_text.is_empty() && ctx_text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
+                        if let Some(m) = ws.rerank() {
+                            let co = crate::rerank::context_logit_one(m, ctx_text, &out[oi].cand.text, oscore as f64, 0, oscore as f64);
+                            let cc = crate::rerank::context_logit_one(m, ctx_text, &best_c.cand.text, best_c.cand.score.0 as f64, 0, best_c.cand.score.0 as f64);
+                            if cc > co + 1.2 && margin >= 2000.0 { promote = true; }
+                        }
+                    }
+                }
                 let mut seen: Vec<String> = out.iter().take(7).map(|sc| sc.cand.text.clone()).collect();
+                if promote {
+                    for sc in good.into_iter().rev() {
+                        if sc.cand.text.is_empty() || seen.iter().any(|x| x == &sc.cand.text) { continue; }
+                        seen.push(sc.cand.text.clone());
+                        out.insert(0, sc);
+                        break;
+                    }
+                    return paths.into_iter().next();
+                }
                 if out.is_empty() {
                     let mut ins = 0usize;
                     for sc in good.into_iter() {
