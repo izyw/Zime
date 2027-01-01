@@ -37,6 +37,7 @@ struct SlotLR {
     intercept: f64,
     gate_margin: f64,
     max_variants: usize,
+    max_engine_score: f64,
 }
 
 pub struct RerankModel {
@@ -322,6 +323,7 @@ fn load_slot_files(dir: &Path) -> Option<(SlotModel, SlotLR)> {
         intercept: json_f64(&raw, "intercept")?,
         gate_margin: json_f64(&raw, "gate_margin").unwrap_or(0.75),
         max_variants: json_u32(&raw, "slot_max_variants").unwrap_or(512).max(2) as usize,
+        max_engine_score: json_f64(&raw, "max_engine_score").unwrap_or(f64::INFINITY),
     };
     Some((SlotModel { map, n_words, wi_off, gi_off, wd_off, gd_off }, lr))
 }
@@ -757,6 +759,9 @@ fn try_inject_slot(
         Some(i) => i,
         None => return,
     };
+    if out[seed_i].cand.score.0 as f64 > lr.max_engine_score {
+        return;
+    }
     let seed_text = out[seed_i].cand.text.clone();
     let vars = match slot.expand(&seed_text, lr.max_variants) {
         Some(v) if !v.is_empty() => v,
@@ -804,7 +809,8 @@ fn try_inject_slot(
         var_slot.push(*f);
     }
     if var_texts.is_empty() { return; }
-    let mut mx_var = [f64::NEG_INFINITY; BASE_DIM];
+    // 词槽池训练时包含 seed 候选参与池内最大值/相对特征；这里同步计入 seed（不参与变体打分）
+    let mut mx_var = model.base_features(&seed_text);
     for b in &var_base { for d in 0..BASE_DIM { if b[d] > mx_var[d] { mx_var[d] = b[d]; } } }
     let mut best_var = f64::NEG_INFINITY;
     let mut best_vi = 0usize;
