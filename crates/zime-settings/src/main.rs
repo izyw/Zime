@@ -283,6 +283,40 @@ const CAND_HL_OPTS: [ColorOpt; 26] = [
     ColorOpt { value: "#111827", label: "墨黑" },
     ColorOpt { value: "#7C2D12", label: "棕褐" },
 ];
+const SEL_BG_OPTS: [ColorOpt; 14] = [
+    ColorOpt { value: "auto", label: "自动（按强调色叠浅底）" },
+    ColorOpt { value: "#FBEDE9", label: "浅朱砂" },
+    ColorOpt { value: "#FDF3E7", label: "浅杏" },
+    ColorOpt { value: "#FFF8E1", label: "浅鹅黄" },
+    ColorOpt { value: "#E8F5E9", label: "浅薄荷" },
+    ColorOpt { value: "#E3F2FD", label: "浅天蓝" },
+    ColorOpt { value: "#EDE9FE", label: "浅紫" },
+    ColorOpt { value: "#E0F2F1", label: "浅青" },
+    ColorOpt { value: "#F1F4F9", label: "浅灰" },
+    ColorOpt { value: "#FDE2E4", label: "浅粉" },
+    ColorOpt { value: "#3B2A27", label: "深朱砂" },
+    ColorOpt { value: "#1F2937", label: "墨夜" },
+    ColorOpt { value: "#111827", label: "深墨" },
+    ColorOpt { value: "#2D2A26", label: "深褐" },
+];
+
+const SEL_LINE_OPTS: [ColorOpt; 14] = [
+    ColorOpt { value: "auto", label: "自动（跟随强调色）" },
+    ColorOpt { value: "#C2462C", label: "素笺朱砂" },
+    ColorOpt { value: "#EC6A4C", label: "朱砂 · 亮" },
+    ColorOpt { value: "#EF4444", label: "正红" },
+    ColorOpt { value: "#F97316", label: "橙色" },
+    ColorOpt { value: "#EAB308", label: "金黄" },
+    ColorOpt { value: "#10B981", label: "翠绿" },
+    ColorOpt { value: "#0EA5E9", label: "天蓝" },
+    ColorOpt { value: "#3B82F6", label: "亮蓝" },
+    ColorOpt { value: "#6366F1", label: "靛蓝" },
+    ColorOpt { value: "#9333EA", label: "紫" },
+    ColorOpt { value: "#EC4899", label: "玫红" },
+    ColorOpt { value: "#374151", label: "深灰" },
+    ColorOpt { value: "#111827", label: "墨黑" },
+];
+
 
 /// 窗口图标：与 exe 资源图标同一份图（tools/make_icon.py 生成的 64×64 RGBA）。
 const ICON_RGBA: &[u8] = include_bytes!("../assets/zime-64.rgba");
@@ -559,7 +593,7 @@ fn main() -> iced::Result {
             cfg.get(&format!("hot_{}_key", act.id), act.default_key)
         };
         println!(
-            "配置：{} schema={} emoji={} layout={} page={} fuzzy={} hot_shot_key={} hot_trad_key={} hot_ascii_key={} hot_full_key={} hot_punct_key={} hot_bar_key={} hot_settings_key={} hot_voice_key={} theme={} fontsize={} fontweight={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} bar_auto_hide={} bar_hide_secs={} bar_hide_fullscreen={} bar_compact={} ascii={} full={} punct={} trad={} welcome={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={} update_url={} predict={} undo_backspace={}",
+            "配置：{} schema={} emoji={} layout={} page={} fuzzy={} hot_shot_key={} hot_trad_key={} hot_ascii_key={} hot_full_key={} hot_punct_key={} hot_bar_key={} hot_settings_key={} hot_voice_key={} theme={} fontsize={} fontweight={} cand_bg={} cand_text={} cand_hl={} sel_bg={} sel_line={} cand_style={} single_py={} sel_fill={} sym_mid={} bar_auto_hide={} bar_hide_secs={} bar_hide_fullscreen={} bar_compact={} ascii={} full={} punct={} trad={} welcome={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={} update_url={} predict={} undo_backspace={}",
             config_path().display(),
             cfg.schema(),
             cfg.emoji() as u8,
@@ -580,6 +614,8 @@ fn main() -> iced::Result {
             cfg.cand_bg(),
             cfg.cand_text(),
             cfg.cand_hl(),
+            cfg.sel_bg(),
+            cfg.sel_line(),
             cfg.cand_style(),
             cfg.single_py() as u8,
             cfg.sel_fill() as u8,
@@ -791,6 +827,10 @@ struct Draft {
     cand_bg: String,
     cand_text: String,
     cand_hl: String,
+    /// 首选项背景色（选中候选浅底）：`auto` 或 `#RRGGBB`
+    sel_bg: String,
+    /// 首选项下方红线（批注线）颜色：`auto` 或 `#RRGGBB`
+    sel_line: String,
     /// 选中候选是否铺一层浅朱砂底（默认开；关闭后仅靠序号 / 加粗 / 批注线标识选中项）
     sel_fill: bool,
     /// 候选窗形态：double（双行，默认）/ single（单行紧凑，不折行）/ single_wrap（单行折行）/ panel（展开面板）
@@ -1166,6 +1206,8 @@ enum Message {
     CandBg(String),
     CandText(String),
     CandHl(String),
+    SelBg(String),
+    SelLine(String),
     /// 选中候选是否铺浅朱砂底
     SelFill(bool),
     /// 候选窗形态（double / single / single_wrap / panel）与中/拼音字体
@@ -1394,6 +1436,8 @@ impl Draft {
             cand_bg: c.cand_bg(),
             cand_text: c.cand_text(),
             cand_hl: c.cand_hl(),
+            sel_bg: c.sel_bg(),
+            sel_line: c.sel_line(),
             sel_fill: c.sel_fill(),
             cand_style: c.cand_style(),
             single_py: c.single_py(),
@@ -1450,6 +1494,8 @@ impl Draft {
             cand_bg: "auto".to_string(),
             cand_text: "auto".to_string(),
             cand_hl: "auto".to_string(),
+            sel_bg: "auto".to_string(),
+            sel_line: "auto".to_string(),
             sel_fill: true,
             cand_style: DEFAULT_CAND_STYLE.to_string(),
             single_py: true,
@@ -1740,6 +1786,8 @@ impl App {
                 self.draft.cand_bg = d.cand_bg;
                 self.draft.cand_text = d.cand_text;
                 self.draft.cand_hl = d.cand_hl;
+                self.draft.sel_bg = d.sel_bg;
+                self.draft.sel_line = d.sel_line;
             }
             CardKind::Shortcuts => {
                 self.draft.hot_on = d.hot_on;
@@ -1897,6 +1945,12 @@ impl App {
         }
         if d.cand_hl != s.cand_hl {
             changes.push(("cand_hl".into(), d.cand_hl.clone()));
+        }
+        if d.sel_bg != s.sel_bg {
+            changes.push(("sel_bg".into(), d.sel_bg.clone()));
+        }
+        if d.sel_line != s.sel_line {
+            changes.push(("sel_line".into(), d.sel_line.clone()));
         }
         if d.sel_fill != s.sel_fill {
             changes.push(("sel_fill".into(), (d.sel_fill as u8).to_string()));
@@ -2281,6 +2335,16 @@ impl App {
             }
             Message::CandHl(v) => {
                 self.draft.cand_hl = v;
+                self.color_edit = None;
+                self.color_edit_err.clear();
+            }
+            Message::SelBg(v) => {
+                self.draft.sel_bg = v;
+                self.color_edit = None;
+                self.color_edit_err.clear();
+            }
+            Message::SelLine(v) => {
+                self.draft.sel_line = v;
                 self.color_edit = None;
                 self.color_edit_err.clear();
             }
@@ -3211,7 +3275,9 @@ impl App {
                     let cur = match k {
                         0 => &self.draft.cand_bg,
                         1 => &self.draft.cand_text,
-                        _ => &self.draft.cand_hl,
+                        2 => &self.draft.cand_hl,
+                        3 => &self.draft.sel_bg,
+                        _ => &self.draft.sel_line,
                     };
                     self.color_edit_text = if cur.eq_ignore_ascii_case("auto") {
                         default_hex(k).to_string()
@@ -3235,7 +3301,9 @@ impl App {
                         match k {
                             0 => self.draft.cand_bg = norm,
                             1 => self.draft.cand_text = norm,
-                            _ => self.draft.cand_hl = norm,
+                            2 => self.draft.cand_hl = norm,
+                            3 => self.draft.sel_bg = norm,
+                            _ => self.draft.sel_line = norm,
                         }
                         self.color_edit = None;
                         self.color_edit_err.clear();
@@ -5426,6 +5494,8 @@ impl App {
             custom(&self.draft.cand_bg),
             custom(&self.draft.cand_text),
             custom(&self.draft.cand_hl),
+            custom(&self.draft.sel_bg),
+            custom(&self.draft.sel_line),
             self.draft.cand_opacity,
             self.draft.sel_fill,
             self.draft.font_weight,
@@ -5614,9 +5684,9 @@ impl App {
         // 配色
         col = col.push(sub_title("配色", u));
         col = col.push(input_field(
-            "选中底色",
+            "首选项浅底开关",
             checkbox(self.draft.sel_fill)
-                .label("选中候选铺一层浅朱砂底（关闭后只靠序号、加粗与批注线标识选中项）")
+                .label("为首选项铺背景浅底（关闭后只靠序号、加粗与下划线标识选中项）")
                 .style(checkbox_style)
                 .on_toggle(Message::SelFill)
                 .into(),
@@ -5654,6 +5724,26 @@ impl App {
                     self.color_edit == Some(2),
                     u,
                 ),
+                color_field(
+                    "首选项背景色",
+                    3,
+                    &SEL_BG_OPTS,
+                    &self.draft.sel_bg,
+                    parse_hex_color("#FBEDE9").unwrap_or(u.paper),
+                    Message::SelBg,
+                    self.color_edit == Some(3),
+                    u,
+                ),
+                color_field(
+                    "首选项下划线色",
+                    4,
+                    &SEL_LINE_OPTS,
+                    &self.draft.sel_line,
+                    u.accent,
+                    Message::SelLine,
+                    self.color_edit == Some(4),
+                    u,
+                ),
             ]
             .spacing(8),
         );
@@ -5661,7 +5751,7 @@ impl App {
             col = col.push(self.color_edit_row(k, u));
         }
         col = col.push(
-            text("「自动」跟随系统明暗使用素笺底色；点「自定义…」可填任意 #RRGGBB，随时可「恢复自动」。改背景色时若文字保持「自动」，会自动匹配墨色或纸白。上方预览即时反映，点「应用」或「确定」后保存生效。")
+            text("「自动」跟随系统明暗使用素笺底色；「首选项背景色」和「首选项下划线色」可单独指定选中项底色与红线颜色，点「自定义…」可填任意 #RRGGBB，随时可「恢复自动」。改背景色时若文字保持「自动」，会自动匹配墨色或纸白。上方预览即时反映，点「应用」或「确定」后保存生效。")
                 .size(12)
                 .color(u.muted),
         );
@@ -5673,7 +5763,9 @@ impl App {
         let name = match k {
             0 => "候选背景色",
             1 => "候选文字色",
-            _ => "强调色",
+            2 => "强调色",
+            3 => "首选项背景色",
+            _ => "首选项下划线色",
         };
         let preview = parse_hex_color(&self.color_edit_text).unwrap_or(Color::TRANSPARENT);
         let sw = container(Space::new().width(Length::Fixed(20.0)).height(Length::Fixed(20.0)))
@@ -5685,7 +5777,9 @@ impl App {
         let auto_msg = match k {
             0 => Message::CandBg("auto".into()),
             1 => Message::CandText("auto".into()),
-            _ => Message::CandHl("auto".into()),
+            2 => Message::CandHl("auto".into()),
+            3 => Message::SelBg("auto".into()),
+            _ => Message::SelLine("auto".into()),
         };
         let mut r = row![
             text(format!("自定义{}", name)).size(13).color(u.txt),
@@ -6364,6 +6458,8 @@ fn label_of(key: &str) -> &'static str {
         "cand_bg" => "候选背景色",
         "cand_text" => "候选文字颜色",
         "cand_hl" => "强调色",
+        "sel_bg" => "首选项背景色",
+        "sel_line" => "首选项下划线色",
         "cand_style" => "候选窗形态",
         "single_py" => "单行显示拼音",
         "sel_fill" => "选中候选浅底",
@@ -6508,6 +6604,8 @@ fn default_hex(kind: u8) -> &'static str {
     match kind {
         0 => "#FFFFFF",
         1 => "#1F2328",
+        2 => "#C2462C",
+        3 => "#FBEDE9",
         _ => "#C2462C",
     }
 }
@@ -6690,6 +6788,8 @@ fn pv_palette_of(
     bg_custom: Option<Color>,
     text_custom: Option<Color>,
     hl_custom: Option<Color>,
+    sel_bg_custom: Option<Color>,
+    sel_line_custom: Option<Color>,
     opacity: u32,
     sel_fill: bool,
     fw: u32,
@@ -6729,7 +6829,8 @@ fn pv_palette_of(
             border = mixc(surface, ink, 0.08);
         }
     }
-    let sel_bg = mixc(surface, accent, if dark { 0.08 } else { 0.04 });
+    let sel_bg = sel_bg_custom.unwrap_or_else(|| mixc(surface, accent, if dark { 0.08 } else { 0.04 }));
+    let sel_line = sel_line_custom.unwrap_or(accent);
     let op = (opacity.clamp(60, 100) as f32) / 100.0;
     let sel_fw = fw.saturating_add(250).min(700);
     Pv {
@@ -6742,6 +6843,7 @@ fn pv_palette_of(
         accent,
         sel_fill,
         sel_bg,
+        sel_line,
         w: iced_weight(fw),
         sel_w: iced_weight(sel_fw),
         fw,
@@ -6764,6 +6866,7 @@ struct Pv {
     /// 选中候选项的浅底开关与色值（朱砂按 4% / 深色 8% 叠在候选窗背景上，与服务端一致）
     sel_fill: bool,
     sel_bg: Color,
+    sel_line: Color,
     w: iced::font::Weight,
     sel_w: iced::font::Weight,
     /// 数值字重：常规 = 草稿所选字重，选中加粗 = min(字重 + 250, 700)（与真实窗一致）。
@@ -7104,7 +7207,7 @@ fn pv_item(
                 y1 = (top + row_h - pen).max(top);
             }
             let y2 = (y1 + pen).min(top + row_h);
-            sc.rect(word_left, y1, uw, y2 - y1, pv.accent, 0.0);
+            sc.rect(word_left, y1, uw, y2 - y1, pv2.sel_line, 0.0);
         }
     }
 }
@@ -8823,6 +8926,12 @@ impl Config {
     fn cand_hl(&self) -> String {
         canon_color(&self.get("cand_hl", "auto"))
     }
+    fn sel_bg(&self) -> String {
+        canon_color(&self.get("sel_bg", "auto"))
+    }
+    fn sel_line(&self) -> String {
+        canon_color(&self.get("sel_line", "auto"))
+    }
     fn sel_fill(&self) -> bool {
         self.flag("sel_fill", true)
     }
@@ -9341,7 +9450,7 @@ mod tests {
         // 默认态：预览调色板逐值等于默认 token（与服务端 theme::cur() 无自定义时一致）
         for dark in [false, true] {
             let tok = if dark { DEFAULT_PV.dark } else { DEFAULT_PV.light };
-            let pv = pv_palette_of(dark, None, None, None, 100, true, 400, "", "");
+            let pv = pv_palette_of(dark, None, None, None, None, None, 100, true, 400, "", "");
             assert_eq!(c3(pv.bg), tok.surface, "dark={} surface", dark);
             assert_eq!(c3(pv.border), tok.border, "dark={} border", dark);
             assert_eq!(c3(pv.line), tok.line, "dark={} line", dark);
@@ -9359,7 +9468,7 @@ mod tests {
         }
         // 自定义背景（深底）而文字自动：按亮度配纸白字，派生色 / 描边按 cur() 公式重算
         let bg = parse_hex_color("#232529").unwrap();
-        let pv = pv_palette_of(false, Some(bg), None, None, 100, true, 400, "", "");
+        let pv = pv_palette_of(false, Some(bg), None, None, None, None, 100, true, 400, "", "");
         assert_eq!(c3(pv.bg), [0x23, 0x25, 0x29]);
         assert_eq!(c3(pv.ink), [0xF3, 0xF1, 0xEC]);
         let surf = Color::from_rgb8(0x23, 0x25, 0x29);
@@ -9369,17 +9478,17 @@ mod tests {
         assert_eq!(c3(pv.line), c3(mixc(surf, ink, 0.10)));
         assert_eq!(c3(pv.border), c3(mixc(surf, ink, 0.08)));
         // 仅自定义文字：保留默认描边与默认强调色，line 重算
-        let pv = pv_palette_of(false, None, parse_hex_color("#112233"), None, 100, true, 400, "", "");
+        let pv = pv_palette_of(false, None, parse_hex_color("#112233"), None, None, None, 100, true, 400, "", "");
         assert_eq!(c3(pv.ink), [0x11, 0x22, 0x33]);
         assert_eq!(c3(pv.border), DEFAULT_PV.light.border);
         assert_eq!(c3(pv.accent), DEFAULT_PV.light.accent);
         assert_eq!(c3(pv.line), c3(mixc(Color::WHITE, Color::from_rgb8(0x11, 0x22, 0x33), 0.10)));
         // 自定义强调色：选中浅底跟随新强调色
-        let pv = pv_palette_of(false, None, None, parse_hex_color("#146078"), 100, true, 400, "", "");
+        let pv = pv_palette_of(false, None, None, parse_hex_color("#146078"), None, None, 100, true, 400, "", "");
         assert_eq!(c3(pv.accent), [0x14, 0x60, 0x78]);
         assert_eq!(c3(pv.sel_bg), c3(mixc(Color::WHITE, Color::from_rgb8(0x14, 0x60, 0x78), 0.04)));
         // 不透明度：整窗底 alpha 按百分比缩放
-        let pv = pv_palette_of(false, None, None, None, 60, false, 400, "", "");
+        let pv = pv_palette_of(false, None, None, None, None, None, 60, false, 400, "", "");
         assert!((pv.bg.a - 0.6).abs() < 1e-4, "alpha={}", pv.bg.a);
         assert!(!pv.sel_fill);
     }

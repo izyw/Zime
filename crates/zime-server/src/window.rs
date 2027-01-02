@@ -2359,7 +2359,7 @@ fn paint(dc: HDC, w: i32, hgt: i32) {
                         right: wr.left + uw,
                         bottom: y2,
                     };
-                    fill_rect_color(dc, &ur, t.accent);
+                    fill_rect_color(dc, &ur, theme::sel_line().unwrap_or(t.accent));
                 }
             }
             // 焦点环：窗口持有键盘焦点时的选中项（outline 2px accent, offset 1 → 外扩 3）

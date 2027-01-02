@@ -222,6 +222,10 @@ static CAND_BG: AtomicU32 = AtomicU32::new(AUTO_COLOR);
 static CAND_TEXT: AtomicU32 = AtomicU32::new(AUTO_COLOR);
 /// 强调色（朱砂位）；AUTO_COLOR = 跟随主题。
 static CAND_HL: AtomicU32 = AtomicU32::new(AUTO_COLOR);
+/// 选中候选背景色（None = 自动按强调色浅底叠色）
+static SEL_BG: AtomicU32 = AtomicU32::new(AUTO_COLOR);
+/// 选中候选下方批注线（红线）颜色（None = 跟随强调色）
+static SEL_LINE: AtomicU32 = AtomicU32::new(AUTO_COLOR);
 /// 选中候选是否铺一层浅朱砂底（默认开）。
 static SEL_FILL: AtomicBool = AtomicBool::new(true);
 /// 系统是否关闭了窗口动画（SPI_GETCLIENTAREAANIMATION）。
@@ -381,11 +385,42 @@ pub fn sel_fill() -> bool {
     SEL_FILL.load(Ordering::SeqCst)
 }
 
-/// 选中候选的浅底色：朱砂按浅色 4% / 深色 8% 叠在表面上。
+/// 自定义选中候选背景色；`None` 跟随自动浅底。返回是否真的变了。
+pub fn set_sel_bg(v: Option<Rgb>) -> bool {
+    let nv = v.map(pack).unwrap_or(AUTO_COLOR);
+    if SEL_BG.swap(nv, Ordering::SeqCst) != nv {
+        bump();
+        true
+    } else {
+        false
+    }
+}
+pub fn sel_bg_custom() -> Option<Rgb> {
+    unpack(SEL_BG.load(Ordering::SeqCst))
+}
+
+/// 自定义选中候选下方批注线（红线）颜色；`None` 跟随强调色。返回是否真的变了。
+pub fn set_sel_line(v: Option<Rgb>) -> bool {
+    let nv = v.map(pack).unwrap_or(AUTO_COLOR);
+    if SEL_LINE.swap(nv, Ordering::SeqCst) != nv {
+        bump();
+        true
+    } else {
+        false
+    }
+}
+pub fn sel_line() -> Option<Rgb> {
+    unpack(SEL_LINE.load(Ordering::SeqCst))
+}
+
+/// 选中候选的浅底色：优先自定义色；否则朱砂按浅色 4% / 深色 8% 叠在表面上。
 /// 关闭浅底或系统处于高对比主题时返回 None（只靠序号、加粗与批注线标识选中项）。
 pub fn sel_bg() -> Option<Rgb> {
     if !sel_fill() || high_contrast() {
         return None;
+    }
+    if let Some(c) = sel_bg_custom() {
+        return Some(c);
     }
     let t = cur();
     Some(mix(t.surface, t.accent, if is_dark() { 0.08 } else { 0.04 }))

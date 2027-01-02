@@ -136,6 +136,10 @@ struct Config {
     cand_text: String,
     /// 强调色（选中候选的序号与批注线、输入光标、状态栏激活键）："auto" 跟随主题（朱砂），或 "#RRGGBB"
     cand_hl: String,
+    /// 首选项背景色（选中候选浅底）："auto" 沿用强调色浅底，或 "#RRGGBB" 自定义
+    sel_bg: String,
+    /// 首选项下方红线（批注线）颜色："auto" 跟随强调色，或 "#RRGGBB" 自定义
+    sel_line: String,
     /// 候选窗形态：double（双行，默认）/ single（单行紧凑，不折行）/ single_wrap（单行折行）/ panel（展开面板）
     /// 仅在候选横向排布（layout=horizontal）时生效；layout=vertical 时沿用旧式竖排
     cand_style: String,
@@ -220,6 +224,8 @@ impl Default for Config {
             cand_bg: "auto".to_string(),
             cand_text: "auto".to_string(),
             cand_hl: "auto".to_string(),
+            sel_bg: "auto".to_string(),
+            sel_line: "auto".to_string(),
             cand_style: "single".to_string(),
             single_py: true,
             sel_fill: true,
@@ -382,6 +388,10 @@ fn load_config_exact() -> Arc<Config> {
                 c.cand_text = canon_color(v);
             } else if let Some(v) = line.strip_prefix("cand_hl=") {
                 c.cand_hl = canon_color(v);
+            } else if let Some(v) = line.strip_prefix("sel_bg=") {
+                c.sel_bg = canon_color(v);
+            } else if let Some(v) = line.strip_prefix("sel_line=") {
+                c.sel_line = canon_color(v);
             } else if let Some(v) = line.strip_prefix("cand_style=") {
                 if let Some(s) = theme::parse_cand_style(v) {
                     c.cand_style = s.to_string();
@@ -537,6 +547,8 @@ fn apply_style(c: &Config) {
     theme::set_cand_bg(if c.cand_bg == "auto" { None } else { theme::parse_color(&c.cand_bg) });
     theme::set_cand_text(if c.cand_text == "auto" { None } else { theme::parse_color(&c.cand_text) });
     theme::set_cand_hl(if c.cand_hl == "auto" { None } else { theme::parse_color(&c.cand_hl) });
+    theme::set_sel_bg(if c.sel_bg == "auto" { None } else { theme::parse_color(&c.sel_bg) });
+    theme::set_sel_line(if c.sel_line == "auto" { None } else { theme::parse_color(&c.sel_line) });
     theme::set_cand_style(&c.cand_style);
     theme::set_single_py(c.single_py);
     theme::set_sel_fill(c.sel_fill);
@@ -581,7 +593,7 @@ fn save_config(c: &Config) -> std::io::Result<()> {
     atomic_write(
         &p,
         format!(
-            "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nbar_auto_hide={}\nbar_hide_secs={}\nbar_show={}\nbar_hide_fullscreen={}\nbar_compact={}\nfuzzy={}\n{}theme={}\ncand_opacity={}\ncand_shadow={}\nfontsize={}\nfontweight={}\nfont_cn={}\nfont_py={}\ncand_bg={}\ncand_text={}\ncand_hl={}\ncand_style={}\nsingle_py={}\nsel_fill={}\nsym_mid={}\npunct_map={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\nim_hot={}\nupdate_auto={}\npredict={}\nundo_backspace={}\nvoice_warmup={}\nvoice_idle_secs={}\n",
+            "schema={}\nemoji={}\nascii={}\nfull={}\npunct={}\ntrad={}\nlayout={}\npage={}\nbarx={}\nbary={}\nbar_auto_hide={}\nbar_hide_secs={}\nbar_show={}\nbar_hide_fullscreen={}\nbar_compact={}\nfuzzy={}\n{}theme={}\ncand_opacity={}\ncand_shadow={}\nfontsize={}\nfontweight={}\nfont_cn={}\nfont_py={}\ncand_bg={}\ncand_text={}\ncand_hl={}\nsel_bg={}\nsel_line={}\ncand_style={}\nsingle_py={}\nsel_fill={}\nsym_mid={}\npunct_map={}\nwelcome={}\nautostart={}\nvoice_provider={}\nvoice_base_url={}\nvoice_model={}\nvoice_key={}\ncloud_agree={}\nvoice_mode={}\nlearn={}\nsyncdir={}\nvpack_url={}\nvoice_stream={}\nvoice_refine={}\nupdate_url={}\nim_hot={}\nupdate_auto={}\npredict={}\nundo_backspace={}\nvoice_warmup={}\nvoice_idle_secs={}\n",
             c.schema,
             c.emoji as u8,
             0u8, // ascii 是会话态，不落盘（始终写 0）
@@ -609,6 +621,8 @@ fn save_config(c: &Config) -> std::io::Result<()> {
             c.cand_bg,
             c.cand_text,
             c.cand_hl,
+            c.sel_bg,
+            c.sel_line,
             c.cand_style,
             c.single_py as u8,
             c.sel_fill as u8,
@@ -7845,7 +7859,7 @@ fn handle_line(line: &str) -> (String, bool) {
             }
             (
                 format!(
-                    "CONF schema={} emoji={} layout={} page={} fuzzy={} theme={} cand_opacity={} cand_shadow={} fontsize={} fontweight={} font_cn={} font_py={} cand_bg={} cand_text={} cand_hl={} cand_style={} single_py={} sel_fill={} sym_mid={} punct_map={} bar_auto_hide={} bar_hide_secs={} bar_show={} bar_hide_fullscreen={} bar_compact={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={}{} update_url={} update_auto={} predict={} undo_backspace={} voice_warmup={} voice_idle_secs={}\n",
+                    "CONF schema={} emoji={} layout={} page={} fuzzy={} theme={} cand_opacity={} cand_shadow={} fontsize={} fontweight={} font_cn={} font_py={} cand_bg={} cand_text={} cand_hl={} sel_bg={} sel_line={} cand_style={} single_py={} sel_fill={} sym_mid={} punct_map={} bar_auto_hide={} bar_hide_secs={} bar_show={} bar_hide_fullscreen={} bar_compact={} autostart={} voice_provider={} voice_base_url={} voice_model={} voice_key_set={} cloud_agree={} voice_mode={} learn={} syncdir={}{} update_url={} update_auto={} predict={} undo_backspace={} voice_warmup={} voice_idle_secs={}\n",
                     c.schema,
                     c.emoji as u8,
                     if c.vertical { "vertical" } else { "horizontal" },
@@ -7861,6 +7875,8 @@ fn handle_line(line: &str) -> (String, bool) {
                     c.cand_bg,
                     c.cand_text,
                     c.cand_hl,
+                    c.sel_bg,
+                    c.sel_line,
                     c.cand_style,
                     c.single_py as u8,
                     c.sel_fill as u8,
@@ -8328,7 +8344,7 @@ fn handle_line(line: &str) -> (String, bool) {
                 }
                 // SET cand_bg / cand_text / cand_hl <auto|#RRGGBB>：候选窗背景色 / 文字色 / 首选字背景色
                 // → 立即重绘 + 落盘
-                "cand_bg" | "cand_text" | "cand_hl" => {
+                "cand_bg" | "cand_text" | "cand_hl" | "sel_bg" | "sel_line" => {
                     let canon = if val.eq_ignore_ascii_case("auto") {
                         Some("auto".to_string())
                     } else {
@@ -8345,6 +8361,12 @@ fn handle_line(line: &str) -> (String, bool) {
                                 "cand_text" => {
                                     theme::set_cand_text(col);
                                 }
+                                "sel_bg" => {
+                                    theme::set_sel_bg(col);
+                                }
+                                "sel_line" => {
+                                    theme::set_sel_line(col);
+                                }
                                 _ => {
                                     theme::set_cand_hl(col);
                                 }
@@ -8353,6 +8375,8 @@ fn handle_line(line: &str) -> (String, bool) {
                             match key {
                                 "cand_bg" => c.cand_bg = canon.clone(),
                                 "cand_text" => c.cand_text = canon.clone(),
+                                "sel_bg" => c.sel_bg = canon.clone(),
+                                "sel_line" => c.sel_line = canon.clone(),
                                 _ => c.cand_hl = canon.clone(),
                             }
                             let _ = save_config(&c);
