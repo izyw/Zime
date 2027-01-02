@@ -579,7 +579,7 @@ fn compute_bar(hdc: HDC, _st: &Status) -> BarLayout {
     };
     x += lw + gap;
     if COMPACT.load(Ordering::SeqCst) && !EXPANDED.load(Ordering::SeqCst) {
-        // 紧凑收起态：图标 + 中/英 + ⋯；其余按钮悬停展开后再显示。
+        // 紧凑收起态：图标 + 中/英 + >；只有指向 > 才展开，其余按钮展开后显示。
         let mut btns: Vec<(Btn, RECT)> = Vec::new();
         let aw = btn_width(hdc, f, "中", "英");
         btns.push((
@@ -587,7 +587,7 @@ fn compute_bar(hdc: HDC, _st: &Status) -> BarLayout {
             RECT { left: x, top: btop, right: x + aw, bottom: btop + bh },
         ));
         x += aw + gap;
-        let mw = btn_width(hdc, f, "⋯", "⋯");
+        let mw = sc(14);
         btns.push((
             Btn::More,
             RECT { left: x, top: btop, right: x + mw, bottom: btop + bh },
@@ -666,6 +666,15 @@ fn compute_bar(hdc: HDC, _st: &Status) -> BarLayout {
             },
         ));
         x += w_icon + gap;
+    }
+    // 紧凑模式展开态仍保留最右侧的 >，展开/收起时它的屏幕位置不动，像从箭头处向外拉开。
+    if COMPACT.load(Ordering::SeqCst) {
+        let mw = sc(14);
+        btns.push((
+            Btn::More,
+            RECT { left: x, top: btop, right: x + mw, bottom: btop + bh },
+        ));
+        x += mw + gap;
     }
     BarLayout {
         w: (x - gap + pad).max(pad * 2 + 1),
@@ -838,7 +847,7 @@ unsafe fn paint(h: HWND, dc: HDC) {
                     Btn::More => 4,
                     _ => 0,
                 };
-                let txt = if matches!(b, Btn::More) { "⋯" } else { label(idx, &st) };
+                let txt = if matches!(b, Btn::More) { ">" } else { label(idx, &st) };
                 let mut tr = *r;
                 // 汉字 / 标点用 DirectWrite 居中抗锯齿绘制；失败退回 GDI
                 if !crate::emojitext::draw_center(dc, txt, tr, fpx, T::FONT_W, col) {
@@ -1357,11 +1366,21 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 move_window(raw_nx, raw_ny);
                 return LRESULT(0);
             }
-            if COMPACT.load(Ordering::SeqCst) && !EXPANDED.load(Ordering::SeqCst) {
-                EXPANDED.store(true, Ordering::SeqCst);
-                let _ = PostMessageW(Some(h), WM_APP_REFRESH, WPARAM(0), LPARAM(0));
-            }
             let zone = zone_at(x);
+            if COMPACT.load(Ordering::SeqCst) && !EXPANDED.load(Ordering::SeqCst) {
+                let over_more = match zone {
+                    Zone::Btn(i) => layout_now()
+                        .btns
+                        .get(i)
+                        .map(|(b, _)| matches!(b, Btn::More))
+                        .unwrap_or(false),
+                    _ => false,
+                };
+                if over_more {
+                    EXPANDED.store(true, Ordering::SeqCst);
+                    let _ = PostMessageW(Some(h), WM_APP_REFRESH, WPARAM(0), LPARAM(0));
+                }
+            }
             let (changed, tracking) = GEO.with(|g| {
                 let mut c = g.borrow_mut();
                 let mut changed = c.hover != zone;

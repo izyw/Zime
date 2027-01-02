@@ -33,17 +33,19 @@ enum Tab {
     InputMethods,
     Voice,
     Dict,
+    Backup,
     Update,
     About,
 }
 
-const TABS: [(Tab, &str); 8] = [
+const TABS: [(Tab, &str); 9] = [
     (Tab::General, "常用"),
     (Tab::Appearance, "外观"),
     (Tab::Shortcuts, "快捷键"),
     (Tab::InputMethods, "输入法"),
     (Tab::Voice, "语音"),
     (Tab::Dict, "词库"),
+    (Tab::Backup, "备份"),
     (Tab::Update, "更新"),
     (Tab::About, "关于"),
 ];
@@ -648,10 +650,15 @@ fn main() -> iced::Result {
         return Ok(());
     }
     // 窗口图标（标题栏 / 任务栏 / Alt+Tab）：与 exe 资源图标同一份图
+    let standalone_dict = std::env::args().any(|a| a == "--dict");
     let icon = iced::window::icon::from_rgba(ICON_RGBA.to_vec(), ICON_SIZE, ICON_SIZE).ok();
-    let (win_w, win_h, win_pos) = saved_window_layout();
+    let (win_w, win_h, win_pos) = if standalone_dict {
+        (860.0, 680.0, None)
+    } else {
+        saved_window_layout()
+    };
     iced::application(boot, App::update, App::view)
-        .title("Zime 设置")
+        .title(if standalone_dict { "Zime · 我的词管理" } else { "Zime 设置" })
         // 显式指定界面字体族：不指定时 iced 用泛型 sans-serif 回退，某些全新安装的
         // Windows 上 Medium/加粗字重的数字会被回退到符号字体（预览候选序号显示成符号）。
         .default_font(ui_font(iced::font::Weight::Normal))
@@ -661,7 +668,7 @@ fn main() -> iced::Result {
                 Some((x, y)) => iced::window::Position::Specific(Point::new(x, y)),
                 None => iced::window::Position::Default,
             },
-            min_size: Some(Size::new(620.0, 540.0)),
+            min_size: Some(Size::new(620.0, if standalone_dict { 460.0 } else { 540.0 })),
             icon,
             // 关闭前先问未保存改动：关窗请求交回应用自己处理
             exit_on_close_request: false,
@@ -1154,6 +1161,10 @@ struct App {
     /// 自定义短语列表与正在编辑的原条目（原样保留用于先删后加）
     phrases: Vec<(String, String)>,
     phrase_edit: Option<(String, String)>,
+    /// 独立「我的词管理」窗口模式（`zime-settings --dict`）：只展示我的词 / 学习记录
+    standalone_dict: bool,
+    /// 独立窗口内的标签：0 我的词，1 学习记录
+    dict_window_tab: u8,
 }
 
 /// 可按卡片单独恢复默认的设置卡片（只重置该卡片内的草稿字段，仍需「应用 / 确定」落盘）
@@ -1208,6 +1219,8 @@ enum Message {
     CandHl(String),
     SelBg(String),
     SelLine(String),
+    OpenDictWindow,
+    DictWinTab(u8),
     /// 选中候选是否铺浅朱砂底
     SelFill(bool),
     /// 候选窗形态（double / single / single_wrap / panel）与中/拼音字体
@@ -1469,7 +1482,7 @@ impl Draft {
             learn: c.flag("learn", true),
             syncdir: c.get("syncdir", "").trim().to_string(),
             im_hot: parse_im_hot_list(&c.get("im_hot", "")),
-            autostart: c.flag("autostart", true),
+            autostart: true,
             update_auto: c.flag("update_auto", true),
             predict: c.flag("predict", false),
             undo_backspace: c.flag("undo_backspace", true),
@@ -1530,17 +1543,23 @@ impl Draft {
 impl App {
     fn new() -> (Self, Task<Message>) {
         let d = Draft::load();
+        let standalone_dict = std::env::args().any(|a| a == "--dict");
         // 隐藏环境变量：`ZIME_SETTINGS_TAB=appearance|shortcuts|voice|dict|about` 直接打开指定标签页，
         // 给回归截图用（不靠模拟鼠标点击，用户桌面上有别的窗口在动也不受影响）。
-        let tab = match std::env::var("ZIME_SETTINGS_TAB").unwrap_or_default().as_str() {
-            "appearance" => Tab::Appearance,
-            "shortcuts" => Tab::Shortcuts,
-            "im" | "inputmethods" => Tab::InputMethods,
-            "voice" => Tab::Voice,
-            "dict" => Tab::Dict,
-            "update" => Tab::Update,
-            "about" => Tab::About,
-            _ => Tab::General,
+        let tab = if standalone_dict {
+            Tab::Dict
+        } else {
+            match std::env::var("ZIME_SETTINGS_TAB").unwrap_or_default().as_str() {
+                "appearance" => Tab::Appearance,
+                "shortcuts" => Tab::Shortcuts,
+                "im" | "inputmethods" => Tab::InputMethods,
+                "voice" => Tab::Voice,
+                "dict" => Tab::Dict,
+                "backup" => Tab::Backup,
+                "update" => Tab::Update,
+                "about" => Tab::About,
+                _ => Tab::General,
+            }
         };
         let app = App {
             saved: d.clone(),
@@ -1561,7 +1580,7 @@ impl App {
             recording: None,
             hot_busy: Vec::new(),
             hot_note: String::new(),
-            show_welcome: welcome_pending(),
+            show_welcome: if standalone_dict { false } else { welcome_pending() },
             tab,
             models: Vec::new(),
             tiers: Vec::new(),
@@ -1608,7 +1627,7 @@ impl App {
             upd: UpdState::default(),
             upd_url: String::new(),
             close_confirm: false,
-            show_update_notes: update_notes_pending(),
+            show_update_notes: if standalone_dict { false } else { update_notes_pending() },
             win_pos: None,
             win_size: None,
             win_timer_pending: false,
@@ -1616,6 +1635,8 @@ impl App {
             win_state_dirty: false,
             phrases: Vec::new(),
             phrase_edit: None,
+            standalone_dict,
+            dict_window_tab: 0,
         };
         // 窗口先出来；后台先确保服务在跑（必要时拉起同目录的 zime-server.exe），
         // 就绪后并行取语音数据与词库数据，语音页不必等词库扫描完才显示下载选项。
@@ -2347,6 +2368,20 @@ impl App {
                 self.draft.sel_line = v;
                 self.color_edit = None;
                 self.color_edit_err.clear();
+            }
+            Message::OpenDictWindow => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe).arg("--dict").spawn();
+                }
+                self.note = "已打开我的词管理窗口。".to_string();
+            }
+            Message::DictWinTab(t) => {
+                self.dict_window_tab = t;
+                if t == 1 {
+                    self.reload_zfreq();
+                } else {
+                    self.reload_dict();
+                }
             }
             Message::SelFill(on) => self.draft.sel_fill = on,
             Message::CandStyle(v) => self.draft.cand_style = v,
@@ -3605,6 +3640,9 @@ impl App {
 
     fn view(&self) -> Element<'_, Message> {
         let u = Ui::of(self.dark());
+        if self.standalone_dict {
+            return self.view_dict_standalone(u);
+        }
 
         // 顶栏：标题 + 副标题 + 服务状态
         // 服务未运行时状态本身是可点击按钮：点击即在后台拉起 zime-server.exe 并轮询到就绪。
@@ -3674,6 +3712,7 @@ impl App {
             Tab::InputMethods => "body-im",
             Tab::Voice => "body-voice",
             Tab::Dict => "body-dict",
+            Tab::Backup => "body-backup",
             Tab::Update => "body-update",
             Tab::About => "body-about",
         };
@@ -3840,8 +3879,6 @@ impl App {
                 items.push(self.view_fuzzy(u));
                 items.push(self.view_symbols(u));
                 items.push(self.view_input_assist(u));
-                items.push(self.view_startup(u));
-                items.push(self.view_config_io(u));
             }
             Tab::Appearance => {
                 items.push(self.view_appearance(u));
@@ -3860,9 +3897,11 @@ impl App {
             }
             Tab::Dict => {
                 items.push(self.view_dict_overview(u));
-                items.push(self.view_dict_words(u));
                 items.push(self.view_dict_phrases(u));
-                items.push(self.view_dict_zfreq(u));
+            }
+            Tab::Backup => {
+                items.push(self.view_config_io(u));
+                items.push(self.view_dict_backup(u));
             }
             Tab::Update => {
                 items.push(self.view_update(u));
@@ -3879,8 +3918,8 @@ impl App {
     fn view_config_io(&self, u: Ui) -> Element<'_, Message> {
         let busy = self.cfg_io_busy.is_some();
         let mut col = column![
-            section_title("配置导入 / 导出", u),
-            text("导出当前设置与全部个人词库（不含语音密钥与输入原文），可用来备份或换机迁移；导入前自动备份旧文件为 .bak，失败回滚并保留本机语音密钥。外观、主题等立即生效；输入方案、模糊音与学习开关需重启服务后完全生效。")
+            section_title("完整备份（设置 + 词库）", u),
+            text("一键打包导出当前设置、我的词、自定义短语与学习词库（不含语音密钥与输入原文），用于整机备份或换机迁移；导入前自动备份旧文件为 .bak，失败自动回滚并保留本机语音密钥。外观、主题等立即生效；输入方案、模糊音与学习开关需重启服务后完全生效。")
                 .size(12)
                 .color(u.muted),
         ]
@@ -3903,11 +3942,11 @@ impl App {
         );
         col = col.push(
             row![
-                button(text(if busy { "处理中…" } else { "导出配置…" }).size(12))
+                button(text(if busy { "处理中…" } else { "导出完整备份…" }).size(12))
                     .padding([6, 14])
                     .style(secondary_button)
                     .on_press_maybe(if busy { None } else { Some(Message::CfgExport) }),
-                button(text("导入配置…").size(12))
+                button(text("导入完整备份…").size(12))
                     .padding([6, 14])
                     .style(secondary_button)
                     .on_press_maybe(if busy { None } else { Some(Message::CfgImportAsk) }),
@@ -3939,6 +3978,40 @@ impl App {
         }
         if !self.cfg_io_note.is_empty() {
             col = col.push(text(self.cfg_io_note.clone()).size(12).color(u.txt));
+        }
+        card(col.into(), u)
+    }
+
+    /// 备份标签页 · 我的词 TSV 独立导入导出（统一收归到备份页）。
+    fn view_dict_backup(&self, u: Ui) -> Element<'_, Message> {
+        let busy = self.dict_busy.is_some();
+        let mut col = column![
+            section_title("我的词独立备份（TSV）", u),
+            text("只备份或迁移「我的词」词条时使用：导出的 TSV 包含全部用户词（词 + 编码 + 次数），可导入到另一台电脑或在重装后恢复。导入按「词 + 编码」合并，重复导入不会叠加次数；如需连同设置一起迁移，请使用上方「完整备份」。")
+                .size(12)
+                .color(u.muted),
+            row![
+                button(text("导入词库 TSV…").size(12))
+                    .padding([6, 14])
+                    .style(secondary_button)
+                    .on_press_maybe(if busy { None } else { Some(Message::PickImport) }),
+                button(text("导出词库 TSV…").size(12))
+                    .padding([6, 14])
+                    .style(secondary_button)
+                    .on_press_maybe(if busy { None } else { Some(Message::PickExport) }),
+                button(text("打开词库目录").size(12))
+                    .padding([6, 14])
+                    .style(secondary_button)
+                    .on_press(Message::OpenDictDir),
+            ]
+            .spacing(8),
+        ]
+        .spacing(8);
+        if let Some(b) = &self.dict_busy {
+            col = col.push(text(b.clone()).size(12).color(u.warn));
+        }
+        if !self.dict_note.is_empty() {
+            col = col.push(text(self.dict_note.clone()).size(12).color(u.txt));
         }
         card(col.into(), u)
     }
@@ -3985,7 +4058,7 @@ impl App {
             _ => {
                 col = col.push(text("第 3 步 · 开始使用").size(13).color(u.txt));
                 for t in [
-                    "「常用」页可切换输入方案、配置导入导出与词库导入导出。",
+                    "「备份」页可统一做设置 + 词库的完整备份/恢复，以及我的词 TSV 导入导出。",
                     "「外观」页顶部有实时候选窗预览，调字号/主题/颜色立即看到效果。",
                     "「词库」页可管理我的词、自定义短语和学习数据。",
                 ] {
@@ -4265,6 +4338,15 @@ impl App {
     fn view_voice_cloud(&self, u: Ui) -> Element<'_, Message> {
         let prov_opts: Vec<Opt<String>> =
             PROVIDERS.iter().map(|&(id, label)| Opt::new(id.to_string(), label.to_string())).collect();
+        // 供应商关闭（仅本地识别）时整个云端卡片只保留标题与供应商选择，其余字段全部收起。
+        if self.draft.voice_provider == "none" {
+            let col = column![
+                card_head("云端识别（可选）", u, CardKind::CloudVoice),
+                pick_field("供应商", prov_opts, &self.draft.voice_provider, Message::Provider, u),
+            ]
+            .spacing(9);
+            return card(col.into(), u);
+        }
 
         let key_ph = if self.draft.voice_key_clear {
             "将清除已保存的 Key（点「应用」生效）"
@@ -4374,7 +4456,7 @@ impl App {
         let user_txt = format!("{} 条", group_thousands(d.user as u64));
         let col = column![
             card_head("词库概况", u, CardKind::DictLearn),
-            text("Zime 全部词库保存在本机，不联网、不上传。选词上屏时会记住你常用的词，下次排得更靠前。")
+            text("Zime 全部词库保存在本机，不联网、不上传。选词上屏时会记住你常用的词，下次排得更靠前。我的词与学习记录已移至独立窗口统一管理。")
                 .size(12)
                 .color(u.muted),
             checkbox(self.draft.learn)
@@ -4387,9 +4469,77 @@ impl App {
             info_row(u, "内置词库", main_txt),
             info_row(u, "我的词条", user_txt),
             info_row(u, "最近学习", fmt_unix_local(d.lastlearn)),
+            row![
+                button(text("打开我的词管理窗口…").size(12))
+                    .padding([6, 14])
+                    .style(primary_button)
+                    .on_press(Message::OpenDictWindow),
+            ],
         ]
         .spacing(9);
         card(col.into(), u)
+    }
+
+    /// 独立「我的词管理」窗口：标签切换我的词 / 学习记录，避免都堆在设置页里。
+    fn view_dict_standalone(&self, u: Ui) -> Element<'_, Message> {
+        let header = container(
+            row![
+                column![
+                    text("我的词管理").size(20).color(u.txt),
+                    text("自造词与学习记录 · 独立窗口").size(12).color(u.muted),
+                ]
+                .spacing(2),
+                Space::new().width(Length::Fill),
+            ]
+            .align_y(iced::Alignment::Center),
+        )
+        .padding([16, 24])
+        .width(Length::Fill);
+        let mut tbtn = row![].spacing(6);
+        for (i, title) in ["我的词", "学习记录"].iter().enumerate() {
+            let active = self.dict_window_tab == i as u8;
+            let b = button(text(*title).size(13))
+                .padding([7, 16])
+                .style(if active { primary_button } else { secondary_button })
+                .on_press(Message::DictWinTab(i as u8));
+            tbtn = tbtn.push(b);
+        }
+        let tabbar = container(tbtn).padding([0, 24]).width(Length::Fill);
+        let hairline = container(Space::new().height(1)).width(Length::Fill).style(move |_: &Theme| {
+            container::Style {
+                background: Some(Background::Color(u.border)),
+                ..Default::default()
+            }
+        });
+        let intro = if self.dict_window_tab == 0 {
+            "这里管理手动添加、导入的自造词；系统自动学习与词频、降权记录在「学习记录」中。"
+        } else {
+            "学习记录汇总自动学习、词频、自造词、置顶、自定义、短语与降权记录；可逐条降权/删除或按来源清空。"
+        };
+        let body: Element<'_, Message> = if self.dict_window_tab == 0 {
+            self.view_dict_words(u)
+        } else {
+            self.view_dict_zfreq(u)
+        };
+        let content = container(
+            column![text(intro).size(12).color(u.muted), body].spacing(12),
+        )
+        .padding([16, 24])
+        .height(Length::Fill);
+        container(column![
+            header,
+            tabbar,
+            Space::new().height(10),
+            hairline,
+            scrollable(content).style(scrollable_style).id("body-dict").height(Length::Fill),
+        ])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_: &Theme| container::Style {
+            background: Some(Background::Color(u.bg)),
+            ..Default::default()
+        })
+        .into()
     }
 
     /// 词库标签页 · 卡片二：我的词条列表与导入 / 导出 / 清空。
@@ -4509,20 +4659,12 @@ impl App {
             );
         }
         col = col.push(
-            text("导入按「词 + 编码」合并，重复导入不会叠加次数。")
+            text("导入 / 导出已统一收归到「备份」页；这里用于浏览、搜索、删除与清空我的词。")
                 .size(12)
                 .color(u.muted),
         );
         col = col.push(
             row![
-                button(text("导入 TSV…").size(12))
-                    .padding([5, 12])
-                    .style(secondary_button)
-                    .on_press_maybe(if busy { None } else { Some(Message::PickImport) }),
-                button(text("导出 TSV…").size(12))
-                    .padding([5, 12])
-                    .style(secondary_button)
-                    .on_press_maybe(if busy { None } else { Some(Message::PickExport) }),
                 button(text("词库目录").size(12))
                     .padding([5, 12])
                     .style(secondary_button)
@@ -4762,7 +4904,7 @@ impl App {
         }
         let mut col = column![
             row![
-                section_title("学习数据管理", u),
+                section_title("学习记录", u),
                 Space::new().width(Length::Fill),
                 text(format!(
                     "词频 {} · 自造词 {} · 置顶 {} · 自定义 {} · 短语 {} · 降权 {}",
@@ -4773,7 +4915,7 @@ impl App {
             ]
             .align_y(iced::Alignment::Center)
             .width(Length::Fill),
-            text("这里管理 Zime 记下的词频、自造词、置顶词、自定义词、短语与降权记录。降权后的词排得更靠后、不再自动注入；删除会从全部记录中移除，无法恢复。")
+            text("这里管理 Zime 记下的词频、自造词、置顶词、自定义词、短语与降权记录；我的词列表里可专门管理手动添加/导入的词条。降权后的词排得更靠后、不再自动注入；删除会从全部记录中移除，无法恢复。")
                 .size(12)
                 .color(u.muted),
         ]
@@ -5684,9 +5826,9 @@ impl App {
         // 配色
         col = col.push(sub_title("配色", u));
         col = col.push(input_field(
-            "首选项浅底开关",
+            "选中底色",
             checkbox(self.draft.sel_fill)
-                .label("为首选项铺背景浅底（关闭后只靠序号、加粗与下划线标识选中项）")
+                .label("显示选中底色（关闭后只靠序号、加粗与下划线标识选中项；颜色仍保留）")
                 .style(checkbox_style)
                 .on_toggle(Message::SelFill)
                 .into(),
@@ -5694,6 +5836,26 @@ impl App {
         ));
         col = col.push(
             column![
+                color_field(
+                    "选中底色",
+                    3,
+                    &SEL_BG_OPTS,
+                    &self.draft.sel_bg,
+                    parse_hex_color("#FBEDE9").unwrap_or(u.paper),
+                    Message::SelBg,
+                    self.color_edit == Some(3),
+                    u,
+                ),
+                color_field(
+                    "选中下划线色",
+                    4,
+                    &SEL_LINE_OPTS,
+                    &self.draft.sel_line,
+                    u.accent,
+                    Message::SelLine,
+                    self.color_edit == Some(4),
+                    u,
+                ),
                 color_field(
                     "候选背景色",
                     0,
@@ -5724,26 +5886,6 @@ impl App {
                     self.color_edit == Some(2),
                     u,
                 ),
-                color_field(
-                    "首选项背景色",
-                    3,
-                    &SEL_BG_OPTS,
-                    &self.draft.sel_bg,
-                    parse_hex_color("#FBEDE9").unwrap_or(u.paper),
-                    Message::SelBg,
-                    self.color_edit == Some(3),
-                    u,
-                ),
-                color_field(
-                    "首选项下划线色",
-                    4,
-                    &SEL_LINE_OPTS,
-                    &self.draft.sel_line,
-                    u.accent,
-                    Message::SelLine,
-                    self.color_edit == Some(4),
-                    u,
-                ),
             ]
             .spacing(8),
         );
@@ -5751,7 +5893,7 @@ impl App {
             col = col.push(self.color_edit_row(k, u));
         }
         col = col.push(
-            text("「自动」跟随系统明暗使用素笺底色；「首选项背景色」和「首选项下划线色」可单独指定选中项底色与红线颜色，点「自定义…」可填任意 #RRGGBB，随时可「恢复自动」。改背景色时若文字保持「自动」，会自动匹配墨色或纸白。上方预览即时反映，点「应用」或「确定」后保存生效。")
+            text("「自动」跟随系统明暗使用素笺底色；「选中底色」和「选中下划线色」可单独指定选中项底色与红线颜色，点「自定义…」可填任意 #RRGGBB，随时可「恢复自动」。改背景色时若文字保持「自动」，会自动匹配墨色或纸白。上方预览即时反映，点「应用」或「确定」后保存生效。")
                 .size(12)
                 .color(u.muted),
         );
@@ -5764,8 +5906,8 @@ impl App {
             0 => "候选背景色",
             1 => "候选文字色",
             2 => "强调色",
-            3 => "首选项背景色",
-            _ => "首选项下划线色",
+            3 => "选中底色",
+            _ => "选中下划线色",
         };
         let preview = parse_hex_color(&self.color_edit_text).unwrap_or(Color::TRANSPARENT);
         let sw = container(Space::new().width(Length::Fixed(20.0)).height(Length::Fixed(20.0)))
@@ -6458,8 +6600,8 @@ fn label_of(key: &str) -> &'static str {
         "cand_bg" => "候选背景色",
         "cand_text" => "候选文字颜色",
         "cand_hl" => "强调色",
-        "sel_bg" => "首选项背景色",
-        "sel_line" => "首选项下划线色",
+        "sel_bg" => "选中底色",
+        "sel_line" => "选中下划线色",
         "cand_style" => "候选窗形态",
         "single_py" => "单行显示拼音",
         "sel_fill" => "选中候选浅底",
