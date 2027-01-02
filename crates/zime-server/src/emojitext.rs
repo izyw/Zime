@@ -23,10 +23,11 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_FONT_WEIGHT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PIXEL_GEOMETRY_RGB,
+    DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
     DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
+    DWriteCreateFactory, IDWriteFactory, IDWriteRenderingParams, IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -50,6 +51,8 @@ struct Ctx {
     dw: IDWriteFactory,
     d2d: ID2D1Factory,
     rt: Option<ID2D1DCRenderTarget>,
+    /// 类 macOS 字体平滑参数：灰度 AA + 自然对称光栅化 + 略提高 gamma/对比度，让笔画更饱满细腻。
+    params: Option<IDWriteRenderingParams>,
 }
 
 thread_local! {
@@ -74,7 +77,17 @@ fn with_ctx<R>(f: impl FnOnce(&mut Ctx) -> Option<R>) -> Option<R> {
                 D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
             }
             .ok()?;
-            *g = Some(Ctx { dw, d2d, rt: None });
+            let params = unsafe {
+                dw.CreateCustomRenderingParams(
+                    1.8,
+                    0.45,
+                    0.0,
+                    DWRITE_PIXEL_GEOMETRY_RGB,
+                    DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+                )
+                .ok()
+            };
+            *g = Some(Ctx { dw, d2d, rt: None, params });
         }
         f(g.as_mut().unwrap())
     })
@@ -500,6 +513,9 @@ fn draw_impl(
         let rt = ctx.rt.as_ref()?;
         // 灰度抗锯齿：避免 ClearType 在圆角胶囊/深色底上出现彩色镶边
         let _ = rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        if let Some(p) = &ctx.params {
+            let _ = rt.SetTextRenderingParams(p);
+        }
         if rt.BindDC(dc, &rc).is_err() {
             return None;
         }
