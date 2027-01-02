@@ -38,6 +38,10 @@ enum Tab {
     About,
 }
 
+/// 项目主页与官方网站（设置 → 关于 按钮及页面链接统一使用）。
+const PROJECT_HOME_URL: &str = "https://github.com/izyw/Zime";
+const OFFICIAL_SITE_URL: &str = "https://zime-site.github.io/";
+
 const TABS: [(Tab, &str); 9] = [
     (Tab::General, "常用"),
     (Tab::Appearance, "外观"),
@@ -1221,6 +1225,8 @@ enum Message {
     SelLine(String),
     OpenDictWindow,
     DictWinTab(u8),
+    /// 用系统默认浏览器打开 URL（项目主页 / 官方网站）
+    OpenUrl(&'static str),
     /// 选中候选是否铺浅朱砂底
     SelFill(bool),
     /// 候选窗形态（double / single / single_wrap / panel）与中/拼音字体
@@ -2381,6 +2387,12 @@ impl App {
                     self.reload_zfreq();
                 } else {
                     self.reload_dict();
+                }
+            }
+            Message::OpenUrl(url) => {
+                match zime_reg::shell_open(std::path::Path::new(url)) {
+                    Ok(()) => self.note = format!("已在浏览器打开：{}", url),
+                    Err(e) => self.note = format!("无法打开浏览器：{}", e),
                 }
             }
             Message::SelFill(on) => self.draft.sel_fill = on,
@@ -5301,7 +5313,18 @@ impl App {
                 .color(u.muted),
         ]
         .spacing(6);
-        let col = column![section_title("关于 Zime", u), brand, info].spacing(12);
+        let links = row![
+            button(text("项目主页").size(12))
+                .padding([6, 14])
+                .style(secondary_button)
+                .on_press(Message::OpenUrl(PROJECT_HOME_URL)),
+            button(text("官方网站").size(12))
+                .padding([6, 14])
+                .style(secondary_button)
+                .on_press(Message::OpenUrl(OFFICIAL_SITE_URL)),
+        ]
+        .spacing(8);
+        let col = column![section_title("关于 Zime", u), brand, links, info].spacing(12);
         card(col.into(), u)
     }
 

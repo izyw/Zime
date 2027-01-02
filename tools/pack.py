@@ -80,29 +80,36 @@ def workspace_version() -> str:
     return "0.0.0"
 
 
-def build(profile: str, env=None):
-    cmd = ["cargo", "build", "--workspace"]
+def _cargo(profile: str, args: list[str], env=None, fail_msg="编译失败"):
+    cmd = ["cargo", "build"]
     if profile == "release":
         cmd.append("--release")
-    cmd += [
+    cmd += args
+    print("[build]", " ".join(cmd))
+    r = subprocess.run(cmd, cwd=str(ROOT), env=env)
+    if r.returncode != 0:
+        sys.exit(fail_msg)
+
+
+def build_hosts(profile: str):
+    """先编译要进载荷的 64 位宿主程序与 32 位 TSF DLL。
+
+    必须在 collect()/make_zip() 之前完成，否则会把上一轮编译产物打进新版本安装包
+    （曾导致更新包内 server/settings 仍是旧版本，在线更新一直卡在「正在安装…」）。
+    """
+    _cargo(profile, [
         "-p", "zime-tsf-probe",
         "-p", "zime-server",
         "-p", "zime-settings",
         "-p", "zime-ctl",
-        "-p", "zime-setup",
-    ]
-    print("[build]", " ".join(cmd))
-    r = subprocess.run(cmd, cwd=str(ROOT), env=env)
-    if r.returncode != 0:
-        sys.exit("编译失败")
-    # 32 位 TSF DLL（32 位 WPS / Office 等宿主加载）：需要 rustup target add i686-pc-windows-msvc
-    x86 = ["cargo", "build", "--target", "i686-pc-windows-msvc", "-p", "zime-tsf-probe"]
-    if profile == "release":
-        x86.insert(2, "--release")
-    print("[build]", " ".join(x86))
-    r = subprocess.run(x86, cwd=str(ROOT))
-    if r.returncode != 0:
-        sys.exit("32 位 DLL 编译失败（先执行 rustup target add i686-pc-windows-msvc）")
+    ])
+    x86_args = ["--target", "i686-pc-windows-msvc", "-p", "zime-tsf-probe"]
+    _cargo(profile, x86_args, fail_msg="32 位 DLL 编译失败（先执行 rustup target add i686-pc-windows-msvc）")
+
+
+def build_setup(profile: str, env=None):
+    """载荷 zip 生成后编译安装器；build.rs 将 payload 编入资源段。"""
+    _cargo(profile, ["-p", "zime-setup"], env=env, fail_msg="zime-setup 编译失败")
 
 
 def _clean_stage(stage: pathlib.Path):
@@ -246,6 +253,9 @@ def main():
     # 首轮 stage 若缺文件先统一报错； --no-build 时 payload 已有、直接编 setup
     # 仍需 payload.zip 在位（由 embed 前校验把关）。
     stage = DIST / "stage"
+    if not args.no_build:
+        # 先编译最新宿主程序，保证随后 collect 收集到的是本版本二进制（顺序不可颠倒）
+        build_hosts(args.profile)
     _clean_stage(stage)
     stage.mkdir(parents=True)
 
@@ -267,16 +277,7 @@ def main():
     # 编译（含 zime-setup：build.rs 经 ZIME_PAYLOAD_ZIP 把 payload 编入资源段）
     env = dict(os.environ)
     env["ZIME_PAYLOAD_ZIP"] = str(payload.resolve())
-    if not args.no_build:
-        build(args.profile, env=env)
-    else:
-        cmd = ["cargo", "build", "-p", "zime-setup"]
-        if args.profile == "release":
-            cmd.append("--release")
-        print("[build] " + " ".join(cmd))
-        r = subprocess.run(cmd, cwd=str(ROOT), env=env)
-        if r.returncode != 0:
-            sys.exit("zime-setup 编译失败")
+    build_setup(args.profile, env=env)
 
     setup_exe = ROOT / "target" / args.profile / "zime-setup.exe"
     out = DIST / f"Zime-{ver}-setup.exe"
